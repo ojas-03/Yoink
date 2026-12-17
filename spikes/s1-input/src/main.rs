@@ -4,7 +4,7 @@
 //!   listen [--seconds N] [--swallow] [--raw]
 //!   inject --x N --y M | inject --grid
 //!   inject-keys
-//!   drive <host:port> [--seconds N] [--swallow]
+//!   drive <host:port> [--seconds N] [--swallow] [--ping-ms N]
 //!   receive <port>
 //!   hide-cursor [--seconds N] [--method park|blank|overlay|restore]
 //!   hook-health [--seconds N] [--stall-ms N]
@@ -72,7 +72,7 @@ fn usage() -> i32 {
         listen [--seconds N] [--swallow] [--raw]\n  \
         inject --x N --y M | inject --grid\n  \
         inject-keys\n  \
-        drive <host:port> [--seconds N] [--swallow]\n  \
+        drive <host:port> [--seconds N] [--swallow] [--ping-ms N]\n  \
         receive <port>\n  \
         hide-cursor [--seconds N] [--method park|blank|overlay|restore]\n  \
         hook-health [--seconds N] [--stall-ms N]"
@@ -140,7 +140,8 @@ fn real_main() -> i32 {
                 (None, true) => 10,
                 (None, false) => 300,
             };
-            netcmd::run_drive(&addr, secs, swallow)
+            let ping_ms = opt_u64(&args, "--ping-ms").unwrap_or(1000).max(1);
+            netcmd::run_drive(&addr, secs, swallow, ping_ms)
         }
         Some("receive") => match args.get(1).and_then(|s| s.parse::<u16>().ok()) {
             Some(port) => netcmd::run_receive(port),
@@ -199,6 +200,7 @@ fn run_listen(seconds: u64, swallow: bool, want_raw: bool) -> i32 {
     let deadline = now_ms() + seconds * 1000;
     let mut counts = [0u64; 8]; // indexed by Ev.kind
     let mut injected = 0u64;
+    let mut self_injected = 0u64;
     let mut moves = 0u64;
     let mut zero_delta = 0u64;
     let mut last_pos: Option<(i32, i32)> = None;
@@ -215,6 +217,9 @@ fn run_listen(seconds: u64, swallow: bool, want_raw: bool) -> i32 {
             counts[ev.kind as usize] += 1;
             if ev.flags & FLAG_INJECTED != 0 {
                 injected += 1;
+            }
+            if ev.flags & FLAG_SELF != 0 {
+                self_injected += 1;
             }
             if ev.kind == EV_MOVE {
                 moves += 1;
@@ -249,7 +254,7 @@ fn run_listen(seconds: u64, swallow: bool, want_raw: bool) -> i32 {
         if now_ms() >= next_print {
             next_print = now_ms() + 1000;
             println!(
-                "  t={:>5}s move={} btn={} wheel={}/{} key={} rawmove={} rawkey={} self-inj={}",
+                "  t={:>5}s move={} btn={} wheel={}/{} key={} rawmove={} rawkey={} inj={}(self={})",
                 now_ms() / 1000,
                 counts[EV_MOVE as usize],
                 counts[EV_BUTTON as usize],
@@ -259,6 +264,7 @@ fn run_listen(seconds: u64, swallow: bool, want_raw: bool) -> i32 {
                 counts[EV_RAW_MOVE as usize],
                 counts[EV_RAW_KEY as usize],
                 injected,
+                self_injected,
             );
         }
         thread::sleep(Duration::from_millis(5));
@@ -267,6 +273,12 @@ fn run_listen(seconds: u64, swallow: bool, want_raw: bool) -> i32 {
     // Final drain.
     while let Some(ev) = HOOK_RING.pop() {
         counts[ev.kind as usize] += 1;
+        if ev.flags & FLAG_INJECTED != 0 {
+            injected += 1;
+        }
+        if ev.flags & FLAG_SELF != 0 {
+            self_injected += 1;
+        }
     }
     while let Some(ev) = RAW_RING.pop() {
         counts[ev.kind as usize] += 1;
@@ -280,7 +292,7 @@ fn run_listen(seconds: u64, swallow: bool, want_raw: bool) -> i32 {
     println!();
     println!("=== listen summary ===");
     println!(
-        "events: move={} btn={} vwheel={} hwheel={} key={} | raw move={} raw key={} | injected={}",
+        "events: move={} btn={} vwheel={} hwheel={} key={} | raw move={} raw key={} | injected={} (self={})",
         counts[EV_MOVE as usize],
         counts[EV_BUTTON as usize],
         counts[EV_WHEEL as usize],
@@ -289,6 +301,7 @@ fn run_listen(seconds: u64, swallow: bool, want_raw: bool) -> i32 {
         counts[EV_RAW_MOVE as usize],
         counts[EV_RAW_KEY as usize],
         injected,
+        self_injected,
     );
     println!(
         "ring drops: hook={} raw={}",

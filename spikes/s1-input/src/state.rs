@@ -13,9 +13,14 @@ use crate::ringbuf::Ring;
 /// `dwExtraInfo` marker on every SendInput we inject, so the hooks can tell
 /// our own traffic from real input (and `drive`/`receive` on loopback does
 /// not feed back into itself).
-pub const INJECT_MAGIC: usize = 0x594F_494E_4B31; // "YOINK1"
-/// `dwExtraInfo` marker for the hook-health probe events.
-pub const PROBE_MAGIC: usize = 0x594F_494E_4B32; // "YOINK2"
+///
+/// Must fit in 31 bits: although `MOUSEINPUT.dwExtraInfo` and
+/// `MSLLHOOKSTRUCT.dwExtraInfo` are `ULONG_PTR` (`usize`), the kernel mouse
+/// packet (`MOUSE_INPUT_DATA.ExtraInformation`) is a 32-bit `ULONG`, so
+/// `win32k` strips bits 32..63 on every mouse injection.
+pub const INJECT_MAGIC: usize = 0x594E_4B31; // "YNK1"
+/// `dwExtraInfo` marker for the hook-health probe events (31-bit safe).
+pub const PROBE_MAGIC: usize = 0x594E_4B32; // "YNK2"
 
 /// Fail-open bound (invariant I1): swallowing stops when the heartbeat is
 /// this stale.
@@ -146,7 +151,7 @@ impl TimingStats {
         let count = self.count.load(Ordering::Relaxed);
         let total = self.total_us.load(Ordering::Relaxed);
         let max = self.max_us.load(Ordering::Relaxed);
-        let avg = if count > 0 { total / count } else { 0 };
+        let avg = total.checked_div(count).unwrap_or(0);
         let want = (count * 99 / 100).max(1);
         let mut seen = 0u64;
         let mut p99 = 0u64;
@@ -179,4 +184,22 @@ pub fn swallow_active() -> bool {
     SWALLOW_MOUSE.store(false, Ordering::Relaxed);
     WATCHDOG_TRIPPED.store(true, Ordering::Relaxed);
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INJECT_MAGIC, PROBE_MAGIC};
+
+    #[test]
+    fn extra_info_magics_survive_win32k_32bit_truncation() {
+        assert_ne!(INJECT_MAGIC, 0);
+        assert_ne!(PROBE_MAGIC, 0);
+        assert_ne!(INJECT_MAGIC, PROBE_MAGIC);
+        // Must survive both zero-extension (ULONG -> ULONG_PTR) and
+        // sign-extension (LONG -> LONG_PTR) through win32k MOUSE_INPUT_DATA.
+        assert_eq!((INJECT_MAGIC as u32) as usize, INJECT_MAGIC);
+        assert_eq!((INJECT_MAGIC as i32 as isize) as usize, INJECT_MAGIC);
+        assert_eq!((PROBE_MAGIC as u32) as usize, PROBE_MAGIC);
+        assert_eq!((PROBE_MAGIC as i32 as isize) as usize, PROBE_MAGIC);
+    }
 }

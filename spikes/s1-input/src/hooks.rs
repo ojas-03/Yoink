@@ -224,7 +224,10 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         flags |= FLAG_SELF;
     }
     if m.dwExtraInfo == PROBE_MAGIC {
-        PROBE_SEEN.store(true, Ordering::Relaxed);
+        PROBE_SEEN.store(true, Ordering::SeqCst);
+        // Swallow synthetic liveness probes so they never pollute HOOK_RING
+        // or perturb the cursor if physical motion races GetCursorPos.
+        return LRESULT(1);
     }
     // High word of mouseData: wheel delta (signed) or XBUTTON id.
     let hi_word = ((m.mouseData >> 16) as u16) as i16 as i32;

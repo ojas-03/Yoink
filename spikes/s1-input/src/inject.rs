@@ -5,7 +5,12 @@ use std::mem::size_of;
 use std::thread;
 use std::time::Duration;
 
-use windows::Win32::Foundation::POINT;
+use windows::core::BOOL;
+use windows::Win32::Foundation::{LPARAM, POINT, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSEEVENTF_ABSOLUTE,
@@ -15,16 +20,82 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SetCursorPos, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SetCursorPos, MONITORINFOF_PRIMARY, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 
 use crate::ringbuf::Ring;
 use crate::state::*;
 
-/// (origin_x, origin_y, width, height) of the virtual desktop in physical
-/// pixels. Origin can be negative with a secondary monitor left/above.
-pub fn virtual_desktop() -> (i32, i32, i32, i32) {
+#[derive(Clone, Debug)]
+pub struct MonitorDesc {
+    pub name: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub primary: bool,
+    pub dpi_x: u32,
+    pub dpi_y: u32,
+}
+
+unsafe extern "system" fn enum_monitor_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _clip: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    // SAFETY: `lparam` points to the caller's `Vec<MonitorDesc>` on the stack
+    // for the synchronous duration of `EnumDisplayMonitors`.
+    let out = unsafe { &mut *(lparam.0 as *mut Vec<MonitorDesc>) };
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let ok =
+        unsafe { GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()) };
+    if ok.as_bool() {
+        let rc = mi.monitorInfo.rcMonitor;
+        let primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+        let nul = mi
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(mi.szDevice.len());
+        let name = String::from_utf16_lossy(&mi.szDevice[..nul]);
+        let mut dpi_x = 0u32;
+        let mut dpi_y = 0u32;
+        let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+        out.push(MonitorDesc {
+            name,
+            left: rc.left,
+            top: rc.top,
+            right: rc.right,
+            bottom: rc.bottom,
+            primary,
+            dpi_x,
+            dpi_y,
+        });
+    }
+    BOOL(1)
+}
+
+/// Enumerate physical monitor rectangles under Per-Monitor-V2 DPI awareness.
+pub fn enumerate_monitors() -> Vec<MonitorDesc> {
+    let mut mons: Vec<MonitorDesc> = Vec::new();
+    unsafe {
+        // SAFETY: synchronous Win32 enumeration into stack-owned `mons`.
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_monitor_proc),
+            LPARAM((&mut mons as *mut Vec<MonitorDesc>) as isize),
+        );
+    }
+    mons
+}
+
+/// `GetSystemMetrics(SM_*VIRTUALSCREEN)` bounding box (system-DPI virtualized
+/// when monitors have mixed DPIs).
+pub fn sm_virtual_desktop() -> (i32, i32, i32, i32) {
     unsafe {
         // SAFETY: pure getters.
         (
@@ -36,9 +107,103 @@ pub fn virtual_desktop() -> (i32, i32, i32, i32) {
     }
 }
 
-/// Virtual-desktop pixel -> SendInput normalised coordinate (0..=65535 over
-/// the whole virtual desktop, requires VIRTUALDESK flag).
-fn norm(v: i32, origin: i32, size: i32) -> i32 {
+/// `(origin_x, origin_y, width, height)` of the virtual desktop in physical
+/// pixels, computed as the union of `EnumDisplayMonitors` physical `rcMonitor`
+/// rects without heap allocation (falling back to `GetSystemMetrics` if
+/// enumeration yields no monitors).
+pub fn virtual_desktop() -> (i32, i32, i32, i32) {
+    struct Bounds {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        any: bool,
+    }
+    unsafe extern "system" fn bounds_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _clip: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `lparam` points to stack-owned `Bounds` for this call.
+        let b = unsafe { &mut *(lparam.0 as *mut Bounds) };
+        let mut mi = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+            let rc = mi.rcMonitor;
+            if !b.any {
+                b.left = rc.left;
+                b.top = rc.top;
+                b.right = rc.right;
+                b.bottom = rc.bottom;
+                b.any = true;
+            } else {
+                b.left = b.left.min(rc.left);
+                b.top = b.top.min(rc.top);
+                b.right = b.right.max(rc.right);
+                b.bottom = b.bottom.max(rc.bottom);
+            }
+        }
+        BOOL(1)
+    }
+    let mut b = Bounds {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+        any: false,
+    };
+    unsafe {
+        // SAFETY: synchronous Win32 enumeration into stack-owned `b`.
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(bounds_proc),
+            LPARAM((&mut b as *mut Bounds) as isize),
+        );
+    }
+    if !b.any {
+        return sm_virtual_desktop();
+    }
+    (
+        b.left,
+        b.top,
+        (b.right - b.left).max(1),
+        (b.bottom - b.top).max(1),
+    )
+}
+
+/// Virtual-desktop pixel -> SendInput normalised coordinate (`0..=65535` over
+/// the whole virtual desktop, requires `MOUSEEVENTF_VIRTUALDESK`).
+///
+/// `win32k` maps normalised coordinate `n` back to pixel
+/// `origin + ((n * size) >> 16)` (`[0, 65536)` divided into `size` equal-width
+/// buckets). Targeting the centre of pixel `v`'s bucket
+/// `((v - origin) * 65536 + 32768) / size` lands cleanly inside bucket `v` for
+/// every pixel, whereas `(v - origin) * 65535 / (size - 1)` undershoots bucket
+/// boundaries (e.g. `v = 1` on width 1920 yields `n = 34`, which `win32k`
+/// truncates to `(34 * 1920) >> 16 = 0`).
+pub fn norm(v: i32, origin: i32, size: i32) -> i32 {
+    if size <= 0 {
+        return 0;
+    }
+    if v < origin {
+        return 0;
+    }
+    if v >= origin + size {
+        return 65535;
+    }
+    let p = (v - origin) as i64;
+    let n = (p * 65536 + 32768) / size as i64;
+    n.clamp(0, 65535) as i32
+}
+
+/// Legacy `(v - origin) * 65535 / (size - 1)` formula kept only so
+/// `inject --grid` and unit tests can contrast its boundary off-by-1 against
+/// `norm`.
+fn norm_legacy(v: i32, origin: i32, size: i32) -> i32 {
     if size <= 1 {
         return 0;
     }
@@ -120,17 +285,25 @@ pub fn move_abs(x: i32, y: i32) -> INPUT {
     )
 }
 
-/// Relative (probe) move — used by hook-health.
-fn move_rel_probe(dx: i32, dy: i32) -> INPUT {
-    let mut i = mouse_input(dx, dy, 0, MOUSEEVENTF_MOVE);
+/// Inject the hook-health probe event: an absolute move to the current cursor
+/// position tagged `PROBE_MAGIC`.
+///
+/// Note: a `(0, 0)` relative `MOUSEEVENTF_MOVE` is discarded by `win32k` as a
+/// zero-delta no-op before `WH_MOUSE_LL` runs, whereas `MOUSEEVENTF_MOVE |
+/// MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` to the current cursor
+/// coordinates always traverses `WH_MOUSE_LL` (and `mouse_inner` swallows
+/// `PROBE_MAGIC` events before they reach the desktop).
+///
+/// Returns `false` if `GetCursorPos` or `SendInput` failed (e.g. UIPI when an
+/// elevated window holds focus, or secure desktop), in which case the probe is
+/// inconclusive rather than proof of a dead hook.
+pub fn probe() -> bool {
+    let Some((x, y)) = cursor_pos() else {
+        return false;
+    };
+    let mut i = move_abs(x, y);
     i.Anonymous.mi.dwExtraInfo = PROBE_MAGIC;
-    i
-}
-
-/// Inject the hook-health probe event: a 0,0 relative move tagged
-/// PROBE_MAGIC so the mouse hook can ack it without side effects.
-pub fn probe() {
-    send(&[move_rel_probe(0, 0)]);
+    send(&[i]) == 1
 }
 
 pub fn button_flags(btn: i32, down: bool) -> MOUSE_EVENT_FLAGS {
@@ -215,7 +388,7 @@ pub fn run_inject_point(x: i32, y: i32) -> i32 {
     let (vx, vy, cx, cy) = virtual_desktop();
     println!("virtual desktop: origin ({vx},{vy}) size {cx}x{cy}");
     send(&[move_abs(x, y)]);
-    thread::sleep(Duration::from_millis(50));
+    thread::sleep(Duration::from_millis(5));
     match cursor_pos() {
         Some((ax, ay)) => {
             let dx = ax - x;
@@ -231,43 +404,156 @@ pub fn run_inject_point(x: i32, y: i32) -> i32 {
     }
 }
 
+fn push_unique(pts: &mut Vec<(i32, i32)>, p: (i32, i32)) {
+    if !pts.contains(&p) {
+        pts.push(p);
+    }
+}
+
 pub fn run_inject_grid() -> i32 {
+    let orig_cursor = cursor_pos();
+    let (sm_x, sm_y, sm_cx, sm_cy) = sm_virtual_desktop();
+    let mons = enumerate_monitors();
     let (vx, vy, cx, cy) = virtual_desktop();
-    println!("virtual desktop: origin ({vx},{vy}) size {cx}x{cy}");
+    println!(
+        "SM_*VIRTUALSCREEN : origin ({sm_x},{sm_y}) size {sm_cx}x{sm_cy} ({})",
+        if (sm_x, sm_y, sm_cx, sm_cy) == (vx, vy, cx, cy) {
+            "matches EnumDisplayMonitors union"
+        } else {
+            "MISMATCH vs EnumDisplayMonitors — system-DPI virtualized!"
+        }
+    );
+    println!("physical union    : origin ({vx},{vy}) size {cx}x{cy}");
+    let mut mon_area_sum: i64 = 0;
+    for (idx, m) in mons.iter().enumerate() {
+        let mw = m.right - m.left;
+        let mh = m.bottom - m.top;
+        mon_area_sum += mw as i64 * mh as i64;
+        println!(
+            "  monitor #{idx} {}{}: rcMonitor ({},{})..({},{}) size {mw}x{mh} dpi {}x{}",
+            m.name,
+            if m.primary { " [primary]" } else { "" },
+            m.left,
+            m.top,
+            m.right,
+            m.bottom,
+            m.dpi_x,
+            m.dpi_y,
+        );
+    }
+    let union_area = cx as i64 * cy as i64;
+    if !mons.is_empty() && mon_area_sum < union_area {
+        println!(
+            "  NOTE: non-rectangular monitor layout — {} px^2 of bounding-box dead space;",
+            union_area - mon_area_sum
+        );
+        println!("        generating in-bounds targets per monitor rcMonitor.");
+    }
     if vx >= 0 && vy >= 0 {
-        println!("NOTE: origin is (0,0) — single monitor or secondaries to the");
+        println!("NOTE: origin is ({vx},{vy}) — single monitor or secondaries to the");
         println!("      right/bottom only. Negative-coordinate coverage needs a");
         println!("      monitor left of or above the primary. MANUAL gap.");
     }
-    let mut points: Vec<(i32, i32)> = vec![
-        (vx, vy),
-        (vx + cx - 1, vy),
-        (vx, vy + cy - 1),
-        (vx + cx - 1, vy + cy - 1),
-        (vx + cx / 2, vy + cy / 2),
-    ];
-    for fy in [0.1f64, 0.5, 0.9] {
-        for fx in [0.1f64, 0.5, 0.9] {
-            points.push((vx + (cx as f64 * fx) as i32, vy + (cy as f64 * fy) as i32));
+
+    // Optional raw-input sink so physical mouse jitter during readback is
+    // flagged instead of misattributed to SendInput inaccuracy.
+    let raw_guard = crate::raw::spawn().ok();
+    drain(&RAW_RING);
+
+    // Build in-bounds test points inside each actual monitor's rcMonitor.
+    let mut points: Vec<(i32, i32)> = Vec::new();
+    if mons.is_empty() {
+        for &p in &[
+            (vx, vy),
+            (vx + cx - 1, vy),
+            (vx, vy + cy - 1),
+            (vx + cx - 1, vy + cy - 1),
+            (vx + 1, vy + 1),
+            (vx + cx - 2, vy + cy - 2),
+        ] {
+            push_unique(&mut points, p);
+        }
+        for fy in [0.1f64, 0.5, 0.9] {
+            for fx in [0.1f64, 0.5, 0.9] {
+                push_unique(
+                    &mut points,
+                    (vx + (cx as f64 * fx) as i32, vy + (cy as f64 * fy) as i32),
+                );
+            }
+        }
+    } else {
+        for m in &mons {
+            let mw = m.right - m.left;
+            let mh = m.bottom - m.top;
+            if mw <= 0 || mh <= 0 {
+                continue;
+            }
+            for &p in &[
+                (m.left, m.top),
+                (m.right - 1, m.top),
+                (m.left, m.bottom - 1),
+                (m.right - 1, m.bottom - 1),
+            ] {
+                push_unique(&mut points, p);
+            }
+            if mw >= 4 && mh >= 4 {
+                for &p in &[
+                    (m.left + 1, m.top + 1),
+                    (m.right - 2, m.top + 1),
+                    (m.left + 1, m.bottom - 2),
+                    (m.right - 2, m.bottom - 2),
+                ] {
+                    push_unique(&mut points, p);
+                }
+            }
+            for fy in [0.1f64, 0.5, 0.9] {
+                for fx in [0.1f64, 0.5, 0.9] {
+                    push_unique(
+                        &mut points,
+                        (
+                            m.left + (mw as f64 * fx) as i32,
+                            m.top + (mh as f64 * fy) as i32,
+                        ),
+                    );
+                }
+            }
         }
     }
-    // Off-desktop probes: expect the OS to clamp to the nearest edge.
-    points.push((vx - 1, vy + cy / 2));
-    points.push((vx + cx, vy + cy / 2));
-    points.push((vx + cx / 2, vy - 1));
-    points.push((vx + cx / 2, vy + cy));
 
+    println!();
+    println!("in-bounds monitor grid ({} points):", points.len());
     let mut exact = 0u32;
     let mut total = 0u32;
     let mut max_err = 0i32;
-    for (x, y) in &points {
-        send(&[move_abs(*x, *y)]);
-        thread::sleep(Duration::from_millis(40));
-        if let Some((ax, ay)) = cursor_pos() {
+    let mut raw_contaminated = 0u32;
+    for &(x, y) in &points {
+        let mut pos = None;
+        let mut phys_moved = false;
+        for attempt in 0..4 {
+            drain(&RAW_RING);
+            send(&[move_abs(x, y)]);
+            thread::sleep(Duration::from_millis(2));
+            pos = cursor_pos();
+            phys_moved = drain(&RAW_RING)
+                .iter()
+                .any(|e| e.kind == EV_RAW_MOVE && (e.flags & FLAG_INJECTED == 0));
+            if !phys_moved || pos == Some((x, y)) {
+                break;
+            }
+            if attempt < 3 {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if phys_moved {
+            raw_contaminated += 1;
+        }
+        if let Some((ax, ay)) = pos {
             let err = (ax - x).abs().max((ay - y).abs());
             let verdict = if err == 0 {
                 exact += 1;
                 "EXACT"
+            } else if phys_moved {
+                "off (physical mouse moved during sample)"
             } else {
                 "off "
             };
@@ -278,10 +564,106 @@ pub fn run_inject_grid() -> i32 {
             println!("  ({x:>6},{y:>6}) -> GetCursorPos failed");
         }
     }
-    println!("grid: {exact}/{total} landed exactly, worst error {max_err}px");
-    // Leave the cursor somewhere sensible.
+
+    // Off-desktop clamp probes anchored on monitors touching the outer edges.
+    let mut clamp_probes: Vec<((i32, i32), (i32, i32))> = Vec::new();
+    if let Some(m) = mons.iter().find(|m| m.left == vx) {
+        let my = m.top + (m.bottom - m.top) / 2;
+        clamp_probes.push(((vx - 1, my), (vx, my)));
+    } else {
+        clamp_probes.push(((vx - 1, vy + cy / 2), (vx, vy + cy / 2)));
+    }
+    if let Some(m) = mons.iter().find(|m| m.right == vx + cx) {
+        let my = m.top + (m.bottom - m.top) / 2;
+        clamp_probes.push(((vx + cx, my), (vx + cx - 1, my)));
+    } else {
+        clamp_probes.push(((vx + cx, vy + cy / 2), (vx + cx - 1, vy + cy / 2)));
+    }
+    if let Some(m) = mons.iter().find(|m| m.top == vy) {
+        let mx = m.left + (m.right - m.left) / 2;
+        clamp_probes.push(((mx, vy - 1), (mx, vy)));
+    } else {
+        clamp_probes.push(((vx + cx / 2, vy - 1), (vx + cx / 2, vy)));
+    }
+    if let Some(m) = mons.iter().find(|m| m.bottom == vy + cy) {
+        let mx = m.left + (m.right - m.left) / 2;
+        clamp_probes.push(((mx, vy + cy), (mx, vy + cy - 1)));
+    } else {
+        clamp_probes.push(((vx + cx / 2, vy + cy), (vx + cx / 2, vy + cy - 1)));
+    }
+
+    println!();
+    println!("off-desktop clamp probes ({} points):", clamp_probes.len());
+    let mut clamp_ok = 0u32;
+    for &((tx, ty), (ex, ey)) in &clamp_probes {
+        let mut pos = None;
+        for attempt in 0..4 {
+            drain(&RAW_RING);
+            send(&[move_abs(tx, ty)]);
+            thread::sleep(Duration::from_millis(2));
+            pos = cursor_pos();
+            let phys = drain(&RAW_RING)
+                .iter()
+                .any(|e| e.kind == EV_RAW_MOVE && (e.flags & FLAG_INJECTED == 0));
+            if !phys || pos == Some((ex, ey)) {
+                break;
+            }
+            if attempt < 3 {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        if let Some((ax, ay)) = pos {
+            let err = (ax - ex).abs().max((ay - ey).abs());
+            if err == 0 {
+                clamp_ok += 1;
+            }
+            println!(
+                "  ({tx:>6},{ty:>6}) -> ({ax:>6},{ay:>6})  expected clamp ({ex},{ey})  {}",
+                if err == 0 { "CLAMPED_OK" } else { "UNEXPECTED" }
+            );
+        }
+    }
+
+    // Direct formula check at (left+1, top+1) on the first monitor (or vx+1, vy+1).
+    let (bx, by) = mons
+        .first()
+        .map(|m| (m.left + 1, m.top + 1))
+        .unwrap_or((vx + 1, vy + 1));
+    send(&[mouse_input(
+        norm_legacy(bx, vx, cx),
+        norm_legacy(by, vy, cy),
+        0,
+        MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+    )]);
+    thread::sleep(Duration::from_millis(3));
+    let legacy_landed = cursor_pos();
+    send(&[move_abs(bx, by)]);
+    thread::sleep(Duration::from_millis(3));
+    let center_landed = cursor_pos();
+    println!();
+    println!(
+        "normalisation check at ({bx},{by}): legacy 65535/(size-1) -> {legacy_landed:?}, pixel-centre ((p*65536+32768)/size) -> {center_landed:?}"
+    );
+
+    if let Some(r) = raw_guard {
+        r.stop();
+    }
+
+    println!();
+    println!(
+        "grid summary: in-bounds {exact}/{total} exact (worst error {max_err}px{}), clamp {clamp_ok}/{} ok",
+        if raw_contaminated > 0 {
+            format!(", {raw_contaminated} samples had physical mouse motion")
+        } else {
+            String::new()
+        },
+        clamp_probes.len(),
+    );
+
+    // Restore cursor to where it started (or desktop centre).
+    let (rx, ry) = orig_cursor.unwrap_or((vx + cx / 2, vy + cy / 2));
     unsafe {
-        let _ = SetCursorPos(vx + cx / 2, vy + cy / 2);
+        let _ = SetCursorPos(rx, ry);
     }
     0
 }
@@ -682,4 +1064,69 @@ pub fn run_inject_keys() -> i32 {
     hook.stop();
     raw.stop();
     0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{norm, norm_legacy};
+
+    /// `win32k` converts normalised coordinate `n` (`0..=65535`) back to pixel
+    /// `origin + ((n * size) >> 16)`.
+    fn win32k_pixel(n: i32, origin: i32, size: i32) -> i32 {
+        origin + (((n as i64 * size as i64) >> 16) as i32)
+    }
+
+    #[test]
+    fn norm_roundtrips_every_pixel_across_common_and_odd_desktop_sizes() {
+        for &(origin, size) in &[
+            (0, 1),
+            (0, 2),
+            (0, 1080),
+            (0, 1081),
+            (0, 1440),
+            (0, 1600),
+            (0, 1920),
+            (0, 2560),
+            (0, 3840),
+            (-1920, 3840),
+            (-2560, 6400),
+            (0, 7680),
+        ] {
+            for p in 0..size {
+                let v = origin + p;
+                let n = norm(v, origin, size);
+                assert!(
+                    (0..=65535).contains(&n),
+                    "n={n} out of range for v={v} origin={origin} size={size}"
+                );
+                assert_eq!(
+                    win32k_pixel(n, origin, size),
+                    v,
+                    "pixel roundtrip mismatch at v={v} (origin={origin}, size={size}, n={n})"
+                );
+            }
+            // Out-of-bounds clamp behaviour.
+            assert_eq!(
+                win32k_pixel(norm(origin - 10, origin, size), origin, size),
+                origin
+            );
+            assert_eq!(
+                win32k_pixel(norm(origin + size + 10, origin, size), origin, size),
+                origin + size - 1
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_norm_exhibits_bucket_undershoot_at_x_eq_1_on_1920() {
+        // Demonstrates why (v - origin) * 65535 / (size - 1) landed at x=0
+        // when targeting x=1 on a 1920-wide desktop: n=34, 34*1920 = 65280 < 65536.
+        let n_old = norm_legacy(1, 0, 1920);
+        assert_eq!(n_old, 34);
+        assert_eq!(win32k_pixel(n_old, 0, 1920), 0);
+
+        let n_new = norm(1, 0, 1920);
+        assert_eq!(n_new, 51);
+        assert_eq!(win32k_pixel(n_new, 0, 1920), 1);
+    }
 }
