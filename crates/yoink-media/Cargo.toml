@@ -1,0 +1,12 @@
+[package]
+name = "yoink-media"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Frame types, encoder and decoder traits and implementations."
+
+[lints]
+workspace = true

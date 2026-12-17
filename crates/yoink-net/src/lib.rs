@@ -1,0 +1,17 @@
+//! Device identity, the trust store, mDNS discovery, SPAKE2 pairing and
+//! the QUIC transport with its two ALPN protocols. Keystrokes, clipboard
+//! contents, file contents and pairing codes must never appear in logs or
+//! in `Debug` output produced by this crate (invariant I6).
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+/// The name of this crate, for smoke tests and diagnostics.
+pub const CRATE_NAME: &str = "yoink-net";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crate_name_matches_package_name() {
+        assert_eq!(super::CRATE_NAME, env!("CARGO_PKG_NAME"));
+    }
+}

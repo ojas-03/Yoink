@@ -1,0 +1,12 @@
+[package]
+name = "yoink-proto"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Wire types, framing and protocol versioning. No I/O."
+
+[lints]
+workspace = true

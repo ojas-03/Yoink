@@ -1,0 +1,19 @@
+[package]
+name = "yoink-core"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The engine: rooms, control sessions, clipboard, transfers, streams."
+
+[lints]
+workspace = true
+
+[dependencies]
+yoink-proto = { path = "../yoink-proto", version = "0.0.0" }
+yoink-layout = { path = "../yoink-layout", version = "0.0.0" }
+yoink-net = { path = "../yoink-net", version = "0.0.0" }
+yoink-platform = { path = "../yoink-platform", version = "0.0.0" }
+yoink-media = { path = "../yoink-media", version = "0.0.0" }

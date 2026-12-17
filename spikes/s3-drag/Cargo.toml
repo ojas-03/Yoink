@@ -1,0 +1,32 @@
+[package]
+name = "s3-drag"
+version = "0.0.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+publish = false
+description = "Spike S3: Windows OLE drag-and-drop experiments for Yoink (throwaway)."
+
+[dependencies]
+# `windows` matches the version GPUI pins in the workspace (spec 4.2).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+# The `implement` macro lives in windows-core since windows 0.62 removed its
+# own "implement" feature.
+windows-core = "0.62"
+
+# Standalone spike package; keeps cargo from climbing into the root
+# workspace.
+[workspace]
