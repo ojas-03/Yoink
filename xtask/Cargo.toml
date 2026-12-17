@@ -10,3 +10,6 @@ description = "Developer and CI commands for the Yoink workspace."
 
 [lints]
 workspace = true
+
+[dependencies]
+thiserror.workspace = true
