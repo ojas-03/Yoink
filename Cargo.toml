@@ -1,0 +1,32 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "xtask"]
+exclude = ["spikes"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0 OR MIT"
+repository = "https://github.com/ojas-03/Yoink"
+publish = false
+
+# Shared dependency versions are declared here when a crate first needs them.
+# Rules (spec 4.2): no floating ranges, versions at least 7 days old, GPUI
+# crates pinned exactly and upgraded together, `windows` matches GPUI's.
+[workspace.dependencies]
+
+[workspace.lints.cargo]
+# Inter-crate dependencies are declared up front to lock in the spec 3.2
+# architecture; stub crates do not use them yet. Remove this allow once
+# the crates have real code.
+unused_dependencies = "allow"
+
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+dbg_macro = "deny"

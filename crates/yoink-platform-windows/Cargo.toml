@@ -1,0 +1,15 @@
+[package]
+name = "yoink-platform-windows"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Win32, COM and WinRT implementations of yoink-platform traits."
+
+[lints]
+workspace = true
+
+[dependencies]
+yoink-platform = { path = "../yoink-platform", version = "0.0.0" }

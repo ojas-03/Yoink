@@ -1,0 +1,17 @@
+[package]
+name = "yoink-app"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "The GPUI binary for Yoink."
+
+[lints]
+workspace = true
+
+[dependencies]
+yoink-core = { path = "../yoink-core", version = "0.0.0" }
+yoink-ui-model = { path = "../yoink-ui-model", version = "0.0.0" }
+yoink-platform-windows = { path = "../yoink-platform-windows", version = "0.0.0" }

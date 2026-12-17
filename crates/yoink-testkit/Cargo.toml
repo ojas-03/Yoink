@@ -1,0 +1,16 @@
+[package]
+name = "yoink-testkit"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Fakes: in-memory transport, fake platform, scripted input."
+
+[lints]
+workspace = true
+
+[dependencies]
+yoink-platform = { path = "../yoink-platform", version = "0.0.0" }
+yoink-net = { path = "../yoink-net", version = "0.0.0" }

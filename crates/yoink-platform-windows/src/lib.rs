@@ -1,0 +1,16 @@
+//! Win32, COM and WinRT implementations of the `yoink-platform` traits.
+//! This is one of the two crates allowed to contain `unsafe` code. Every
+//! `unsafe` block needs a `// SAFETY:` comment, every OS handle is owned
+//! by an RAII wrapper, and no panic may cross an FFI boundary (I5).
+#![warn(missing_docs)]
+
+/// The name of this crate, for smoke tests and diagnostics.
+pub const CRATE_NAME: &str = "yoink-platform-windows";
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crate_name_matches_package_name() {
+        assert_eq!(super::CRATE_NAME, env!("CARGO_PKG_NAME"));
+    }
+}

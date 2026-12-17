@@ -1,0 +1,16 @@
+[package]
+name = "yoink-ui-model"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "View models for the UI, with no GPUI dependency."
+
+[lints]
+workspace = true
+
+[dependencies]
+yoink-core = { path = "../yoink-core", version = "0.0.0" }
+yoink-layout = { path = "../yoink-layout", version = "0.0.0" }
