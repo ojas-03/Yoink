@@ -4,6 +4,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
@@ -279,43 +280,84 @@ pub async fn bench(addr: SocketAddr, rate: u64, seconds: u64, id: &Identity) -> 
     write_frame(&mut hs, &our_hello()).await?;
     let _: Hello = read_frame(&mut hr).await?;
 
-    // Bench traffic on a second stream.
+    // Bench traffic on a second stream. The sender paces frames at `rate`
+    // without waiting for echoes (so the rate holds regardless of RTT); the
+    // receiver reads echoes concurrently and measures RTT from the
+    // timestamp carried in each frame.
     let (mut send, mut recv) = conn.open_bi().await?;
     let total = rate * seconds;
-    let interval = Duration::from_secs_f64(1.0 / rate.max(1) as f64);
-    let mut stats = DatagramStats {
-        sent: 0,
-        ..Default::default()
+    let sent = AtomicU64::new(0);
+    let start = Instant::now();
+    println!("[bench] sending {total} frames at {rate}/s for {seconds}s; progress every 10s");
+
+    let sender = async {
+        let mut seq = 0u64;
+        while seq < total {
+            let due = ((start.elapsed().as_secs_f64() * rate as f64) as u64 + 1).min(total);
+            while seq < due {
+                let ping = Ping {
+                    seq,
+                    sent_nanos: now_nanos(),
+                };
+                write_frame(&mut send, &ping).await?;
+                seq += 1;
+                sent.store(seq, Ordering::Relaxed);
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        send.finish()?;
+        anyhow::Ok(())
     };
-    let mut max_seq: i64 = -1;
-    for seq in 0..total {
-        let tick = Instant::now();
-        let ping = Ping {
-            seq,
-            sent_nanos: now_nanos(),
-        };
-        write_frame(&mut send, &ping).await?;
-        stats.sent += 1;
-        match read_frame::<Ping>(&mut recv).await {
-            Ok(echo) => {
-                stats.received += 1;
-                stats.rtts.push(tick.elapsed());
-                if (echo.seq as i64) < max_seq {
-                    stats.out_of_order += 1;
-                } else {
-                    max_seq = echo.seq as i64;
+
+    let receiver = async {
+        let mut stats = DatagramStats::default();
+        let mut max_seq: i64 = -1;
+        let mut next_report = Duration::from_secs(10);
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), read_frame::<Ping>(&mut recv)).await
+            {
+                Ok(Ok(echo)) => {
+                    stats.received += 1;
+                    stats.rtts.push(Duration::from_nanos(
+                        now_nanos().saturating_sub(echo.sent_nanos),
+                    ));
+                    if (echo.seq as i64) < max_seq {
+                        stats.out_of_order += 1;
+                    } else {
+                        max_seq = echo.seq as i64;
+                    }
+                }
+                // The peer finished its side after echoing everything.
+                Ok(Err(_)) => break,
+                Err(_) => {
+                    println!("[bench] no echo for 5 s; stopping");
+                    break;
                 }
             }
-            Err(e) => {
-                println!("[bench] echo failed at seq {seq}: {e}");
-                break;
+            if start.elapsed() >= next_report {
+                println!(
+                    "[bench] {:>4}s  sent={} echoed={}",
+                    next_report.as_secs(),
+                    sent.load(Ordering::Relaxed),
+                    stats.received
+                );
+                next_report += Duration::from_secs(10);
             }
         }
-        let spent = tick.elapsed();
-        if spent < interval {
-            tokio::time::sleep(interval - spent).await;
-        }
+        stats
+    };
+
+    let (send_result, mut stats) = tokio::join!(sender, receiver);
+    if let Err(e) = send_result {
+        println!("[bench] send failed: {e}");
     }
+    stats.sent = sent.load(Ordering::Relaxed);
+    let elapsed = start.elapsed().as_secs_f64();
+    println!(
+        "[bench] {} frames echoed in {elapsed:.1}s = {:.0} frames/s",
+        stats.received,
+        stats.received as f64 / elapsed
+    );
     stats.report("bench-streams");
 
     conn.close(0u32.into(), b"done");
