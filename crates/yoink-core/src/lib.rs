@@ -6,6 +6,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod contract;
+
+pub use contract::{
+    Command, CoreHandle, DeviceInfo, Event, EventReceiver, RoomState, Settings, Snapshot,
+};
+
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-core";
 

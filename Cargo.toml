@@ -16,6 +16,13 @@ publish = false
 [workspace.dependencies]
 # Typed errors in library crates (spec 4.1).
 thiserror = "2"
+# Top-level error handling in the binary only (spec 4.1).
+anyhow = "1"
+# GPUI crates are pinned exactly and always upgraded together (spec 4.2).
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+# Matches the `windows` version gpui 0.3.0 depends on (spec 4.2).
+windows = "0.62"
 
 [workspace.lints.cargo]
 # Inter-crate dependencies are declared up front to lock in the spec 3.2

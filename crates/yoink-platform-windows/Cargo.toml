@@ -13,3 +13,9 @@ workspace = true
 
 [dependencies]
 yoink-platform = { path = "../yoink-platform", version = "0.0.0" }
+thiserror.workspace = true
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Threading",
+] }
