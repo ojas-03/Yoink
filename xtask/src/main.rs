@@ -1,4 +1,5 @@
 //! Developer and CI commands. `cargo xtask ci` runs every check CI runs.
+#![forbid(unsafe_code)]
 
 mod ci;
 
