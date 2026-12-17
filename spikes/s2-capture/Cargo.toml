@@ -1,0 +1,46 @@
+# Spike S2 — window capture and forwarding. Throwaway prototype.
+# This package is EXCLUDED from the workspace (see root Cargo.toml `exclude = ["spikes"]`).
+[package]
+name = "s2-capture"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[dependencies]
+# windows-capture 2.0.1 wraps exactly the WinRT Graphics.Capture surface this
+# spike needs (item interop, free-threaded frame pool, border / cursor /
+# secondary-window / dirty-region / update-interval settings) and depends on
+# `windows ^0.62.2`, which unifies with our own `windows` dependency so the
+# raw ID3D11Texture2D it hands out can be used for presenting directly.
+windows-capture = "2.0.1"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Dwm",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Performance",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Direct3D11",
+    "Win32_System_WinRT_Graphics_Capture",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+    "Foundation",
+    "Graphics",
+    "Graphics_Capture",
+    "Security_Authorization",
+    "Security_Authorization_AppCapabilityAccess",
+    "Graphics_DirectX",
+    "Graphics_DirectX_Direct3D11",
+] }
+
+# Standalone spike package; keeps cargo from climbing into the root
+# workspace.
+[workspace]
