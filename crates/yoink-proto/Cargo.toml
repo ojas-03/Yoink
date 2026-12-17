@@ -10,3 +10,12 @@ description = "Wire types, framing and protocol versioning. No I/O."
 
 [lints]
 workspace = true
+
+[dependencies]
+serde.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+serde_json.workspace = true

@@ -17,3 +17,15 @@ yoink-layout = { path = "../yoink-layout", version = "0.0.0" }
 yoink-net = { path = "../yoink-net", version = "0.0.0" }
 yoink-platform = { path = "../yoink-platform", version = "0.0.0" }
 yoink-media = { path = "../yoink-media", version = "0.0.0" }
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+async-channel.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+yoink-testkit = { path = "../yoink-testkit", version = "0.0.0" }
+tokio = { workspace = true, features = ["test-util"] }

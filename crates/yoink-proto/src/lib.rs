@@ -5,6 +5,10 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod ids;
+
+pub use ids::{Capabilities, CertFingerprint, DeviceId, ProtocolVersion, RoomId};
+
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-proto";
 

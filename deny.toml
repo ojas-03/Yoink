@@ -2,6 +2,14 @@
 [advisories]
 version = 2
 yanked = "deny"
+# Exceptions need the owner's approval and a written justification here.
+ignore = [
+  # curve25519-dalek 4.1.3 (via spake2 0.4.0, which has no release on the
+  # patched 5.x line). The affected AVX-512 backend is compiled only on a
+  # nightly compiler; Yoink pins a stable toolchain in rust-toolchain.toml.
+  # Remove when spake2 moves to curve25519-dalek >= 5.1.
+  { id = "RUSTSEC-2026-0620", reason = "affected backend is nightly-only; toolchain is pinned to stable" },
+]
 
 [bans]
 multiple-versions = "warn"

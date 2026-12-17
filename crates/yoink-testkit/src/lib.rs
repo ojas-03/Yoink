@@ -4,6 +4,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clock;
+pub mod secret_store;
+
+pub use clock::FakeClock;
+pub use secret_store::MemSecretStore;
+
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-testkit";
 
