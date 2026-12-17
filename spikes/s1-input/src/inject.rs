@@ -45,37 +45,42 @@ unsafe extern "system" fn enum_monitor_proc(
     _clip: *mut RECT,
     lparam: LPARAM,
 ) -> BOOL {
-    // SAFETY: `lparam` points to the caller's `Vec<MonitorDesc>` on the stack
-    // for the synchronous duration of `EnumDisplayMonitors`.
-    let out = unsafe { &mut *(lparam.0 as *mut Vec<MonitorDesc>) };
-    let mut mi = MONITORINFOEXW::default();
-    mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-    let ok =
-        unsafe { GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>()) };
-    if ok.as_bool() {
-        let rc = mi.monitorInfo.rcMonitor;
-        let primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
-        let nul = mi
-            .szDevice
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(mi.szDevice.len());
-        let name = String::from_utf16_lossy(&mi.szDevice[..nul]);
-        let mut dpi_x = 0u32;
-        let mut dpi_y = 0u32;
-        let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
-        out.push(MonitorDesc {
-            name,
-            left: rc.left,
-            top: rc.top,
-            right: rc.right,
-            bottom: rc.bottom,
-            primary,
-            dpi_x,
-            dpi_y,
-        });
-    }
-    BOOL(1)
+    // I5: never unwind across an extern "system" FFI boundary.
+    std::panic::catch_unwind(|| {
+        // SAFETY: `lparam` points to the caller's `Vec<MonitorDesc>` on the stack
+        // for the synchronous duration of `EnumDisplayMonitors`.
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<MonitorDesc>) };
+        let mut mi = MONITORINFOEXW::default();
+        mi.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let ok = unsafe {
+            GetMonitorInfoW(hmon, (&mut mi as *mut MONITORINFOEXW).cast::<MONITORINFO>())
+        };
+        if ok.as_bool() {
+            let rc = mi.monitorInfo.rcMonitor;
+            let primary = (mi.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+            let nul = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let name = String::from_utf16_lossy(&mi.szDevice[..nul]);
+            let mut dpi_x = 0u32;
+            let mut dpi_y = 0u32;
+            let _ = unsafe { GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+            out.push(MonitorDesc {
+                name,
+                left: rc.left,
+                top: rc.top,
+                right: rc.right,
+                bottom: rc.bottom,
+                primary,
+                dpi_x,
+                dpi_y,
+            });
+        }
+        BOOL(1)
+    })
+    .unwrap_or(BOOL(0))
 }
 
 /// Enumerate physical monitor rectangles under Per-Monitor-V2 DPI awareness.
@@ -125,28 +130,32 @@ pub fn virtual_desktop() -> (i32, i32, i32, i32) {
         _clip: *mut RECT,
         lparam: LPARAM,
     ) -> BOOL {
-        // SAFETY: `lparam` points to stack-owned `Bounds` for this call.
-        let b = unsafe { &mut *(lparam.0 as *mut Bounds) };
-        let mut mi = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
-            let rc = mi.rcMonitor;
-            if !b.any {
-                b.left = rc.left;
-                b.top = rc.top;
-                b.right = rc.right;
-                b.bottom = rc.bottom;
-                b.any = true;
-            } else {
-                b.left = b.left.min(rc.left);
-                b.top = b.top.min(rc.top);
-                b.right = b.right.max(rc.right);
-                b.bottom = b.bottom.max(rc.bottom);
+        // I5: never unwind across an extern "system" FFI boundary.
+        std::panic::catch_unwind(|| {
+            // SAFETY: `lparam` points to stack-owned `Bounds` for this call.
+            let b = unsafe { &mut *(lparam.0 as *mut Bounds) };
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if unsafe { GetMonitorInfoW(hmon, &mut mi) }.as_bool() {
+                let rc = mi.rcMonitor;
+                if !b.any {
+                    b.left = rc.left;
+                    b.top = rc.top;
+                    b.right = rc.right;
+                    b.bottom = rc.bottom;
+                    b.any = true;
+                } else {
+                    b.left = b.left.min(rc.left);
+                    b.top = b.top.min(rc.top);
+                    b.right = b.right.max(rc.right);
+                    b.bottom = b.bottom.max(rc.bottom);
+                }
             }
-        }
-        BOOL(1)
+            BOOL(1)
+        })
+        .unwrap_or(BOOL(0))
     }
     let mut b = Bounds {
         left: 0,
@@ -167,12 +176,9 @@ pub fn virtual_desktop() -> (i32, i32, i32, i32) {
     if !b.any {
         return sm_virtual_desktop();
     }
-    (
-        b.left,
-        b.top,
-        (b.right - b.left).max(1),
-        (b.bottom - b.top).max(1),
-    )
+    let width = (b.right as i64 - b.left as i64).clamp(1, i32::MAX as i64) as i32;
+    let height = (b.bottom as i64 - b.top as i64).clamp(1, i32::MAX as i64) as i32;
+    (b.left, b.top, width, height)
 }
 
 /// Virtual-desktop pixel -> SendInput normalised coordinate (`0..=65535` over
@@ -189,14 +195,15 @@ pub fn norm(v: i32, origin: i32, size: i32) -> i32 {
     if size <= 0 {
         return 0;
     }
-    if v < origin {
+    let p = v as i64 - origin as i64;
+    let sz = size as i64;
+    if p < 0 {
         return 0;
     }
-    if v >= origin + size {
+    if p >= sz {
         return 65535;
     }
-    let p = (v - origin) as i64;
-    let n = (p * 65536 + 32768) / size as i64;
+    let n = (p * 65536 + 32768) / sz;
     n.clamp(0, 65535) as i32
 }
 
@@ -207,7 +214,9 @@ fn norm_legacy(v: i32, origin: i32, size: i32) -> i32 {
     if size <= 1 {
         return 0;
     }
-    let n = ((v - origin) as i64 * 65535 + (size - 1) as i64 / 2) / (size - 1) as i64;
+    let p = v as i64 - origin as i64;
+    let denom = size as i64 - 1;
+    let n = (p * 65535 + denom / 2) / denom;
     n.clamp(0, 65535) as i32
 }
 
@@ -1128,5 +1137,14 @@ mod tests {
         let n_new = norm(1, 0, 1920);
         assert_eq!(n_new, 51);
         assert_eq!(win32k_pixel(n_new, 0, 1920), 1);
+    }
+
+    #[test]
+    fn norm_handles_extreme_i32_bounds_without_overflow() {
+        assert_eq!(norm(i32::MIN, i32::MAX, 1920), 0);
+        assert_eq!(norm(i32::MAX, i32::MIN, 1920), 65535);
+        assert_eq!(norm(i32::MAX, i32::MAX - 10, 20), 34406);
+        assert_eq!(norm_legacy(i32::MIN, i32::MAX, 1920), 0);
+        assert_eq!(norm_legacy(i32::MAX, i32::MIN, 1920), 65535);
     }
 }

@@ -102,8 +102,8 @@ fn blank(seconds: u64) {
 }
 
 unsafe extern "system" fn shim_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // SAFETY: no fallible work — straight to the default handler.
-    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    // SAFETY & I5: default window proc wrapped so panics never cross FFI.
+    std::panic::catch_unwind(|| unsafe { DefWindowProcW(hwnd, msg, w, l) }).unwrap_or(LRESULT(0))
 }
 
 fn overlay(seconds: u64) {

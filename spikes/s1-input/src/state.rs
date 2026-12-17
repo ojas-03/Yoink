@@ -63,6 +63,9 @@ pub static WATCHDOG_TRIPPED: AtomicBool = AtomicBool::new(false);
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 /// Set by the mouse callback when it sees a PROBE_MAGIC event.
 pub static PROBE_SEEN: AtomicBool = AtomicBool::new(false);
+/// Armed only while a hook-health probe is in flight so `mouse_inner` never
+/// swallows events outside an active probe window (invariant I1).
+pub static PROBE_ARMED: AtomicBool = AtomicBool::new(false);
 
 /// Raw `HHOOK` bits of the installed mouse hook so another thread can rip it
 /// out from under the hook thread (hook-health demo).

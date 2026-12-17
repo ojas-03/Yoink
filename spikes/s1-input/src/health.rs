@@ -24,6 +24,21 @@ use crate::hooks::{self, MSG_REHOOK, MSG_STALL};
 use crate::inject;
 use crate::state::*;
 
+struct ProbeArmGuard;
+
+impl ProbeArmGuard {
+    fn arm() -> Self {
+        PROBE_ARMED.store(true, Ordering::Release);
+        Self
+    }
+}
+
+impl Drop for ProbeArmGuard {
+    fn drop(&mut self) {
+        PROBE_ARMED.store(false, Ordering::Release);
+    }
+}
+
 /// Inject the probe event and wait for the hook callback to see it.
 ///
 /// Returns `None` if the probe could not be injected (`GetCursorPos` or
@@ -31,6 +46,7 @@ use crate::state::*;
 /// `Some(true/false)` when the probe was injected and either seen or timed out.
 fn probe(timeout_ms: u64) -> Option<bool> {
     PROBE_SEEN.store(false, Ordering::SeqCst);
+    let _armed = ProbeArmGuard::arm();
     if !inject::probe() {
         return None;
     }

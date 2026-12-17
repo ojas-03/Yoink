@@ -183,11 +183,15 @@ unsafe extern "system" fn raw_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_INPUT {
-        let _ = std::panic::catch_unwind(|| handle_input(lparam));
-    }
-    // SAFETY: default processing for everything we did not consume.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    // I5: never unwind across an extern "system" FFI boundary.
+    std::panic::catch_unwind(|| {
+        if msg == WM_INPUT {
+            let _ = std::panic::catch_unwind(|| handle_input(lparam));
+        }
+        // SAFETY: default processing for everything we did not consume.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    })
+    .unwrap_or(LRESULT(0))
 }
 
 /// SAFETY: called on the raw thread inside message dispatch; lparam is a

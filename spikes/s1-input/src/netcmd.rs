@@ -22,6 +22,11 @@ use std::time::Duration;
 use crate::inject;
 use crate::state::*;
 
+/// Maximum byte length of a single wire line before `\n` (invariant I8).
+pub const MAX_LINE_BYTES: usize = 4096;
+const MAX_HELD_KEYS: usize = 512;
+const MAX_HELD_BUTTONS: usize = 16;
+
 // One-way latency accumulators (receive side).
 static LAT_COUNT: AtomicU64 = AtomicU64::new(0);
 static LAT_TOTAL: AtomicU64 = AtomicU64::new(0);
@@ -50,28 +55,64 @@ fn lat_snapshot() -> (u64, u64, u64) {
 }
 
 /// Incremental `\n`-delimited frame accumulator that preserves partial trailing
-/// bytes across `WouldBlock` / `TimedOut` / `Interrupted` reads.
+/// bytes across `WouldBlock` / `TimedOut` / `Interrupted` reads while bounding
+/// any unterminated line to `MAX_LINE_BYTES` (invariant I8).
 struct LineFramer {
     buf: Vec<u8>,
     scan_pos: usize,
+    unterminated: usize,
 }
 
 impl LineFramer {
     fn new() -> Self {
         Self {
-            buf: Vec::with_capacity(4096),
+            buf: Vec::with_capacity(MAX_LINE_BYTES + 1),
             scan_pos: 0,
+            unterminated: 0,
         }
     }
 
-    fn feed(&mut self, chunk: &[u8]) {
-        self.buf.extend_from_slice(chunk);
+    fn clear_on_error(&mut self) -> io::Error {
+        self.buf.clear();
+        self.scan_pos = 0;
+        self.unterminated = 0;
+        io::Error::new(ErrorKind::InvalidData, "line exceeds MAX_LINE_BYTES")
     }
 
-    /// Extract the next complete `\n`-terminated line (stripping any `\r`).
-    fn next_line(&mut self) -> Option<String> {
-        let rel = self.buf[self.scan_pos..].iter().position(|&b| b == b'\n')?;
+    fn feed(&mut self, chunk: &[u8]) -> io::Result<()> {
+        for part in chunk.split_inclusive(|&b| b == b'\n') {
+            if part.last() == Some(&b'\n') {
+                let body_len = part.len() - 1;
+                if self.unterminated.saturating_add(body_len) > MAX_LINE_BYTES {
+                    return Err(self.clear_on_error());
+                }
+                self.buf.extend_from_slice(part);
+                self.unterminated = 0;
+            } else {
+                if self.unterminated.saturating_add(part.len()) > MAX_LINE_BYTES {
+                    return Err(self.clear_on_error());
+                }
+                self.buf.extend_from_slice(part);
+                self.unterminated += part.len();
+            }
+        }
+        Ok(())
+    }
+
+    /// Extract the next complete `\n`-terminated line (stripping any `\r`),
+    /// advancing `scan_pos` across partial reads so rescans stay O(N).
+    fn next_line(&mut self) -> io::Result<Option<String>> {
+        let Some(rel) = self.buf[self.scan_pos..].iter().position(|&b| b == b'\n') else {
+            self.scan_pos = self.buf.len();
+            if self.buf.len() > MAX_LINE_BYTES {
+                return Err(self.clear_on_error());
+            }
+            return Ok(None);
+        };
         let end = self.scan_pos + rel;
+        if end > MAX_LINE_BYTES {
+            return Err(self.clear_on_error());
+        }
         let line_end = if end > 0 && self.buf[end - 1] == b'\r' {
             end - 1
         } else {
@@ -80,18 +121,18 @@ impl LineFramer {
         let s = String::from_utf8_lossy(&self.buf[..line_end]).into_owned();
         self.buf.drain(..=end);
         self.scan_pos = 0;
-        Some(s)
+        Ok(Some(s))
     }
 
     /// Perform at most one underlying `read` to append bytes into the framer.
     /// Returns `Ok(true)` if the stream remains open (including on `WouldBlock`
-    /// / `TimedOut` / `Interrupted` with partial bytes retained), or
-    /// `Ok(false)` on clean EOF (`Ok(0)`).
+    /// / `TimedOut` / `Interrupted` with partial bytes retained), `Ok(false)`
+    /// on clean EOF (`Ok(0)`), or `Err` on socket failure / oversized line.
     fn poll_read<R: Read>(&mut self, reader: &mut R, scratch: &mut [u8]) -> io::Result<bool> {
         match reader.read(scratch) {
             Ok(0) => Ok(false),
             Ok(n) => {
-                self.feed(&scratch[..n]);
+                self.feed(&scratch[..n])?;
                 Ok(true)
             }
             Err(e)
@@ -155,7 +196,6 @@ pub fn run_drive(addr: &str, seconds: u64, swallow: bool, ping_ms: u64) -> i32 {
         }
     };
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_nonblocking(false);
     // Short read timeout lets the pong reader wake sub-millisecond on incoming
     // replies while still polling `QUIT` cleanly on shutdown.
     let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
@@ -185,23 +225,36 @@ pub fn run_drive(addr: &str, seconds: u64, swallow: bool, ping_ms: u64) -> i32 {
         let mut framer = LineFramer::new();
         let mut scratch = [0u8; 512];
         while !stop_reader_flag.load(Ordering::Relaxed) && !QUIT.load(Ordering::Relaxed) {
-            while let Some(line) = framer.next_line() {
-                if let Some(ts) = line.trim().strip_prefix("R ") {
-                    if let Ok(t) = ts.parse::<u64>() {
-                        rtts.push(unix_ms().saturating_sub(t));
-                    }
-                }
-            }
-            match framer.poll_read(&mut reader_stream, &mut scratch) {
-                Ok(true) => {}
-                Ok(false) | Err(_) => {
-                    while let Some(line) = framer.next_line() {
+            loop {
+                match framer.next_line() {
+                    Ok(Some(line)) => {
                         if let Some(ts) = line.trim().strip_prefix("R ") {
                             if let Ok(t) = ts.parse::<u64>() {
                                 rtts.push(unix_ms().saturating_sub(t));
                             }
                         }
                     }
+                    Ok(None) => break,
+                    Err(_) => {
+                        peer_gone_reader.store(true, Ordering::Release);
+                        return rtts;
+                    }
+                }
+            }
+            match framer.poll_read(&mut reader_stream, &mut scratch) {
+                Ok(true) => {}
+                Ok(false) => {
+                    while let Ok(Some(line)) = framer.next_line() {
+                        if let Some(ts) = line.trim().strip_prefix("R ") {
+                            if let Ok(t) = ts.parse::<u64>() {
+                                rtts.push(unix_ms().saturating_sub(t));
+                            }
+                        }
+                    }
+                    peer_gone_reader.store(true, Ordering::Release);
+                    break;
+                }
+                Err(_) => {
                     peer_gone_reader.store(true, Ordering::Release);
                     break;
                 }
@@ -346,14 +399,14 @@ fn handle_received_line<W: Write>(
                 let ext = ev.flags & FLAG_EXT != 0;
                 if ev.flags & FLAG_UP != 0 {
                     held_keys.remove(&(ev.scan, ext));
-                } else {
+                } else if held_keys.len() < MAX_HELD_KEYS {
                     held_keys.insert((ev.scan, ext));
                 }
             }
             EV_BUTTON => {
                 if ev.flags & FLAG_UP != 0 {
                     held_buttons.remove(&ev.data);
-                } else {
+                } else if held_buttons.len() < MAX_HELD_BUTTONS {
                     held_buttons.insert(ev.data);
                 }
             }
@@ -414,18 +467,26 @@ pub fn run_receive(port: u16) -> i32 {
         let mut writer = BufWriter::new(stream);
         let mut framer = LineFramer::new();
         let mut scratch = [0u8; 4096];
-        loop {
+        'recv: loop {
             if QUIT.load(Ordering::Relaxed) {
-                break;
+                break 'recv;
             }
-            while let Some(line) = framer.next_line() {
-                handle_received_line(
-                    &line,
-                    &mut writer,
-                    &mut held_keys,
-                    &mut held_buttons,
-                    &mut injected,
-                );
+            loop {
+                match framer.next_line() {
+                    Ok(Some(line)) => handle_received_line(
+                        &line,
+                        &mut writer,
+                        &mut held_keys,
+                        &mut held_buttons,
+                        &mut injected,
+                    ),
+                    Ok(None) => break,
+                    Err(e) => {
+                        eprintln!("receive: framing error (disconnecting peer): {e}");
+                        let _ = writer.get_ref().shutdown(Shutdown::Both);
+                        break 'recv;
+                    }
+                }
             }
             if now_ms() >= next_stat {
                 let (c, a, m) = lat_snapshot();
@@ -435,7 +496,7 @@ pub fn run_receive(port: u16) -> i32 {
             match framer.poll_read(&mut read_stream, &mut scratch) {
                 Ok(true) => {}
                 Ok(false) => {
-                    while let Some(line) = framer.next_line() {
+                    while let Ok(Some(line)) = framer.next_line() {
                         handle_received_line(
                             &line,
                             &mut writer,
@@ -444,11 +505,12 @@ pub fn run_receive(port: u16) -> i32 {
                             &mut injected,
                         );
                     }
-                    break;
+                    break 'recv;
                 }
                 Err(e) => {
                     eprintln!("receive: read: {e}");
-                    break;
+                    let _ = writer.get_ref().shutdown(Shutdown::Both);
+                    break 'recv;
                 }
             }
         }
@@ -514,11 +576,13 @@ mod tests {
         let mut scratch = [0u8; 16]; // tiny buffer forces additional sub-splits
         let mut lines = Vec::new();
         loop {
-            while let Some(line) = framer.next_line() {
+            while let Some(line) = framer.next_line().unwrap() {
                 lines.push(line);
             }
+            // Verify scan_pos tracks the already-scanned prefix between reads.
+            assert_eq!(framer.scan_pos, framer.buf.len());
             if !framer.poll_read(&mut reader, &mut scratch).unwrap() {
-                while let Some(line) = framer.next_line() {
+                while let Some(line) = framer.next_line().unwrap() {
                     lines.push(line);
                 }
                 break;
@@ -540,6 +604,41 @@ mod tests {
         );
         let ev2 = parse_ev(&lines[2]).expect("third EV must parse");
         assert_eq!((ev2.kind, ev2.flags, ev2.scan, ev2.data), (5, 4, 30, 65));
+    }
+
+    #[test]
+    fn line_framer_rejects_unterminated_input_over_max_line_bytes_without_unbounded_growth() {
+        // 1. Exact MAX_LINE_BYTES (4096) followed by '\n' succeeds.
+        let mut framer = LineFramer::new();
+        let exact = vec![b'a'; MAX_LINE_BYTES];
+        framer.feed(&exact).unwrap();
+        assert_eq!(framer.next_line().unwrap(), None);
+        assert_eq!(framer.scan_pos, MAX_LINE_BYTES);
+        framer.feed(b"\n").unwrap();
+        let got = framer.next_line().unwrap().expect("exact 4096-byte line");
+        assert_eq!(got.len(), MAX_LINE_BYTES);
+
+        // 2. Incremental trickle past 4096 bytes without '\n' errors immediately
+        //    on byte 4097 without growing capacity beyond the initial bound.
+        let initial_cap = framer.buf.capacity();
+        for _ in 0..MAX_LINE_BYTES {
+            framer.feed(b"x").unwrap();
+            assert_eq!(framer.next_line().unwrap(), None);
+        }
+        let err = framer.feed(b"x").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(framer.buf.len(), 0);
+        assert_eq!(framer.buf.capacity(), initial_cap);
+
+        // 3. Single oversized chunk (1 MiB without '\n') via poll_read errors
+        //    before extending the buffer — capacity stays bounded.
+        let giant = vec![b'z'; 1024 * 1024];
+        let mut cursor = io::Cursor::new(giant);
+        let mut scratch = [0u8; 8192];
+        let err = framer.poll_read(&mut cursor, &mut scratch).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(framer.buf.len(), 0);
+        assert_eq!(framer.buf.capacity(), initial_cap);
     }
 
     #[test]
@@ -597,13 +696,13 @@ mod tests {
         let mut scratch = [0u8; 64];
         let mut out = Vec::new();
         loop {
-            while let Some(line) = framer.next_line() {
+            while let Some(line) = framer.next_line().unwrap() {
                 out.push(line);
             }
             match framer.poll_read(&mut server, &mut scratch) {
                 Ok(true) => thread::sleep(Duration::from_millis(2)),
                 Ok(false) => {
-                    while let Some(line) = framer.next_line() {
+                    while let Some(line) = framer.next_line().unwrap() {
                         out.push(line);
                     }
                     break;

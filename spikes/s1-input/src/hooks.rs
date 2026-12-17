@@ -89,10 +89,17 @@ fn run(ready: mpsc::Sender<Result<u32, String>>) {
         let mut kbd_hook = kbd.ok();
         let mut mouse_hook = mouse.ok();
         if kbd_hook.is_none() || mouse_hook.is_none() {
+            let kbd_ok = kbd_hook.is_some();
+            let mouse_ok = mouse_hook.is_some();
+            // I10: clean up whichever hook succeeded on partial install failure.
+            if let Some(h) = kbd_hook.take() {
+                let _ = UnhookWindowsHookEx(h);
+            }
+            if let Some(h) = mouse_hook.take() {
+                let _ = UnhookWindowsHookEx(h);
+            }
             let _ = ready.send(Err(format!(
-                "SetWindowsHookExW failed (keyboard ok={} mouse ok={})",
-                kbd_hook.is_some(),
-                mouse_hook.is_some()
+                "SetWindowsHookExW failed (keyboard ok={kbd_ok} mouse ok={mouse_ok})"
             )));
             return;
         }
@@ -149,23 +156,29 @@ unsafe fn reinstall(kbd: &mut Option<HHOOK>, mouse: &mut Option<HHOOK>) {
 // ---------------------------------------------------------------------------
 
 unsafe extern "system" fn kbd_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let start = Instant::now();
-    let result = std::panic::catch_unwind(|| kbd_inner(code, wparam, lparam));
-    KBD_TIMING.record(start.elapsed().as_micros() as u64);
+    let result = std::panic::catch_unwind(|| {
+        let start = Instant::now();
+        let v = kbd_inner(code, wparam, lparam);
+        KBD_TIMING.record(start.elapsed().as_micros() as u64);
+        v
+    });
     match result {
         Ok(v) => v,
         // SAFETY: passing through on panic is always safe for the caller.
-        Err(_) => CallNextHookEx(None, code, wparam, lparam),
+        Err(_) => unsafe { CallNextHookEx(None, code, wparam, lparam) },
     }
 }
 
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let start = Instant::now();
-    let result = std::panic::catch_unwind(|| mouse_inner(code, wparam, lparam));
-    MOUSE_TIMING.record(start.elapsed().as_micros() as u64);
+    let result = std::panic::catch_unwind(|| {
+        let start = Instant::now();
+        let v = mouse_inner(code, wparam, lparam);
+        MOUSE_TIMING.record(start.elapsed().as_micros() as u64);
+        v
+    });
     match result {
         Ok(v) => v,
-        Err(_) => CallNextHookEx(None, code, wparam, lparam),
+        Err(_) => unsafe { CallNextHookEx(None, code, wparam, lparam) },
     }
 }
 
@@ -180,7 +193,8 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let msg = wparam.0 as u32;
     let down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
     let mut flags = 0u8;
-    if (k.flags & LLKHF_INJECTED) != Default::default() {
+    let is_injected = (k.flags & LLKHF_INJECTED) != Default::default();
+    if is_injected {
         flags |= FLAG_INJECTED;
     }
     if (k.flags & LLKHF_EXTENDED) != Default::default() {
@@ -189,10 +203,10 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if !down {
         flags |= FLAG_UP;
     }
-    if k.dwExtraInfo == INJECT_MAGIC {
+    if is_injected && k.dwExtraInfo == INJECT_MAGIC {
         flags |= FLAG_SELF;
     }
-    if flags & FLAG_INJECTED == 0 {
+    if !is_injected {
         SCAN_COUNTS[(k.scanCode as usize) & 0x1FF].fetch_add(1, Ordering::Relaxed);
     }
     HOOK_RING.push(Ev {
@@ -217,13 +231,18 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
     let msg = wparam.0 as u32;
     let mut flags = 0u8;
-    if (m.flags & LLMHF_INJECTED) != Default::default() {
+    let is_injected = (m.flags & LLMHF_INJECTED) != Default::default();
+    if is_injected {
         flags |= FLAG_INJECTED;
     }
-    if m.dwExtraInfo == INJECT_MAGIC {
+    if is_injected && m.dwExtraInfo == INJECT_MAGIC {
         flags |= FLAG_SELF;
     }
-    if m.dwExtraInfo == PROBE_MAGIC {
+    if msg == WM_MOUSEMOVE
+        && is_injected
+        && m.dwExtraInfo == PROBE_MAGIC
+        && PROBE_ARMED.load(Ordering::Acquire)
+    {
         PROBE_SEEN.store(true, Ordering::SeqCst);
         // Swallow synthetic liveness probes so they never pollute HOOK_RING
         // or perturb the cursor if physical motion races GetCursorPos.

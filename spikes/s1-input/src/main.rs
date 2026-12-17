@@ -41,13 +41,15 @@ use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 use state::*;
 
 unsafe extern "system" fn ctrl_handler(ctrl: u32) -> BOOL {
-    match ctrl {
+    // I5: never unwind across an extern "system" FFI boundary.
+    std::panic::catch_unwind(|| match ctrl {
         CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT => {
             QUIT.store(true, Ordering::SeqCst);
             BOOL(1)
         }
         _ => BOOL(0),
-    }
+    })
+    .unwrap_or(BOOL(0))
 }
 
 fn opt<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
