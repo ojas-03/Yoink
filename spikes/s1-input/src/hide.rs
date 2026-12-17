@@ -1,16 +1,15 @@
 //! `hide-cursor` — three cursor-hiding techniques, scored on whether they
 //! survive `taskkill /F` (kill -9) without leaving the cursor hidden:
 //!
-//! * `park`    — SetCursorPos into a corner. Trivially crash-safe, but any
-//!               real mouse movement brings the cursor back, so it only
-//!               "hides" a still cursor.
-//! * `blank`   — SetSystemCursor with a fully transparent cursor. Global,
-//!               persistent — and NOT crash-safe: kill the process and the
-//!               arrow stays blank until SPI_SETCURSORS or a reboot.
+//! * `park` — SetCursorPos into a corner. Trivially crash-safe, but any real
+//!   mouse movement brings the cursor back, so it only "hides" a still cursor.
+//! * `blank` — SetSystemCursor with a fully transparent cursor. Global,
+//!   persistent — and NOT crash-safe: kill the process and the arrow stays
+//!   blank until SPI_SETCURSORS or a reboot.
 //! * `overlay` — an 8x8 almost-invisible topmost window that follows the
-//!               cursor and whose class cursor is transparent. Hides the
-//!               cursor while the shim tracks it, and dies with the process,
-//!               so kill -9 restores the cursor for free.
+//!   cursor and whose class cursor is transparent. Hides the cursor while the
+//!   shim tracks it, and dies with the process, so kill -9 restores the cursor
+//!   for free.
 
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -103,8 +102,8 @@ fn blank(seconds: u64) {
 }
 
 unsafe extern "system" fn shim_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    // SAFETY: no fallible work — straight to the default handler.
-    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    // SAFETY & I5: default window proc wrapped so panics never cross FFI.
+    std::panic::catch_unwind(|| unsafe { DefWindowProcW(hwnd, msg, w, l) }).unwrap_or(LRESULT(0))
 }
 
 fn overlay(seconds: u64) {

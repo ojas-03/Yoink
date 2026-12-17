@@ -66,11 +66,13 @@ pub fn register_class(
         // class (function pointer).
         let hmodule = GetModuleHandleW(None).map_err(|e| e.to_string())?;
         let hinst = HINSTANCE(hmodule.0);
-        let mut wc = WNDCLASSW::default();
-        wc.lpfnWndProc = proc;
-        wc.hInstance = hinst;
-        wc.hCursor = cursor;
-        wc.lpszClassName = name;
+        let wc = WNDCLASSW {
+            lpfnWndProc: proc,
+            hInstance: hinst,
+            hCursor: cursor,
+            lpszClassName: name,
+            ..Default::default()
+        };
         if RegisterClassW(&wc) == 0 {
             return Err("RegisterClassW failed".to_string());
         }
@@ -181,11 +183,15 @@ unsafe extern "system" fn raw_wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_INPUT {
-        let _ = std::panic::catch_unwind(|| handle_input(lparam));
-    }
-    // SAFETY: default processing for everything we did not consume.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    // I5: never unwind across an extern "system" FFI boundary.
+    std::panic::catch_unwind(|| {
+        if msg == WM_INPUT {
+            let _ = std::panic::catch_unwind(|| handle_input(lparam));
+        }
+        // SAFETY: default processing for everything we did not consume.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    })
+    .unwrap_or(LRESULT(0))
 }
 
 /// SAFETY: called on the raw thread inside message dispatch; lparam is a
@@ -216,6 +222,13 @@ fn handle_input(lparam: LPARAM) {
     // SAFETY: `buf` holds `size` bytes of a valid RAWINPUT just written by
     // GetRawInputData.
     let raw = unsafe { &*(buf.as_ptr() as *const RAWINPUT) };
+    // Null hDevice in RAWINPUTHEADER indicates SendInput-synthesised input
+    // rather than a physical HID device.
+    let synth_flag = if raw.header.hDevice.0.is_null() {
+        FLAG_INJECTED
+    } else {
+        0
+    };
     match raw.header.dwType {
         RIM_MOUSE_U32 => {
             // SAFETY: dwType says the union holds the mouse member.
@@ -223,7 +236,7 @@ fn handle_input(lparam: LPARAM) {
             if m.lLastX != 0 || m.lLastY != 0 {
                 RAW_RING.push(Ev {
                     kind: EV_RAW_MOVE,
-                    flags: 0,
+                    flags: synth_flag,
                     scan: 0,
                     x: m.lLastX,
                     y: m.lLastY,
@@ -235,7 +248,7 @@ fn handle_input(lparam: LPARAM) {
         RIM_KEYBOARD_U32 => {
             // SAFETY: dwType says the union holds the keyboard member.
             let k = unsafe { raw.data.keyboard };
-            let mut flags = 0u8;
+            let mut flags = synth_flag;
             if k.Flags & (RI_KEY_E0 | RI_KEY_E1) != 0 {
                 flags |= FLAG_EXT;
             }
