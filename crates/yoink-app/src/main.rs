@@ -1,5 +1,6 @@
 //! The Yoink application entry point (spec 3.1): claim the single
 //! instance, start the core engine, then run the GPUI shell.
+#![forbid(unsafe_code)]
 
 mod app;
 
