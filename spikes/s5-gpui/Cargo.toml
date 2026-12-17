@@ -1,0 +1,28 @@
+# Spike S5: GPUI canvas prototype. Standalone package — excluded from the
+# Yoink workspace (see root Cargo.toml `exclude = ["spikes"]`). The empty
+# `[workspace]` table below makes this directory its own workspace root so
+# `cargo` never walks up into the real workspace.
+[package]
+name = "s5-gpui"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[workspace]
+
+[dependencies]
+# Spec 4.2: GPUI crates pinned exactly and upgraded together.
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+
+# Tray icon via raw Win32 (gpui-tray rejected — see README/ADR-0005).
+# `windows` must stay on the same 0.62 series GPUI 0.3.0 depends on so the
+# two unify to one copy (spec 4.2).
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
