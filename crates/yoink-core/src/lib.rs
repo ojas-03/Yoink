@@ -20,7 +20,7 @@ pub use contract::{
 
 /// The platform types needed to start the engine, re-exported so the
 /// binary needs no direct `yoink-platform` dependency.
-pub use yoink_platform::{AppPaths, SecretStore};
+pub use yoink_platform::{AppPaths, Displays, SecretStore};
 
 pub use layout::{LayoutAction, LayoutMachine, LayoutReject};
 pub use layout_wire::{

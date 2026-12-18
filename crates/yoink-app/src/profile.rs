@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use yoink_core::{AppPaths, EngineConfig, SecretStore};
+use yoink_platform_windows::WinDisplays;
 
 /// The environment variable that selects a developer profile.
 #[cfg(any(debug_assertions, test))]
@@ -89,12 +90,15 @@ impl Launch {
         Ok(Self::production())
     }
 
-    /// The engine configuration for this launch.
+    /// The engine configuration for this launch, with the real display
+    /// enumeration wired in for layout sync.
     pub fn engine_config(&self, secrets: Arc<dyn SecretStore>) -> anyhow::Result<EngineConfig> {
         let Some(name) = &self.dev_profile else {
             let paths = AppPaths::detect()
                 .ok_or_else(|| anyhow!("cannot find the user's AppData folders"))?;
-            return Ok(EngineConfig::production(paths, secrets));
+            let mut config = EngineConfig::production(paths, secrets);
+            config.displays = Some(Arc::new(WinDisplays::new()));
+            return Ok(config);
         };
         let local = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -106,6 +110,7 @@ impl Launch {
         );
         // Two profiles on one PC cannot share the default port.
         config.bind_addr.set_port(0);
+        config.displays = Some(Arc::new(WinDisplays::new()));
         Ok(config)
     }
 }

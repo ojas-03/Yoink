@@ -26,6 +26,7 @@ use yoink_net::liveness::dial_candidates_parallel;
 use yoink_net::pairing::{
     HostPairingGate, PairingCode, PairingError, run_host_pairing, run_joiner_pairing,
 };
+use yoink_platform::{Displays, DisplaysError};
 use yoink_proto::{CertFingerprint, ControlMessage, DeviceId, Hello, WireErrorCode};
 
 /// Pairing connections the host serves at once; more are closed at once.
@@ -118,6 +119,9 @@ pub(super) enum NetEvent {
     },
     /// A control connection ended (or never got its channel up).
     ControlDown(PeerConnection),
+    /// A local monitor enumeration finished: once at startup, then after
+    /// each debounced change notification from the platform watcher.
+    LocalDisplays(Result<Vec<yoink_layout::Monitor>, DisplaysError>),
     /// The mDNS browser's room list changed.
     DiscoveryChanged,
 }
@@ -294,6 +298,26 @@ async fn pair_with_host(job: JoinerJob) -> Result<(PeerConnection, String), Join
     conn.close(ERR_NORMAL, b"pairing done");
     result.map_err(JoinFailure::Pairing)?;
     Ok((conn, host_hello.device.name))
+}
+
+/// Enumerates the local monitors once, then re-enumerates on every
+/// debounced change notification from the platform watcher, reporting
+/// each result as [`NetEvent::LocalDisplays`]. Ends when the watcher
+/// stops or the engine is gone.
+pub(super) async fn watch_displays(displays: Arc<dyn Displays>, net: mpsc::Sender<NetEvent>) {
+    let events = displays.events();
+    loop {
+        let displays = Arc::clone(&displays);
+        let result = tokio::task::spawn_blocking(move || displays.enumerate())
+            .await
+            .unwrap_or_else(|_| Err(DisplaysError::Os("enumeration task failed".to_owned())));
+        if net.send(NetEvent::LocalDisplays(result)).await.is_err() {
+            return;
+        }
+        if events.recv().await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Forwards the connections a redialer delivers.
