@@ -7,9 +7,17 @@
 #![warn(missing_docs)]
 
 pub mod contract;
+pub mod persistence;
 
 pub use contract::{
     Command, CoreHandle, DeviceInfo, Event, EventReceiver, RoomState, Settings, Snapshot,
+};
+
+pub use persistence::{
+    DevicePermissions, LoadOutcome, MAX_PER_DEVICE_ENTRIES, MAX_PERSISTED_FILE_BYTES,
+    MAX_PERSISTED_NAME_CHARS, MAX_SAVED_ADDRS, MAX_SAVED_ROOMS, PersistedSettings,
+    ROOMS_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, SavedRoom, load_saved_rooms, load_settings,
+    save_saved_rooms, save_settings,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.
