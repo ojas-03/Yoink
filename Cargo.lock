@@ -6367,8 +6367,10 @@ name = "yoink-app"
 version = "0.0.0"
 dependencies = [
  "anyhow",
+ "async-channel",
  "gpui",
  "gpui_platform",
+ "tracing",
  "yoink-core",
  "yoink-platform-windows",
  "yoink-ui-model",

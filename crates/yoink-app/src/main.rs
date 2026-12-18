@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod ui;
 
 use std::sync::Arc;
 
