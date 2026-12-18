@@ -15,8 +15,10 @@ pub mod tls;
 pub mod trust;
 
 pub use connector::{Direction, LinkRegistry, Offer, Redialer, RedialerHandle};
-pub use endpoint::{Alpn, PeerConnection, PinSet, TransportEndpoint, TransportError};
-pub use liveness::{BackoffSchedule, dial_candidates_parallel};
+pub use endpoint::{
+    Alpn, ERR_DUPLICATE, PeerConnection, PinSet, TransportEndpoint, TransportError,
+};
+pub use liveness::{BackoffSchedule, dial_candidates_parallel, should_keep_outgoing_on_tie};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-net";

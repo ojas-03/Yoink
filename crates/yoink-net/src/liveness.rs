@@ -179,10 +179,15 @@ fn start_attempt(
 /// Dials a device that advertises several addresses (spec 3.6), happy
 /// eyeballs style: the first candidate starts at once and each next one
 /// after [`CANDIDATE_STAGGER`], or as soon as an attempt fails. The first
-/// completed handshake wins and every other attempt is cancelled;
-/// dropping an attempt drops its half-open connection, which quinn closes
-/// (and an attempt that had already finished its handshake is closed the
-/// same way, so at most one connection is handed out).
+/// completed handshake wins and every other attempt is cancelled by
+/// dropping it, which closes its connection (so at most one connection is
+/// handed out). In quinn 0.11, a `Connecting` and the `Connection` it
+/// becomes hold a `ConnectionRef` whose count starts at 0; the spawned
+/// driver holds the only counted clone. Dropping the last user handle
+/// therefore sees a count of 1 and calls `implicit_close` (close code 0)
+/// whether or not the handshake had finished. The test
+/// `dropped_dial_attempt_closes_the_half_open_connection_on_the_peer`
+/// checks this.
 ///
 /// Duplicate addresses are tried once and at most
 /// [`MAX_DIAL_CANDIDATES`] are tried. Each attempt is bounded by
@@ -229,7 +234,9 @@ pub async fn dial_candidates_parallel(
 
         match event {
             DialEvent::Done(_, Ok(conn)) => {
-                // Cancels the other attempts.
+                // Cancels the other attempts: dropping each boxed attempt
+                // drops its last user `ConnectionRef`, and quinn closes the
+                // connection with code 0 (see the function docs).
                 drop(in_flight);
                 return Ok(conn);
             }
@@ -444,6 +451,55 @@ mod tests {
             guard(all_fail).await,
             Err(TransportError::Connection(quinn::ConnectionError::TimedOut))
         ));
+    }
+
+    /// How the server saw a dropped dial attempt end: an explicit close
+    /// with code 0 (quinn's implicit close), well before the idle timeout,
+    /// never `TimedOut`.
+    async fn assert_closed_by_drop(server_side: &PeerConnection, since: Instant) {
+        match guard(server_side.closed()).await {
+            quinn::ConnectionError::ApplicationClosed(close) => {
+                assert_eq!(close.error_code.into_inner(), 0, "implicit close code");
+            }
+            other => panic!("expected an application close, got {other:?}"),
+        }
+        assert!(since.elapsed() < IDLE_TIMEOUT, "closed, not idled out");
+    }
+
+    #[tokio::test]
+    async fn dropped_dial_attempt_closes_the_half_open_connection_on_the_peer() {
+        // A dial future polled once (so the handshake has started) and
+        // then never again: quinn's driver task finishes the handshake in
+        // the background and the server accepts. Dropping the still
+        // pending future must close the connection.
+        let (a, b) = mutually_pinned();
+        // Boxed so `drop` really drops the future (a `tokio::pin!` binding
+        // is only a reference).
+        let mut dial = Box::pin(a.ep.dial(b.addr(), Alpn::Yoink, Some(b.fp())));
+        tokio::select! {
+            biased;
+            _ = &mut dial => panic!("a handshake cannot finish on the first poll"),
+            () = std::future::ready(()) => {}
+        }
+        let server_side = guard(b.ep.accept()).await.unwrap().unwrap();
+        assert_eq!(server_side.peer_device_id, a.device_id());
+        let dropped_at = Instant::now();
+        drop(dial);
+        assert_closed_by_drop(&server_side, dropped_at).await;
+
+        // A dial that completed but whose connection is never used, as
+        // when another candidate won the race.
+        let (dialed, accepted) = guard(async {
+            tokio::join!(
+                a.ep.dial(b.addr(), Alpn::Yoink, Some(b.fp())),
+                b.ep.accept()
+            )
+        })
+        .await;
+        let server_side = accepted.unwrap().unwrap();
+        let dropped_at = Instant::now();
+        drop(dialed.unwrap());
+        assert_closed_by_drop(&server_side, dropped_at).await;
     }
 
     /// Feeds one connection into a registry and closes whatever loses, as

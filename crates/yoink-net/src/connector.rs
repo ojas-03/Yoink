@@ -15,12 +15,14 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use yoink_proto::{CertFingerprint, DeviceId, MAX_ROOM_DEVICES};
 
 pub use crate::endpoint::ERR_DUPLICATE;
 use crate::endpoint::{Alpn, IDLE_TIMEOUT, PeerConnection, TransportEndpoint};
 use crate::liveness::{
-    BackoffSchedule, dial_candidates_parallel, random_jitter_permille, should_keep_outgoing_on_tie,
+    BACKOFF_INITIAL_MS, BackoffSchedule, dial_candidates_parallel, random_jitter_permille,
+    should_keep_outgoing_on_tie,
 };
 
 /// Hard cap on peers in one [`LinkRegistry`]. The engine already bounds
@@ -32,6 +34,19 @@ pub const MAX_LINKS: usize = 2 * MAX_ROOM_DEVICES;
 /// Bound on one redial attempt to one address: a handshake that has not
 /// finished within the idle timeout would be declared dead by QUIC anyway.
 pub const REDIAL_ATTEMPT_TIMEOUT: Duration = IDLE_TIMEOUT;
+
+/// How long a session must last before its end resets the redial
+/// backoff. A session that survives the idle timeout has exchanged
+/// keep-alives and was really usable; a peer that accepts and then kills
+/// the connection at once keeps backing off towards
+/// [`BACKOFF_MAX_MS`](crate::liveness::BACKOFF_MAX_MS) instead of being
+/// redialed every few hundred milliseconds forever.
+pub const STABLE_SESSION: Duration = IDLE_TIMEOUT;
+
+/// Shortest time between two dial starts of one [`Redialer`], even when
+/// the address list keeps changing: the initial backoff delay, so address
+/// churn can never dial faster than a fresh backoff would.
+pub const MIN_DIAL_INTERVAL: Duration = Duration::from_millis(BACKOFF_INITIAL_MS);
 
 /// Who dialed a connection, seen from this device.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +86,8 @@ struct Link {
 ///
 /// Rules for [`offer`](Self::offer), applied identically on both devices:
 ///
+/// - The offered connection has already closed: rejected, so it never
+///   displaces a live link.
 /// - No current link, or the current link is closed: the new connection
 ///   is accepted.
 /// - Both live, same direction: a reconnect replaced a stale session; the
@@ -99,12 +116,14 @@ impl LinkRegistry {
     }
 
     /// Offers a freshly established connection; see the type docs for the
-    /// rules. A connection to ourselves, or to a new peer while
-    /// [`MAX_LINKS`] live links exist, is rejected. Offering the current
-    /// link again changes nothing.
+    /// rules. A connection to ourselves, one that has already closed, or
+    /// one to a new peer while [`MAX_LINKS`] live links exist is rejected.
+    /// Offering the current link again changes nothing.
     pub fn offer(&mut self, conn: PeerConnection, direction: Direction) -> Offer {
         let peer = conn.peer_device_id;
-        if peer == self.local {
+        // A connection that already closed can never be a link, and must
+        // not displace a live one.
+        if peer == self.local || conn.close_reason().is_some() {
             return Offer::Rejected;
         }
         if let Some(current) = self.links.get(&peer) {
@@ -155,6 +174,13 @@ impl LinkRegistry {
     /// removed. A disconnect from a session that was already replaced
     /// returns `false` and must be ignored, so a stale session never tears
     /// down its successor.
+    ///
+    /// quinn's stable id is the address of the connection's heap state:
+    /// unique only while that connection is alive, and local to this
+    /// side. Once it is freed, a new connection may reuse the address.
+    /// Call this promptly from the task awaiting `closed()` on that same
+    /// connection, which holds a handle and so keeps the id from being
+    /// reused. Never call it later from a stored id.
     pub fn remove_if_current(&mut self, peer: &DeviceId, stable_id: usize) -> bool {
         let is_current = self
             .links
@@ -183,9 +209,11 @@ impl LinkRegistry {
 /// [`dial_candidates_parallel`]; each established connection is sent on
 /// the `out` channel, then the task waits until that connection closes.
 /// After a failed dial or a closed connection it waits a
-/// [`BackoffSchedule`] delay and dials again. A change of the address
-/// list cuts a wait or an in-flight dial short and redials at once with
-/// the new list.
+/// [`BackoffSchedule`] delay and dials again; the schedule restarts only
+/// after a session that lasted [`STABLE_SESSION`]. A change of the
+/// address list cuts a wait or an in-flight dial short and redials with
+/// the new list, but dials never start less than [`MIN_DIAL_INTERVAL`]
+/// apart. With no addresses it waits for some.
 ///
 /// The connections it delivers belong to the receiver: stopping the task
 /// leaves them open. The task ends when its [`RedialerHandle`] is stopped
@@ -277,6 +305,7 @@ impl Redialer {
     async fn run(mut self) {
         let peer = self.expected_fp.prefix_hex();
         let mut backoff = BackoffSchedule::new();
+        let mut last_dial_start: Option<Instant> = None;
         loop {
             if *self.paused.borrow() {
                 if self.paused.wait_for(|paused| !*paused).await.is_err() {
@@ -286,7 +315,28 @@ impl Redialer {
                 backoff.reset();
             }
 
+            // However fast addresses churn, dials start at most every
+            // MIN_DIAL_INTERVAL.
+            if let Some(last) = last_dial_start {
+                tokio::select! {
+                    () = tokio::time::sleep_until(last + MIN_DIAL_INTERVAL) => {}
+                    () = until_paused(&mut self.paused) => continue,
+                    () = self.out.closed() => return,
+                }
+            }
+
             let addrs = self.addrs.borrow_and_update().clone();
+            if addrs.is_empty() {
+                // Nothing to dial: wait for addresses instead of spinning.
+                tokio::select! {
+                    () = addrs_changed(&mut self.addrs, &mut self.addrs_open) => {}
+                    () = until_paused(&mut self.paused) => {}
+                    () = self.out.closed() => return,
+                }
+                continue;
+            }
+
+            last_dial_start = Some(Instant::now());
             let dialed = tokio::select! {
                 result = dial_candidates_parallel(
                     &self.endpoint,
@@ -300,11 +350,13 @@ impl Redialer {
                     continue;
                 }
                 () = until_paused(&mut self.paused) => continue,
+                () = self.out.closed() => return,
             };
 
             match dialed {
                 Ok(conn) => {
                     tracing::debug!(peer = %peer, "redialer connected");
+                    let connected_at = Instant::now();
                     if self.out.send(conn.clone()).await.is_err() {
                         return;
                     }
@@ -312,7 +364,10 @@ impl Redialer {
                         reason = conn.closed() => reason,
                         () = self.out.closed() => return,
                     };
-                    if !closed_as_duplicate(&reason) {
+                    // Only a session that proved stable earns a fresh
+                    // schedule; one killed right after the handshake keeps
+                    // backing off.
+                    if connected_at.elapsed() >= STABLE_SESSION && !closed_as_duplicate(&reason) {
                         backoff.reset();
                     }
                     tracing::debug!(peer = %peer, "redialer connection closed");
@@ -449,6 +504,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn redialer_with_no_addresses_waits_for_some_then_dials() {
+        let (a, b) = mutually_pinned();
+        let (handle, addrs, mut out) = redial(&a, &b, Vec::new());
+        tokio::task::yield_now().await;
+        assert!(!handle.is_finished());
+        assert!(out.try_recv().is_err());
+        addrs.send(vec![b.addr()]).unwrap();
+        let _server = guard(b.ep.accept()).await.unwrap().unwrap();
+        let conn = guard(out.recv()).await.unwrap();
+        assert_eq!(conn.peer_device_id, b.device_id());
+        handle.stop();
+    }
+
+    #[tokio::test]
     async fn link_registry_replaces_stale_same_direction_and_ignores_old_disconnects() {
         let (a, b) = mutually_pinned();
         let dial = || async {
@@ -487,17 +556,25 @@ mod tests {
         assert!(!reg.remove_if_current(&peer, old.stable_id()));
         assert_eq!(reg.get(&peer).unwrap().stable_id(), new.stable_id());
 
+        // A connection that has already closed is rejected and never
+        // displaces the live link, whatever its direction.
+        guard(old.closed()).await;
+        for direction in [Direction::Outgoing, Direction::Incoming] {
+            assert!(matches!(reg.offer(old.clone(), direction), Offer::Rejected));
+            assert_eq!(reg.get(&peer).unwrap().stable_id(), new.stable_id());
+        }
+
         // A closed current link is replaced by any new one, whatever its
         // direction.
-        new.close(ERR_NORMAL, b"gone");
-        guard(new.closed()).await;
-        let (third, third_server) = dial().await;
         let mut reg_b = LinkRegistry::new(b.device_id());
         assert!(matches!(
             reg_b.offer(new_server.clone(), Direction::Incoming),
             Offer::Accepted { replaced: None }
         ));
+        new.close(ERR_NORMAL, b"gone");
+        guard(new.closed()).await;
         guard(new_server.closed()).await;
+        let (third, third_server) = dial().await;
         assert!(matches!(
             reg_b.offer(third_server.clone(), Direction::Incoming),
             Offer::Accepted { replaced: Some(_) }
