@@ -617,10 +617,12 @@ impl YoinkView {
             FocusKey::Modal(ModalKey::Reset) => self.reset_focus.clone(),
             FocusKey::Page(..) => self.focus_handle.clone(),
         };
-        // The first frame keeps the focus set in `new`.
-        let first_frame = self.focus_key.is_none();
+        // The first frame keeps the page focus set in `new`, but a dialog
+        // open from the start (identity reset) must still take focus so its
+        // Tab trap engages.
+        let keep_initial = self.focus_key.is_none() && matches!(key, FocusKey::Page(..));
         self.focus_key = Some(key);
-        if !first_frame {
+        if !keep_initial {
             // After this frame, once the new elements are in the tree.
             window.defer(cx, move |window, cx| window.focus(&target, cx));
         }
@@ -641,7 +643,14 @@ impl Render for YoinkView {
                 .text_color(theme::color(theme::TEXT)),
         )
         .on_action(cx.listener(|this, _: &Cancel, _, cx| {
-            if this.page == Page::Settings {
+            // Escape leaves Settings only when no dialog is open; dialogs
+            // without a cancel action must not switch the page behind them.
+            let dialog_open = active_modal_from_snapshot(
+                &this.core.snapshot(),
+                this.code_prompt.visible_target(),
+            )
+            .is_some();
+            if this.page == Page::Settings && !dialog_open {
                 this.navigate(Nav::Back, cx);
             }
         }));
