@@ -1,0 +1,29 @@
+[package]
+name = "yoink-proto-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "Apache-2.0 OR MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+# Standalone: not part of the root workspace and not built by CI.
+[workspace]
+members = ["."]
+
+[features]
+# `cargo fuzz run` links libFuzzer. `cargo check --no-default-features`
+# works on stable MSVC, where libFuzzer's C++ does not build.
+default = ["libfuzzer-sys/link_libfuzzer"]
+
+[dependencies]
+libfuzzer-sys = { version = "=0.4.13", default-features = false }
+yoink-proto = { path = ".." }
+
+[[bin]]
+name = "decode_frame"
+path = "fuzz_targets/decode_frame.rs"
+test = false
+doc = false
+bench = false
