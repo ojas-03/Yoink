@@ -5,7 +5,7 @@ exclude = ["spikes"]
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
 repository = "https://github.com/ojas-03/Yoink"
 publish = false
@@ -23,6 +23,43 @@ gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 # Matches the `windows` version gpui 0.3.0 depends on (spec 4.2).
 windows = "0.62"
+# Derive macros for wire types and persisted types.
+serde = { version = "1", features = ["derive"] }
+# Trust store and saved rooms files (spec 3.9).
+serde_json = "1"
+# Settings file (spec 3.9).
+toml = "1"
+# Compact wire and identity encoding (spec 3.6). No default features:
+# avoids `heapless`.
+postcard = { version = "1", default-features = false, features = ["alloc"] }
+# Async runtime for the engine and QUIC (spec 3.1).
+tokio = "1"
+# QUIC transport (spec 3.6). Default features minus `platform-verifier`:
+# Yoink pins self-signed certificates and never uses WebPKI roots, and that
+# feature pulls `webpki-root-certs`, whose license is not allowed.
+quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
+# Custom certificate verifiers for fingerprint pinning. `ring` provider
+# only: default features would pull `aws-lc-rs`.
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }
+# Self-signed device certificates (spec 3.6).
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "ring"] }
+# LAN discovery over mDNS (spec 3.6). 0.22 line: 0.23.0 is too new.
+mdns-sd = "0.22.1"
+# Pairing key exchange (spec 3.6).
+spake2 = "0.4"
+# HMAC-SHA256 key confirmation, SHA-256 fingerprints and constant-time
+# comparison. Already required by rustls and quinn.
+ring = "0.17"
+# OS randomness for pairing codes, room ids and backoff jitter.
+rand = "0.9"
+# Per-user config and data directories (spec 3.9).
+dirs = "6"
+# Runtime-agnostic channel for core-to-UI events.
+async-channel = "2.5"
+# Structured logging (spec 4.4).
+tracing = "0.1"
+# Property tests (spec 4.3). Dev-dependency only.
+proptest = "1"
 
 [workspace.lints.cargo]
 # Inter-crate dependencies are declared up front to lock in the spec 3.2

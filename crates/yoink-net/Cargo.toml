@@ -13,3 +13,21 @@ workspace = true
 
 [dependencies]
 yoink-proto = { path = "../yoink-proto", version = "0.0.0" }
+yoink-platform = { path = "../yoink-platform", version = "0.0.0" }
+serde.workspace = true
+serde_json.workspace = true
+postcard.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+rand.workspace = true
+ring.workspace = true
+spake2.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
+quinn.workspace = true
+mdns-sd.workspace = true
+tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
+
+[dev-dependencies]
+yoink-testkit = { path = "../yoink-testkit", version = "0.0.0" }
+tokio = { workspace = true, features = ["test-util"] }

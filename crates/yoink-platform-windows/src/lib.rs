@@ -4,8 +4,10 @@
 //! by an RAII wrapper, and no panic may cross an FFI boundary (I5).
 #![warn(missing_docs)]
 
+mod dpapi;
 mod single_instance;
 
+pub use dpapi::DpapiSecretStore;
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
 
 /// The name of this crate, for smoke tests and diagnostics.

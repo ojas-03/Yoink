@@ -10,3 +10,7 @@ description = "Traits for OS-specific functionality plus shared input types."
 
 [lints]
 workspace = true
+
+[dependencies]
+thiserror.workspace = true
+dirs.workspace = true

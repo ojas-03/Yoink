@@ -5,6 +5,12 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod secret_store;
+pub mod time;
+
+pub use secret_store::{SecretStore, SecretStoreError};
+pub use time::{Clock, SystemClock};
+
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-platform";
 
