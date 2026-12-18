@@ -7,6 +7,7 @@
 
 pub mod discovery;
 pub mod identity;
+pub mod pairing;
 pub mod trust;
 
 /// The name of this crate, for smoke tests and diagnostics.

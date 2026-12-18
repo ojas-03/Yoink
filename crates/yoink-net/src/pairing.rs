@@ -1,0 +1,1324 @@
+//! Pairing core (spec 3.6): the host's 6-digit code with its rotation and
+//! lockout policy, and the SPAKE2 + key-confirmation protocol. Sans-IO:
+//! callers feed received [`PairMessage`]s in and send what comes out.
+//!
+//! The joiner is SPAKE2 side A, the host side B. After the transport's
+//! `Hello` exchange:
+//!
+//! 1. joiner → host: `SpakeMsg { msg_a }`
+//! 2. host: takes one attempt from [`HostPairingGate`] (refused with
+//!    `Outcome(LockedOut)` during a lockout), runs SPAKE2 with that code and
+//!    replies `SpakeMsg { msg_b }`
+//! 3. joiner → host: `KeyConfirm { mac_joiner }`
+//! 4. host: checks `mac_joiner` in constant time. Mismatch:
+//!    `Outcome(InvalidCode)`. Match: `KeyConfirm { mac_host }`, then
+//!    `Outcome(Paired)`.
+//! 5. joiner: checks `mac_host` in constant time, then expects `Paired`.
+//!
+//! The joiner proves knowledge of the code first, so a guesser learns
+//! nothing beyond "wrong code" and gets exactly one guess per attempt.
+//!
+//! Construction (all byte strings concatenated, fingerprints 32 bytes, the
+//! SPAKE2 messages 33 bytes including the side byte, so the encoding is
+//! unambiguous):
+//!
+//! - password: the 6 ASCII digits of the code
+//! - `id_a = "yoink-pair/1 joiner " || joiner_fp`
+//! - `id_b = "yoink-pair/1 host " || host_fp`
+//! - `transcript = "yoink-pair/1 transcript" || joiner_fp || host_fp || msg_a || msg_b`
+//! - `k = SPAKE2-Ed25519 shared key` (spake2 0.4 already hashes the
+//!   password, both identities, both messages and the shared point into it)
+//! - `k_joiner = HMAC-SHA256(k, "yoink confirm joiner")`,
+//!   `k_host = HMAC-SHA256(k, "yoink confirm host")`
+//! - `mac_joiner = HMAC-SHA256(k_joiner, transcript)`,
+//!   `mac_host = HMAC-SHA256(k_host, transcript)`
+//!
+//! Each side uses the certificate fingerprints it sees on its own TLS
+//! connection, so a relay that terminates TLS with its own certificate
+//! makes the two sides derive different keys and the MAC check fails.
+//! Distinct labels make the two MACs differ, so a reflected MAC fails.
+//!
+//! Secrets (code, SPAKE2 key, confirmation keys) never appear in `Debug`,
+//! errors or logs (invariant I6) and are overwritten with zeros when
+//! dropped, best effort: copies held inside `spake2` (its `Password` and
+//! state) and `ring` (`hmac::Key`) cannot be wiped from here.
+
+use std::fmt;
+use std::sync::Arc;
+
+use rand::{RngCore, TryRngCore};
+use ring::hmac;
+use ring::rand::{SecureRandom, SystemRandom};
+use spake2::{Ed25519Group, Identity, Password, Spake2};
+use yoink_platform::Clock;
+use yoink_proto::{CertFingerprint, PairMessage, PairOutcome};
+
+/// How long a pairing code stays valid before it is replaced.
+pub const PAIRING_CODE_TTL_MS: u64 = 5 * 60 * 1_000;
+/// Consecutive failed attempts that start a lockout.
+pub const PAIRING_MAX_FAILURES: u32 = 5;
+/// How long a lockout lasts.
+pub const PAIRING_LOCKOUT_MS: u64 = 60_000;
+
+/// Digits in a pairing code.
+const CODE_DIGITS: usize = 6;
+/// Number of distinct codes.
+const CODE_MODULUS: u32 = 1_000_000;
+/// The largest multiple of [`CODE_MODULUS`] that fits in a `u32`. Draws at
+/// or above it are rejected so every code is equally likely.
+const CODE_REJECT_FROM: u32 = 4_294_000_000;
+/// Length of an Ed25519 SPAKE2 message: side byte + compressed point.
+const SPAKE_MSG_LEN: usize = 33;
+/// Length of an HMAC-SHA256 output.
+const MAC_LEN: usize = 32;
+/// SPAKE2 identity prefix of the joiner (side A).
+const JOINER_ID_PREFIX: &[u8] = b"yoink-pair/1 joiner ";
+/// SPAKE2 identity prefix of the host (side B).
+const HOST_ID_PREFIX: &[u8] = b"yoink-pair/1 host ";
+/// Domain separation tag at the start of the confirmation transcript.
+const TRANSCRIPT_TAG: &[u8] = b"yoink-pair/1 transcript";
+/// Label deriving the joiner's confirmation key.
+const JOINER_CONFIRM_LABEL: &[u8] = b"yoink confirm joiner";
+/// Label deriving the host's confirmation key.
+const HOST_CONFIRM_LABEL: &[u8] = b"yoink confirm host";
+/// Failed draws from `ring`'s OS source before trying `rand`'s.
+const RING_RNG_ATTEMPTS: u32 = 16;
+/// Failed draws from `rand`'s `OsRng` before using `rand::rng()`.
+const RAND_OS_RNG_ATTEMPTS: u32 = 16;
+
+/// Why pairing failed. Messages never contain the code, keys or peer
+/// bytes (invariant I6).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum PairingError {
+    /// The typed code is not 6 digits.
+    #[error("pairing code must be 6 ASCII digits")]
+    MalformedCode,
+    /// The code was wrong or had expired.
+    #[error("invalid or expired pairing code")]
+    InvalidCode,
+    /// Too many wrong codes; the host refuses attempts for a while.
+    #[error("too many wrong pairing codes; try again in {retry_after_secs} s")]
+    LockedOut {
+        /// Seconds until the host accepts attempts again.
+        retry_after_secs: u32,
+    },
+    /// The host's key confirmation did not match: wrong code or a
+    /// machine in the middle.
+    #[error("key confirmation MAC mismatch (wrong code or MITM)")]
+    ConfirmationFailed,
+    /// The peer sent a message that is not valid in the current state.
+    #[error("unexpected pairing message for the current state")]
+    UnexpectedMessage,
+    /// The peer's SPAKE2 message was malformed.
+    #[error("malformed key exchange message from the peer")]
+    Crypto,
+}
+
+/// Overwrites a buffer with zeros. Best effort: `black_box` discourages
+/// the compiler from removing the store as dead.
+fn wipe(buf: &mut [u8]) {
+    buf.fill(0);
+    std::hint::black_box(buf);
+}
+
+/// A 6-digit pairing code, stored as ASCII digits. `Debug` is redacted and
+/// there is no `Display`: use [`PairingCode::expose_display`] only where the
+/// code must be shown.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingCode([u8; CODE_DIGITS]);
+
+impl PairingCode {
+    /// Draws a uniformly random code from the OS random source.
+    ///
+    /// Draws `u32`s from `ring::rand::SystemRandom` and rejects values at
+    /// or above 4 294 000 000 so `n % 1_000_000` is unbiased. If the OS
+    /// source fails it retries; after 16 failures it switches to `rand`'s
+    /// `OsRng` (same OS source, different binding), and after 16 more to
+    /// `rand::rng()`, a CSPRNG seeded from the OS. That last step can only
+    /// panic if the OS never yielded a seed on this thread, in which case
+    /// no secure pairing is possible anyway (SPAKE2 itself needs it).
+    pub fn generate_os_random() -> Self {
+        let ring_rng = SystemRandom::new();
+        let mut rng_failures = 0u32;
+        loop {
+            let draw = if rng_failures < RING_RNG_ATTEMPTS {
+                let mut buf = [0u8; 4];
+                let draw = ring_rng
+                    .fill(&mut buf)
+                    .ok()
+                    .map(|()| u32::from_le_bytes(buf));
+                wipe(&mut buf);
+                draw
+            } else if rng_failures < RING_RNG_ATTEMPTS + RAND_OS_RNG_ATTEMPTS {
+                rand::rngs::OsRng.try_next_u32().ok()
+            } else {
+                Some(rand::rng().next_u32())
+            };
+            match draw {
+                Some(value) => {
+                    if let Some(code) = code_from_u32(value) {
+                        return code;
+                    }
+                }
+                None => rng_failures = rng_failures.saturating_add(1),
+            }
+        }
+    }
+
+    /// Parses a code typed by the user. ASCII spaces and `-` are ignored
+    /// (`"123 456"`, `"123-456"`); anything else that is not an ASCII digit,
+    /// or a digit count other than 6, is [`PairingError::MalformedCode`].
+    pub fn parse(input: &str) -> Result<Self, PairingError> {
+        let mut digits = [0u8; CODE_DIGITS];
+        let mut len = 0usize;
+        for byte in input.bytes() {
+            match byte {
+                b' ' | b'-' => {}
+                b'0'..=b'9' => {
+                    let slot = digits.get_mut(len).ok_or(PairingError::MalformedCode)?;
+                    *slot = byte;
+                    len += 1;
+                }
+                _ => return Err(PairingError::MalformedCode),
+            }
+        }
+        if len == CODE_DIGITS {
+            Ok(Self(digits))
+        } else {
+            Err(PairingError::MalformedCode)
+        }
+    }
+
+    /// The code as 6 digits, e.g. `"042917"`. Only for the host's pairing
+    /// view, where the user reads it off the screen. Never log it or put it
+    /// in an error (invariant I6).
+    pub fn expose_display(&self) -> &str {
+        // Always 6 ASCII digits by construction.
+        std::str::from_utf8(&self.0).unwrap_or("")
+    }
+}
+
+impl fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("PairingCode(<redacted>)")
+    }
+}
+
+impl Drop for PairingCode {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// Maps one random `u32` to a code, or `None` if it falls in the biased
+/// tail (`value >= 4_294_000_000`). Every code has exactly 4294 accepted
+/// preimages.
+fn code_from_u32(value: u32) -> Option<PairingCode> {
+    if value >= CODE_REJECT_FROM {
+        return None;
+    }
+    let mut rest = value % CODE_MODULUS;
+    let mut digits = [b'0'; CODE_DIGITS];
+    for slot in digits.iter_mut().rev() {
+        // `rest % 10` is below 10, so the cast is lossless.
+        *slot = b'0' + (rest % 10) as u8;
+        rest /= 10;
+    }
+    Some(PairingCode(digits))
+}
+
+/// The host's code and attempt policy: a code lives at most
+/// [`PAIRING_CODE_TTL_MS`] and is replaced after every attempt;
+/// [`PAIRING_MAX_FAILURES`] consecutive failures lock pairing for
+/// [`PAIRING_LOCKOUT_MS`].
+pub struct HostPairingGate {
+    /// Time source.
+    clock: Arc<dyn Clock>,
+    /// The code currently shown.
+    code: PairingCode,
+    /// When `code` was drawn, in `Clock::now_ms` time.
+    issued_at_ms: u64,
+    /// Failed attempts since the last success or lockout.
+    consecutive_failures: u32,
+    /// End of the current or last lockout.
+    locked_until_ms: Option<u64>,
+}
+
+impl HostPairingGate {
+    /// Creates a gate with a fresh code.
+    pub fn new(clock: Arc<dyn Clock>) -> Self {
+        let issued_at_ms = clock.now_ms();
+        Self {
+            clock,
+            code: PairingCode::generate_os_random(),
+            issued_at_ms,
+            consecutive_failures: 0,
+            locked_until_ms: None,
+        }
+    }
+
+    /// The code to show, replaced first if it is
+    /// [`PAIRING_CODE_TTL_MS`] old or older.
+    pub fn active_code(&mut self) -> &PairingCode {
+        let age_ms = self.clock.now_ms().saturating_sub(self.issued_at_ms);
+        if age_ms >= PAIRING_CODE_TTL_MS {
+            self.rotate();
+        }
+        &self.code
+    }
+
+    /// Replaces the code with a fresh one, always different from the old.
+    pub fn rotate(&mut self) -> &PairingCode {
+        let mut next = PairingCode::generate_os_random();
+        while next == self.code {
+            next = PairingCode::generate_os_random();
+        }
+        self.code = next;
+        self.issued_at_ms = self.clock.now_ms();
+        &self.code
+    }
+
+    /// Whole seconds left in the current lockout, rounded up, or `None`
+    /// when attempts are allowed.
+    pub fn is_locked_out(&self) -> Option<u32> {
+        let until = self.locked_until_ms?;
+        let now = self.clock.now_ms();
+        if now >= until {
+            return None;
+        }
+        let secs = (until - now).div_ceil(1_000);
+        Some(u32::try_from(secs).unwrap_or(u32::MAX))
+    }
+
+    /// Starts one attempt. During a lockout returns the seconds left.
+    /// Otherwise returns the current, unexpired code and immediately
+    /// replaces it, so the next attempt needs the new code. Report the
+    /// result with [`HostPairingGate::record_outcome`].
+    pub fn begin_attempt(&mut self) -> Result<PairingCode, u32> {
+        if let Some(secs) = self.is_locked_out() {
+            return Err(secs);
+        }
+        let code = self.active_code().clone();
+        self.rotate();
+        Ok(code)
+    }
+
+    /// Records the result of an attempt started with
+    /// [`HostPairingGate::begin_attempt`]. A success resets the failure
+    /// streak; the [`PAIRING_MAX_FAILURES`]th consecutive failure starts a
+    /// lockout and resets the streak.
+    pub fn record_outcome(&mut self, succeeded: bool) {
+        if succeeded {
+            self.consecutive_failures = 0;
+            return;
+        }
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        tracing::debug!(
+            consecutive_failures = self.consecutive_failures,
+            "pairing attempt failed"
+        );
+        if self.consecutive_failures >= PAIRING_MAX_FAILURES {
+            self.consecutive_failures = 0;
+            self.locked_until_ms = Some(self.clock.now_ms().saturating_add(PAIRING_LOCKOUT_MS));
+            tracing::warn!(
+                lockout_secs = PAIRING_LOCKOUT_MS / 1_000,
+                "pairing locked after repeated failed attempts"
+            );
+        }
+    }
+
+    /// Sets the code, for tests that need a known code twice.
+    #[cfg(test)]
+    fn set_code_for_test(&mut self, code: PairingCode) {
+        self.code = code;
+        self.issued_at_ms = self.clock.now_ms();
+    }
+}
+
+impl fmt::Debug for HostPairingGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostPairingGate")
+            .field("code", &format_args!("<redacted>"))
+            .field("issued_at_ms", &self.issued_at_ms)
+            .field("consecutive_failures", &self.consecutive_failures)
+            .field("locked_until_ms", &self.locked_until_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What to do after feeding a message in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PairStep {
+    /// Send these messages (possibly none) and wait for the next one.
+    Send(Vec<PairMessage>),
+    /// Send these messages (possibly none); pairing succeeded.
+    Done(Vec<PairMessage>),
+}
+
+/// 32 secret bytes, zeroed on drop. No `Debug`.
+struct Secret32([u8; MAC_LEN]);
+
+impl Drop for Secret32 {
+    fn drop(&mut self) {
+        wipe(&mut self.0);
+    }
+}
+
+/// A SPAKE2 identity: `prefix || fingerprint`.
+fn identity(prefix: &[u8], fingerprint: &CertFingerprint) -> Identity {
+    let mut bytes = Vec::with_capacity(prefix.len() + fingerprint.0.len());
+    bytes.extend_from_slice(prefix);
+    bytes.extend_from_slice(&fingerprint.0);
+    Identity::new(&bytes)
+}
+
+/// The confirmation transcript. Every part after the tag has a fixed
+/// length, so the concatenation is unambiguous.
+fn transcript(
+    joiner_fp: &CertFingerprint,
+    host_fp: &CertFingerprint,
+    msg_a: &[u8; SPAKE_MSG_LEN],
+    msg_b: &[u8; SPAKE_MSG_LEN],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(TRANSCRIPT_TAG.len() + 2 * 32 + 2 * SPAKE_MSG_LEN);
+    bytes.extend_from_slice(TRANSCRIPT_TAG);
+    bytes.extend_from_slice(&joiner_fp.0);
+    bytes.extend_from_slice(&host_fp.0);
+    bytes.extend_from_slice(msg_a);
+    bytes.extend_from_slice(msg_b);
+    bytes
+}
+
+/// Copies a SPAKE2 message into the fixed wire array. Ed25519 messages
+/// are always 33 bytes; a wrong length would only make the peer's
+/// `finish` fail.
+fn spake_payload(msg: &[u8]) -> [u8; SPAKE_MSG_LEN] {
+    debug_assert_eq!(msg.len(), SPAKE_MSG_LEN);
+    let mut payload = [0u8; SPAKE_MSG_LEN];
+    for (dst, src) in payload.iter_mut().zip(msg) {
+        *dst = *src;
+    }
+    payload
+}
+
+/// Copies an HMAC-SHA256 tag out, so it can be wiped later.
+fn tag_bytes(tag: &hmac::Tag) -> [u8; MAC_LEN] {
+    let mut out = [0u8; MAC_LEN];
+    for (dst, src) in out.iter_mut().zip(tag.as_ref()) {
+        *dst = *src;
+    }
+    out
+}
+
+/// Derives `(k_joiner, k_host)` from the SPAKE2 key and wipes it.
+fn derive_confirm_keys(mut spake_key: Vec<u8>) -> (Secret32, Secret32) {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &spake_key);
+    wipe(&mut spake_key);
+    let joiner = Secret32(tag_bytes(&hmac::sign(&key, JOINER_CONFIRM_LABEL)));
+    let host = Secret32(tag_bytes(&hmac::sign(&key, HOST_CONFIRM_LABEL)));
+    (joiner, host)
+}
+
+/// `HMAC-SHA256(key, transcript)`.
+fn confirmation_mac(key: &Secret32, transcript: &[u8]) -> [u8; MAC_LEN] {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &key.0);
+    tag_bytes(&hmac::sign(&key, transcript))
+}
+
+/// Checks a confirmation MAC in constant time.
+fn verify_mac(key: &Secret32, transcript: &[u8], mac: &[u8; MAC_LEN]) -> bool {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &key.0);
+    hmac::verify(&key, transcript, mac).is_ok()
+}
+
+/// The joiner's protocol state.
+enum JoinerState {
+    /// Sent `msg_a`; waiting for the host's SPAKE2 message.
+    AwaitingSpake {
+        /// SPAKE2 side A.
+        spake: Spake2<Ed25519Group>,
+        /// The message sent.
+        msg_a: [u8; SPAKE_MSG_LEN],
+    },
+    /// Sent the joiner MAC; waiting for the host's MAC.
+    AwaitingHostConfirm {
+        /// The key the host's MAC must verify under.
+        host_key: Secret32,
+        /// The transcript both MACs cover.
+        transcript: Vec<u8>,
+    },
+    /// The host's MAC verified; waiting for `Outcome(Paired)`.
+    AwaitingOutcome,
+    /// Paired or failed; nothing more is accepted.
+    Finished,
+}
+
+impl JoinerState {
+    /// A name for `Debug`.
+    fn name(&self) -> &'static str {
+        match self {
+            Self::AwaitingSpake { .. } => "AwaitingSpake",
+            Self::AwaitingHostConfirm { .. } => "AwaitingHostConfirm",
+            Self::AwaitingOutcome => "AwaitingOutcome",
+            Self::Finished => "Finished",
+        }
+    }
+}
+
+/// The joining side of a pairing session (SPAKE2 side A). Any error ends
+/// the session; later messages get [`PairingError::UnexpectedMessage`].
+pub struct JoinerPairing {
+    /// This device's certificate fingerprint.
+    joiner_fp: CertFingerprint,
+    /// The host's certificate fingerprint as seen on this connection.
+    host_fp: CertFingerprint,
+    /// Where the protocol is.
+    state: JoinerState,
+}
+
+impl JoinerPairing {
+    /// Starts pairing with the code the user typed. `joiner_fp` is this
+    /// device's certificate fingerprint and `host_fp` the one the host
+    /// presented on this connection. Send the returned message first.
+    pub fn start(
+        code: &PairingCode,
+        joiner_fp: &CertFingerprint,
+        host_fp: &CertFingerprint,
+    ) -> (Self, PairMessage) {
+        let (spake, msg) = Spake2::<Ed25519Group>::start_a(
+            &Password::new(code.0),
+            &identity(JOINER_ID_PREFIX, joiner_fp),
+            &identity(HOST_ID_PREFIX, host_fp),
+        );
+        let msg_a = spake_payload(&msg);
+        let pairing = Self {
+            joiner_fp: *joiner_fp,
+            host_fp: *host_fp,
+            state: JoinerState::AwaitingSpake { spake, msg_a },
+        };
+        (pairing, PairMessage::SpakeMsg { payload: msg_a })
+    }
+
+    /// Feeds in a message from the host. `Ok(Done)` means paired: the
+    /// host proved knowledge of the code and sent `Outcome(Paired)`. A
+    /// `LockedOut` or `InvalidCode` outcome may arrive in place of any
+    /// expected message.
+    pub fn on_message(&mut self, msg: PairMessage) -> Result<PairStep, PairingError> {
+        let state = std::mem::replace(&mut self.state, JoinerState::Finished);
+        if matches!(state, JoinerState::Finished) {
+            return Err(PairingError::UnexpectedMessage);
+        }
+        match (state, msg) {
+            (_, PairMessage::Outcome(PairOutcome::InvalidCode | PairOutcome::Expired)) => {
+                Err(PairingError::InvalidCode)
+            }
+            (_, PairMessage::Outcome(PairOutcome::LockedOut { retry_after_secs })) => {
+                Err(PairingError::LockedOut { retry_after_secs })
+            }
+            (JoinerState::AwaitingSpake { spake, msg_a }, PairMessage::SpakeMsg { payload }) => {
+                let spake_key = spake.finish(&payload).map_err(|_| PairingError::Crypto)?;
+                let (joiner_key, host_key) = derive_confirm_keys(spake_key);
+                let transcript = transcript(&self.joiner_fp, &self.host_fp, &msg_a, &payload);
+                let mac = confirmation_mac(&joiner_key, &transcript);
+                self.state = JoinerState::AwaitingHostConfirm {
+                    host_key,
+                    transcript,
+                };
+                Ok(PairStep::Send(vec![PairMessage::KeyConfirm { mac }]))
+            }
+            (
+                JoinerState::AwaitingHostConfirm {
+                    host_key,
+                    transcript,
+                },
+                PairMessage::KeyConfirm { mac },
+            ) => {
+                if verify_mac(&host_key, &transcript, &mac) {
+                    self.state = JoinerState::AwaitingOutcome;
+                    Ok(PairStep::Send(Vec::new()))
+                } else {
+                    Err(PairingError::ConfirmationFailed)
+                }
+            }
+            (JoinerState::AwaitingOutcome, PairMessage::Outcome(PairOutcome::Paired)) => {
+                Ok(PairStep::Done(Vec::new()))
+            }
+            _ => Err(PairingError::UnexpectedMessage),
+        }
+    }
+}
+
+impl fmt::Debug for JoinerPairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JoinerPairing")
+            .field("state", &format_args!("{}", self.state.name()))
+            .finish_non_exhaustive()
+    }
+}
+
+/// The host's protocol state.
+enum HostState {
+    /// Sent `msg_b`; waiting for the joiner's MAC. The attempt's outcome
+    /// is not recorded yet.
+    AwaitingJoinerConfirm {
+        /// The key the joiner's MAC must verify under.
+        joiner_key: Secret32,
+        /// The key for the host's own MAC.
+        host_key: Secret32,
+        /// The transcript both MACs cover.
+        transcript: Vec<u8>,
+    },
+    /// Paired or failed, outcome recorded; nothing more is accepted.
+    Finished,
+}
+
+/// The host side of a pairing session (SPAKE2 side B). The session
+/// records its own outcome in the [`HostPairingGate`]. If the connection
+/// ends before the session finishes, call [`HostPairing::abandon`] so the
+/// used-up attempt counts as a failure.
+pub struct HostPairing {
+    /// Where the protocol is.
+    state: HostState,
+}
+
+impl HostPairing {
+    /// Handles the joiner's first message, which must be its `SpakeMsg`.
+    /// Takes one attempt from `gate`; during a lockout the error comes with
+    /// an `Outcome(LockedOut)` to send. `host_fp` is this device's
+    /// certificate fingerprint and `joiner_fp` the one the joiner presented
+    /// on this connection. On error, send the returned messages (possibly
+    /// none) and close.
+    pub fn on_first_message(
+        gate: &mut HostPairingGate,
+        host_fp: &CertFingerprint,
+        joiner_fp: &CertFingerprint,
+        msg: PairMessage,
+    ) -> Result<(Self, Vec<PairMessage>), (PairingError, Vec<PairMessage>)> {
+        let PairMessage::SpakeMsg { payload: msg_a } = msg else {
+            return Err((PairingError::UnexpectedMessage, Vec::new()));
+        };
+        let code = match gate.begin_attempt() {
+            Ok(code) => code,
+            Err(retry_after_secs) => {
+                return Err((
+                    PairingError::LockedOut { retry_after_secs },
+                    vec![PairMessage::Outcome(PairOutcome::LockedOut {
+                        retry_after_secs,
+                    })],
+                ));
+            }
+        };
+        let (spake, msg) = Spake2::<Ed25519Group>::start_b(
+            &Password::new(code.0),
+            &identity(JOINER_ID_PREFIX, joiner_fp),
+            &identity(HOST_ID_PREFIX, host_fp),
+        );
+        drop(code);
+        let msg_b = spake_payload(&msg);
+        let Ok(spake_key) = spake.finish(&msg_a) else {
+            // The attempt used up the code, so it counts.
+            gate.record_outcome(false);
+            return Err((PairingError::Crypto, Vec::new()));
+        };
+        let (joiner_key, host_key) = derive_confirm_keys(spake_key);
+        let transcript = transcript(joiner_fp, host_fp, &msg_a, &msg_b);
+        let pairing = Self {
+            state: HostState::AwaitingJoinerConfirm {
+                joiner_key,
+                host_key,
+                transcript,
+            },
+        };
+        Ok((pairing, vec![PairMessage::SpakeMsg { payload: msg_b }]))
+    }
+
+    /// Handles the joiner's next message, which must be its `KeyConfirm`.
+    /// On success returns `Done` with the host MAC and `Outcome(Paired)` to
+    /// send. A wrong MAC is reported as [`PairingError::InvalidCode`] with
+    /// `Outcome(InvalidCode)` to send; the host's own MAC is never sent
+    /// then. On error, send the returned messages (possibly none) and
+    /// close.
+    pub fn on_message(
+        &mut self,
+        gate: &mut HostPairingGate,
+        msg: PairMessage,
+    ) -> Result<PairStep, (PairingError, Vec<PairMessage>)> {
+        let state = std::mem::replace(&mut self.state, HostState::Finished);
+        match (state, msg) {
+            (
+                HostState::AwaitingJoinerConfirm {
+                    joiner_key,
+                    host_key,
+                    transcript,
+                },
+                PairMessage::KeyConfirm { mac },
+            ) => {
+                if verify_mac(&joiner_key, &transcript, &mac) {
+                    gate.record_outcome(true);
+                    let mac = confirmation_mac(&host_key, &transcript);
+                    Ok(PairStep::Done(vec![
+                        PairMessage::KeyConfirm { mac },
+                        PairMessage::Outcome(PairOutcome::Paired),
+                    ]))
+                } else {
+                    gate.record_outcome(false);
+                    Err((
+                        PairingError::InvalidCode,
+                        vec![PairMessage::Outcome(PairOutcome::InvalidCode)],
+                    ))
+                }
+            }
+            (HostState::AwaitingJoinerConfirm { .. }, _) => {
+                gate.record_outcome(false);
+                Err((PairingError::UnexpectedMessage, Vec::new()))
+            }
+            (HostState::Finished, _) => Err((PairingError::UnexpectedMessage, Vec::new())),
+        }
+    }
+
+    /// Ends a session the connection dropped. If its outcome was not
+    /// recorded yet, the attempt counts as a failure, so cutting the
+    /// connection after seeing the host's SPAKE2 message does not escape
+    /// the lockout.
+    pub fn abandon(self, gate: &mut HostPairingGate) {
+        if matches!(self.state, HostState::AwaitingJoinerConfirm { .. }) {
+            gate.record_outcome(false);
+        }
+    }
+}
+
+impl fmt::Debug for HostPairing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match self.state {
+            HostState::AwaitingJoinerConfirm { .. } => "AwaitingJoinerConfirm",
+            HostState::Finished => "Finished",
+        };
+        f.debug_struct("HostPairing")
+            .field("state", &format_args!("{state}"))
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use yoink_proto::{
+        Capabilities, CertFingerprint, DeviceId, Hello, PairMessage, PairOutcome, ProtocolVersion,
+        WireDeviceInfo,
+    };
+    use yoink_testkit::FakeClock;
+
+    const JOINER_FP: CertFingerprint = CertFingerprint([0x11; 32]);
+    const HOST_FP: CertFingerprint = CertFingerprint([0x22; 32]);
+    const RELAY_FP: CertFingerprint = CertFingerprint([0x33; 32]);
+    const RELAY_FP2: CertFingerprint = CertFingerprint([0x44; 32]);
+
+    fn gate() -> (Arc<FakeClock>, HostPairingGate) {
+        let clock = Arc::new(FakeClock::new(1_700_000_000));
+        let gate = HostPairingGate::new(clock.clone());
+        (clock, gate)
+    }
+
+    /// A valid code that differs from `code` (the next number, wrapping).
+    fn wrong_code(code: &PairingCode) -> PairingCode {
+        let n: u32 = code.expose_display().parse().unwrap();
+        PairingCode::parse(&format!("{:06}", (n + 1) % 1_000_000)).unwrap()
+    }
+
+    fn hello() -> PairMessage {
+        PairMessage::Hello(Hello {
+            version: ProtocolVersion::V1,
+            capabilities: Capabilities::default(),
+            device: WireDeviceInfo {
+                id: DeviceId([0x55; 32]),
+                cert_fp: JOINER_FP,
+                name: "joiner".to_string(),
+            },
+        })
+    }
+
+    /// What one in-memory pairing run produced.
+    #[derive(Debug, Default)]
+    struct Run {
+        joiner: Option<Result<(), PairingError>>,
+        host: Option<Result<(), PairingError>>,
+        joiner_sent: Vec<PairMessage>,
+        host_sent: Vec<PairMessage>,
+    }
+
+    /// Runs a whole pairing session in memory, passing messages verbatim.
+    /// `joiner_view` is (the joiner's own fp, the host fp the joiner sees);
+    /// `host_view` is (the host's own fp, the joiner fp the host sees).
+    fn run_pairing(
+        gate: &mut HostPairingGate,
+        code: &PairingCode,
+        joiner_view: (&CertFingerprint, &CertFingerprint),
+        host_view: (&CertFingerprint, &CertFingerprint),
+    ) -> Run {
+        let mut run = Run::default();
+        let (mut joiner, first) = JoinerPairing::start(code, joiner_view.0, joiner_view.1);
+        run.joiner_sent.push(first.clone());
+        let mut to_joiner: VecDeque<PairMessage> = VecDeque::new();
+        let mut to_host: VecDeque<PairMessage> = VecDeque::new();
+        let mut host = match HostPairing::on_first_message(gate, host_view.0, host_view.1, first) {
+            Ok((host, msgs)) => {
+                run.host_sent.extend(msgs.iter().cloned());
+                to_joiner.extend(msgs);
+                Some(host)
+            }
+            Err((err, msgs)) => {
+                run.host_sent.extend(msgs.iter().cloned());
+                to_joiner.extend(msgs);
+                run.host = Some(Err(err));
+                None
+            }
+        };
+        loop {
+            while let Some(msg) = to_joiner.pop_front() {
+                if run.joiner.is_some() {
+                    break;
+                }
+                match joiner.on_message(msg) {
+                    Ok(PairStep::Send(msgs)) => {
+                        run.joiner_sent.extend(msgs.iter().cloned());
+                        to_host.extend(msgs);
+                    }
+                    Ok(PairStep::Done(msgs)) => {
+                        run.joiner_sent.extend(msgs.iter().cloned());
+                        to_host.extend(msgs);
+                        run.joiner = Some(Ok(()));
+                    }
+                    Err(err) => run.joiner = Some(Err(err)),
+                }
+            }
+            while let Some(msg) = to_host.pop_front() {
+                let Some(host) = host.as_mut() else { break };
+                if run.host.is_some() {
+                    break;
+                }
+                match host.on_message(gate, msg) {
+                    Ok(PairStep::Send(msgs)) => {
+                        run.host_sent.extend(msgs.iter().cloned());
+                        to_joiner.extend(msgs);
+                    }
+                    Ok(PairStep::Done(msgs)) => {
+                        run.host_sent.extend(msgs.iter().cloned());
+                        to_joiner.extend(msgs);
+                        run.host = Some(Ok(()));
+                    }
+                    Err((err, msgs)) => {
+                        run.host_sent.extend(msgs.iter().cloned());
+                        to_joiner.extend(msgs);
+                        run.host = Some(Err(err));
+                    }
+                }
+            }
+            // Messages to a finished side are drained and dropped above.
+            if to_joiner.is_empty() && to_host.is_empty() {
+                break;
+            }
+        }
+        run
+    }
+
+    fn honest(gate: &mut HostPairingGate, code: &PairingCode) -> Run {
+        run_pairing(gate, code, (&JOINER_FP, &HOST_FP), (&HOST_FP, &JOINER_FP))
+    }
+
+    fn fail_once(gate: &mut HostPairingGate) {
+        let wrong = wrong_code(gate.active_code());
+        let run = honest(gate, &wrong);
+        assert_eq!(run.joiner, Some(Err(PairingError::InvalidCode)));
+        assert_eq!(run.host, Some(Err(PairingError::InvalidCode)));
+    }
+
+    #[test]
+    fn correct_code_completes_spake2_and_key_confirmation() {
+        let (_clock, mut gate) = gate();
+        fail_once(&mut gate);
+        assert_eq!(gate.consecutive_failures, 1);
+
+        let code = gate.active_code().clone();
+        let run = honest(&mut gate, &code);
+        assert_eq!(run.joiner, Some(Ok(())));
+        assert_eq!(run.host, Some(Ok(())));
+        assert_eq!(gate.consecutive_failures, 0, "success resets the streak");
+        assert_ne!(gate.active_code(), &code, "code rotated after the attempt");
+
+        // Wire shape: SpakeMsg, KeyConfirm from the joiner; SpakeMsg,
+        // KeyConfirm, Outcome(Paired) from the host.
+        assert!(matches!(run.joiner_sent[0], PairMessage::SpakeMsg { .. }));
+        assert!(matches!(run.joiner_sent[1], PairMessage::KeyConfirm { .. }));
+        assert_eq!(run.joiner_sent.len(), 2);
+        assert!(matches!(run.host_sent[0], PairMessage::SpakeMsg { .. }));
+        assert!(matches!(run.host_sent[1], PairMessage::KeyConfirm { .. }));
+        assert_eq!(run.host_sent[2], PairMessage::Outcome(PairOutcome::Paired));
+        assert_eq!(run.host_sent.len(), 3);
+        // The two confirmation MACs differ (distinct labels).
+        assert_ne!(run.joiner_sent[1], run.host_sent[1]);
+    }
+
+    #[test]
+    fn wrong_code_fails_and_rotates_code_immediately() {
+        let (_clock, mut gate) = gate();
+        let shown = gate.active_code().clone();
+        let run = honest(&mut gate, &wrong_code(&shown));
+        assert_eq!(run.joiner, Some(Err(PairingError::InvalidCode)));
+        assert_eq!(run.host, Some(Err(PairingError::InvalidCode)));
+        assert_eq!(
+            run.host_sent.last(),
+            Some(&PairMessage::Outcome(PairOutcome::InvalidCode))
+        );
+        // The host never sent its own MAC: the guesser learns only "wrong".
+        assert!(
+            !run.host_sent
+                .iter()
+                .any(|m| matches!(m, PairMessage::KeyConfirm { .. }))
+        );
+        assert_eq!(gate.consecutive_failures, 1);
+        assert_ne!(gate.active_code(), &shown, "the code shown changed");
+
+        // The previously shown (correct) code no longer works either.
+        let run = honest(&mut gate, &shown);
+        assert_eq!(run.joiner, Some(Err(PairingError::InvalidCode)));
+        assert_eq!(gate.consecutive_failures, 2);
+    }
+
+    #[test]
+    fn expired_code_after_five_minutes_rotates_and_rejects_old_code() {
+        let (clock, mut gate) = gate();
+        let old = gate.active_code().clone();
+        clock.advance(Duration::from_millis(PAIRING_CODE_TTL_MS - 1));
+        assert_eq!(gate.active_code(), &old, "still valid just before the TTL");
+
+        clock.advance(Duration::from_millis(1));
+        let fresh = gate.active_code().clone();
+        assert_ne!(fresh, old, "rotated at five minutes");
+        // Stays stable until the next rotation.
+        assert_eq!(gate.active_code(), &fresh);
+
+        let run = honest(&mut gate, &old);
+        assert_eq!(run.joiner, Some(Err(PairingError::InvalidCode)));
+        assert_eq!(run.host, Some(Err(PairingError::InvalidCode)));
+
+        // Expiry is also applied on an attempt without anyone reading the
+        // code first: the old code sent after the TTL is rejected.
+        let shown = gate.active_code().clone();
+        clock.advance(Duration::from_millis(PAIRING_CODE_TTL_MS));
+        let run = honest(&mut gate, &shown);
+        assert_eq!(run.joiner, Some(Err(PairingError::InvalidCode)));
+    }
+
+    #[test]
+    fn replayed_spake_transcript_fails_verification() {
+        let (_clock, mut gate) = gate();
+        let code = gate.active_code().clone();
+        let recorded = honest(&mut gate, &code);
+        assert_eq!(recorded.host, Some(Ok(())));
+
+        // Replay the joiner's messages to a new host session using the
+        // very same code: the host's fresh SPAKE2 randomness changes the
+        // key, so the old KeyConfirm MAC fails.
+        gate.set_code_for_test(code.clone());
+        let (mut host, msgs) = HostPairing::on_first_message(
+            &mut gate,
+            &HOST_FP,
+            &JOINER_FP,
+            recorded.joiner_sent[0].clone(),
+        )
+        .unwrap();
+        assert_ne!(msgs[0], recorded.host_sent[0], "fresh host randomness");
+        let (err, msgs) = host
+            .on_message(&mut gate, recorded.joiner_sent[1].clone())
+            .unwrap_err();
+        assert_eq!(err, PairingError::InvalidCode);
+        assert_eq!(msgs, vec![PairMessage::Outcome(PairOutcome::InvalidCode)]);
+        assert_eq!(gate.consecutive_failures, 1);
+
+        // Replay the host's messages to a new joiner with the same code:
+        // the old host MAC does not match the new joiner's key.
+        let (mut joiner, _first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        match joiner.on_message(recorded.host_sent[0].clone()).unwrap() {
+            PairStep::Send(msgs) => {
+                assert!(matches!(msgs[..], [PairMessage::KeyConfirm { .. }]));
+            }
+            PairStep::Done(_) => panic!("joiner finished early"),
+        }
+        assert_eq!(
+            joiner.on_message(recorded.host_sent[1].clone()),
+            Err(PairingError::ConfirmationFailed)
+        );
+        // After a failure nothing more is accepted, not even Paired.
+        assert_eq!(
+            joiner.on_message(PairMessage::Outcome(PairOutcome::Paired)),
+            Err(PairingError::UnexpectedMessage)
+        );
+    }
+
+    #[test]
+    fn five_consecutive_failures_trigger_60s_lockout_then_recover() {
+        let (clock, mut gate) = gate();
+        for _ in 0..PAIRING_MAX_FAILURES {
+            assert_eq!(gate.is_locked_out(), None);
+            fail_once(&mut gate);
+        }
+        assert_eq!(gate.is_locked_out(), Some(60));
+        assert_eq!(gate.begin_attempt(), Err(60));
+
+        // Even the right code is refused during the lockout, and the
+        // joiner learns how long to wait.
+        let code = gate.active_code().clone();
+        let run = honest(&mut gate, &code);
+        assert_eq!(
+            run.host_sent,
+            vec![PairMessage::Outcome(PairOutcome::LockedOut {
+                retry_after_secs: 60
+            })]
+        );
+        assert_eq!(
+            run.joiner,
+            Some(Err(PairingError::LockedOut {
+                retry_after_secs: 60
+            }))
+        );
+        assert_eq!(
+            run.host,
+            Some(Err(PairingError::LockedOut {
+                retry_after_secs: 60
+            }))
+        );
+        assert_eq!(gate.active_code(), &code, "refused attempts use no code");
+
+        clock.advance(Duration::from_millis(500));
+        assert_eq!(gate.is_locked_out(), Some(60), "rounds up");
+        clock.advance(Duration::from_millis(58_500));
+        assert_eq!(gate.is_locked_out(), Some(1));
+        assert_eq!(gate.begin_attempt(), Err(1));
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(gate.is_locked_out(), None);
+
+        let code = gate.active_code().clone();
+        let run = honest(&mut gate, &code);
+        assert_eq!(run.joiner, Some(Ok(())));
+        assert_eq!(run.host, Some(Ok(())));
+
+        // A success in between resets the streak: 4 + success + 4 does
+        // not lock, the fifth consecutive failure after that does.
+        for _ in 0..PAIRING_MAX_FAILURES - 1 {
+            fail_once(&mut gate);
+        }
+        let code = gate.active_code().clone();
+        assert_eq!(honest(&mut gate, &code).host, Some(Ok(())));
+        for _ in 0..PAIRING_MAX_FAILURES - 1 {
+            fail_once(&mut gate);
+        }
+        assert_eq!(gate.is_locked_out(), None);
+        fail_once(&mut gate);
+        assert_eq!(gate.is_locked_out(), Some(60));
+    }
+
+    #[test]
+    fn relay_mitm_with_different_certificate_fingerprints_fails_mac() {
+        let (_clock, mut gate) = gate();
+        // The relay knows the code and forwards every message verbatim,
+        // but the joiner sees the relay's certificate as the host and the
+        // host sees the relay's other certificate as the joiner.
+        let code = gate.active_code().clone();
+        let run = run_pairing(
+            &mut gate,
+            &code,
+            (&JOINER_FP, &RELAY_FP),
+            (&HOST_FP, &RELAY_FP2),
+        );
+        assert_eq!(run.host, Some(Err(PairingError::InvalidCode)));
+        assert_eq!(run.joiner, Some(Err(PairingError::InvalidCode)));
+
+        // Only one side relayed: still fails.
+        let code = gate.active_code().clone();
+        let run = run_pairing(
+            &mut gate,
+            &code,
+            (&JOINER_FP, &HOST_FP),
+            (&HOST_FP, &RELAY_FP2),
+        );
+        assert_eq!(run.host, Some(Err(PairingError::InvalidCode)));
+        let code = gate.active_code().clone();
+        let run = run_pairing(
+            &mut gate,
+            &code,
+            (&JOINER_FP, &RELAY_FP),
+            (&HOST_FP, &JOINER_FP),
+        );
+        assert_eq!(run.host, Some(Err(PairingError::InvalidCode)));
+
+        // Same code, both fingerprints correct: succeeds, so the failures
+        // above come from the certificate binding alone.
+        let code = gate.active_code().clone();
+        let run = honest(&mut gate, &code);
+        assert_eq!(run.host, Some(Ok(())));
+        assert_eq!(run.joiner, Some(Ok(())));
+    }
+
+    #[test]
+    fn pairing_code_debug_is_redacted_and_range_is_unbiased() {
+        // Debug never shows the code.
+        let (_clock, mut gate) = gate();
+        let code = gate.active_code().clone();
+        let digits = code.expose_display().to_string();
+        assert_eq!(format!("{code:?}"), "PairingCode(<redacted>)");
+        assert_eq!(format!("{code:#?}"), "PairingCode(<redacted>)");
+        let gate_debug = format!("{gate:?}");
+        assert!(!gate_debug.contains(&digits), "{gate_debug}");
+        assert!(gate_debug.contains("<redacted>"));
+        let (joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        let joiner_debug = format!("{joiner:?}");
+        assert!(
+            !joiner_debug.chars().any(|c| c.is_ascii_digit()),
+            "{joiner_debug}"
+        );
+        let (host, _msgs) =
+            HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap();
+        let host_debug = format!("{host:?}");
+        assert!(
+            !host_debug.chars().any(|c| c.is_ascii_digit()),
+            "{host_debug}"
+        );
+        let err_text = PairingError::Crypto.to_string();
+        assert!(!err_text.chars().any(|c| c.is_ascii_digit()));
+
+        // Rejection sampling: exactly v >= 4_294_000_000 is rejected.
+        let show = |v: u32| code_from_u32(v).map(|c| c.expose_display().to_string());
+        assert_eq!(show(0).as_deref(), Some("000000"));
+        assert_eq!(show(7).as_deref(), Some("000007"));
+        assert_eq!(show(999_999).as_deref(), Some("999999"));
+        assert_eq!(show(1_000_000).as_deref(), Some("000000"));
+        assert_eq!(show(4_293_999_999).as_deref(), Some("999999"));
+        assert_eq!(show(4_294_000_000), None);
+        assert_eq!(show(4_294_000_001), None);
+        assert_eq!(show(u32::MAX), None);
+        // Every residue class has exactly 4294 accepted preimages:
+        // r + k * 1_000_000 for k in 0..4294.
+        for r in [0u32, 1, 123_456, 967_295, 967_296, 999_999] {
+            let want = format!("{r:06}");
+            assert_eq!(show(r).as_deref(), Some(want.as_str()));
+            assert_eq!(show(r + 4_293 * 1_000_000).as_deref(), Some(want.as_str()));
+            if let Some(beyond) = r.checked_add(4_294 * 1_000_000) {
+                assert_eq!(show(beyond), None);
+            }
+        }
+
+        // Generated codes: 6 ASCII digits, roughly uniform first digit.
+        let mut buckets = [0u32; 10];
+        for _ in 0..10_000 {
+            let code = PairingCode::generate_os_random();
+            let text = code.expose_display();
+            assert_eq!(text.len(), 6);
+            assert!(text.bytes().all(|b| b.is_ascii_digit()), "{text}");
+            buckets[usize::from(text.as_bytes()[0] - b'0')] += 1;
+        }
+        let chi_square: f64 = buckets
+            .iter()
+            .map(|&n| {
+                let d = f64::from(n) - 1_000.0;
+                d * d / 1_000.0
+            })
+            .sum();
+        // 9 degrees of freedom; 60 is far beyond p = 1e-8.
+        assert!(chi_square < 60.0, "chi2 {chi_square}, buckets {buckets:?}");
+    }
+
+    #[test]
+    fn parse_accepts_spaced_input_and_rejects_malformed() {
+        for ok in [
+            "123456",
+            "123 456",
+            "123-456",
+            " 1 2 3 4 5 6 ",
+            "12-34-56",
+            "000000",
+        ] {
+            let code = PairingCode::parse(ok).unwrap();
+            let want: String = ok.chars().filter(char::is_ascii_digit).collect();
+            assert_eq!(code.expose_display(), want);
+        }
+        assert_eq!(PairingCode::parse("123 456"), PairingCode::parse("123456"));
+        for bad in [
+            "",
+            "12345",
+            "1234567",
+            "12345a",
+            "abcdef",
+            "123\t456",
+            "123_456",
+            "１２３４５６",
+            "12345٦",
+            "+12345",
+            "-",
+            "      ",
+            "123456 7",
+        ] {
+            assert_eq!(
+                PairingCode::parse(bad),
+                Err(PairingError::MalformedCode),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn out_of_order_and_malformed_messages_are_rejected() {
+        let (_clock, mut gate) = gate();
+        let shown = gate.active_code().clone();
+
+        // Host: anything but SpakeMsg first is refused without using up the
+        // code or counting as a failure.
+        for first in [
+            PairMessage::KeyConfirm { mac: [7; 32] },
+            hello(),
+            PairMessage::Outcome(PairOutcome::Paired),
+        ] {
+            let (err, msgs) =
+                HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap_err();
+            assert_eq!(err, PairingError::UnexpectedMessage);
+            assert!(msgs.is_empty());
+        }
+        assert_eq!(gate.active_code(), &shown);
+        assert_eq!(gate.consecutive_failures, 0);
+
+        // Host: a garbage or reflected-side payload is a crypto error, and
+        // it used up an attempt.
+        let mut b_side = [0xffu8; 33];
+        b_side[0] = 0x42;
+        for payload in [[0xffu8; 33], [0u8; 33], b_side] {
+            let (err, _msgs) = HostPairing::on_first_message(
+                &mut gate,
+                &HOST_FP,
+                &JOINER_FP,
+                PairMessage::SpakeMsg { payload },
+            )
+            .unwrap_err();
+            assert_eq!(err, PairingError::Crypto);
+        }
+        assert_eq!(gate.consecutive_failures, 3);
+        // A side-A message that is not a valid point: never panics.
+        let mut a_side = [0xffu8; 33];
+        a_side[0] = 0x41;
+        match HostPairing::on_first_message(
+            &mut gate,
+            &HOST_FP,
+            &JOINER_FP,
+            PairMessage::SpakeMsg { payload: a_side },
+        ) {
+            Err((err, _)) => assert_eq!(err, PairingError::Crypto),
+            Ok((mut host, _)) => {
+                let (err, _) = host
+                    .on_message(&mut gate, PairMessage::KeyConfirm { mac: [0; 32] })
+                    .unwrap_err();
+                assert_eq!(err, PairingError::InvalidCode);
+            }
+        }
+
+        // Host: after SpakeMsg, Hello or a second SpakeMsg is unexpected,
+        // and the session is over afterwards.
+        let (_clock, mut gate) = self::gate();
+        let code = gate.active_code().clone();
+        let (_joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        let (mut host, _) =
+            HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first.clone()).unwrap();
+        let (err, _) = host.on_message(&mut gate, hello()).unwrap_err();
+        assert_eq!(err, PairingError::UnexpectedMessage);
+        assert_eq!(gate.consecutive_failures, 1, "the attempt counts");
+        let (err, _) = host.on_message(&mut gate, first.clone()).unwrap_err();
+        assert_eq!(err, PairingError::UnexpectedMessage);
+        assert_eq!(gate.consecutive_failures, 1, "counted once");
+
+        let (_joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        let (mut host, _) =
+            HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first.clone()).unwrap();
+        let (err, _) = host.on_message(&mut gate, first).unwrap_err();
+        assert_eq!(err, PairingError::UnexpectedMessage);
+
+        // Joiner: KeyConfirm, Hello or Paired before the host's SpakeMsg.
+        for early in [
+            PairMessage::KeyConfirm { mac: [7; 32] },
+            hello(),
+            PairMessage::Outcome(PairOutcome::Paired),
+        ] {
+            let (mut joiner, _) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+            assert_eq!(
+                joiner.on_message(early),
+                Err(PairingError::UnexpectedMessage)
+            );
+        }
+        // Joiner: its own message reflected, or garbage, is a crypto error.
+        let (mut joiner, own) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        assert_eq!(joiner.on_message(own), Err(PairingError::Crypto));
+        for payload in [[0xffu8; 33], [0u8; 33]] {
+            let (mut joiner, _) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+            assert_eq!(
+                joiner.on_message(PairMessage::SpakeMsg { payload }),
+                Err(PairingError::Crypto)
+            );
+        }
+
+        // Joiner: Paired without the host's MAC is refused, and so is the
+        // joiner's own MAC reflected back.
+        let (_clock, mut gate) = self::gate();
+        let code = gate.active_code().clone();
+        let (mut joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        let (_host, host_msgs) =
+            HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap();
+        let sent = match joiner.on_message(host_msgs[0].clone()).unwrap() {
+            PairStep::Send(msgs) => msgs,
+            PairStep::Done(_) => panic!("joiner finished early"),
+        };
+        let mut reflecting = {
+            let (mut j, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+            let (_h, msgs) =
+                HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap();
+            let own = match j.on_message(msgs[0].clone()).unwrap() {
+                PairStep::Send(msgs) => msgs,
+                PairStep::Done(_) => panic!("joiner finished early"),
+            };
+            (j, own)
+        };
+        assert_eq!(
+            reflecting.0.on_message(reflecting.1.remove(0)),
+            Err(PairingError::ConfirmationFailed)
+        );
+        assert_eq!(
+            joiner.on_message(PairMessage::Outcome(PairOutcome::Paired)),
+            Err(PairingError::UnexpectedMessage)
+        );
+        assert!(matches!(sent[..], [PairMessage::KeyConfirm { .. }]));
+        // A failed joiner stays failed.
+        assert_eq!(
+            joiner.on_message(PairMessage::Outcome(PairOutcome::Paired)),
+            Err(PairingError::UnexpectedMessage)
+        );
+
+        // A host session dropped mid-way still counts as a failed attempt;
+        // abandoning a finished one changes nothing.
+        let (_clock, mut gate) = self::gate();
+        let code = gate.active_code().clone();
+        let (_joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        let (host, _) =
+            HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap();
+        host.abandon(&mut gate);
+        assert_eq!(gate.consecutive_failures, 1);
+        let code = gate.active_code().clone();
+        let (_joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        let (mut host, _) =
+            HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap();
+        let _ = host.on_message(&mut gate, hello()).unwrap_err();
+        assert_eq!(gate.consecutive_failures, 2);
+        host.abandon(&mut gate);
+        assert_eq!(gate.consecutive_failures, 2);
+    }
+}
