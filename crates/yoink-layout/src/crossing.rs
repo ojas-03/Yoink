@@ -249,7 +249,12 @@ pub fn resolve_crossing(
         // `edge_len` came from an `i32` extent, so the cast is exact.
         let (s0, s1) = src.span.to_px(edge_len as i32);
         let (s0, s1) = (i64::from(s0), i64::from(s1));
-        if s1 <= s0 || along < s0 || along > s1 {
+        // The span covers half-open [s0, s1), like the `end`-exclusive
+        // segments `outer_edges` emits: offset `len` is past the last
+        // physical row/column, so the far corner belongs to neither
+        // edge. `PxRect::contains` is inclusive, so the corner can still
+        // read as "inside" the rect — the edge ranges here decide.
+        if s1 <= s0 || along < s0 || along >= s1 {
             continue;
         }
         // The cursor's spot must be outer: no other monitor of `from`
@@ -546,7 +551,9 @@ mod tests {
 
         // The cursor's fraction inside the source span maps to the same
         // fraction of the destination span; the entry lands 2 px inside.
-        for (y, entry_y) in [(0, 0), (200, 200), (400, 400), (800, 800)] {
+        // Offset 800 is the far end of the half-open span range — the
+        // bottom-right corner pixel resolves via neither edge.
+        for (y, entry_y) in [(0, 0), (200, 200), (400, 400), (799, 799)] {
             let c = cross(&layout, &displays, 1, (1000, y), (10, 0)).unwrap();
             assert_eq!(c.link, LinkId(1));
             assert_eq!(c.to, device(2));
@@ -670,8 +677,10 @@ mod tests {
         )]);
 
         // Fractions are measured inside the spans, not inside the edges:
-        // span start -> span start, midpoint -> midpoint, end -> end.
-        for (y, entry_y) in [(200, 0), (400, 200), (600, 400)] {
+        // span start -> span start, midpoint -> midpoint, and the last
+        // covered pixel (599) maps to just inside the destination end —
+        // the span range is half-open, so offset 600 itself never crosses.
+        for (y, entry_y) in [(200, 0), (400, 200), (599, 399)] {
             let c = cross(&layout, &displays, 1, (1000, y), (10, 0)).unwrap();
             assert_eq!(
                 c.entry,
@@ -684,8 +693,8 @@ mod tests {
         }
 
         // On the edge but outside the linked span: no crossing, however
-        // hard the cursor pushes.
-        for y in [0, 199, 601, 800] {
+        // hard the cursor pushes. 600 is the span's exclusive end.
+        for y in [0, 199, 600, 601, 800] {
             assert!(
                 cross(&layout, &displays, 1, (1000, y), (10, 0)).is_none(),
                 "y={y}"
@@ -764,22 +773,57 @@ mod tests {
             ),
         ]);
 
-        // The corner pixel sits on both edges; the side whose outward
-        // normal best matches the push wins.
-        let c = cross(&layout, &displays, 1, (1000, 800), (10, 3)).unwrap();
+        // The exact corner (1000, 800) is the far end of both edges'
+        // half-open span ranges, so it resolves via neither edge —
+        // consistent with `outer_edges`, which never reports offset
+        // `len` as part of a segment.
+        assert!(cross(&layout, &displays, 1, (1000, 800), (10, 0)).is_none());
+        assert!(cross(&layout, &displays, 1, (1000, 800), (0, 10)).is_none());
+
+        // One pixel back, (999, 799), sits inside the ±2 px tolerance
+        // band of BOTH edge lines with `along` in range on each; the
+        // side whose outward normal best matches the push wins.
+        let c = cross(&layout, &displays, 1, (999, 799), (10, 3)).unwrap();
         assert_eq!(c.link, LinkId(1));
-        assert_eq!(c.entry, PxPoint { x: 5002, y: 800 });
-        let c = cross(&layout, &displays, 1, (1000, 800), (3, 10)).unwrap();
+        assert_eq!(c.entry, PxPoint { x: 5002, y: 799 });
+        let c = cross(&layout, &displays, 1, (999, 799), (3, 10)).unwrap();
         assert_eq!(c.link, LinkId(2));
-        assert_eq!(c.entry, PxPoint { x: 11000, y: 2 });
+        assert_eq!(c.entry, PxPoint { x: 10998, y: 2 });
         // A diagonal push with a dominant component still picks that side.
-        let c = cross(&layout, &displays, 1, (1000, 800), (-3, 10)).unwrap();
+        let c = cross(&layout, &displays, 1, (999, 799), (-3, 10)).unwrap();
         assert_eq!(c.link, LinkId(2));
         // Equal components resolve deterministically to the earlier link.
-        let c = cross(&layout, &displays, 1, (1000, 800), (7, 7)).unwrap();
+        let c = cross(&layout, &displays, 1, (999, 799), (7, 7)).unwrap();
         assert_eq!(c.link, LinkId(1));
         // A push inward on both normals never crosses.
-        assert!(cross(&layout, &displays, 1, (1000, 800), (-5, -5)).is_none());
+        assert!(cross(&layout, &displays, 1, (999, 799), (-5, -5)).is_none());
+    }
+
+    #[test]
+    fn covered_point_inside_linked_span_never_crosses() {
+        // dev1: two monitors side by side; m2 is flush against m1's
+        // right edge covering its lower half. The link spans m1's whole
+        // right edge, but the covered part can never fire a crossing.
+        let displays = displays(&[
+            (
+                1,
+                vec![
+                    monitor("m1", 0, 0, 1000, 800),
+                    monitor("m2", 1000, 400, 2000, 800),
+                ],
+            ),
+            (2, vec![monitor("m1", 5000, 0, 6000, 800)]),
+        ]);
+        let layout = layout_with(vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+            Direction::Both,
+        )]);
+        // y=600 is inside the linked span but covered by m2.
+        assert!(cross(&layout, &displays, 1, (1000, 600), (10, 0)).is_none());
+        // y=200 is on the genuinely outer part and still resolves.
+        assert!(cross(&layout, &displays, 1, (1000, 200), (10, 0)).is_some());
     }
 
     #[test]
@@ -901,7 +945,7 @@ mod tests {
                 bottom: dst_top + dst_h,
             };
             let mut prev_off = -1i64;
-            for y in 0..=src_h {
+            for y in 0..src_h {
                 let c = resolve_crossing(
                     &layout,
                     &displays,
