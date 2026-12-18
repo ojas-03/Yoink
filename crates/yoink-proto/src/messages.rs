@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Capabilities, CertFingerprint, CodecError, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId,
-    MAX_MEMBER_ADDRS, MAX_NAME_CHARS, MAX_ROOM_DEVICES, ProtocolVersion, RoomId,
-    sanitize_name_or_default,
+    MAX_MEMBER_ADDRS, MAX_NAME_CHARS, MAX_ROOM_DEVICES, ProtocolVersion, RoomId, WireLayout,
+    WireMonitor, check_layout, check_monitors, sanitize_name_or_default,
 };
 
 /// A device as described on the wire.
@@ -205,8 +205,9 @@ impl fmt::Debug for PairMessage {
     }
 }
 
-/// Messages on the control protocol, ALPN `yoink/1` only.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Messages on the control protocol, ALPN `yoink/1` only. Not `Eq`:
+/// `LayoutSync` carries `f32` diagram positions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ControlMessage {
     /// The sender's `Hello`.
     Hello(Hello),
@@ -263,12 +264,34 @@ pub enum ControlMessage {
         /// Why.
         code: WireErrorCode,
     },
+    /// A member reports its monitors to the host; the host relays reports
+    /// (its own and other members') to every member so all sides build the
+    /// same display map.
+    DisplayReport {
+        /// Whose monitors these are. On a member's report this is the
+        /// sender; on host relays it names the owning member.
+        device: DeviceId,
+        /// Increases per reporting device; a stale report is ignored.
+        generation: u64,
+        /// At most [`MAX_MONITORS_PER_DEVICE`](crate::MAX_MONITORS_PER_DEVICE).
+        monitors: Vec<WireMonitor>,
+    },
+    /// The host's full layout, a complete replacement (host to members
+    /// only).
+    LayoutSync {
+        /// Increases with every accepted change; older revisions are
+        /// ignored.
+        revision: u64,
+        /// The whole layout.
+        layout: WireLayout,
+    },
 }
 
 impl ControlMessage {
     /// Checks the protocol limits (invariant I8): names at most
     /// [`MAX_NAME_CHARS`] characters, at most [`MAX_ROOM_DEVICES`]
-    /// members and [`MAX_MEMBER_ADDRS`] addresses per member.
+    /// members and [`MAX_MEMBER_ADDRS`] addresses per member, and the
+    /// monitor, link and position bounds of the layout messages.
     pub fn check_limits(&self) -> Result<(), CodecError> {
         match self {
             Self::Hello(hello) => check_name(&hello.device.name),
@@ -279,6 +302,8 @@ impl ControlMessage {
             | Self::RosterSync {
                 room_name, members, ..
             } => check_name(room_name).and_then(|()| check_members(members)),
+            Self::DisplayReport { monitors, .. } => check_monitors(monitors),
+            Self::LayoutSync { layout, .. } => check_layout(layout),
             Self::HelloReject { .. }
             | Self::JoinDecision(JoinDecision::Denied { .. })
             | Self::LeaveRoom
@@ -477,6 +502,23 @@ mod tests {
     }
 
     #[test]
+    fn protocol_minor_bumped_and_old_peers_still_compatible() {
+        // Phase 2 added layout sync: V1 is now minor 1.
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 1 });
+        // A peer still on minor 0 is accepted: the majors match and any
+        // minor is compatible. The flags both sides share come back.
+        assert_eq!(
+            hello(1, 0, 0b1).check_compatible(ProtocolVersion::V1, Capabilities::LAYOUT),
+            Ok(Capabilities::LAYOUT)
+        );
+        // A peer advertising nothing gets the empty set back.
+        assert_eq!(
+            hello(1, 9, 0).check_compatible(ProtocolVersion::V1, Capabilities::LAYOUT),
+            Ok(Capabilities::default())
+        );
+    }
+
+    #[test]
     fn pair_message_debug_redacts_spake_payload_and_mac() {
         let spake = PairMessage::SpakeMsg {
             payload: [0xab; 33],
@@ -507,7 +549,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 0 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 1 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");

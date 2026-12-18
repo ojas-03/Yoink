@@ -13,6 +13,7 @@
 pub mod error;
 pub mod frame;
 pub mod ids;
+pub mod layout_wire;
 pub mod messages;
 pub mod sanitize;
 
@@ -22,6 +23,10 @@ pub use frame::{
     decode_pair_payload, encode_control, encode_pair,
 };
 pub use ids::{Capabilities, CertFingerprint, DeviceId, ProtocolVersion, RoomId};
+pub use layout_wire::{
+    WireEdgeRef, WireLayout, WireLink, WireLinkDirection, WireMonitor, WirePosition, WireSide,
+    WireSpan, check_layout, check_monitors,
+};
 pub use messages::{
     ControlMessage, Hello, JoinDecision, PairMessage, PairOutcome, WireDeviceInfo, WireErrorCode,
     WireMember,
@@ -44,6 +49,24 @@ pub const MAX_MEMBER_ADDRS: usize = 16;
 
 /// Most devices in one room, host included (owner decision, spec 1.8).
 pub const MAX_ROOM_DEVICES: usize = 5;
+
+/// Most monitors one device may report in a `DisplayReport`: beyond any
+/// real display setup.
+pub const MAX_MONITORS_PER_DEVICE: usize = 16;
+
+/// Longest monitor id, in characters: a DISPLAYCONFIG monitor path is at
+/// most 128 UTF-16 units, so this leaves room for future id forms.
+pub const MAX_MONITOR_ID_CHARS: usize = 256;
+
+/// Most edge links in one layout: every edge of every monitor of five
+/// devices could be linked several times over.
+pub const MAX_LINKS: usize = 64;
+
+/// Lowest accepted monitor DPI scale percent (100 = 96 DPI).
+pub const MIN_SCALE_PERCENT: u16 = 25;
+
+/// Highest accepted monitor DPI scale percent.
+pub const MAX_SCALE_PERCENT: u16 = 800;
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-proto";

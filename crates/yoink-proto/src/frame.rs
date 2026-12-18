@@ -127,10 +127,11 @@ mod tests {
     use proptest::prelude::*;
 
     use super::*;
+    use crate::layout_wire::tests::{wire_layout, wire_monitor};
     use crate::{
         Capabilities, CertFingerprint, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, Hello,
-        JoinDecision, MAX_MEMBER_ADDRS, MAX_NAME_CHARS, MAX_ROOM_DEVICES, PairOutcome,
-        ProtocolVersion, RoomId, WireDeviceInfo, WireErrorCode, WireMember,
+        JoinDecision, MAX_MEMBER_ADDRS, MAX_MONITORS_PER_DEVICE, MAX_NAME_CHARS, MAX_ROOM_DEVICES,
+        PairOutcome, ProtocolVersion, RoomId, WireDeviceInfo, WireErrorCode, WireMember,
         sanitize_name_or_default,
     };
 
@@ -353,6 +354,18 @@ mod tests {
             any::<u64>().prop_map(|seq| Ping { seq }),
             any::<u64>().prop_map(|seq| Pong { seq }),
             error_code().prop_map(|code| Error { code }),
+            (
+                any::<[u8; 32]>(),
+                any::<u64>(),
+                vec(wire_monitor(), 0..=MAX_MONITORS_PER_DEVICE)
+            )
+                .prop_map(|(device, generation, monitors)| DisplayReport {
+                    device: DeviceId(device),
+                    generation,
+                    monitors,
+                }),
+            (any::<u64>(), wire_layout())
+                .prop_map(|(revision, layout)| LayoutSync { revision, layout }),
         ]
     }
 
@@ -526,7 +539,7 @@ mod tests {
             Err(CodecError::Decode)
         );
         // One past the last variant.
-        assert_eq!(decode_control_payload(&[11]), Err(CodecError::Decode));
+        assert_eq!(decode_control_payload(&[13]), Err(CodecError::Decode));
         assert_eq!(decode_pair_payload(&[5]), Err(CodecError::Decode));
         // Unknown nested variants: an error code and a pairing outcome.
         assert_eq!(
