@@ -8,9 +8,10 @@
 
 pub mod contract;
 pub mod persistence;
+pub mod room;
 
 pub use contract::{
-    Command, CoreHandle, DeviceInfo, Event, EventReceiver, RoomState, Settings, Snapshot,
+    Command, CoreHandle, DeviceInfo, Event, EventReceiver, Notice, RoomState, Settings, Snapshot,
 };
 
 pub use persistence::{
@@ -18,6 +19,11 @@ pub use persistence::{
     MAX_PERSISTED_NAME_CHARS, MAX_SAVED_ADDRS, MAX_SAVED_ROOMS, PersistedSettings,
     ROOMS_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, SavedRoom, load_saved_rooms, load_settings,
     save_saved_rooms, save_settings,
+};
+
+pub use room::{
+    ANY_ROOM, JOIN_APPROVAL_TIMEOUT_MS, MEMBER_UNREACHABLE_EVICT_MS, MemberInfo, PendingJoin,
+    RECONNECT_GIVE_UP_MS, RoomAction, RoomAdvert, RoomMachine,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.

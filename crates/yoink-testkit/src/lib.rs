@@ -6,9 +6,11 @@
 
 pub mod clock;
 pub mod secret_store;
+pub mod sim_net;
 
 pub use clock::FakeClock;
 pub use secret_store::MemSecretStore;
+pub use sim_net::{SimNetwork, SimPacket};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-testkit";
