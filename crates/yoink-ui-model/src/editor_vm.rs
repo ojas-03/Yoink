@@ -448,6 +448,21 @@ impl EditorModel {
 
     /// Feed one input event; returns what the view should do.
     pub fn handle(&mut self, input: EditorInput) -> Vec<EditorOutput> {
+        // Non-finite input (NaN/inf) can never be a real pointer event;
+        // dropping it here keeps it out of pan/zoom math and out of any
+        // `ApplyLayout` the model emits.
+        let finite = match &input {
+            EditorInput::PointerDown { pos, .. }
+            | EditorInput::PointerMove { pos, .. }
+            | EditorInput::PointerUp { pos, .. } => pos.x.is_finite() && pos.y.is_finite(),
+            EditorInput::Scroll { pos, delta, .. } => {
+                pos.x.is_finite() && pos.y.is_finite() && delta.x.is_finite() && delta.y.is_finite()
+            }
+            EditorInput::Key(_) => true,
+        };
+        if !finite {
+            return Vec::new();
+        }
         match input {
             EditorInput::PointerDown { pos, button } => self.pointer_down(pos, button),
             EditorInput::PointerMove { pos, buttons } => self.pointer_move(pos, buttons),
@@ -1782,6 +1797,48 @@ mod tests {
             ctrl: true,
         });
         assert!(m.view().zoom > 1.0);
+    }
+
+    #[test]
+    fn non_finite_input_is_ignored_not_corrupting() {
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+        let nan = f32::NAN;
+        // Every float-bearing input shape, poisoned.
+        for input in [
+            EditorInput::Scroll {
+                pos: at(0.0, 0.0),
+                delta: at(nan, 0.0),
+                ctrl: false,
+            },
+            EditorInput::Scroll {
+                pos: at(0.0, 0.0),
+                delta: at(0.0, nan),
+                ctrl: true,
+            },
+            EditorInput::PointerDown {
+                pos: at(nan, 0.0),
+                button: PointerButton::Left,
+            },
+            EditorInput::PointerMove {
+                pos: at(nan, f32::INFINITY),
+                buttons: BUTTON_BIT_LEFT,
+            },
+            EditorInput::PointerUp {
+                pos: at(nan, 0.0),
+                button: PointerButton::Left,
+            },
+        ] {
+            let out = m.handle(input);
+            assert!(applies(out).is_empty());
+        }
+        // State must be untouched: finite pan/zoom and a still-working model.
+        let v = m.view();
+        assert!(v.pan.x.is_finite() && v.pan.y.is_finite());
+        assert!(v.zoom.is_finite());
+        assert_eq!(v.pan, at(0.0, 0.0));
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        assert_eq!(m.selection(), Some(Selection::Device(device(1))));
     }
 
     #[test]
