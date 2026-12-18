@@ -14,4 +14,6 @@ workspace = true
 [dependencies]
 yoink-proto = { path = "../yoink-proto", version = "0.0.0" }
 yoink-platform = { path = "../yoink-platform", version = "0.0.0" }
+yoink-layout = { path = "../yoink-layout", version = "0.0.0" }
 yoink-net = { path = "../yoink-net", version = "0.0.0" }
+async-channel.workspace = true

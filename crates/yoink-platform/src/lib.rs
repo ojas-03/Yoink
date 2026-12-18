@@ -5,10 +5,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod displays;
 pub mod persistence;
 pub mod secret_store;
 pub mod time;
 
+pub use displays::{
+    Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,
+};
 pub use persistence::{
     AppPaths, MAX_QUARANTINE_SUFFIX, PersistenceError, atomic_write, quarantine_corrupt_file,
     read_bounded,

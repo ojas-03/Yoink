@@ -5,10 +5,12 @@
 #![warn(missing_docs)]
 
 pub mod clock;
+pub mod displays;
 pub mod secret_store;
 pub mod sim_net;
 
 pub use clock::FakeClock;
+pub use displays::FakeDisplays;
 pub use secret_store::MemSecretStore;
 pub use sim_net::{SimNetwork, SimPacket};
 
