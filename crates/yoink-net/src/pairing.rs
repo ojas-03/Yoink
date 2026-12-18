@@ -44,7 +44,9 @@
 //! state) and `ring` (`hmac::Key`) cannot be wiped from here.
 
 use std::fmt;
-use std::sync::Arc;
+use std::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use rand::TryRngCore;
 use ring::hmac;
@@ -53,8 +55,16 @@ use spake2::{Ed25519Group, Identity, Password, Spake2};
 use yoink_platform::Clock;
 use yoink_proto::{CertFingerprint, PairMessage, PairOutcome};
 
+use crate::endpoint::{PairReceiver, PairSender, TransportError};
+
 /// How long a pairing code stays valid before it is replaced.
 pub const PAIRING_CODE_TTL_MS: u64 = 5 * 60 * 1_000;
+/// Longest time the whole exchange after the `Hello` may take, on either
+/// side. The joiner sends right after the user typed the code, so an
+/// honest exchange is a few round trips (milliseconds on a LAN); 30 s
+/// leaves room for a slow network while a silent peer cannot hold a host
+/// attempt (and the used-up code) open indefinitely.
+pub const PAIRING_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
 /// Consecutive failed attempts that start a lockout.
 pub const PAIRING_MAX_FAILURES: u32 = 5;
 /// How long a lockout lasts.
@@ -120,6 +130,20 @@ pub enum PairingError {
     /// No code could be drawn because the OS random source failed.
     #[error("the OS random source is unavailable")]
     RandomUnavailable,
+    /// The pairing channel failed or closed early. Holds the
+    /// [`TransportError`]'s text (a `String` because `TransportError` is not
+    /// `PartialEq`), which never contains peer bytes.
+    #[error("transport error: {0}")]
+    Transport(String),
+    /// The exchange did not finish within [`PAIRING_EXCHANGE_TIMEOUT`].
+    #[error("pairing timed out")]
+    TimedOut,
+}
+
+impl From<TransportError> for PairingError {
+    fn from(err: TransportError) -> Self {
+        Self::Transport(err.to_string())
+    }
 }
 
 /// Compares two byte strings in constant time for equal lengths. `ring`'s
@@ -775,6 +799,224 @@ impl fmt::Debug for HostPairing {
         f.debug_struct("HostPairing")
             .field("state", &format_args!("{state}"))
             .finish()
+    }
+}
+
+/// Runs the joiner's side of pairing on an open `yoink-pair/1` channel.
+///
+/// The caller must already have run [`PeerConnection::open_pair`], so the
+/// `Hello`s are exchanged and checked. `joiner_fp` is this device's
+/// certificate fingerprint and `host_fp` the connection's
+/// [`PeerConnection::peer_fp`]: the fingerprint the TLS handshake proved,
+/// never one taken from a message.
+///
+/// `Ok` means the host proved it knows `code` over this very TLS
+/// connection; the caller then stores the host in the trust store. The
+/// whole exchange is bounded by [`PAIRING_EXCHANGE_TIMEOUT`]
+/// ([`PairingError::TimedOut`]). The stream is finished on every exit;
+/// keep the connection open a moment afterwards (or until the peer closes)
+/// so the last messages are delivered, because closing a QUIC connection
+/// discards unsent stream data.
+///
+/// Never log `code` or anything derived from it (invariant I6).
+///
+/// [`PeerConnection::open_pair`]: crate::endpoint::PeerConnection::open_pair
+/// [`PeerConnection::peer_fp`]: crate::endpoint::PeerConnection::peer_fp
+pub async fn run_joiner_pairing(
+    tx: &mut PairSender,
+    rx: &mut PairReceiver,
+    code: &PairingCode,
+    joiner_fp: &CertFingerprint,
+    host_fp: &CertFingerprint,
+) -> Result<(), PairingError> {
+    let result = bounded(
+        PAIRING_EXCHANGE_TIMEOUT,
+        joiner_exchange(tx, rx, code, joiner_fp, host_fp),
+    )
+    .await;
+    if let Err(err) = &result {
+        tracing::debug!(%err, "pairing as joiner failed");
+    }
+    finish_quietly(tx);
+    result
+}
+
+/// The joiner's exchange, unbounded.
+async fn joiner_exchange(
+    tx: &mut PairSender,
+    rx: &mut PairReceiver,
+    code: &PairingCode,
+    joiner_fp: &CertFingerprint,
+    host_fp: &CertFingerprint,
+) -> Result<(), PairingError> {
+    let (mut joiner, first) = JoinerPairing::start(code, joiner_fp, host_fp);
+    tx.send(&first).await?;
+    loop {
+        let msg = recv_next(rx).await?;
+        match joiner.on_message(msg)? {
+            PairStep::Send(msgs) => send_all(tx, &msgs).await?,
+            PairStep::Done(msgs) => {
+                send_all(tx, &msgs).await?;
+                return Ok(());
+            }
+        }
+    }
+}
+
+/// Runs the host's side of pairing on an open `yoink-pair/1` channel.
+///
+/// The caller must already have run [`PeerConnection::accept_pair`], so the
+/// `Hello`s are exchanged and checked. `host_fp` is this device's
+/// certificate fingerprint and `joiner_fp` the connection's
+/// [`PeerConnection::peer_fp`]: the fingerprint the TLS handshake proved,
+/// never one taken from a message.
+///
+/// The joiner's first message takes one attempt from `gate` (refused with
+/// `Outcome(LockedOut)` during a lockout). The lock is held only for each
+/// synchronous step, never across an `.await`, and a poisoned lock is
+/// recovered. Outcomes the protocol defines (`InvalidCode`, `LockedOut`)
+/// are sent to the joiner before the error is returned. If the session
+/// ends early for any reason after the attempt started (stream closed,
+/// transport error, timeout), the attempt counts as a failure, so
+/// disconnecting cannot dodge the lockout.
+///
+/// `Ok` means the joiner proved it knows the shown code over this very
+/// TLS connection; the caller then asks the user to approve the device and
+/// stores it in the trust store. The whole exchange is bounded by
+/// [`PAIRING_EXCHANGE_TIMEOUT`] ([`PairingError::TimedOut`]). The stream is
+/// finished on every exit; keep the connection open a moment afterwards
+/// (or until the peer closes) so the last messages are delivered.
+///
+/// Never log the code or anything derived from it (invariant I6).
+///
+/// [`PeerConnection::accept_pair`]: crate::endpoint::PeerConnection::accept_pair
+/// [`PeerConnection::peer_fp`]: crate::endpoint::PeerConnection::peer_fp
+pub async fn run_host_pairing(
+    tx: &mut PairSender,
+    rx: &mut PairReceiver,
+    gate: &Mutex<HostPairingGate>,
+    host_fp: &CertFingerprint,
+    joiner_fp: &CertFingerprint,
+) -> Result<(), PairingError> {
+    run_host_pairing_with_timeout(tx, rx, gate, host_fp, joiner_fp, PAIRING_EXCHANGE_TIMEOUT).await
+}
+
+/// [`run_host_pairing`] with the exchange timeout injected, so tests can
+/// use real time without waiting 30 s.
+async fn run_host_pairing_with_timeout(
+    tx: &mut PairSender,
+    rx: &mut PairReceiver,
+    gate: &Mutex<HostPairingGate>,
+    host_fp: &CertFingerprint,
+    joiner_fp: &CertFingerprint,
+    limit: Duration,
+) -> Result<(), PairingError> {
+    // Lives outside the timed future so a timeout can still abandon it.
+    let mut session = None;
+    let result = bounded(
+        limit,
+        host_exchange(tx, rx, gate, host_fp, joiner_fp, &mut session),
+    )
+    .await;
+    // A session whose outcome is not recorded yet counts as a failure;
+    // for a finished session this changes nothing.
+    if let Some(session) = session {
+        with_gate(gate, |g| session.abandon(g));
+    }
+    if let Err(err) = &result {
+        tracing::debug!(%err, "pairing as host failed");
+    }
+    finish_quietly(tx);
+    result
+}
+
+/// The host's exchange, unbounded. The started session is kept in
+/// `session` so the caller can abandon it however this returns.
+async fn host_exchange(
+    tx: &mut PairSender,
+    rx: &mut PairReceiver,
+    gate: &Mutex<HostPairingGate>,
+    host_fp: &CertFingerprint,
+    joiner_fp: &CertFingerprint,
+    session: &mut Option<HostPairing>,
+) -> Result<(), PairingError> {
+    let first = recv_next(rx).await?;
+    let host = match with_gate(gate, |g| {
+        HostPairing::on_first_message(g, host_fp, joiner_fp, first)
+    }) {
+        Ok((host, msgs)) => {
+            let host = session.insert(host);
+            send_all(tx, &msgs).await?;
+            host
+        }
+        Err((err, msgs)) => return send_then_fail(tx, &msgs, err).await,
+    };
+    loop {
+        let msg = recv_next(rx).await?;
+        match with_gate(gate, |g| host.on_message(g, msg)) {
+            Ok(PairStep::Send(msgs)) => send_all(tx, &msgs).await?,
+            Ok(PairStep::Done(msgs)) => {
+                send_all(tx, &msgs).await?;
+                return Ok(());
+            }
+            Err((err, msgs)) => return send_then_fail(tx, &msgs, err).await,
+        }
+    }
+}
+
+/// Runs `f` on the gate with the lock held for this synchronous call
+/// only. A poisoned lock is recovered: every gate update is a few plain
+/// field writes, so a panic elsewhere cannot leave it in a state that
+/// weakens the lockout, and refusing to pair forever would be worse.
+fn with_gate<R>(gate: &Mutex<HostPairingGate>, f: impl FnOnce(&mut HostPairingGate) -> R) -> R {
+    let mut guard = gate.lock().unwrap_or_else(PoisonError::into_inner);
+    f(&mut guard)
+}
+
+/// Bounds a pairing exchange by `limit`.
+async fn bounded(
+    limit: Duration,
+    exchange: impl Future<Output = Result<(), PairingError>>,
+) -> Result<(), PairingError> {
+    match tokio::time::timeout(limit, exchange).await {
+        Ok(result) => result,
+        Err(_elapsed) => Err(PairingError::TimedOut),
+    }
+}
+
+/// The next message; a stream the peer finished early is an error.
+async fn recv_next(rx: &mut PairReceiver) -> Result<PairMessage, PairingError> {
+    rx.recv()
+        .await?
+        .ok_or_else(|| PairingError::Transport("stream closed".to_owned()))
+}
+
+/// Sends `msgs` in order.
+async fn send_all(tx: &mut PairSender, msgs: &[PairMessage]) -> Result<(), TransportError> {
+    for msg in msgs {
+        tx.send(msg).await?;
+    }
+    Ok(())
+}
+
+/// Sends the outcome messages that go with `err`, best effort, and fails
+/// with `err`: the pairing error says more than a failed send would.
+async fn send_then_fail(
+    tx: &mut PairSender,
+    msgs: &[PairMessage],
+    err: PairingError,
+) -> Result<(), PairingError> {
+    if let Err(send_err) = send_all(tx, msgs).await {
+        tracing::debug!(%send_err, "could not send the pairing outcome");
+    }
+    Err(err)
+}
+
+/// Finishes the stream: nothing more will be sent. Already finished or
+/// gone is fine, so the result is ignored.
+fn finish_quietly(tx: &mut PairSender) {
+    if tx.finish().is_err() {
+        tracing::trace!("pairing stream already closed");
     }
 }
 
@@ -1521,5 +1763,304 @@ mod tests {
         // Once the source works again, pairing works again.
         let code = gate.active_code().unwrap().clone();
         assert_eq!(honest(&mut gate, &code).host, Some(Ok(())));
+    }
+
+    /// The async drivers over real loopback QUIC (`yoink-pair/1`).
+    mod quic_tests {
+        use std::future::Future;
+        use std::net::SocketAddr;
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        use yoink_proto::{
+            Capabilities, CertFingerprint, Hello, PairMessage, ProtocolVersion, WireDeviceInfo,
+        };
+        use yoink_testkit::FakeClock;
+
+        use super::super::*;
+        use super::wrong_code;
+        use crate::endpoint::{
+            Alpn, ERR_NORMAL, PairReceiver, PairSender, PeerConnection, PinSet, TransportEndpoint,
+        };
+        use crate::identity::DeviceIdentity;
+
+        /// Guard against a hang; never used for timing.
+        const GUARD: Duration = Duration::from_secs(15);
+
+        async fn guard<F: Future>(f: F) -> F::Output {
+            tokio::time::timeout(GUARD, f)
+                .await
+                .expect("operation hung past the test guard")
+        }
+
+        /// One loopback endpoint with its identity.
+        struct Node {
+            id: DeviceIdentity,
+            ep: TransportEndpoint,
+            hello: Hello,
+        }
+
+        impl Node {
+            fn new(name: &str) -> Self {
+                let id = DeviceIdentity::generate(&FakeClock::new(1_700_000_000)).unwrap();
+                let loopback: SocketAddr = "127.0.0.1:0".parse().unwrap();
+                let ep = TransportEndpoint::bind(loopback, &id, PinSet::new()).unwrap();
+                let hello = Hello {
+                    version: ProtocolVersion::V1,
+                    capabilities: Capabilities::default(),
+                    device: WireDeviceInfo {
+                        id: id.device_id(),
+                        cert_fp: id.cert_fingerprint(),
+                        name: name.to_owned(),
+                    },
+                };
+                Self { id, ep, hello }
+            }
+
+            fn fp(&self) -> CertFingerprint {
+                self.id.cert_fingerprint()
+            }
+        }
+
+        /// One side of an open pairing channel, `Hello` already exchanged.
+        struct Side {
+            node: Node,
+            conn: PeerConnection,
+            tx: PairSender,
+            rx: PairReceiver,
+        }
+
+        /// The joiner dials the host with `yoink-pair/1` and both run the
+        /// `Hello` exchange. Returns `(joiner, host)`.
+        async fn open_channel() -> (Side, Side) {
+            let joiner = Node::new("joiner");
+            let host = Node::new("host");
+            let host_addr = host.ep.local_addr().unwrap();
+            let (dialed, accepted) = guard(async {
+                tokio::join!(
+                    joiner.ep.dial(host_addr, Alpn::Pair, None),
+                    host.ep.accept()
+                )
+            })
+            .await;
+            let jc = dialed.unwrap();
+            let hc = accepted.expect("endpoint closed").unwrap();
+            let (opened, accepted) = guard(async {
+                tokio::join!(jc.open_pair(&joiner.hello), hc.accept_pair(&host.hello))
+            })
+            .await;
+            let (jtx, jrx, _) = opened.unwrap();
+            let (htx, hrx, _) = accepted.unwrap();
+            (
+                Side {
+                    node: joiner,
+                    conn: jc,
+                    tx: jtx,
+                    rx: jrx,
+                },
+                Side {
+                    node: host,
+                    conn: hc,
+                    tx: htx,
+                    rx: hrx,
+                },
+            )
+        }
+
+        fn new_gate() -> Mutex<HostPairingGate> {
+            let clock = Arc::new(FakeClock::new(1_700_000_000));
+            Mutex::new(HostPairingGate::new(clock).unwrap())
+        }
+
+        fn failures(gate: &Mutex<HostPairingGate>) -> u32 {
+            gate.lock().unwrap().consecutive_failures()
+        }
+
+        fn shown_code(gate: &Mutex<HostPairingGate>) -> PairingCode {
+            gate.lock().unwrap().active_code().unwrap().clone()
+        }
+
+        /// Runs both drivers concurrently over one channel; each side uses
+        /// the fingerprint its own connection proved for the peer.
+        async fn run_both(
+            joiner: &mut Side,
+            host: &mut Side,
+            gate: &Mutex<HostPairingGate>,
+            code: &PairingCode,
+        ) -> (Result<(), PairingError>, Result<(), PairingError>) {
+            let joiner_fp = joiner.node.fp();
+            let host_fp = host.node.fp();
+            assert_eq!(joiner.conn.peer_fp, host_fp);
+            assert_eq!(host.conn.peer_fp, joiner_fp);
+            let joiner_peer = joiner.conn.peer_fp;
+            let host_peer = host.conn.peer_fp;
+            guard(async {
+                tokio::join!(
+                    run_joiner_pairing(
+                        &mut joiner.tx,
+                        &mut joiner.rx,
+                        code,
+                        &joiner_fp,
+                        &joiner_peer
+                    ),
+                    run_host_pairing(&mut host.tx, &mut host.rx, gate, &host_fp, &host_peer)
+                )
+            })
+            .await
+        }
+
+        #[tokio::test]
+        async fn quic_pairing_succeeds_end_to_end_over_loopback() {
+            let (mut joiner, mut host) = open_channel().await;
+            let gate = new_gate();
+            // A failure first, so the success visibly resets the streak.
+            gate.lock().unwrap().begin_attempt().unwrap();
+            gate.lock().unwrap().record_outcome(false);
+            let code = shown_code(&gate);
+
+            let (j, h) = run_both(&mut joiner, &mut host, &gate, &code).await;
+            assert_eq!(j, Ok(()));
+            assert_eq!(h, Ok(()));
+            assert_eq!(failures(&gate), 0, "success resets the streak");
+            assert_ne!(shown_code(&gate), code, "code rotated after the attempt");
+
+            // Both sides finished the stream after pairing.
+            assert_eq!(guard(joiner.rx.recv()).await.unwrap(), None);
+            assert_eq!(guard(host.rx.recv()).await.unwrap(), None);
+        }
+
+        #[tokio::test]
+        async fn quic_pairing_wrong_code_reports_invalid_code_on_both_sides() {
+            let (mut joiner, mut host) = open_channel().await;
+            let gate = new_gate();
+            let shown = shown_code(&gate);
+            let wrong = wrong_code(&shown);
+
+            let (j, h) = run_both(&mut joiner, &mut host, &gate, &wrong).await;
+            assert_eq!(j, Err(PairingError::InvalidCode));
+            assert_eq!(h, Err(PairingError::InvalidCode));
+            assert_eq!(failures(&gate), 1);
+            assert_ne!(shown_code(&gate), shown, "the shown code rotated");
+        }
+
+        #[tokio::test]
+        async fn quic_locked_out_host_reports_lockout_to_joiner() {
+            let (mut joiner, mut host) = open_channel().await;
+            let gate = new_gate();
+            for _ in 0..PAIRING_MAX_FAILURES {
+                let mut g = gate.lock().unwrap();
+                g.begin_attempt().unwrap();
+                g.record_outcome(false);
+            }
+            assert_eq!(gate.lock().unwrap().is_locked_out(), Some(60));
+            // Even the right code is refused during a lockout.
+            let code = shown_code(&gate);
+
+            let (j, h) = run_both(&mut joiner, &mut host, &gate, &code).await;
+            let locked = || PairingError::LockedOut {
+                retry_after_secs: 60,
+            };
+            assert_eq!(j, Err(locked()));
+            assert_eq!(h, Err(locked()));
+            assert_eq!(shown_code(&gate), code, "no attempt was used");
+        }
+
+        #[tokio::test]
+        async fn quic_joiner_disconnect_mid_session_counts_as_failure() {
+            let (mut joiner, mut host) = open_channel().await;
+            let gate = new_gate();
+            let code = shown_code(&gate);
+            let host_fp = host.node.fp();
+            let host_peer = host.conn.peer_fp;
+            let before = failures(&gate);
+
+            let rogue = async {
+                let (_session, first) =
+                    JoinerPairing::start(&code, &joiner.node.fp(), &joiner.conn.peer_fp);
+                joiner.tx.send(&first).await.unwrap();
+                // The host's reply proves it started the session and used
+                // up the code; then the joiner vanishes.
+                let reply = joiner.rx.recv().await.unwrap();
+                assert!(matches!(reply, Some(PairMessage::SpakeMsg { .. })));
+                joiner.conn.close(ERR_NORMAL, b"bye");
+            };
+            let ((), h) = guard(async {
+                tokio::join!(
+                    rogue,
+                    run_host_pairing(&mut host.tx, &mut host.rx, &gate, &host_fp, &host_peer)
+                )
+            })
+            .await;
+            assert!(
+                matches!(h, Err(PairingError::Transport(_))),
+                "expected a transport error, got {h:?}"
+            );
+            assert_eq!(failures(&gate), before + 1, "the abandoned attempt counts");
+            assert_ne!(shown_code(&gate), code, "the code was used up");
+        }
+
+        #[tokio::test]
+        async fn quic_pairing_times_out_when_peer_goes_silent() {
+            let (mut joiner, mut host) = open_channel().await;
+            let gate = new_gate();
+            let code = shown_code(&gate);
+            let host_fp = host.node.fp();
+            let host_peer = host.conn.peer_fp;
+
+            let silent = async {
+                let (_session, first) =
+                    JoinerPairing::start(&code, &joiner.node.fp(), &joiner.conn.peer_fp);
+                joiner.tx.send(&first).await.unwrap();
+                let reply = joiner.rx.recv().await.unwrap();
+                assert!(matches!(reply, Some(PairMessage::SpakeMsg { .. })));
+                // Stays connected and says nothing more.
+            };
+            let ((), h) = guard(async {
+                tokio::join!(
+                    silent,
+                    run_host_pairing_with_timeout(
+                        &mut host.tx,
+                        &mut host.rx,
+                        &gate,
+                        &host_fp,
+                        &host_peer,
+                        Duration::from_millis(300),
+                    )
+                )
+            })
+            .await;
+            assert_eq!(h, Err(PairingError::TimedOut));
+            assert_eq!(failures(&gate), 1, "the timed-out attempt counts");
+            assert!(
+                joiner.conn.close_reason().is_none(),
+                "joiner stayed connected"
+            );
+        }
+
+        #[test]
+        fn pairing_driver_futures_are_send() {
+            fn assert_send<T: Send>(_: &T) {}
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let (mut joiner, mut host) = open_channel().await;
+                let gate = new_gate();
+                let code = shown_code(&gate);
+                let (jfp, hfp) = (joiner.node.fp(), host.node.fp());
+                let jf = run_joiner_pairing(&mut joiner.tx, &mut joiner.rx, &code, &jfp, &hfp);
+                assert_send(&jf);
+                let hf = run_host_pairing(&mut host.tx, &mut host.rx, &gate, &hfp, &jfp);
+                assert_send(&hf);
+            });
+        }
+
+        #[test]
+        fn transport_errors_map_to_transport_variant() {
+            let err = crate::endpoint::TransportError::Stream("stream ended".to_owned());
+            let text = err.to_string();
+            assert_eq!(PairingError::from(err), PairingError::Transport(text));
+        }
     }
 }
