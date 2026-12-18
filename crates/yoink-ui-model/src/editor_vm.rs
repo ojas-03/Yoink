@@ -13,8 +13,8 @@
 use std::collections::BTreeMap;
 
 use yoink_layout::{
-    DeviceId, DiagramPoint, DiagramSize, Direction, DisplayMap, EdgeRef, Layout, LinkId, Monitor,
-    MonitorId, Side, broken_links, suggest_position,
+    DeviceId, DiagramPoint, DiagramSize, Direction, DisplayMap, EdgeRef, Layout, Link, LinkId,
+    Monitor, MonitorId, Side, Span, broken_links, is_valid, suggest_position, validate,
 };
 use yoink_proto::DEFAULT_DEVICE_NAME;
 
@@ -66,6 +66,13 @@ const LINK_PICK_PAD: f32 = 3.0;
 
 /// Fraction of the viewport left as margin by [`EditorModel::fit_to_view`].
 const FIT_MARGIN_FRACTION: f32 = 0.9;
+
+/// Largest number of committed layouts kept for undo (the redo stack
+/// is capped the same way).
+const UNDO_CAP: usize = 64;
+
+/// The four monitor edge sides, in the order handles are emitted.
+const SIDES: [Side; 4] = [Side::Left, Side::Right, Side::Top, Side::Bottom];
 
 /// Width of a node for a device that reports no monitors.
 const EMPTY_NODE_W: f32 = 64.0;
@@ -154,8 +161,6 @@ pub enum EditorInput {
 ///
 /// There is no Shift-modified arrow variant, so a "big nudge" cannot be
 /// expressed; arrows always nudge by one world unit (see [`NUDGE_STEP`]).
-/// `Delete`, `Undo` and `Redo` are accepted and ignored until the link
-/// operations land (P2-T5b).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorKey {
     /// Cycle selection forward: devices, then links, then nothing.
@@ -170,13 +175,14 @@ pub enum EditorKey {
     ArrowUp,
     /// Nudge the selected node down one world unit.
     ArrowDown,
-    /// Delete the selection. Reserved for P2-T5b; ignored for now.
+    /// Delete the selection: a link, or a device together with its
+    /// links and its stored position.
     Delete,
     /// Clear the selection and any in-flight draft.
     Escape,
-    /// Undo a committed layout change. Reserved for P2-T5b.
+    /// Step back to the previously committed layout.
     Undo,
-    /// Redo an undone layout change. Reserved for P2-T5b.
+    /// Re-apply a layout that was just undone.
     Redo,
     /// Space held (`true`) enables a left-drag pan; released (`false`)
     /// ends it.
@@ -200,8 +206,8 @@ pub enum EditorOutput {
 }
 
 /// What the model needs from the engine: the current room, layout and
-/// member list, in plain layout types. `state_from_snapshot` (P2-T5b)
-/// fills this from a `yoink_core::Snapshot`.
+/// member list, in plain layout types. The `yoink_core::Snapshot`
+/// adapter lands later, together with the engine contract.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorState {
     /// The device this app runs on.
@@ -243,11 +249,13 @@ pub struct EditorView {
     pub nodes: Vec<NodeView>,
     /// One per layout link, with each end's edge strip.
     pub links: Vec<LinkView>,
-    /// Draggable outer-edge handles for the selected device (empty
-    /// unless the model is editable and a device is selected).
+    /// Draggable outer-edge handles: for the selected device normally,
+    /// for every device while a link drag is in flight (empty unless
+    /// the model is editable).
     pub handles: Vec<HandleView>,
-    /// The in-progress link drag or touch proposal — `None` until the
-    /// link operations land in P2-T5b.
+    /// The in-flight handle→edge link drag: endpoints for the
+    /// rubber-band line, the compatible target under the pointer and
+    /// whether releasing now would commit.
     pub preview: Option<LinkPreview>,
     /// The current selection, mirrored for the view's convenience.
     pub selection: Option<Selection>,
@@ -316,8 +324,10 @@ pub struct HandleView {
     pub span_px: (i32, i32),
     /// Where to draw the handle: a thin strip just outside the edge.
     pub strip: DiagramRect,
-    /// Whether a link dragged onto it now would be accepted — always
-    /// `true` until link dragging lands in P2-T5b.
+    /// Whether a link dragged onto it now would be accepted. Only
+    /// meaningful while a link drag is in flight (every device's
+    /// handles are emitted then and incompatible ones are dimmed);
+    /// always `true` otherwise.
     pub compatible: bool,
 }
 
@@ -328,7 +338,8 @@ pub struct LinkPreview {
     pub from: DiagramPoint,
     /// The current pointer end.
     pub to: DiagramPoint,
-    /// The compatible edge under the pointer, if any.
+    /// The edge under the pointer, if any — set for incompatible
+    /// targets too; `valid` carries compatibility.
     pub target: Option<(DeviceId, Side)>,
     /// Whether releasing now would create a valid link.
     pub valid: bool,
@@ -344,7 +355,8 @@ pub enum Selection {
 }
 
 /// The editor's mutable state: the committed base layout, a working
-/// draft, the viewport, any in-flight drag and the selection.
+/// draft, the viewport, any in-flight drag, the selection and the
+/// undo/redo history of committed layouts.
 #[derive(Debug)]
 pub struct EditorModel {
     editable: bool,
@@ -366,6 +378,13 @@ pub struct EditorModel {
     space_held: bool,
     drag: Option<Drag>,
     selection: Option<Selection>,
+    /// Committed layouts an [`EditorModel::undo`] steps back to, oldest
+    /// first and capped at [`UNDO_CAP`]. Cleared when `sync` reports a
+    /// revision or layout the model did not commit itself.
+    undo_stack: Vec<Layout>,
+    /// Layouts an [`EditorModel::redo`] steps forward to, newest last.
+    /// Any fresh commit clears it.
+    redo_stack: Vec<Layout>,
 }
 
 impl Default for EditorModel {
@@ -375,7 +394,7 @@ impl Default for EditorModel {
 }
 
 /// An in-progress pointer drag.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Drag {
     /// Panning by middle button or Space+left.
     Pan { last: Vec2, button: PointerButton },
@@ -387,6 +406,10 @@ enum Drag {
         grab: Vec2,
         start: DiagramPoint,
     },
+    /// Drawing a link from an edge handle of the selected device.
+    /// `from` is the grabbed outer edge segment; `to` is the latest
+    /// pointer position in world units.
+    Link { from: EdgeSeg, to: Vec2 },
 }
 
 /// What a world-space point hits, in priority order.
@@ -397,10 +420,10 @@ enum Hit {
     Node(DeviceId),
     /// A link's edge strip.
     Link(LinkId),
-    /// An edge handle of the selected device (link dragging lands in
-    /// P2-T5b; for now grabbing a handle is a no-op that must still beat
-    /// the node body underneath).
-    Handle,
+    /// An edge handle of the selected device; carries the grabbed
+    /// segment so a press can start a link drag. It must still beat the
+    /// node body underneath even when nothing comes of the press.
+    Handle(EdgeSeg),
 }
 
 impl EditorModel {
@@ -419,13 +442,22 @@ impl EditorModel {
             space_held: false,
             drag: None,
             selection: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
         }
     }
 
     /// Adopt the latest engine state. If a node drag is in flight it
     /// keeps drawing on the old base; the drag's final position is
-    /// rebased onto the new base when the pointer is released.
+    /// rebased onto the new base when the pointer is released. A sync
+    /// that merely echoes the model's own last commit keeps the undo
+    /// history; a revision or layout the model did not produce is an
+    /// external change and clears it (local history is linear).
     pub fn sync(&mut self, state: &EditorState) {
+        if state.revision != self.revision || state.layout != self.base {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        }
         self.this_device = state.this_device;
         self.host_device = state.host_device;
         self.editable = state.editable;
@@ -436,12 +468,7 @@ impl EditorModel {
             self.draft = self.base.clone();
         }
         // Drop a selection that names a gone device or link.
-        let gone = match self.selection {
-            Some(Selection::Device(d)) => !self.members.iter().any(|m| m.device == d),
-            Some(Selection::Link(id)) => !self.draft.links.iter().any(|l| l.id == id),
-            None => false,
-        };
-        if gone {
+        if self.selection_gone() {
             self.selection = None;
         }
     }
@@ -466,7 +493,7 @@ impl EditorModel {
         match input {
             EditorInput::PointerDown { pos, button } => self.pointer_down(pos, button),
             EditorInput::PointerMove { pos, buttons } => self.pointer_move(pos, buttons),
-            EditorInput::PointerUp { button, .. } => self.pointer_up(button),
+            EditorInput::PointerUp { pos, button } => self.pointer_up(pos, button),
             EditorInput::Scroll { pos, delta, ctrl } => self.scroll(pos, delta, ctrl),
             EditorInput::Key(key) => self.key(key),
         }
@@ -503,7 +530,18 @@ impl EditorModel {
                 })
                 .collect(),
             handles: self.handles(&geoms),
-            preview: None,
+            preview: match &self.drag {
+                Some(Drag::Link { from, to }) => {
+                    let target = self.link_target_at(*to, from);
+                    Some(LinkPreview {
+                        from: strip_centre(from.strip),
+                        to: DiagramPoint { x: to.x, y: to.y },
+                        target: target.as_ref().map(|t| (t.seg.device, t.seg.side)),
+                        valid: target.is_some_and(|t| t.compatible),
+                    })
+                }
+                _ => None,
+            },
             selection: self.selection,
             empty_hint: match self.members.len() {
                 0 => Some(HINT_NO_ROOM.to_owned()),
@@ -522,6 +560,11 @@ impl EditorModel {
     /// size) with a [`FIT_MARGIN_FRACTION`] margin. With no nodes, world
     /// origin is centred at 1x.
     pub fn fit_to_view(&mut self, viewport: Vec2) -> Vec<EditorOutput> {
+        // Same guard as `handle`: a non-finite viewport is not real
+        // input and would poison pan and zoom.
+        if !viewport.x.is_finite() || !viewport.y.is_finite() {
+            return Vec::new();
+        }
         let positions = self.positions();
         let geoms = self.node_geoms(&positions);
         let mut bbox: Option<(f32, f32, f32, f32)> = None;
@@ -575,9 +618,18 @@ impl EditorModel {
         }
         let world = self.to_world(pos);
         match self.hit_test(world) {
-            // Grabbing an edge handle is reserved for the link drag in
-            // P2-T5b; the hit still wins over the node body.
-            Hit::Handle => Vec::new(),
+            // Grabbing an edge handle of the selected device starts a
+            // link drag (handles only exist while editable).
+            Hit::Handle(seg) => {
+                if !self.editable {
+                    return Vec::new();
+                }
+                self.drag = Some(Drag::Link {
+                    from: seg,
+                    to: world,
+                });
+                vec![EditorOutput::NeedsRepaint]
+            }
             Hit::Node(d) => {
                 let out = self.set_selection(Some(Selection::Device(d)));
                 if self.editable {
@@ -603,20 +655,28 @@ impl EditorModel {
     }
 
     fn pointer_move(&mut self, pos: Vec2, buttons: u8) -> Vec<EditorOutput> {
-        match self.drag {
+        match self.drag.take() {
             Some(Drag::Pan { last, button }) => {
                 if buttons & button.bit() == 0 {
                     // The button went away without a PointerUp (missed
                     // event); stop panning.
-                    self.drag = None;
                     return Vec::new();
                 }
                 self.pan = add(self.pan, sub(pos, last));
                 self.drag = Some(Drag::Pan { last: pos, button });
                 vec![EditorOutput::NeedsRepaint]
             }
-            Some(Drag::Node { device, grab, .. }) => {
+            Some(Drag::Node {
+                device,
+                grab,
+                start,
+            }) => {
                 if !self.editable || buttons & BUTTON_BIT_LEFT == 0 {
+                    self.drag = Some(Drag::Node {
+                        device,
+                        grab,
+                        start,
+                    });
                     return self.finish_node_drag();
                 }
                 let world = self.to_world(pos);
@@ -626,26 +686,48 @@ impl EditorModel {
                 };
                 let snapped = self.snap_position(device, raw);
                 self.draft.positions.insert(device, snapped);
+                self.drag = Some(Drag::Node {
+                    device,
+                    grab,
+                    start,
+                });
+                vec![EditorOutput::NeedsRepaint]
+            }
+            Some(Drag::Link { from, .. }) => {
+                if !self.editable || buttons & BUTTON_BIT_LEFT == 0 {
+                    // The button (or editability) went away without a
+                    // PointerUp; the in-flight link is cancelled, its
+                    // preview just stops being drawn.
+                    return vec![EditorOutput::NeedsRepaint];
+                }
+                self.drag = Some(Drag::Link {
+                    from,
+                    to: self.to_world(pos),
+                });
                 vec![EditorOutput::NeedsRepaint]
             }
             None => Vec::new(),
         }
     }
 
-    fn pointer_up(&mut self, button: PointerButton) -> Vec<EditorOutput> {
+    fn pointer_up(&mut self, pos: Vec2, button: PointerButton) -> Vec<EditorOutput> {
         match self.drag {
             Some(Drag::Pan { button: b, .. }) if b == button => {
                 self.drag = None;
                 Vec::new()
             }
             Some(Drag::Node { .. }) if button == PointerButton::Left => self.finish_node_drag(),
+            Some(Drag::Link { .. }) if button == PointerButton::Left => self.finish_link_drag(pos),
             _ => Vec::new(),
         }
     }
 
     /// End a node drag: commit the draft position of the dragged device
-    /// onto the latest base in one `ApplyLayout`. A press that never
-    /// moved (or that lost editability) applies nothing.
+    /// onto the latest base. When the released node's outer edge comes
+    /// within [`SNAP_DISTANCE`] of another device's opposing edge the
+    /// proposed link is folded into the SAME `ApplyLayout` — the touch
+    /// is the intent (Windows-display-settings behaviour). A press
+    /// that never moved (or that lost editability) applies nothing.
     fn finish_node_drag(&mut self) -> Vec<EditorOutput> {
         let Some(Drag::Node { device, start, .. }) = self.drag.take() else {
             return Vec::new();
@@ -655,13 +737,43 @@ impl EditorModel {
             return Vec::new();
         }
         match self.draft.positions.get(&device).copied() {
-            Some(pos) if pos != start => self.commit_position(device, pos),
+            Some(pos) if pos != start => {
+                let link = self.touch_link(device, pos);
+                let mut layout = self.base.clone();
+                layout.positions.insert(device, pos);
+                if let Some(link) = link {
+                    layout.links.push(link);
+                }
+                self.commit_layout(layout)
+            }
             _ => {
                 // Nothing moved: catch the draft up to the (possibly
                 // re-synced) base and apply nothing.
                 self.draft = self.base.clone();
                 Vec::new()
             }
+        }
+    }
+
+    /// End a link drag: on a compatible target, commit the new
+    /// [`Direction::Both`] link with the spans [`link_target_at`]
+    /// resolved; anywhere else — or a target whose ends cannot be
+    /// represented — cancels it (the preview just stops being drawn).
+    fn finish_link_drag(&mut self, pos: Vec2) -> Vec<EditorOutput> {
+        let Some(Drag::Link { from, .. }) = self.drag.take() else {
+            return Vec::new();
+        };
+        if !self.editable {
+            return vec![EditorOutput::NeedsRepaint];
+        }
+        let world = self.to_world(pos);
+        let ends = self
+            .link_target_at(world, &from)
+            .filter(|t| t.compatible)
+            .and_then(|t| t.ends);
+        match ends {
+            Some((a, b)) => self.propose_link(a, b, Direction::Both),
+            None => vec![EditorOutput::NeedsRepaint],
         }
     }
 
@@ -697,7 +809,7 @@ impl EditorModel {
                         self.draft = self.base.clone();
                         true
                     }
-                    Some(Drag::Pan { .. }) => true,
+                    Some(Drag::Pan { .. } | Drag::Link { .. }) => true,
                     None => false,
                 };
                 self.drag = None;
@@ -708,8 +820,9 @@ impl EditorModel {
                     Vec::new()
                 }
             }
-            // Link ops and history land in P2-T5b.
-            EditorKey::Delete | EditorKey::Undo | EditorKey::Redo => Vec::new(),
+            EditorKey::Delete => self.delete_selected(),
+            EditorKey::Undo => self.undo(),
+            EditorKey::Redo => self.redo(),
             EditorKey::Space(held) => {
                 self.space_held = held;
                 if !held
@@ -783,10 +896,184 @@ impl EditorModel {
         )
     }
 
-    /// Emit `ApplyLayout` for `layout` (its revision becomes
-    /// `self.revision + 1`) and adopt it as the new base so consecutive
-    /// edits chain while the engine's sync is still in flight.
-    fn commit_layout(&mut self, mut layout: Layout) -> Vec<EditorOutput> {
+    /// Propose a link between edges `a` and `b`. Committed immediately
+    /// when the new link itself would pass [`yoink_layout::validate`]
+    /// cleanly — opposite sides of different devices, resolvable
+    /// monitors, valid spans on outer edge parts and no overlapping
+    /// outgoing spans — and refused otherwise. The handle drag and the
+    /// node-release touch proposal funnel through here.
+    ///
+    /// Like [`EditorModel::handle`], returns the outputs for the view
+    /// (`ApplyLayout` on success, nothing on refusal). Read-only models
+    /// always refuse.
+    pub fn propose_link(
+        &mut self,
+        a: EdgeRef,
+        b: EdgeRef,
+        direction: Direction,
+    ) -> Vec<EditorOutput> {
+        if !self.editable || !self.link_allowed(&a, &b, direction) {
+            return Vec::new();
+        }
+        let mut layout = self.base.clone();
+        layout.links.push(Link {
+            id: layout.next_link_id(),
+            a,
+            b,
+            direction,
+        });
+        self.commit_layout(layout)
+    }
+
+    /// Delete the selection: a selected link is removed; a selected
+    /// device has every link naming it removed AND its `positions`
+    /// entry dropped — the member itself is untouched (the room owns
+    /// membership), so its node reappears at a [`suggest_position`]ed
+    /// spot. Both commit via `ApplyLayout`. A no-op when nothing is
+    /// selected, nothing is removable, or the model is read-only.
+    pub fn delete_selected(&mut self) -> Vec<EditorOutput> {
+        if !self.editable {
+            return Vec::new();
+        }
+        match self.selection {
+            Some(Selection::Link(id)) => {
+                let mut layout = self.base.clone();
+                if layout.links.iter().all(|l| l.id != id) {
+                    return Vec::new();
+                }
+                layout.links.retain(|l| l.id != id);
+                self.selection = None;
+                self.commit_layout(layout)
+            }
+            Some(Selection::Device(d)) => {
+                let mut layout = self.base.clone();
+                let had_pos = layout.positions.remove(&d).is_some();
+                let links_before = layout.links.len();
+                layout.links.retain(|l| l.a.device != d && l.b.device != d);
+                if !had_pos && layout.links.len() == links_before {
+                    return Vec::new();
+                }
+                self.selection = None;
+                self.commit_layout(layout)
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// Swap the selected link's ends — for [`Direction::AToB`] that
+    /// flips the only allowed crossing direction. Refused when the
+    /// result would leave the layout invalid (the new `a` end becomes
+    /// an outgoing span and may collide with another link's). A no-op
+    /// when no link is selected, the link is [`Direction::Both`]
+    /// (swapping its ends changes nothing), or the model is read-only.
+    pub fn reverse_selected_link(&mut self) -> Vec<EditorOutput> {
+        if !self.editable {
+            return Vec::new();
+        }
+        let Some(Selection::Link(id)) = self.selection else {
+            return Vec::new();
+        };
+        let mut layout = self.base.clone();
+        let Some(link) = layout.links.iter_mut().find(|l| l.id == id) else {
+            return Vec::new();
+        };
+        if link.direction == Direction::Both {
+            return Vec::new();
+        }
+        std::mem::swap(&mut link.a, &mut link.b);
+        if !is_valid(&validate(&layout, &self.display_map())) {
+            return Vec::new();
+        }
+        self.commit_layout(layout)
+    }
+
+    /// Set the selected link's traversal direction. Refused when the
+    /// change would leave the layout invalid — an `AToB` `b` end is not
+    /// an outgoing span, so switching a link to [`Direction::Both`] can
+    /// collide with another link's span. A no-op when the direction
+    /// already matches, no link is selected, or the model is read-only.
+    pub fn set_selected_link_direction(&mut self, direction: Direction) -> Vec<EditorOutput> {
+        if !self.editable {
+            return Vec::new();
+        }
+        let Some(Selection::Link(id)) = self.selection else {
+            return Vec::new();
+        };
+        let mut layout = self.base.clone();
+        let Some(link) = layout.links.iter_mut().find(|l| l.id == id) else {
+            return Vec::new();
+        };
+        if link.direction == direction {
+            return Vec::new();
+        }
+        link.direction = direction;
+        if !is_valid(&validate(&layout, &self.display_map())) {
+            return Vec::new();
+        }
+        self.commit_layout(layout)
+    }
+
+    /// Step back to the previously committed layout: the restored state
+    /// is emitted as a brand-new `ApplyLayout` (`base_revision + 1`, as
+    /// usual — history never rewinds the revision). A no-op when the
+    /// stack is empty or the model is read-only.
+    pub fn undo(&mut self) -> Vec<EditorOutput> {
+        if !self.editable {
+            return Vec::new();
+        }
+        let Some(prev) = self.undo_stack.pop() else {
+            return Vec::new();
+        };
+        push_capped(&mut self.redo_stack, self.base.clone());
+        let out = self.apply_committed(prev);
+        if self.selection_gone() {
+            self.selection = None;
+        }
+        out
+    }
+
+    /// Re-apply the layout the last [`EditorModel::undo`] stepped away
+    /// from, again as a fresh `ApplyLayout`. A no-op when the stack is
+    /// empty or the model is read-only.
+    pub fn redo(&mut self) -> Vec<EditorOutput> {
+        if !self.editable {
+            return Vec::new();
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            return Vec::new();
+        };
+        push_capped(&mut self.undo_stack, self.base.clone());
+        let out = self.apply_committed(next);
+        if self.selection_gone() {
+            self.selection = None;
+        }
+        out
+    }
+
+    /// Whether [`EditorModel::undo`] currently has a state to restore.
+    pub fn can_undo(&self) -> bool {
+        self.editable && !self.undo_stack.is_empty()
+    }
+
+    /// Whether [`EditorModel::redo`] currently has a state to re-apply.
+    pub fn can_redo(&self) -> bool {
+        self.editable && !self.redo_stack.is_empty()
+    }
+
+    /// Emit `ApplyLayout` for `layout` after recording the current base
+    /// on the undo stack and clearing redo (a fresh commit forks
+    /// history).
+    fn commit_layout(&mut self, layout: Layout) -> Vec<EditorOutput> {
+        push_capped(&mut self.undo_stack, self.base.clone());
+        self.redo_stack.clear();
+        self.apply_committed(layout)
+    }
+
+    /// The shared tail of every commit: emit `ApplyLayout` for `layout`
+    /// (its revision becomes `self.revision + 1`) and adopt it as the
+    /// new base so consecutive edits chain while the engine's sync is
+    /// still in flight.
+    fn apply_committed(&mut self, mut layout: Layout) -> Vec<EditorOutput> {
         layout.revision = self.revision + 1;
         let out = vec![EditorOutput::ApplyLayout {
             base_revision: self.revision,
@@ -796,6 +1083,163 @@ impl EditorModel {
         self.base = layout.clone();
         self.draft = layout;
         out
+    }
+
+    /// Whether a new `a`–`b` link would itself be free of validation
+    /// errors (pre-existing issues elsewhere in the layout do not
+    /// count). Both ends must resolve to a real device and monitor,
+    /// join opposite sides of different devices, sit on outer edge
+    /// parts and not overlap an existing outgoing span.
+    fn link_allowed(&self, a: &EdgeRef, b: &EdgeRef, direction: Direction) -> bool {
+        let mut candidate = self.base.clone();
+        let id = candidate.next_link_id();
+        candidate.links.push(Link {
+            id,
+            a: a.clone(),
+            b: b.clone(),
+            direction,
+        });
+        validate(&candidate, &self.display_map())
+            .iter()
+            .all(|e| e.link != Some(id))
+    }
+
+    /// Whether a `Both` link from segment `a` to segment `b` is
+    /// committable — the same check that dims handles during a drag.
+    /// The ends tested are the ones a release would commit, so an
+    /// edge whose overlap with `a` is free stays lit even when its
+    /// full span collides.
+    fn segs_compatible(&self, a: &EdgeSeg, b: &EdgeSeg) -> bool {
+        self.ends_allowed(&seg_link_ends(a, b))
+    }
+
+    /// Whether the ends a drop resolved to — `None` when a span cannot
+    /// be represented — would commit cleanly as a `Both` link.
+    fn ends_allowed(&self, ends: &Option<(EdgeRef, EdgeRef)>) -> bool {
+        ends.as_ref()
+            .is_some_and(|(a, b)| self.link_allowed(a, b, Direction::Both))
+    }
+
+    /// Where a link drag released at `world` would land and what the
+    /// drop would commit: a handle strip on any device first (topmost
+    /// member wins ties) — the link's spans then cover each edge's
+    /// part of the axis overlap — then the closest opposite-side
+    /// outer edge segment of the topmost node under the pointer,
+    /// which always commits full spans.
+    fn link_target_at(&self, world: Vec2, from: &EdgeSeg) -> Option<LinkTarget> {
+        let positions = self.positions();
+        let geoms = self.node_geoms(&positions);
+        let order = self.paint_order();
+        for &i in order.iter().rev() {
+            let member = &self.members[i];
+            let Some(geom) = geoms.get(&member.device) else {
+                continue;
+            };
+            for side in SIDES {
+                for seg in edge_segs(member, geom, side) {
+                    if rect_contains(seg.strip, world) {
+                        let ends = seg_link_ends(from, &seg);
+                        return Some(LinkTarget {
+                            compatible: self.ends_allowed(&ends),
+                            ends,
+                            seg,
+                        });
+                    }
+                }
+            }
+        }
+        for &i in order.iter().rev() {
+            let member = &self.members[i];
+            let Some(geom) = geoms.get(&member.device) else {
+                continue;
+            };
+            let node = DiagramRect {
+                origin: geom.origin,
+                size: geom.size,
+            };
+            if !rect_contains(node, world) {
+                continue;
+            }
+            // The node's "closest edge": the segment on the side facing
+            // the dragged handle nearest the pointer. A node with no
+            // such segment (a monitorless placeholder) lets the drop
+            // fall through to the node beneath it.
+            let Some(seg) = edge_segs(member, geom, from.side.opposite())
+                .into_iter()
+                .min_by(|a, b| seg_dist(a, world).total_cmp(&seg_dist(b, world)))
+            else {
+                continue;
+            };
+            let ends = seg_end(from).zip(seg_end(&seg));
+            return Some(LinkTarget {
+                compatible: self.ends_allowed(&ends),
+                ends,
+                seg,
+            });
+        }
+        None
+    }
+
+    /// The link a released node drag proposes, if any: for each facing
+    /// pair of outer edge segments — one of the dragged node's, one of
+    /// another member's — within [`SNAP_DISTANCE`] perpendicular and
+    /// overlapping along the edge axis, the pair with the largest
+    /// overlap wins (ties by smaller gap, then member and monitor
+    /// order). Each end's span covers the touching part of its own
+    /// edge — for two aligned stand-alone monitors that is
+    /// [`Span::FULL`] — so the link never claims runs outside the
+    /// touch. `None` when nothing touches or every candidate fails
+    /// validation (e.g. the pair is already linked).
+    fn touch_link(&self, device: DeviceId, pos: DiagramPoint) -> Option<Link> {
+        let member = self.members.iter().find(|m| m.device == device)?;
+        let geom = NodeGeom::of(member, pos);
+        let positions = self.positions();
+        const PAIRS: [(Side, Side); 4] = [
+            (Side::Right, Side::Left),
+            (Side::Left, Side::Right),
+            (Side::Bottom, Side::Top),
+            (Side::Top, Side::Bottom),
+        ];
+        // (axis overlap, perpendicular gap, overlap range, dragged seg,
+        // other seg).
+        let mut candidates: Vec<(f32, f32, f32, f32, EdgeSeg, EdgeSeg)> = Vec::new();
+        for other in &self.members {
+            if other.device == device {
+                continue;
+            }
+            let Some(&o) = positions.get(&other.device) else {
+                continue;
+            };
+            let o_geom = NodeGeom::of(other, o);
+            for (d_side, o_side) in PAIRS {
+                for sd in edge_segs(member, &geom, d_side) {
+                    for so in edge_segs(other, &o_geom, o_side) {
+                        let gap = (sd.perp - so.perp).abs();
+                        let lo = sd.axis_lo.max(so.axis_lo);
+                        let hi = sd.axis_hi.min(so.axis_hi);
+                        if gap <= SNAP_DISTANCE && lo < hi {
+                            candidates.push((hi - lo, gap, lo, hi, sd.clone(), so));
+                        }
+                    }
+                }
+            }
+        }
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.total_cmp(&b.1)));
+        for (_, _, lo, hi, sd, so) in candidates {
+            let (Some(a), Some(b)) = (seg_overlap_end(&sd, lo, hi), seg_overlap_end(&so, lo, hi))
+            else {
+                continue;
+            };
+            if self.link_allowed(&a, &b, Direction::Both) {
+                return Some(Link {
+                    id: self.base.next_link_id(),
+                    a,
+                    b,
+                    direction: Direction::Both,
+                });
+            }
+        }
+        None
     }
 
     /// Commit one device position onto the latest base.
@@ -812,6 +1256,16 @@ impl EditorModel {
         }
         self.selection = next;
         vec![EditorOutput::NeedsRepaint]
+    }
+
+    /// Whether the selection names a device or link the model no
+    /// longer has.
+    fn selection_gone(&self) -> bool {
+        match self.selection {
+            Some(Selection::Device(d)) => !self.members.iter().any(|m| m.device == d),
+            Some(Selection::Link(id)) => !self.draft.links.iter().any(|l| l.id == id),
+            None => false,
+        }
     }
 
     /// Every member's position: stored positions plus a
@@ -874,12 +1328,17 @@ impl EditorModel {
         let positions = self.positions();
         let geoms = self.node_geoms(&positions);
         if self.editable
-            && self
-                .handles(&geoms)
-                .iter()
-                .any(|h| rect_contains(h.strip, world))
+            && let Some(Selection::Device(d)) = self.selection
+            && let Some(member) = self.members.iter().find(|m| m.device == d)
+            && let Some(geom) = geoms.get(&d)
         {
-            return Hit::Handle;
+            for side in SIDES {
+                for seg in edge_segs(member, geom, side) {
+                    if rect_contains(seg.strip, world) {
+                        return Hit::Handle(seg);
+                    }
+                }
+            }
         }
         for &i in self.paint_order().iter().rev() {
             let Some(geom) = geoms.get(&self.members[i].device) else {
@@ -971,11 +1430,37 @@ impl EditorModel {
         strip_at_edge(mr, end.side, s0, s1 - s0, LINK_THICKNESS)
     }
 
-    /// Edge handles for the selected device when the model is editable:
-    /// one per exposed (outer) segment of each monitor's edges.
+    /// Edge handles for the view when the model is editable: one per
+    /// exposed (outer) segment of each monitor's edges. While a link
+    /// drag is in flight every device's handles are emitted with
+    /// `compatible` marking where the other end may land; otherwise
+    /// only the selected device's handles appear, all `compatible`.
     fn handles(&self, geoms: &BTreeMap<DeviceId, NodeGeom>) -> Vec<HandleView> {
         if !self.editable {
             return Vec::new();
+        }
+        let to_view = |seg: &EdgeSeg, compatible: bool| HandleView {
+            device: seg.device,
+            monitor: seg.monitor.clone(),
+            side: seg.side,
+            span_px: (seg.start_px, seg.end_px),
+            strip: seg.strip,
+            compatible,
+        };
+        if let Some(Drag::Link { from, .. }) = &self.drag {
+            let mut out = Vec::new();
+            for m in &self.members {
+                let Some(geom) = geoms.get(&m.device) else {
+                    continue;
+                };
+                for side in SIDES {
+                    for seg in edge_segs(m, geom, side) {
+                        let compatible = self.segs_compatible(from, &seg);
+                        out.push(to_view(&seg, compatible));
+                    }
+                }
+            }
+            return out;
         }
         let Some(Selection::Device(d)) = self.selection else {
             return Vec::new();
@@ -987,24 +1472,9 @@ impl EditorModel {
             return Vec::new();
         };
         let mut out = Vec::new();
-        for (i, mon) in member.monitors.iter().enumerate() {
-            if !mon.rect.is_valid() {
-                continue;
-            }
-            let mr = geom.monitor_rect(mon);
-            for side in [Side::Left, Side::Right, Side::Top, Side::Bottom] {
-                for (s0, s1) in outer_segments(&member.monitors, i, side) {
-                    let (o0, o1) = (s0 as f32 * NODE_SCALE, s1 as f32 * NODE_SCALE);
-                    let strip = strip_at_edge(mr, side, o0, o1 - o0, HANDLE_THICKNESS);
-                    out.push(HandleView {
-                        device: d,
-                        monitor: mon.id.clone(),
-                        side,
-                        span_px: (s0, s1),
-                        strip,
-                        compatible: true,
-                    });
-                }
+        for side in SIDES {
+            for seg in edge_segs(member, geom, side) {
+                out.push(to_view(&seg, true));
             }
         }
         out
@@ -1119,6 +1589,202 @@ impl NodeGeom {
                 h: m.rect.height() as f32 * NODE_SCALE,
             },
         }
+    }
+}
+
+/// One exposed (outer) run of a monitor edge: the geometric source of
+/// [`HandleView`]s and of link endpoints. `start_px`/`end_px` are pixel
+/// offsets from the edge start in the same units
+/// [`yoink_layout::Span::to_px`] produces; `axis_*` and `perp` are the
+/// same run in diagram space; `strip` is the handle's clickable rect
+/// just outside the edge.
+#[derive(Debug, Clone)]
+struct EdgeSeg {
+    /// The device owning the edge.
+    device: DeviceId,
+    /// The monitor whose edge is exposed.
+    monitor: MonitorId,
+    /// Which edge of the monitor.
+    side: Side,
+    /// Start of the covered pixel range along the edge.
+    start_px: i32,
+    /// End of the covered pixel range (exclusive).
+    end_px: i32,
+    /// Full edge length in pixels (monitor height or width).
+    edge_len: i32,
+    /// Diagram-space interval of the run along the edge axis.
+    axis_lo: f32,
+    /// End of the interval.
+    axis_hi: f32,
+    /// Diagram-space coordinate of the edge line itself.
+    perp: f32,
+    /// Where the handle is drawn: a thin strip just outside the edge.
+    strip: DiagramRect,
+}
+
+/// The outer edge segments of `member` on `side`: every run of every
+/// monitor's `side` edge that no sibling monitor is adjacent to, in
+/// monitor order then pixel order.
+fn edge_segs(member: &EditorMember, geom: &NodeGeom, side: Side) -> Vec<EdgeSeg> {
+    let mut out = Vec::new();
+    for (i, mon) in member.monitors.iter().enumerate() {
+        if !mon.rect.is_valid() {
+            continue;
+        }
+        let mr = geom.monitor_rect(mon);
+        let edge_len = match side {
+            Side::Left | Side::Right => mon.rect.height(),
+            Side::Top | Side::Bottom => mon.rect.width(),
+        };
+        for (s0, s1) in outer_segments(&member.monitors, i, side) {
+            let (o0, o1) = (s0 as f32 * NODE_SCALE, s1 as f32 * NODE_SCALE);
+            let (axis_lo, axis_hi, perp) = match side {
+                Side::Left => (mr.origin.y + o0, mr.origin.y + o1, mr.origin.x),
+                Side::Right => (mr.origin.y + o0, mr.origin.y + o1, mr.origin.x + mr.size.w),
+                Side::Top => (mr.origin.x + o0, mr.origin.x + o1, mr.origin.y),
+                Side::Bottom => (mr.origin.x + o0, mr.origin.x + o1, mr.origin.y + mr.size.h),
+            };
+            out.push(EdgeSeg {
+                device: member.device,
+                monitor: mon.id.clone(),
+                side,
+                start_px: s0,
+                end_px: s1,
+                edge_len,
+                axis_lo,
+                axis_hi,
+                perp,
+                strip: strip_at_edge(mr, side, o0, o1 - o0, HANDLE_THICKNESS),
+            });
+        }
+    }
+    out
+}
+
+/// The link endpoint a segment contributes: its pixel range mapped to
+/// a [`Span`] with inward rounding so it stays on the outer run —
+/// [`Span::FULL`] when the segment is the whole edge. `None` when the
+/// range cannot be represented.
+fn seg_end(seg: &EdgeSeg) -> Option<EdgeRef> {
+    px_end(seg, i64::from(seg.start_px), i64::from(seg.end_px))
+}
+
+/// The link endpoint the world-axis range `[lo, hi]` covers on `seg`:
+/// clamped to the segment's run, converted to edge pixels and mapped
+/// like [`seg_end`]. `None` when the range misses the run or cannot
+/// be represented.
+fn seg_overlap_end(seg: &EdgeSeg, lo: f32, hi: f32) -> Option<EdgeRef> {
+    let lo = lo.max(seg.axis_lo);
+    let hi = hi.min(seg.axis_hi);
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return None;
+    }
+    // `axis_lo` is `start_px` scaled to world units (see `edge_segs`),
+    // so this recovers the pixel offset of `w` inside the run (the
+    // f32 axis value is ~1e-6 px off; round to the nearest pixel and
+    // let `px_to_span`'s inward rounding keep the span inside it).
+    let to_px = |w: f32| ((w - seg.axis_lo) / NODE_SCALE).round() as i64;
+    let start = i64::from(seg.start_px) + to_px(lo);
+    let end = i64::from(seg.start_px) + to_px(hi);
+    px_end(seg, start, end)
+}
+
+/// The ends a link between `a` and `b` commits: each end's span
+/// covering the axis-overlapping part of its own edge, or the whole
+/// segment when the runs do not overlap (the spec's "non-overlap
+/// release").
+fn seg_link_ends(a: &EdgeSeg, b: &EdgeSeg) -> Option<(EdgeRef, EdgeRef)> {
+    let lo = a.axis_lo.max(b.axis_lo);
+    let hi = a.axis_hi.min(b.axis_hi);
+    if lo < hi {
+        seg_overlap_end(a, lo, hi).zip(seg_overlap_end(b, lo, hi))
+    } else {
+        seg_end(a).zip(seg_end(b))
+    }
+}
+
+/// The link endpoint the pixel range `[start, end)` along `seg`'s edge
+/// maps to.
+fn px_end(seg: &EdgeSeg, start: i64, end: i64) -> Option<EdgeRef> {
+    let span = px_to_span(start, end, i64::from(seg.edge_len))?;
+    Some(EdgeRef {
+        device: seg.device,
+        monitor: seg.monitor.clone(),
+        side: seg.side,
+        span,
+    })
+}
+
+/// Point-to-segment distance in world units, for ranking node-body
+/// drop targets.
+fn seg_dist(seg: &EdgeSeg, world: Vec2) -> f32 {
+    let (axis_p, perp_p) = match seg.side {
+        Side::Left | Side::Right => (world.y, world.x),
+        Side::Top | Side::Bottom => (world.x, world.y),
+    };
+    let da = if axis_p < seg.axis_lo {
+        seg.axis_lo - axis_p
+    } else if axis_p > seg.axis_hi {
+        axis_p - seg.axis_hi
+    } else {
+        0.0
+    };
+    da.hypot((perp_p - seg.perp).abs())
+}
+
+/// A resolved link-drop target: the chosen segment, the ends a release
+/// would commit (`None` when they cannot be represented) and whether
+/// that commit would pass validation.
+struct LinkTarget {
+    /// The segment the drop would attach to.
+    seg: EdgeSeg,
+    /// The ends a release here commits — axis-overlap spans for a
+    /// strip drop, full spans for a node-body drop.
+    ends: Option<(EdgeRef, EdgeRef)>,
+    /// Whether the resulting link is committable.
+    compatible: bool,
+}
+
+/// Converts the pixel range `[start, end)` along an edge of `edge_len`
+/// pixels into a [`Span`], rounding inward (start up, end down) so the
+/// span's own pixel range — the same round-half-up mapping
+/// [`Span::to_px`] applies — stays inside the range. `None` when the
+/// range cannot be represented (empty, out of bounds, or collapsing to
+/// a single fraction on a very long edge). Mirrors the private helper
+/// of the same name in `yoink_layout::suggest`.
+fn px_to_span(start: i64, end: i64, edge_len: i64) -> Option<Span> {
+    const MAX: i64 = u16::MAX as i64;
+    if edge_len <= 0 || start >= end {
+        return None;
+    }
+    // start up, end down, so the mapped pixel range stays inside.
+    let s = ((start * MAX) + edge_len - 1)
+        .div_euclid(edge_len)
+        .clamp(0, MAX);
+    let e = (end * MAX).div_euclid(edge_len).clamp(0, MAX);
+    if s >= e {
+        return None;
+    }
+    Some(Span {
+        start: s as u16,
+        end: e as u16,
+    })
+}
+
+/// Push onto a history stack, dropping the oldest entry past
+/// [`UNDO_CAP`].
+fn push_capped(stack: &mut Vec<Layout>, layout: Layout) {
+    stack.push(layout);
+    if stack.len() > UNDO_CAP {
+        stack.remove(0);
+    }
+}
+
+/// The centre point of a strip rect (the link-drag preview's origin).
+fn strip_centre(r: DiagramRect) -> DiagramPoint {
+    DiagramPoint {
+        x: r.origin.x + r.size.w / 2.0,
+        y: r.origin.y + r.size.h / 2.0,
     }
 }
 
@@ -1347,6 +2013,20 @@ mod tests {
             .into_iter()
             .filter_map(|o| match o {
                 EditorOutput::ApplyLayout { layout, .. } => Some(layout),
+                EditorOutput::NeedsRepaint => None,
+            })
+            .collect()
+    }
+
+    /// `ApplyLayout` outputs with their base revisions kept.
+    fn applies_rev(outputs: Vec<EditorOutput>) -> Vec<(u64, Layout)> {
+        outputs
+            .into_iter()
+            .filter_map(|o| match o {
+                EditorOutput::ApplyLayout {
+                    base_revision,
+                    layout,
+                } => Some((base_revision, layout)),
                 EditorOutput::NeedsRepaint => None,
             })
             .collect()
@@ -1837,6 +2517,15 @@ mod tests {
         assert!(v.pan.x.is_finite() && v.pan.y.is_finite());
         assert!(v.zoom.is_finite());
         assert_eq!(v.pan, at(0.0, 0.0));
+
+        // `fit_to_view` has the same guard: a non-finite viewport is
+        // dropped without touching pan/zoom.
+        for viewport in [at(nan, 600.0), at(800.0, f32::INFINITY)] {
+            assert!(m.fit_to_view(viewport).is_empty());
+        }
+        assert_eq!(m.view().pan, at(0.0, 0.0));
+        assert_eq!(m.view().zoom, 1.0);
+
         m.handle(EditorInput::Key(EditorKey::Tab));
         assert_eq!(m.selection(), Some(Selection::Device(device(1))));
     }
@@ -1941,5 +2630,817 @@ mod tests {
         // The offline second member is neither self nor host and greyed.
         let n2 = &v.nodes[1];
         assert!(!n2.online && !n2.is_self && !n2.is_host);
+    }
+
+    /// Selects `dev` with a click at `pos` and returns the handle strip
+    /// for `side` on it.
+    fn select_and_handle(m: &mut EditorModel, dev: u8, pos: Vec2, side: Side) -> DiagramRect {
+        m.handle(EditorInput::PointerDown {
+            pos,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos,
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Device(device(dev))));
+        m.view()
+            .handles
+            .iter()
+            .find(|h| h.device == device(dev) && h.side == side)
+            .map(|h| h.strip)
+            .unwrap()
+    }
+
+    #[test]
+    fn edge_handle_drag_creates_link_on_compatible_release() {
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+
+        let strip = select_and_handle(&mut m, 1, at(20.0, 20.0), Side::Right);
+        let grab = at(strip.origin.x + strip.size.w / 2.0, 20.0);
+
+        // Pressing the handle starts a link drag: every device's
+        // handles appear, the source device's own are dimmed, and the
+        // preview is drawn.
+        let out = m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+        assert_eq!(out, vec![EditorOutput::NeedsRepaint]);
+        let v = m.view();
+        let preview = v.preview.unwrap();
+        assert!(!preview.valid);
+        assert!(v.handles.iter().any(|h| h.device == device(2)));
+        assert!(
+            v.handles
+                .iter()
+                .filter(|h| h.device == device(1))
+                .all(|h| !h.compatible)
+        );
+        // d2's left edge faces the drag: the only compatible target.
+        let compatible: Vec<&HandleView> = v.handles.iter().filter(|h| h.compatible).collect();
+        assert_eq!(compatible.len(), 1);
+        assert_eq!(compatible[0].device, device(2));
+        assert_eq!(compatible[0].side, Side::Left);
+
+        // Dragging onto it marks the preview valid and names the target.
+        let drop = at(
+            compatible[0].strip.origin.x + compatible[0].strip.size.w / 2.0,
+            compatible[0].strip.origin.y + 10.0,
+        );
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let preview = m.view().preview.unwrap();
+        assert!(preview.valid);
+        assert_eq!(preview.target, Some((device(2), Side::Left)));
+
+        // Releasing commits exactly one Both link between the edges.
+        let out = m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links.len(), 1);
+        let l = &committed[0].links[0];
+        assert_eq!(l.a.device, device(1));
+        assert_eq!(l.a.side, Side::Right);
+        assert_eq!(l.a.span, Span::FULL);
+        assert_eq!(l.b.device, device(2));
+        assert_eq!(l.b.side, Side::Left);
+        assert_eq!(l.b.span, Span::FULL);
+        assert_eq!(l.direction, Direction::Both);
+        assert!(m.view().preview.is_none());
+        assert_eq!(m.view().links.len(), 1);
+    }
+
+    #[test]
+    fn incompatible_edges_dimmed_and_release_rejected() {
+        // d2's left edge is already linked to d3's right edge, so it is
+        // an outgoing span that cannot take a second link.
+        let members = vec![
+            member(1, "Desk PC", true, vec![monitor("m1", 0, 0, 1000, 1000)]),
+            member(2, "Laptop", true, vec![monitor("m1", 0, 0, 1000, 1000)]),
+            member(3, "Tablet", true, vec![monitor("m1", 0, 0, 1000, 1000)]),
+        ];
+        let mut st = state(
+            5,
+            layout(
+                5,
+                &[(1, (0.0, 0.0)), (2, (300.0, 0.0)), (3, (600.0, 0.0))],
+                vec![],
+            ),
+            members,
+        );
+        st.layout.links = vec![link(
+            1,
+            edge(3, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        let strip = select_and_handle(&mut m, 1, at(20.0, 20.0), Side::Right);
+        let grab = at(strip.origin.x + 1.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+
+        let v = m.view();
+        let flag = |dev: u8, side: Side| {
+            v.handles
+                .iter()
+                .find(|h| h.device == device(dev) && h.side == side)
+                .map(|h| h.compatible)
+        };
+        assert_eq!(flag(2, Side::Left), Some(false)); // taken by link 1
+        assert_eq!(flag(2, Side::Right), Some(false)); // same side, not opposite
+        assert_eq!(flag(2, Side::Top), Some(false)); // not opposite
+        assert_eq!(flag(3, Side::Left), Some(true)); // free facing edge
+        assert_eq!(flag(3, Side::Right), Some(false)); // taken by link 1
+        assert_eq!(flag(1, Side::Left), Some(false)); // same device
+
+        // Releasing on the taken d2 left edge cancels: no ApplyLayout.
+        let taken = m
+            .view()
+            .handles
+            .iter()
+            .find(|h| h.device == device(2) && h.side == Side::Left)
+            .unwrap()
+            .strip;
+        let drop = at(taken.origin.x + 1.0, taken.origin.y + 10.0);
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let preview = m.view().preview.unwrap();
+        assert_eq!(preview.target, Some((device(2), Side::Left)));
+        assert!(!preview.valid);
+        let out = m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        });
+        assert!(applies(out).is_empty());
+        assert!(m.view().preview.is_none());
+        assert_eq!(m.view().links.len(), 1);
+
+        // A drag released over empty space cancels too.
+        m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(700.0, 500.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(700.0, 500.0),
+            button: PointerButton::Left,
+        });
+        assert!(applies(out).is_empty());
+        assert_eq!(m.view().links.len(), 1);
+
+        // Releasing over d3's node body picks its closest free edge on
+        // the facing side and commits there.
+        m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(620.0, 20.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let preview = m.view().preview.unwrap();
+        assert_eq!(preview.target, Some((device(3), Side::Left)));
+        assert!(preview.valid);
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(620.0, 20.0),
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links.len(), 2);
+        let l = &committed[0].links[1];
+        assert_eq!((l.a.device, l.a.side), (device(1), Side::Right));
+        assert_eq!((l.b.device, l.b.side), (device(3), Side::Left));
+        // A node-body drop commits full spans on both ends.
+        assert_eq!(l.a.span, Span::FULL);
+        assert_eq!(l.b.span, Span::FULL);
+    }
+
+    #[test]
+    fn touching_edges_propose_link_on_node_release() {
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+
+        // Drag d2 next to d1: snapping lands it touching d1's right
+        // edge, and the release commits position AND link in one
+        // ApplyLayout — the touch IS the intent.
+        m.handle(EditorInput::PointerDown {
+            pos: at(310.0, 20.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(55.0, 20.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(55.0, 20.0),
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            committed[0].positions.get(&device(2)),
+            Some(&DiagramPoint { x: 40.0, y: 0.0 })
+        );
+        assert_eq!(committed[0].links.len(), 1);
+        let l = &committed[0].links[0];
+        assert_eq!(l.direction, Direction::Both);
+        // The dragged device is the `a` end; both ends cover the full
+        // (wholly outer) edge.
+        assert_eq!(
+            (l.a.device, l.a.side, l.a.span),
+            (device(2), Side::Left, Span::FULL)
+        );
+        assert_eq!(
+            (l.b.device, l.b.side, l.b.span),
+            (device(1), Side::Right, Span::FULL)
+        );
+
+        // A drag that stops short of touching commits only the position.
+        m.handle(EditorInput::PointerDown {
+            pos: at(50.0, 20.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(150.0, 20.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(150.0, 20.0),
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links.len(), 1);
+        assert_eq!(
+            committed[0].positions.get(&device(2)),
+            Some(&DiagramPoint { x: 140.0, y: 0.0 })
+        );
+
+        // Touching the same edges again adds no duplicate: the existing
+        // link already covers them.
+        m.handle(EditorInput::PointerDown {
+            pos: at(150.0, 20.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(55.0, 20.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(55.0, 20.0),
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links.len(), 1);
+        assert_eq!(
+            committed[0].positions.get(&device(2)),
+            Some(&DiagramPoint { x: 40.0, y: 0.0 })
+        );
+    }
+
+    #[test]
+    fn edge_handle_release_covers_only_the_axis_overlap() {
+        // d1's right edge spans y 0..40 and d2's left edge y 20..60:
+        // they share y 20..40 — px 500..1000 on d1's edge, px 0..500
+        // on d2's.
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 20.0)));
+
+        let strip = select_and_handle(&mut m, 1, at(20.0, 20.0), Side::Right);
+        let grab = at(strip.origin.x + strip.size.w / 2.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+
+        // Drop on d2's left-edge strip below the overlap: the link
+        // still covers only the shared run.
+        let target = m
+            .view()
+            .handles
+            .iter()
+            .find(|h| h.device == device(2) && h.side == Side::Left)
+            .map(|h| h.strip)
+            .unwrap();
+        let drop = at(target.origin.x + 1.0, 55.0);
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let preview = m.view().preview.unwrap();
+        assert_eq!(preview.target, Some((device(2), Side::Left)));
+        assert!(preview.valid);
+
+        let out = m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links.len(), 1);
+        let l = &committed[0].links[0];
+        assert_eq!(l.direction, Direction::Both);
+        assert_eq!((l.a.device, l.a.side), (device(1), Side::Right));
+        assert_eq!(
+            l.a.span,
+            Span {
+                start: 32768,
+                end: 65535
+            }
+        );
+        assert_eq!((l.b.device, l.b.side), (device(2), Side::Left));
+        assert_eq!(
+            l.b.span,
+            Span {
+                start: 0,
+                end: 32767
+            }
+        );
+    }
+
+    #[test]
+    fn non_overlap_and_body_releases_commit_full_spans() {
+        // d2 sits below d1's right edge: its left edge (y 50..90) does
+        // not overlap d1's (y 0..40) at all — a strip release still
+        // commits full spans.
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 50.0)));
+
+        let strip = select_and_handle(&mut m, 1, at(20.0, 20.0), Side::Right);
+        let grab = at(strip.origin.x + 1.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+        let target = m
+            .view()
+            .handles
+            .iter()
+            .find(|h| h.device == device(2) && h.side == Side::Left)
+            .map(|h| h.strip)
+            .unwrap();
+        let drop = at(target.origin.x + 1.0, target.origin.y + 10.0);
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let out = m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        let l = &committed[0].links[0];
+        assert_eq!((l.a.device, l.a.side), (device(1), Side::Right));
+        assert_eq!((l.b.device, l.b.side), (device(2), Side::Left));
+        assert_eq!(l.a.span, Span::FULL);
+        assert_eq!(l.b.span, Span::FULL);
+
+        // A drop on the node body takes the closest facing edge and
+        // keeps the full span even when the edges DO overlap (d2 at
+        // y 20..60 shares y 20..40 with d1's right edge).
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 20.0)));
+        let strip = select_and_handle(&mut m, 1, at(20.0, 20.0), Side::Right);
+        let grab = at(strip.origin.x + 1.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+        let drop = at(320.0, 30.0);
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let preview = m.view().preview.unwrap();
+        assert_eq!(preview.target, Some((device(2), Side::Left)));
+        assert!(preview.valid);
+        let out = m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        let l = &committed[0].links[0];
+        assert_eq!((l.b.device, l.b.side), (device(2), Side::Left));
+        assert_eq!(l.a.span, Span::FULL);
+        assert_eq!(l.b.span, Span::FULL);
+    }
+
+    #[test]
+    fn body_drop_falls_through_a_monitorless_node() {
+        // d2 is a monitorless placeholder painted on top of d3: a drop
+        // over it falls through to d3's closest facing edge.
+        let members = vec![
+            member(1, "Desk PC", true, vec![monitor("m1", 0, 0, 1000, 1000)]),
+            member(3, "Tablet", true, vec![monitor("m1", 0, 0, 1000, 1000)]),
+            member(2, "Empty", true, vec![]),
+        ];
+        let st = state(
+            5,
+            layout(
+                5,
+                &[(1, (0.0, 0.0)), (3, (300.0, 0.0)), (2, (300.0, 0.0))],
+                vec![],
+            ),
+            members,
+        );
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        let strip = select_and_handle(&mut m, 1, at(20.0, 20.0), Side::Right);
+        let grab = at(strip.origin.x + 1.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+        let drop = at(310.0, 20.0);
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let preview = m.view().preview.unwrap();
+        assert_eq!(preview.target, Some((device(3), Side::Left)));
+        assert!(preview.valid);
+        let out = m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            (committed[0].links[0].b.device, committed[0].links[0].b.side),
+            (device(3), Side::Left)
+        );
+    }
+
+    #[test]
+    fn touch_proposal_covers_only_the_touching_span() {
+        // Dragging d2 to (40,20) makes its left edge (y 20..60) touch
+        // d1's right edge (y 0..40): the proposed link covers only
+        // y 20..40 — px 0..500 on d2's edge, px 500..1000 on d1's.
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 300.0)));
+
+        m.handle(EditorInput::PointerDown {
+            pos: at(320.0, 320.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(60.0, 40.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(60.0, 40.0),
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(
+            committed[0].positions.get(&device(2)),
+            Some(&DiagramPoint { x: 40.0, y: 20.0 })
+        );
+        assert_eq!(committed[0].links.len(), 1);
+        let l = &committed[0].links[0];
+        assert_eq!(l.direction, Direction::Both);
+        // The dragged device is `a`; its span is the touching upper
+        // part of its own left edge.
+        assert_eq!((l.a.device, l.a.side), (device(2), Side::Left));
+        assert_eq!(
+            l.a.span,
+            Span {
+                start: 0,
+                end: 32767
+            }
+        );
+        assert_eq!((l.b.device, l.b.side), (device(1), Side::Right));
+        assert_eq!(
+            l.b.span,
+            Span {
+                start: 32768,
+                end: 65535
+            }
+        );
+    }
+
+    #[test]
+    fn reverse_on_both_link_is_a_noop() {
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        // Select the link, then reverse it: a Both link's ends are
+        // interchangeable, so nothing is emitted and no undo state
+        // is pushed.
+        let strip = m.view().links[0].a;
+        let click = at(strip.origin.x + strip.size.w / 2.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: click,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos: click,
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Link(LinkId(1))));
+        assert!(m.reverse_selected_link().is_empty());
+        assert!(!m.can_undo() && !m.can_redo());
+        let l = &m.draft.links[0];
+        assert_eq!(l.a.device, device(1));
+        assert_eq!(l.b.device, device(2));
+        assert_eq!(l.direction, Direction::Both);
+    }
+
+    #[test]
+    fn delete_reverse_and_one_way_link_ops() {
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        // Click the link's strip to select it (x 40..43 on d1's right).
+        let strip = m.view().links[0].a;
+        let click = at(strip.origin.x + strip.size.w / 2.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: click,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos: click,
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Link(LinkId(1))));
+
+        // Make it one-way.
+        let out = m.set_selected_link_direction(Direction::AToB);
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links[0].direction, Direction::AToB);
+
+        // Reverse swaps the ends (the cursor may only leave from `a`).
+        let out = m.reverse_selected_link();
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links[0].a.device, device(2));
+        assert_eq!(committed[0].links[0].b.device, device(1));
+        assert_eq!(committed[0].links[0].direction, Direction::AToB);
+
+        // Back to Both; setting the same direction again is a no-op.
+        let out = m.set_selected_link_direction(Direction::Both);
+        assert_eq!(applies(out)[0].links[0].direction, Direction::Both);
+        assert!(m.set_selected_link_direction(Direction::Both).is_empty());
+
+        // Delete removes the selected link and clears the selection.
+        let out = m.delete_selected();
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert!(committed[0].links.is_empty());
+        assert_eq!(m.selection(), None);
+        assert!(m.delete_selected().is_empty());
+
+        // Re-sync the link, then delete the device: its links AND its
+        // position entry go; the member node itself stays.
+        m.sync(&st);
+        m.handle(EditorInput::PointerDown {
+            pos: at(20.0, 20.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos: at(20.0, 20.0),
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Device(device(1))));
+        let out = m.delete_selected();
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert!(committed[0].links.is_empty());
+        assert!(!committed[0].positions.contains_key(&device(1)));
+        assert!(m.view().nodes.iter().any(|n| n.device == device(1)));
+
+        // The Delete key routes to the same operation.
+        m.handle(EditorInput::PointerDown {
+            pos: at(310.0, 20.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos: at(310.0, 20.0),
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Device(device(2))));
+        let out = m.handle(EditorInput::Key(EditorKey::Delete));
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert!(!committed[0].positions.contains_key(&device(2)));
+    }
+
+    #[test]
+    fn undo_redo_restore_committed_layout_states() {
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+        assert!(!m.can_undo());
+        assert!(!m.can_redo());
+
+        // Two commits: a nudge (rev 6), then a link (rev 7).
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        assert_eq!(
+            applies(m.handle(EditorInput::Key(EditorKey::ArrowRight))).len(),
+            1
+        );
+        assert!(m.can_undo());
+        let out = m.propose_link(
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+            Direction::Both,
+        );
+        assert_eq!(applies(out).len(), 1);
+        assert_eq!(m.view().links.len(), 1);
+
+        // Undo pops the link commit: the restored state is emitted as a
+        // brand-new revision, never a rewind.
+        let committed = applies_rev(m.undo());
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].0, 7);
+        assert_eq!(committed[0].1.revision, 8);
+        assert!(committed[0].1.links.is_empty());
+        assert_eq!(
+            committed[0].1.positions.get(&device(1)),
+            Some(&DiagramPoint { x: 1.0, y: 0.0 })
+        );
+        assert!(m.can_undo() && m.can_redo());
+
+        // Undo again restores the pre-nudge layout.
+        let committed = applies_rev(m.undo());
+        assert_eq!(committed[0].0, 8);
+        assert_eq!(committed[0].1.revision, 9);
+        assert_eq!(
+            committed[0].1.positions.get(&device(1)),
+            Some(&DiagramPoint { x: 0.0, y: 0.0 })
+        );
+        assert!(!m.can_undo());
+
+        // Redo re-emits each step forward with fresh revisions.
+        let committed = applies_rev(m.redo());
+        assert_eq!(committed[0].1.revision, 10);
+        assert_eq!(
+            committed[0].1.positions[&device(1)],
+            DiagramPoint { x: 1.0, y: 0.0 }
+        );
+        assert!(m.can_redo());
+        let committed = applies_rev(m.redo());
+        assert_eq!(committed[0].1.revision, 11);
+        assert_eq!(committed[0].1.links.len(), 1);
+        assert!(!m.can_redo());
+
+        // A new commit clears the redo stack.
+        let _ = m.undo();
+        m.handle(EditorInput::Key(EditorKey::ArrowRight));
+        assert!(!m.can_redo());
+
+        // The Undo/Redo keys reach the same paths through `handle`.
+        assert_eq!(
+            applies(m.handle(EditorInput::Key(EditorKey::Undo))).len(),
+            1
+        );
+        assert_eq!(
+            applies(m.handle(EditorInput::Key(EditorKey::Redo))).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn undo_stack_cleared_on_external_revision_change() {
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        m.handle(EditorInput::Key(EditorKey::ArrowRight));
+        assert!(m.can_undo());
+
+        // A sync that merely echoes the committed layout keeps history.
+        let mut st = two_nodes((1.0, 0.0), (300.0, 0.0));
+        st.revision = 6;
+        st.layout.revision = 6;
+        m.sync(&st);
+        assert!(m.can_undo());
+
+        // An externally advanced revision clears it.
+        let mut st = two_nodes((5.0, 0.0), (300.0, 0.0));
+        st.revision = 9;
+        st.layout.revision = 9;
+        m.sync(&st);
+        assert!(!m.can_undo());
+        assert!(!m.can_redo());
+        assert!(m.undo().is_empty());
+        assert!(m.redo().is_empty());
+        // The model adopted the external base.
+        let v = m.view();
+        let n1 = v.nodes.iter().find(|n| n.device == device(1)).unwrap();
+        assert!(close_pt(n1.origin, DiagramPoint { x: 5.0, y: 0.0 }));
+    }
+
+    #[test]
+    fn read_only_member_allows_pan_zoom_select_only() {
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.this_device = device(2);
+        st.editable = false;
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        // No edge handles are offered to a member.
+        assert!(m.view().handles.is_empty());
+
+        // Selection works: a node, then the link's strip.
+        m.handle(EditorInput::PointerDown {
+            pos: at(310.0, 20.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos: at(310.0, 20.0),
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Device(device(2))));
+        let strip = m.view().links[0].a;
+        let click = at(strip.origin.x + strip.size.w / 2.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: click,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos: click,
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Link(LinkId(1))));
+
+        // Every mutating op is refused: no outputs at all.
+        assert!(m.delete_selected().is_empty());
+        assert!(m.reverse_selected_link().is_empty());
+        assert!(m.set_selected_link_direction(Direction::AToB).is_empty());
+        assert!(
+            m.propose_link(
+                edge(1, "m1", Side::Left, Span::FULL),
+                edge(2, "m1", Side::Right, Span::FULL),
+                Direction::Both,
+            )
+            .is_empty()
+        );
+        assert!(m.undo().is_empty());
+        assert!(m.redo().is_empty());
+        assert!(!m.can_undo() && !m.can_redo());
+        assert!(m.handle(EditorInput::Key(EditorKey::Delete)).is_empty());
+        assert!(m.handle(EditorInput::Key(EditorKey::Undo)).is_empty());
+        assert!(m.handle(EditorInput::Key(EditorKey::Redo)).is_empty());
+        assert!(m.handle(EditorInput::Key(EditorKey::ArrowRight)).is_empty());
+
+        // Pan, zoom and selection stay live.
+        m.handle(EditorInput::Scroll {
+            pos: at(0.0, 0.0),
+            delta: at(5.0, 7.0),
+            ctrl: false,
+        });
+        assert_eq!(m.view().pan, at(5.0, 7.0));
+        m.handle(EditorInput::Scroll {
+            pos: at(0.0, 0.0),
+            delta: at(0.0, 120.0),
+            ctrl: true,
+        });
+        assert!(m.view().zoom > 1.0);
+        // The link was selected above, so Tab wraps the cycle.
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        assert_eq!(m.selection(), None);
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        assert_eq!(m.selection(), Some(Selection::Device(device(1))));
+        // Still nothing applied.
+        assert_eq!(m.view().links.len(), 1);
     }
 }
