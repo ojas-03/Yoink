@@ -15,7 +15,7 @@ use toml::{Table, Value};
 use yoink_platform::{
     AppPaths, Clock, PersistenceError, atomic_write, quarantine_corrupt_file, read_bounded,
 };
-use yoink_proto::{CertFingerprint, DeviceId, RoomId};
+use yoink_proto::{CertFingerprint, DeviceId, RoomId, WireLayout, check_layout};
 
 /// The `config.toml` format version this build writes. Older versions are
 /// migrated on load; newer ones are treated as corrupt.
@@ -23,6 +23,9 @@ pub const SETTINGS_SCHEMA_VERSION: u32 = 1;
 
 /// The `rooms.json` format version this build reads and writes.
 pub const ROOMS_SCHEMA_VERSION: u32 = 1;
+
+/// The `layouts.json` format version this build reads and writes.
+pub const LAYOUTS_SCHEMA_VERSION: u32 = 1;
 
 /// The largest settings or rooms file that is read. Both are a few KiB at
 /// the limits below; the cap stops a damaged or planted file from making
@@ -122,6 +125,17 @@ pub struct SavedRoom {
     pub auto_rejoin: bool,
 }
 
+/// The on-disk shape of `layouts.json` (spec 3.9, decision 1.5): the
+/// host's last accepted layout in its wire form, which already derives
+/// serde, wrapped with the schema version.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PersistedLayout {
+    /// The file format version; [`LAYOUTS_SCHEMA_VERSION`] when written.
+    pub schema_version: u32,
+    /// The layout in wire form.
+    pub layout: WireLayout,
+}
+
 /// The result of loading a file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadOutcome<T> {
@@ -207,6 +221,33 @@ pub fn save_saved_rooms(paths: &AppPaths, rooms: &[SavedRoom]) -> Result<(), Per
     atomic_write(&paths.rooms_json(), &bytes)
 }
 
+/// Loads `layouts.json`, with the same outcomes as [`load_saved_rooms`].
+/// `None` means no usable layout is stored: a missing file, or one moved
+/// aside as corrupt. The wire bounds are re-checked on load (I8 on disk
+/// input).
+pub fn load_layout(
+    paths: &AppPaths,
+    clock: &dyn Clock,
+) -> Result<LoadOutcome<Option<WireLayout>>, PersistenceError> {
+    load_file(&paths.layouts_json(), clock, parse_layout)
+}
+
+/// Writes `layouts.json` atomically, creating the config directory if
+/// needed. A layout over the wire bounds is refused with
+/// [`PersistenceError::Serialize`] and nothing is written.
+pub fn save_layout(paths: &AppPaths, layout: &WireLayout) -> Result<(), PersistenceError> {
+    check_layout(layout).map_err(|e| {
+        PersistenceError::Serialize(format!("the layout is over the wire bounds: {e}"))
+    })?;
+    let file = PersistedLayout {
+        schema_version: LAYOUTS_SCHEMA_VERSION,
+        layout: layout.clone(),
+    };
+    let bytes = serde_json::to_vec_pretty(&file)
+        .map_err(|_| PersistenceError::Serialize("the layout could not be encoded".into()))?;
+    atomic_write(&paths.layouts_json(), &bytes)
+}
+
 /// Reads `path` and parses it with `parse`, which returns a short reason
 /// (never file content) when the file is unusable.
 fn load_file<T: Default>(
@@ -282,6 +323,22 @@ fn parse_rooms(bytes: &[u8]) -> Result<Vec<SavedRoom>, &'static str> {
     let file: RoomsFile = serde_json::from_value(json).map_err(|_| "wrong field types")?;
     validate_rooms(&file.rooms)?;
     Ok(file.rooms)
+}
+
+/// Parses and checks the bytes of `layouts.json`, with the same
+/// version handling as `rooms.json`.
+fn parse_layout(bytes: &[u8]) -> Result<Option<WireLayout>, &'static str> {
+    let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| "not valid JSON")?;
+    match json.get(SCHEMA_VERSION_KEY).map(serde_json::Value::as_u64) {
+        Some(Some(v)) if v == u64::from(LAYOUTS_SCHEMA_VERSION) => {}
+        Some(Some(v)) if v > u64::from(LAYOUTS_SCHEMA_VERSION) => {
+            return Err("schema version from a newer Yoink");
+        }
+        _ => return Err("missing or invalid schema version"),
+    }
+    let file: PersistedLayout = serde_json::from_value(json).map_err(|_| "wrong field types")?;
+    check_layout(&file.layout).map_err(|_| "over the layout wire bounds")?;
+    Ok(Some(file.layout))
 }
 
 /// Whether `name` is over [`MAX_PERSISTED_NAME_CHARS`] characters.
@@ -788,5 +845,134 @@ mod tests {
         assert_eq!(fs::read(paths.config_toml()).unwrap(), settings_before);
         assert_eq!(fs::read(paths.rooms_json()).unwrap(), rooms_before);
         assert_eq!(entries(&paths.config_dir), ["config.toml", "rooms.json"]);
+    }
+
+    /// One valid wire layout between two devices.
+    fn sample_layout() -> WireLayout {
+        yoink_proto::WireLayout {
+            revision: 3,
+            links: vec![yoink_proto::WireLink {
+                id: 1,
+                a: yoink_proto::WireEdgeRef {
+                    device: DeviceId([1; 32]),
+                    monitor: "\\\\.\\DISPLAY1".to_string(),
+                    side: yoink_proto::WireSide::Right,
+                    span: yoink_proto::WireSpan {
+                        start: 0,
+                        end: u16::MAX,
+                    },
+                },
+                b: yoink_proto::WireEdgeRef {
+                    device: DeviceId([2; 32]),
+                    monitor: "\\\\.\\DISPLAY2".to_string(),
+                    side: yoink_proto::WireSide::Left,
+                    span: yoink_proto::WireSpan {
+                        start: 0,
+                        end: u16::MAX,
+                    },
+                },
+                direction: yoink_proto::WireLinkDirection::Both,
+            }],
+            positions: vec![
+                yoink_proto::WirePosition {
+                    device: DeviceId([1; 32]),
+                    x: 0.0,
+                    y: 0.0,
+                },
+                yoink_proto::WirePosition {
+                    device: DeviceId([2; 32]),
+                    x: 40.0,
+                    y: 0.0,
+                },
+            ],
+        }
+    }
+
+    fn layouts_json_with(layout: &serde_json::Value) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({ "schema_version": 1, "layout": layout })).unwrap()
+    }
+
+    #[test]
+    fn layouts_json_roundtrip_quarantine_and_limits() {
+        let dir = TestDir::new("layouts");
+        let paths = dir.app_paths();
+        let clock = FakeClock::new(NOW);
+        let layout = sample_layout();
+
+        // A missing file is `None`, no quarantine, nothing created.
+        let loaded = load_layout(&paths, &clock).unwrap();
+        assert_eq!(loaded.value, None);
+        assert_eq!(loaded.quarantined_corrupt, None);
+        assert!(!paths.config_dir.exists());
+
+        // Save then load round-trips the wire layout exactly.
+        save_layout(&paths, &layout).unwrap();
+        assert_eq!(entries(&paths.config_dir), ["layouts.json"]);
+        let json: serde_json::Value =
+            serde_json::from_slice(&fs::read(paths.layouts_json()).unwrap()).unwrap();
+        assert_eq!(json["schema_version"], LAYOUTS_SCHEMA_VERSION);
+        assert_eq!(json["layout"]["revision"], 3);
+        let loaded = load_layout(&paths, &clock).unwrap();
+        assert_eq!(loaded.value, Some(layout.clone()));
+        assert_eq!(loaded.quarantined_corrupt, None);
+
+        // Corrupt files quarantine to `None`.
+        for bad in [
+            &b"{\"schema_version\": 1, \"layout\": {"[..],
+            b"\xff\xfe",
+            b"[]",
+            b"{\"layout\": {}}",
+            b"{\"schema_version\": 2, \"layout\": {}}",
+            b"{\"schema_version\": \"1\", \"layout\": {}}",
+            b"{\"schema_version\": 1, \"layout\": \"zz\"}",
+        ] {
+            plant(&paths.layouts_json(), bad);
+            let outcome = load_layout(&paths, &clock).unwrap();
+            assert_quarantined(outcome, &paths.layouts_json(), bad);
+        }
+
+        // Wire bounds are re-checked on load: over-limit content is
+        // corrupt even though the JSON parses.
+        let value = serde_json::to_value(&layout).unwrap();
+        let mut too_many_links = value.clone();
+        too_many_links["links"] = (0..=yoink_proto::MAX_LINKS)
+            .map(|i| {
+                let mut link = value["links"][0].clone();
+                link["id"] = (i as u64).into();
+                link
+            })
+            .collect();
+        let mut bad_span = value.clone();
+        bad_span["links"][0]["a"]["span"] = serde_json::json!({ "start": 9, "end": 9 });
+        let mut bad_monitor_id = value.clone();
+        bad_monitor_id["links"][0]["a"]["monitor"] = "".into();
+        let mut nan_position = value.clone();
+        nan_position["positions"][0]["x"] = f64::NAN.into();
+        for layout_json in [too_many_links, bad_span, bad_monitor_id, nan_position] {
+            let bad = layouts_json_with(&layout_json);
+            plant(&paths.layouts_json(), &bad);
+            assert_quarantined(
+                load_layout(&paths, &clock).unwrap(),
+                &paths.layouts_json(),
+                &bad,
+            );
+        }
+
+        // Saving an over-limit layout is refused without writing.
+        save_layout(&paths, &layout).unwrap();
+        let before = fs::read(paths.layouts_json()).unwrap();
+        let mut over = layout.clone();
+        over.links = (0..=yoink_proto::MAX_LINKS)
+            .map(|i| yoink_proto::WireLink {
+                id: i as u64,
+                ..layout.links[0].clone()
+            })
+            .collect();
+        assert!(matches!(
+            save_layout(&paths, &over),
+            Err(PersistenceError::Serialize(_))
+        ));
+        assert_eq!(fs::read(paths.layouts_json()).unwrap(), before);
+        assert_eq!(entries(&paths.config_dir), ["layouts.json"]);
     }
 }

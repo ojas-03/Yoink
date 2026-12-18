@@ -8,6 +8,8 @@
 
 pub mod contract;
 mod engine;
+pub mod layout;
+pub mod layout_wire;
 pub mod persistence;
 pub mod room;
 
@@ -20,11 +22,17 @@ pub use contract::{
 /// binary needs no direct `yoink-platform` dependency.
 pub use yoink_platform::{AppPaths, SecretStore};
 
+pub use layout::{LayoutAction, LayoutMachine, LayoutReject};
+pub use layout_wire::{
+    LayoutWireError, layout_device, layout_from_wire, layout_to_wire, monitor_from_wire,
+    monitor_to_wire, proto_device,
+};
+
 pub use persistence::{
-    DevicePermissions, LoadOutcome, MAX_PER_DEVICE_ENTRIES, MAX_PERSISTED_FILE_BYTES,
-    MAX_PERSISTED_NAME_CHARS, MAX_SAVED_ADDRS, MAX_SAVED_ROOMS, PersistedSettings,
-    ROOMS_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, SavedRoom, load_saved_rooms, load_settings,
-    save_saved_rooms, save_settings,
+    DevicePermissions, LAYOUTS_SCHEMA_VERSION, LoadOutcome, MAX_PER_DEVICE_ENTRIES,
+    MAX_PERSISTED_FILE_BYTES, MAX_PERSISTED_NAME_CHARS, MAX_SAVED_ADDRS, MAX_SAVED_ROOMS,
+    PersistedLayout, PersistedSettings, ROOMS_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, SavedRoom,
+    load_layout, load_saved_rooms, load_settings, save_layout, save_saved_rooms, save_settings,
 };
 
 pub use yoink_net::discovery::DiscoveredRoom;
