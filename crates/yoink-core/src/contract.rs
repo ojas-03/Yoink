@@ -12,6 +12,8 @@ use std::sync::{Arc, Mutex, RwLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
+use yoink_proto::WireErrorCode;
+
 /// Commands the UI sends into the engine (spec 3.3).
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -47,6 +49,91 @@ pub enum RoomState {
     Joined,
     /// The room connection dropped and the engine is re-establishing it.
     Reconnecting,
+}
+
+/// Something the user should be told about, in plain words (spec 3.3).
+/// Carries no secrets: never a key, code or file content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Notice {
+    /// This device's identity file was damaged and a new identity was made;
+    /// other devices must pair with it again.
+    IdentityCorrupted,
+    /// The settings file was damaged; defaults are in use and the old file
+    /// was set aside.
+    SettingsRecoveredFromCorruption,
+    /// This device is already in a room; leave it first.
+    AlreadyInRoom,
+    /// Another session for the same device is already connected.
+    DuplicateDeviceSession,
+    /// The other device does not trust this one; pair first.
+    AuthenticationRequired,
+    /// The other device sent something unexpected and the connection was
+    /// closed.
+    ProtocolError,
+    /// The address typed in is not a valid address.
+    InvalidAddress(String),
+    /// The other device runs a Yoink version this one cannot talk to.
+    IncompatibleVersion {
+        /// The major protocol version the other device speaks.
+        peer_major: u16,
+        /// The major protocol version this device speaks.
+        local_major: u16,
+    },
+    /// Pairing failed: the code was wrong or had expired.
+    PairingFailed,
+    /// Too many wrong pairing codes; pairing is blocked for a while.
+    PairingLockedOut {
+        /// Seconds until pairing may be tried again.
+        seconds: u32,
+    },
+    /// The host said no to the join request.
+    JoinDenied,
+    /// The host did not answer the join request in time.
+    JoinTimedOut,
+    /// The room already has the most devices it can hold.
+    RoomFull,
+    /// The host removed this device from the room.
+    RemovedByHost,
+    /// The host closed the room.
+    RoomClosedByHost,
+    /// The connection to the room dropped; trying to get it back.
+    ConnectionLostReconnecting,
+    /// The connection could not be restored in time; this device has left
+    /// the room.
+    DisconnectedTimeout,
+    /// A firewall seems to block the connection to another device.
+    FirewallBlocked {
+        /// The other device's display name.
+        peer_name: String,
+    },
+}
+
+impl Notice {
+    /// The notice to show for a reason code received from a peer.
+    pub fn from_wire_error(code: WireErrorCode) -> Self {
+        match code {
+            WireErrorCode::IncompatibleVersion {
+                peer_major,
+                supported_major,
+            } => Self::IncompatibleVersion {
+                peer_major,
+                local_major: supported_major,
+            },
+            WireErrorCode::RoomFull => Self::RoomFull,
+            WireErrorCode::JoinDenied => Self::JoinDenied,
+            WireErrorCode::JoinTimedOut => Self::JoinTimedOut,
+            WireErrorCode::AlreadyInRoom => Self::AlreadyInRoom,
+            WireErrorCode::DuplicateDevice => Self::DuplicateDeviceSession,
+            WireErrorCode::RemovedByHost => Self::RemovedByHost,
+            WireErrorCode::RoomClosedByHost => Self::RoomClosedByHost,
+            WireErrorCode::Unauthenticated => Self::AuthenticationRequired,
+            WireErrorCode::PairingFailed | WireErrorCode::PairingExpired => Self::PairingFailed,
+            WireErrorCode::PairingLockedOut { retry_after_secs } => Self::PairingLockedOut {
+                seconds: retry_after_secs,
+            },
+            WireErrorCode::ProtocolViolation => Self::ProtocolError,
+        }
+    }
 }
 
 /// Tunable device settings visible in the snapshot.
@@ -241,5 +328,43 @@ mod tests {
         let snapshot = core.snapshot();
         assert_eq!(snapshot.room, RoomState::Idle);
         assert!(!snapshot.this_device.name.is_empty());
+    }
+
+    #[test]
+    fn notice_from_wire_error_matches_table() {
+        use yoink_proto::WireErrorCode as W;
+        let table = [
+            (
+                W::IncompatibleVersion {
+                    peer_major: 2,
+                    supported_major: 1,
+                },
+                Notice::IncompatibleVersion {
+                    peer_major: 2,
+                    local_major: 1,
+                },
+            ),
+            (W::RoomFull, Notice::RoomFull),
+            (W::JoinDenied, Notice::JoinDenied),
+            (W::JoinTimedOut, Notice::JoinTimedOut),
+            (W::AlreadyInRoom, Notice::AlreadyInRoom),
+            (W::DuplicateDevice, Notice::DuplicateDeviceSession),
+            (W::RemovedByHost, Notice::RemovedByHost),
+            (W::RoomClosedByHost, Notice::RoomClosedByHost),
+            (W::Unauthenticated, Notice::AuthenticationRequired),
+            (W::PairingFailed, Notice::PairingFailed),
+            (W::PairingExpired, Notice::PairingFailed),
+            (
+                W::PairingLockedOut {
+                    retry_after_secs: 90,
+                },
+                Notice::PairingLockedOut { seconds: 90 },
+            ),
+            (W::ProtocolViolation, Notice::ProtocolError),
+        ];
+        assert_eq!(table.len(), 13);
+        for (code, notice) in table {
+            assert_eq!(Notice::from_wire_error(code), notice, "{code:?}");
+        }
     }
 }
