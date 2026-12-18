@@ -6,9 +6,13 @@
 #![warn(missing_docs)]
 
 pub mod discovery;
+pub mod endpoint;
 pub mod identity;
 pub mod pairing;
+pub mod tls;
 pub mod trust;
+
+pub use endpoint::{Alpn, PeerConnection, PinSet, TransportEndpoint, TransportError};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-net";
