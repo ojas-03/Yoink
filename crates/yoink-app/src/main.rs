@@ -4,7 +4,10 @@
 
 mod app;
 
-use yoink_platform_windows::acquire_single_instance;
+use std::sync::Arc;
+
+use anyhow::anyhow;
+use yoink_platform_windows::{DpapiSecretStore, acquire_single_instance};
 
 /// Suffix of the kernel-object names used for single-instance. The
 /// `Local\` prefix makes the claim per user session (spec 3.1).
@@ -15,6 +18,8 @@ fn main() -> anyhow::Result<()> {
         // A running instance owns the name and was signaled to focus.
         return Ok(());
     };
-    let core = yoink_core::CoreHandle::spawn();
+    let paths = yoink_core::AppPaths::detect()
+        .ok_or_else(|| anyhow!("cannot find the user's AppData folders"))?;
+    let core = yoink_core::CoreHandle::spawn(paths, Arc::new(DpapiSecretStore));
     app::run(core, instance)
 }

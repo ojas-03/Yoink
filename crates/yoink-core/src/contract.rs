@@ -3,37 +3,191 @@
 //! own thread and communicates only by messages, which keeps it testable
 //! without a UI and makes the later service/UI split cheap.
 //!
-//! Phase 0 ships the minimal contract the application shell needs:
-//! one command, one event, and a snapshot covering device identity,
-//! room state and settings. The remaining commands (rooms, pairing,
-//! layout, transfers, streams) arrive in phase 1 (P1-T7).
+//! This is the full phase 1 contract. Room commands are accepted but
+//! answered with [`Notice::NotYetAvailable`] until networking lands
+//! (P1-T7b).
 
-use std::sync::{Arc, Mutex, RwLock, mpsc};
-use std::thread;
-use std::time::Duration;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, RwLock};
 
-use yoink_proto::WireErrorCode;
+use yoink_net::discovery::DiscoveredRoom;
+use yoink_net::pairing::PairingCode;
+use yoink_net::trust::TrustedPeer;
+use yoink_platform::{AppPaths, Clock, SecretStore, SystemClock};
+use yoink_proto::{DeviceId, RoomId, WireErrorCode};
+
+use crate::persistence::{DevicePermissions, SavedRoom};
+use crate::room::{MemberInfo, PendingJoin};
+
+/// The UDP port the engine listens on by default. Fixed rather than
+/// random so "join by address" needs only an IP: the joiner assumes this
+/// port when the user types none.
+pub const DEFAULT_PORT: u16 = 47_800;
+
+/// How many events may wait for the UI before new ones are dropped. The
+/// snapshot is the source of truth (notices and join requests live in it
+/// too), so a dropped event loses no state; the cap only bounds memory if
+/// the UI stops reading. A healthy UI drains the queue every frame.
+pub(crate) const EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// The most notices kept in [`Snapshot::notices`]; the oldest is dropped
+/// first. Enough for a screenful the user can work through, and bounds
+/// the snapshot if something raises notices in a loop.
+pub const MAX_NOTICES: usize = 16;
+
+/// Identity of the device this process runs on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceInfo {
+    /// The device id (hash of the device public key). All zeros while the
+    /// identity is unavailable (see [`Snapshot::identity_corrupted`]).
+    pub id: DeviceId,
+    /// The first 8 hex characters of the certificate fingerprint, shown so
+    /// users can compare devices. Empty while the identity is unavailable.
+    pub fp_prefix: String,
+    /// Display name reported to other devices in a room.
+    pub name: String,
+}
+
+/// Device settings as the UI shows them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// The effective, sanitised device name: the user's choice or, if none
+    /// was set, the computer name.
+    pub device_name: String,
+    /// When `true`, no input, clipboard or stream data leaves this device.
+    pub sharing_paused: bool,
+    /// Closing the main window hides Yoink to the tray instead of quitting.
+    pub close_to_tray: bool,
+    /// What each peer may do. Peers without an entry get
+    /// [`DevicePermissions::default`].
+    pub per_device: BTreeMap<DeviceId, DevicePermissions>,
+}
+
+/// How the engine is set up. [`EngineConfig::production`] gives the real
+/// configuration; tests swap in temporary paths, a fake clock and a fake
+/// secret store.
+pub struct EngineConfig {
+    /// Where settings, identity, trust store and saved rooms live.
+    pub paths: AppPaths,
+    /// Encrypts the identity at rest.
+    pub secrets: Arc<dyn SecretStore>,
+    /// Source of time for timestamps and timeouts.
+    pub clock: Arc<dyn Clock>,
+    /// The local UDP address for the QUIC endpoint. Unused until
+    /// networking lands (P1-T7b).
+    pub bind_addr: SocketAddr,
+    /// Whether to advertise and browse rooms over mDNS. Unused until
+    /// networking lands (P1-T7b).
+    pub enable_mdns: bool,
+}
+
+impl EngineConfig {
+    /// The real configuration: system clock, every interface on
+    /// [`DEFAULT_PORT`], mDNS on.
+    pub fn production(paths: AppPaths, secrets: Arc<dyn SecretStore>) -> Self {
+        Self {
+            paths,
+            secrets,
+            clock: Arc::new(SystemClock::new()),
+            bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
+            enable_mdns: true,
+        }
+    }
+}
+
+impl fmt::Debug for EngineConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EngineConfig")
+            .field("paths", &self.paths)
+            .field("bind_addr", &self.bind_addr)
+            .field("enable_mdns", &self.enable_mdns)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Which room a [`Command::JoinRoom`] means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RoomTarget {
+    /// A room seen on the local network.
+    Discovered {
+        /// The advertised room id.
+        room_id: RoomId,
+        /// The host's advertised fingerprint prefix; the connection is
+        /// refused if the host's certificate does not match it.
+        host_fp_prefix: String,
+    },
+    /// A host typed in by address.
+    Address(SocketAddr),
+    /// A room joined before, rejoined without a pairing code.
+    Saved(RoomId),
+}
 
 /// Commands the UI sends into the engine (spec 3.3).
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// Host a new room with this name.
+    CreateRoom {
+        /// The room name; sanitised by the engine.
+        name: String,
+    },
+    /// Join a room. `code` is the host's pairing code, needed unless the
+    /// host already trusts this device.
+    JoinRoom {
+        /// The room to join.
+        target: RoomTarget,
+        /// The pairing code read off the host's screen.
+        code: Option<PairingCode>,
+    },
+    /// The host's answer to a join request.
+    AnswerJoinRequest {
+        /// The device that asked.
+        device: DeviceId,
+        /// Let it in.
+        allow: bool,
+        /// Let it rejoin later without asking.
+        remember: bool,
+    },
+    /// Leave the current room (closing it when hosting).
+    LeaveRoom,
+    /// Remove a member from the hosted room.
+    RemoveMember {
+        /// The member to remove.
+        device: DeviceId,
+    },
+    /// Dismiss the notice at this index in [`Snapshot::notices`]. An index
+    /// out of range is ignored.
+    DismissNotice {
+        /// Position in [`Snapshot::notices`].
+        index: usize,
+    },
+    /// Rename this device. Empty or whitespace-only input goes back to the
+    /// computer name.
+    UpdateDeviceName {
+        /// The new name; sanitised by the engine.
+        name: String,
+    },
+    /// Change what one peer may do.
+    UpdateDevicePermissions {
+        /// The peer.
+        device: DeviceId,
+        /// Its new permissions.
+        perms: DevicePermissions,
+    },
+    /// Forget a paired device; it must pair again to join.
+    RemoveTrustedDevice {
+        /// The device to forget.
+        device: DeviceId,
+    },
+    /// Whether closing the window hides Yoink to the tray.
+    SetCloseToTray(bool),
     /// Pause or resume all outbound sharing (input routing, clipboard,
     /// streams). While paused, nothing leaves this device.
     SetSharingPaused(bool),
-}
-
-/// Events the engine raises for the UI (spec 3.3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    /// The snapshot changed; re-read it with [`CoreHandle::snapshot`].
-    SnapshotChanged,
-}
-
-/// Identity of the device this process runs on (phase-0 fields).
-#[derive(Debug, Clone)]
-pub struct DeviceInfo {
-    /// Display name reported to other devices in a room.
-    pub name: String,
+    /// The user agreed to replace a damaged identity with a new one.
+    /// Ignored unless [`Snapshot::identity_corrupted`] is set.
+    ConfirmResetIdentity,
 }
 
 /// Where this device is in the room lifecycle (spec 3.3).
@@ -55,12 +209,21 @@ pub enum RoomState {
 /// Carries no secrets: never a key, code or file content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Notice {
-    /// This device's identity file was damaged and a new identity was made;
-    /// other devices must pair with it again.
+    /// This device's identity file is damaged. Nothing that needs the
+    /// identity works until the user confirms a reset
+    /// ([`Command::ConfirmResetIdentity`]); other devices must then pair
+    /// with it again.
     IdentityCorrupted,
     /// The settings file was damaged; defaults are in use and the old file
     /// was set aside.
     SettingsRecoveredFromCorruption,
+    /// Settings or the list of paired devices could not be read or saved.
+    /// The app keeps running with the values in memory, which are lost on
+    /// exit.
+    StorageUnavailable,
+    /// Rooms are not available in this build yet. Temporary: raised for
+    /// room commands until networking lands (P1-T7b), which removes it.
+    NotYetAvailable,
     /// This device is already in a room; leave it first.
     AlreadyInRoom,
     /// Another session for the same device is already connected.
@@ -136,97 +299,199 @@ impl Notice {
     }
 }
 
-/// Tunable device settings visible in the snapshot.
-#[derive(Debug, Clone)]
-pub struct Settings {
-    /// When `true`, no input, clipboard or stream data leaves this device.
-    pub sharing_paused: bool,
+/// Events the engine raises for the UI (spec 3.3). Every event is also
+/// reflected in the [`Snapshot`], so a UI that misses one loses nothing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Event {
+    /// The snapshot changed; re-read it with [`CoreHandle::snapshot`].
+    SnapshotChanged,
+    /// A notice was added to [`Snapshot::notices`].
+    Notice(Notice),
+    /// A device asks to join the hosted room; answer with
+    /// [`Command::AnswerJoinRequest`].
+    JoinRequested {
+        /// The device asking.
+        device_id: DeviceId,
+        /// Its sanitised display name.
+        name: String,
+        /// Its certificate fingerprint prefix, for the user to compare.
+        fp_prefix: String,
+    },
 }
 
 /// The read model the UI renders (spec 3.3). The engine replaces the whole
 /// snapshot atomically on every state change, so readers never observe a
-/// torn state.
-#[derive(Debug, Clone)]
+/// torn state. `Debug` never shows the pairing code (I6).
+#[derive(Clone)]
 pub struct Snapshot {
     /// This device's identity.
     pub this_device: DeviceInfo,
+    /// The identity file is damaged and the user has not yet confirmed a
+    /// reset. Room commands are refused while set.
+    pub identity_corrupted: bool,
     /// Current room lifecycle state.
     pub room: RoomState,
+    /// The name of the room this device hosts or is in.
+    pub active_room_name: Option<String>,
+    /// The code joiners type in. `Some` only while hosting.
+    pub host_pairing_code: Option<PairingCode>,
+    /// Rooms seen on the local network.
+    pub discovered: Vec<DiscoveredRoom>,
+    /// Rooms joined before.
+    pub saved_rooms: Vec<SavedRoom>,
+    /// Paired devices.
+    pub trusted_peers: Vec<TrustedPeer>,
+    /// The devices in the current room.
+    pub roster: Vec<MemberInfo>,
+    /// Join requests waiting for an answer (host only).
+    pub pending_joins: Vec<PendingJoin>,
+    /// Notices not yet dismissed, oldest first, at most
+    /// [`MAX_NOTICES`].
+    pub notices: Vec<Notice>,
     /// Current settings.
     pub settings: Settings,
 }
 
-/// Receives [`Event`]s raised by the engine (spec 3.3). Cloning shares one
-/// queue, so events are split between clones rather than broadcast; phase
-/// 0 has a single consumer.
+/// Stands in for a secret in `Debug` output.
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("this_device", &self.this_device)
+            .field("identity_corrupted", &self.identity_corrupted)
+            .field("room", &self.room)
+            .field("active_room_name", &self.active_room_name)
+            .field(
+                "host_pairing_code",
+                &self.host_pairing_code.as_ref().map(|_| Redacted),
+            )
+            .field("discovered", &self.discovered)
+            .field("saved_rooms", &self.saved_rooms)
+            .field("trusted_peers", &self.trusted_peers)
+            .field("roster", &self.roster)
+            .field("pending_joins", &self.pending_joins)
+            .field("notices", &self.notices)
+            .field("settings", &self.settings)
+            .finish()
+    }
+}
+
+/// Why [`EventReceiver::try_recv`] returned no event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum TryRecvEventError {
+    /// No event is queued right now.
+    #[error("no event is queued")]
+    Empty,
+    /// The engine has stopped and every queued event has been read.
+    #[error("the engine has stopped")]
+    Closed,
+}
+
+/// Why [`EventReceiver::recv_blocking`] or [`EventReceiver::recv`]
+/// returned no event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum RecvEventError {
+    /// The engine has stopped and every queued event has been read.
+    #[error("the engine has stopped")]
+    Closed,
+}
+
+/// Receives [`Event`]s raised by the engine (spec 3.3).
+///
+/// Cloning shares one queue, so events are split between clones rather
+/// than broadcast: use a single consumer. There is no `recv_timeout`
+/// (`async-channel` has none); await [`EventReceiver::recv`] under the
+/// caller's own timer instead.
 #[derive(Clone)]
 pub struct EventReceiver {
-    /// `mpsc::Receiver` is not `Sync`; the mutex serializes receivers.
-    inner: Arc<Mutex<mpsc::Receiver<Event>>>,
+    /// The engine's event queue.
+    inner: async_channel::Receiver<Event>,
 }
 
 impl EventReceiver {
-    /// Blocks until an event arrives or the engine is gone.
-    pub fn recv(&self) -> Result<Event, mpsc::RecvError> {
-        lock(&self.inner).recv()
+    /// Wraps the receiving end of the engine's event queue.
+    pub(crate) fn new(inner: async_channel::Receiver<Event>) -> Self {
+        Self { inner }
     }
 
-    /// Blocks up to `timeout` for an event.
-    pub fn recv_timeout(&self, timeout: Duration) -> Result<Event, mpsc::RecvTimeoutError> {
-        lock(&self.inner).recv_timeout(timeout)
+    /// Returns an event if one is already queued. Never blocks.
+    pub fn try_recv(&self) -> Result<Event, TryRecvEventError> {
+        self.inner.try_recv().map_err(|e| match e {
+            async_channel::TryRecvError::Empty => TryRecvEventError::Empty,
+            async_channel::TryRecvError::Closed => TryRecvEventError::Closed,
+        })
     }
 
-    /// Returns an event if one is already queued.
-    pub fn try_recv(&self) -> Result<Event, mpsc::TryRecvError> {
-        lock(&self.inner).try_recv()
+    /// Blocks the calling thread until an event arrives or the engine is
+    /// gone. Never call this from an async task.
+    pub fn recv_blocking(&self) -> Result<Event, RecvEventError> {
+        self.inner
+            .recv_blocking()
+            .map_err(|_| RecvEventError::Closed)
+    }
+
+    /// Waits for an event or for the engine to stop. Works on any async
+    /// executor (GPUI's or Tokio's).
+    pub async fn recv(&self) -> Result<Event, RecvEventError> {
+        self.inner.recv().await.map_err(|_| RecvEventError::Closed)
     }
 }
 
-/// Locks the receiver, recovering from a poisoned lock.
-fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-    mutex
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
+/// The latest published snapshot, swapped as a whole on every change.
+pub(crate) type SharedSnapshot = Arc<RwLock<Arc<Snapshot>>>;
 
 /// The UI-facing handle into the engine (spec 3.3). Cheap to clone; the
 /// engine thread exits when every clone is dropped.
 #[derive(Clone)]
 pub struct CoreHandle {
     /// Command channel into the engine thread.
-    commands: mpsc::Sender<Command>,
-    /// The latest published snapshot, swapped atomically per change.
-    snapshot: Arc<RwLock<Arc<Snapshot>>>,
+    commands: async_channel::Sender<Command>,
+    /// The latest published snapshot.
+    snapshot: SharedSnapshot,
     /// The shared event queue.
     events: EventReceiver,
 }
 
 impl CoreHandle {
-    /// Starts the engine on a dedicated thread and returns its handle.
-    /// If the OS refuses the thread the handle still works, but commands
-    /// go nowhere and [`CoreHandle::events`] reports a closed channel.
-    pub fn spawn() -> Self {
-        let (commands_tx, commands_rx) = mpsc::channel();
-        let (events_tx, events_rx) = mpsc::channel();
-        let snapshot = Arc::new(RwLock::new(Arc::new(Snapshot::initial())));
-        let engine_snapshot = Arc::clone(&snapshot);
-        // Dropping the JoinHandle detaches the engine thread; a failed
-        // spawn leaves a dead engine, which `send`/`events` handle.
-        let _ = thread::Builder::new()
-            .name("yoink-core".into())
-            .spawn(move || engine_loop(commands_rx, events_tx, engine_snapshot));
+    /// Starts the engine with [`EngineConfig::production`].
+    pub fn spawn(paths: AppPaths, secrets: Arc<dyn SecretStore>) -> Self {
+        Self::spawn_with(EngineConfig::production(paths, secrets))
+    }
+
+    /// Starts the engine on a dedicated thread (`yoink-core`) and returns
+    /// its handle once the engine has loaded its files and published its
+    /// first snapshot, so [`CoreHandle::snapshot`] never shows a half-loaded
+    /// state. Problems found while loading are in [`Snapshot::notices`] and
+    /// queued as [`Event::Notice`].
+    ///
+    /// If the OS refuses the thread or its runtime, the handle still works
+    /// but shows a placeholder snapshot, drops commands and its
+    /// [`CoreHandle::events`] report closed.
+    pub fn spawn_with(config: EngineConfig) -> Self {
+        let (commands_tx, commands_rx) = async_channel::unbounded();
+        let (events_tx, events_rx) = async_channel::bounded(EVENT_QUEUE_CAPACITY);
+        let snapshot: SharedSnapshot = Arc::new(RwLock::new(Arc::new(Snapshot::placeholder())));
+        crate::engine::start(config, commands_rx, events_tx, Arc::clone(&snapshot));
         Self {
             commands: commands_tx,
             snapshot,
-            events: EventReceiver {
-                inner: Arc::new(Mutex::new(events_rx)),
-            },
+            events: EventReceiver::new(events_rx),
         }
     }
 
-    /// Sends a command to the engine. A dead engine silently drops it.
+    /// Queues a command for the engine. Never blocks and never panics; a
+    /// stopped engine silently drops it.
     pub fn send(&self, command: Command) {
-        let _ = self.commands.send(command);
+        // The command channel is unbounded, so this fails only once the
+        // engine has stopped.
+        let _ = self.commands.try_send(command);
     }
 
     /// The current snapshot; replaced atomically on every state change.
@@ -243,91 +508,91 @@ impl CoreHandle {
     }
 }
 
-/// The engine's phase-0 loop: apply each command, publish the new
-/// snapshot, raise `SnapshotChanged`. Exits when every [`CoreHandle`] is
-/// dropped and the command channel closes.
-fn engine_loop(
-    commands: mpsc::Receiver<Command>,
-    events: mpsc::Sender<Event>,
-    snapshot: Arc<RwLock<Arc<Snapshot>>>,
-) {
-    while let Ok(command) = commands.recv() {
-        let mut next = current(&snapshot);
-        apply(&mut next, command);
-        match snapshot.write() {
-            Ok(mut guard) => *guard = Arc::new(next),
-            Err(mut poisoned) => **poisoned.get_mut() = Arc::new(next),
-        }
-        // The snapshot is already published before the event fires, so a
-        // UI that reacts to `SnapshotChanged` always sees the new state.
-        let _ = events.send(Event::SnapshotChanged);
-    }
-}
-
-/// Clones the latest snapshot out of the lock for modification.
-fn current(snapshot: &Arc<RwLock<Arc<Snapshot>>>) -> Snapshot {
-    match snapshot.read() {
-        Ok(guard) => (**guard).clone(),
-        Err(poisoned) => (***poisoned.get_ref()).clone(),
-    }
-}
-
-/// The phase-0 state transition table.
-fn apply(snapshot: &mut Snapshot, command: Command) {
-    match command {
-        Command::SetSharingPaused(paused) => snapshot.settings.sharing_paused = paused,
-    }
-}
-
 impl Snapshot {
-    /// The snapshot a fresh engine starts with.
-    fn initial() -> Self {
+    /// What the handle shows before the engine publishes, and forever if
+    /// the engine could not start: no identity, default settings.
+    pub(crate) fn placeholder() -> Self {
+        let name = yoink_net::identity::default_device_name();
         Self {
             this_device: DeviceInfo {
-                name: device_name(),
+                id: DeviceId([0; 32]),
+                fp_prefix: String::new(),
+                name: name.clone(),
             },
+            identity_corrupted: false,
             room: RoomState::Idle,
+            active_room_name: None,
+            host_pairing_code: None,
+            discovered: Vec::new(),
+            saved_rooms: Vec::new(),
+            trusted_peers: Vec::new(),
+            roster: Vec::new(),
+            pending_joins: Vec::new(),
+            notices: Vec::new(),
             settings: Settings {
+                device_name: name,
                 sharing_paused: false,
+                // Matches `PersistedSettings::default` (spec 3.1).
+                close_to_tray: true,
+                per_device: BTreeMap::new(),
             },
         }
     }
-}
-
-/// The OS-reported machine name, falling back to a generic label.
-fn device_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| "Yoink device".into())
 }
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
     use std::time::Duration;
 
-    #[test]
-    fn core_handle_command_updates_snapshot_and_emits_event() {
-        let core = CoreHandle::spawn();
-        assert!(!core.snapshot().settings.sharing_paused);
-        core.send(Command::SetSharingPaused(true));
-        // Bounded wait: a live engine answers well inside two seconds.
-        assert!(matches!(
-            core.events().recv_timeout(Duration::from_secs(2)),
-            Ok(Event::SnapshotChanged)
-        ));
-        // The event is raised only after the snapshot is published.
-        assert!(core.snapshot().settings.sharing_paused);
-    }
+    /// Upper bound for a receive that must succeed; a hang guard only.
+    const HANG_GUARD: Duration = Duration::from_secs(5);
 
     #[test]
-    fn initial_snapshot_is_idle_with_a_device_name() {
-        let core = CoreHandle::spawn();
-        let snapshot = core.snapshot();
-        assert_eq!(snapshot.room, RoomState::Idle);
-        assert!(!snapshot.this_device.name.is_empty());
+    fn event_receiver_supports_sync_and_async_receive() {
+        let (tx, rx) = async_channel::bounded(EVENT_QUEUE_CAPACITY);
+        let events = EventReceiver::new(rx);
+        assert_eq!(events.try_recv(), Err(TryRecvEventError::Empty));
+
+        tx.try_send(Event::SnapshotChanged).unwrap();
+        tx.try_send(Event::Notice(Notice::NotYetAvailable)).unwrap();
+        tx.try_send(Event::Notice(Notice::RoomFull)).unwrap();
+        assert_eq!(events.try_recv(), Ok(Event::SnapshotChanged));
+        assert_eq!(
+            events.recv_blocking(),
+            Ok(Event::Notice(Notice::NotYetAvailable))
+        );
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        let received = runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, events.recv())
+                .await
+                .unwrap()
+        });
+        assert_eq!(received, Ok(Event::Notice(Notice::RoomFull)));
+
+        // Clones share one queue: an event goes to exactly one of them.
+        let clone = events.clone();
+        tx.try_send(Event::SnapshotChanged).unwrap();
+        assert_eq!(clone.try_recv(), Ok(Event::SnapshotChanged));
+        assert_eq!(events.try_recv(), Err(TryRecvEventError::Empty));
+
+        // Queued events survive the sender; then every form reports closed.
+        tx.try_send(Event::SnapshotChanged).unwrap();
+        drop(tx);
+        assert_eq!(events.try_recv(), Ok(Event::SnapshotChanged));
+        assert_eq!(events.try_recv(), Err(TryRecvEventError::Closed));
+        assert_eq!(events.recv_blocking(), Err(RecvEventError::Closed));
+        let received = runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, events.recv())
+                .await
+                .unwrap()
+        });
+        assert_eq!(received, Err(RecvEventError::Closed));
     }
 
     #[test]
