@@ -9,10 +9,10 @@ pub mod suggest;
 pub mod types;
 pub mod validate;
 
-pub use suggest::{AUTO_PLACE_GAP, suggest_position};
+pub use suggest::{AUTO_PLACE_GAP, suggest_links, suggest_position};
 pub use types::{
-    DeviceId, DiagramPoint, DiagramSize, Direction, DisplayMap, EdgeRef, Layout, Link, LinkId,
-    Monitor, MonitorId, PxPoint, PxRect, PxVector, Side, Span,
+    DeviceId, DiagramPoint, DiagramRect, DiagramSize, Direction, DisplayMap, EdgeRef, Layout, Link,
+    LinkId, Monitor, MonitorId, PxPoint, PxRect, PxVector, Side, Span,
 };
 pub use validate::{ErrorKind, LayoutError, broken_links, is_valid, validate};
 
