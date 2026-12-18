@@ -401,8 +401,10 @@ fn parse_record(props: &[(String, String)], addrs: &[IpAddr], port: u16) -> Opti
     let room_name = sanitize_name_or_default(get(KEY_ROOM_NAME).unwrap_or(""), DEFAULT_ROOM_NAME);
     let host_name = sanitize_name_or_default(get(KEY_HOST_NAME).unwrap_or(""), DEFAULT_DEVICE_NAME);
     let member_count = get(KEY_MEMBER_COUNT)
-        .and_then(parse_decimal::<u8>)
-        .map_or(0, |n| n.min(max_room_devices()));
+        .and_then(parse_decimal::<u64>)
+        .map_or(0, |n| {
+            u8::try_from(n.min(u64::from(max_room_devices()))).unwrap_or(0)
+        });
 
     let mut seen = HashSet::new();
     let addrs: Vec<SocketAddr> = addrs
@@ -448,11 +450,15 @@ fn cap_bytes(s: &str, max: usize) -> &str {
 }
 
 /// Whether `ip` could be the address of a peer: not unspecified,
-/// multicast or the IPv4 limited broadcast address.
+/// multicast or the IPv4 limited broadcast address, also when written as
+/// an IPv4-mapped IPv6 address.
 fn is_connectable(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => !v4.is_unspecified() && !v4.is_multicast() && !v4.is_broadcast(),
-        IpAddr::V6(v6) => !v6.is_unspecified() && !v6.is_multicast(),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => is_connectable(IpAddr::V4(v4)),
+            None => !v6.is_unspecified() && !v6.is_multicast(),
+        },
     }
 }
 
@@ -1008,7 +1014,8 @@ mod tests {
             ("-1", 0),
             ("", 0),
             ("200", 5),
-            ("999", 0),
+            ("999", 5),
+            ("99999999999999999999999", 0),
         ] {
             let (_clock, mut table) = fixture();
             assert!(table.upsert_raw_txt(&fullname("a"), &with("mc", raw), &lan_ip(), PORT));
@@ -1424,6 +1431,9 @@ mod tests {
             "239.1.2.3:5000",
             "255.255.255.255",
             "ff02::fb",
+            "::ffff:0.0.0.0",
+            "[::ffff:224.0.0.1]:5000",
+            "::ffff:255.255.255.255",
             "http://1.2.3.4",
             "1.2.3.4 5000",
             "\u{202E}1.2.3.4",
