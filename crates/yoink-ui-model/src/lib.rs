@@ -9,13 +9,22 @@
 //!   plain-English notice text.
 //! - [`settings_vm`]: the settings screen (device name, sharing, paired
 //!   devices and their permissions).
+//! - [`editor_vm`]: the topology editor model — a pure state machine over
+//!   a `yoink_layout::Layout` draft (nodes, viewport, hit testing,
+//!   dragging, snapping).
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod editor_vm;
 pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
 
+pub use editor_vm::{
+    BUTTON_BIT_LEFT, BUTTON_BIT_MIDDLE, DiagramRect, EditorInput, EditorKey, EditorMember,
+    EditorModel, EditorOutput, EditorState, EditorView, HandleView, LinkPreview, LinkView,
+    NODE_SCALE, NodeView, PointerButton, SNAP_DISTANCE, Selection, Vec2, ZOOM_MAX, ZOOM_MIN,
+};
 pub use rooms_vm::{
     ActiveModal, DiscoveredRoomRow, HomeViewModel, JOIN_CONSENT_WARNING, SavedRoomRow, ScreenKind,
     active_modal_from_snapshot, format_pairing_code, prompts_for_pairing_code,
