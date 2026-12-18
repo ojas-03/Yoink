@@ -4,7 +4,7 @@
 //!   listen [--seconds N] [--swallow] [--raw]
 //!   inject --x N --y M | inject --grid
 //!   inject-keys
-//!   drive <host:port> [--seconds N] [--swallow] [--ping-ms N]
+//!   drive <host:port> [--seconds N] [--swallow] [--ping-ms N] [--ping-only]
 //!   receive <port>
 //!   hide-cursor [--seconds N] [--method park|blank|overlay|restore]
 //!   hook-health [--seconds N] [--stall-ms N]
@@ -74,7 +74,7 @@ fn usage() -> i32 {
         listen [--seconds N] [--swallow] [--raw]\n  \
         inject --x N --y M | inject --grid\n  \
         inject-keys\n  \
-        drive <host:port> [--seconds N] [--swallow] [--ping-ms N]\n  \
+        drive <host:port> [--seconds N] [--swallow] [--ping-ms N] [--ping-only]\n  \
         receive <port>\n  \
         hide-cursor [--seconds N] [--method park|blank|overlay|restore]\n  \
         hook-health [--seconds N] [--stall-ms N]"
@@ -143,7 +143,12 @@ fn real_main() -> i32 {
                 (None, false) => 300,
             };
             let ping_ms = opt_u64(&args, "--ping-ms").unwrap_or(1000).max(1);
-            netcmd::run_drive(&addr, secs, swallow, ping_ms)
+            let ping_only = args.iter().any(|a| a == "--ping-only");
+            if ping_only && swallow {
+                eprintln!("drive: --ping-only and --swallow cannot be combined");
+                return 2;
+            }
+            netcmd::run_drive(&addr, secs, swallow, ping_ms, ping_only)
         }
         Some("receive") => match args.get(1).and_then(|s| s.parse::<u16>().ok()) {
             Some(port) => netcmd::run_receive(port),
