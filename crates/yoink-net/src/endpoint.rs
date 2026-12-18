@@ -193,6 +193,11 @@ fn describe_connection_error(e: &quinn::ConnectionError) -> String {
         quinn::ConnectionError::ConnectionClosed(c) => {
             format!("aborted by peer with code {}", c.error_code)
         }
+        // quinn's text for this variant appends the peer's reason phrase.
+        quinn::ConnectionError::TransportError(t) => match t.frame {
+            Some(frame) => format!("transport error {} in {frame}", t.code),
+            None => format!("transport error {}", t.code),
+        },
         other => other.to_string(),
     }
 }
@@ -1418,5 +1423,20 @@ mod tests {
 
         let too_big = vec![0u8; MAX_DATAGRAM_BYTES + 1];
         assert!(c.send_datagram(&too_big).is_err());
+    }
+
+    #[test]
+    fn connection_error_text_never_includes_peer_reason_bytes() {
+        let base = quinn::ConnectionError::TransportError(
+            quinn::TransportErrorCode::PROTOCOL_VIOLATION.into(),
+        );
+        let quinn::ConnectionError::TransportError(mut inner) = base else {
+            panic!("constructed a TransportError variant");
+        };
+        inner.reason = "PEER-CONTROLLED-TEXT".into();
+        let text =
+            TransportError::Connection(quinn::ConnectionError::TransportError(inner)).to_string();
+        assert!(!text.contains("PEER-CONTROLLED-TEXT"), "{text}");
+        assert!(text.contains("protocol compliance"), "{text}");
     }
 }
