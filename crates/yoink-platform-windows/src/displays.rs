@@ -262,6 +262,10 @@ fn run_watcher_thread(events: async_channel::Sender<()>, ready: mpsc::Sender<Opt
         // `Watcher::start` gave up waiting; clean up and exit.
         return;
     }
+    // A display change that landed between thread spawn and window
+    // creation was broadcast to nobody; this priming event makes the
+    // first `enumerate` after `events()` refresh regardless.
+    let _ = state.events.try_send(());
     pump_messages(&state);
 }
 
@@ -779,7 +783,11 @@ fn luid_to_u64(luid: windows::Win32::Foundation::LUID) -> u64 {
 /// Full monitor enumeration (spec 3.4).
 fn enumerate_monitors() -> Result<Vec<Monitor>, DisplaysError> {
     let hmonitors = enum_hmonitors()?;
-    let paths = query_path_joins()?;
+    // `QueryDisplayConfig` can legitimately fail where `EnumDisplayMonitors`
+    // still works (RDP/remote sessions, indirect-display drivers). Degrade
+    // to the `szDevice` fallback ids rather than reporting zero monitors
+    // on a machine with working displays — a degraded id beats none.
+    let paths = query_path_joins().unwrap_or_default();
     let mut monitors = Vec::with_capacity(hmonitors.len());
     for hmonitor in hmonitors {
         // A monitor that vanished mid-pass is correctly left out.
@@ -995,6 +1003,10 @@ mod tests {
             // owned by the watcher thread.
             unsafe { PostMessageW(Some(hwnd), WM_DISPLAYCHANGE, WPARAM(0), LPARAM(0)) }.unwrap();
         };
+
+        // The watcher primes one event at startup so callers re-enumerate
+        // even if a change raced the window creation; drain it here.
+        wait_for(&events, Duration::from_secs(2)).unwrap();
 
         // A burst of three collapse into exactly one event.
         post();
