@@ -27,6 +27,10 @@ pub use persistence::{
     save_saved_rooms, save_settings,
 };
 
+pub use yoink_net::discovery::DiscoveredRoom;
+pub use yoink_net::pairing::PairingCode;
+pub use yoink_net::trust::TrustedPeer;
+
 pub use room::{
     ANY_ROOM, JOIN_APPROVAL_TIMEOUT_MS, MEMBER_UNREACHABLE_EVICT_MS, MemberInfo, PendingJoin,
     RECONNECT_GIVE_UP_MS, RoomAction, RoomAdvert, RoomMachine,

@@ -3,9 +3,7 @@
 //! own thread and communicates only by messages, which keeps it testable
 //! without a UI and makes the later service/UI split cheap.
 //!
-//! This is the full phase 1 contract. Room commands are accepted but
-//! answered with [`Notice::NotYetAvailable`] until networking lands
-//! (P1-T7b).
+//! This is the full phase 1 contract.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -75,11 +73,11 @@ pub struct EngineConfig {
     pub secrets: Arc<dyn SecretStore>,
     /// Source of time for timestamps and timeouts.
     pub clock: Arc<dyn Clock>,
-    /// The local UDP address for the QUIC endpoint. Unused until
-    /// networking lands (P1-T7b).
+    /// The local UDP address for the QUIC endpoint. Port 0 picks a free
+    /// port; [`Snapshot::listen_port`] shows the one in use.
     pub bind_addr: SocketAddr,
-    /// Whether to advertise and browse rooms over mDNS. Unused until
-    /// networking lands (P1-T7b).
+    /// Whether to advertise and browse rooms over mDNS. Off in headless
+    /// tests, which join by address.
     pub enable_mdns: bool,
 }
 
@@ -188,6 +186,23 @@ pub enum Command {
     /// The user agreed to replace a damaged identity with a new one.
     /// Ignored unless [`Snapshot::identity_corrupted`] is set.
     ConfirmResetIdentity,
+    /// Test builds only: abruptly closes every control connection, as if
+    /// the network dropped, so tests can exercise reconnecting
+    /// deterministically.
+    #[cfg(test)]
+    SimulateLinkLoss,
+    /// Test builds only: makes this device lie about its own certificate
+    /// in the next `JoinRequest`, `Approved` or `RosterSync` it sends to
+    /// `to` (every one if `persistent`), as a malicious peer would.
+    #[cfg(test)]
+    TamperControl {
+        /// The receiver whose messages are tampered with.
+        to: DeviceId,
+        /// The certificate claimed instead of ours.
+        fake_fp: yoink_proto::CertFingerprint,
+        /// Tamper with every such message, not just the next.
+        persistent: bool,
+    },
 }
 
 /// Where this device is in the room lifecycle (spec 3.3).
@@ -221,9 +236,9 @@ pub enum Notice {
     /// The app keeps running with the values in memory, which are lost on
     /// exit.
     StorageUnavailable,
-    /// Rooms are not available in this build yet. Temporary: raised for
-    /// room commands until networking lands (P1-T7b), which removes it.
-    NotYetAvailable,
+    /// The network port could not be opened (another program may be using
+    /// it), so rooms cannot be created or joined until Yoink restarts.
+    NetworkUnavailable,
     /// This device is already in a room; leave it first.
     AlreadyInRoom,
     /// Another session for the same device is already connected.
@@ -335,6 +350,9 @@ pub struct Snapshot {
     pub active_room_name: Option<String>,
     /// The code joiners type in. `Some` only while hosting.
     pub host_pairing_code: Option<PairingCode>,
+    /// The UDP port this device listens on, shown for "join by address".
+    /// `None` while the network is unavailable.
+    pub listen_port: Option<u16>,
     /// Rooms seen on the local network.
     pub discovered: Vec<DiscoveredRoom>,
     /// Rooms joined before.
@@ -372,6 +390,7 @@ impl fmt::Debug for Snapshot {
                 "host_pairing_code",
                 &self.host_pairing_code.as_ref().map(|_| Redacted),
             )
+            .field("listen_port", &self.listen_port)
             .field("discovered", &self.discovered)
             .field("saved_rooms", &self.saved_rooms)
             .field("trusted_peers", &self.trusted_peers)
@@ -449,6 +468,12 @@ pub(crate) type SharedSnapshot = Arc<RwLock<Arc<Snapshot>>>;
 
 /// The UI-facing handle into the engine (spec 3.3). Cheap to clone; the
 /// engine thread exits when every clone is dropped.
+///
+/// Dropping the last clone closes every connection without a goodbye, so
+/// members of a hosted room only see the connection drop (they reconnect
+/// for 30 s, then give up). To quit cleanly, send [`Command::LeaveRoom`]
+/// and wait for a snapshot in [`RoomState::Idle`] first; members then see
+/// "room closed by host" at once.
 #[derive(Clone)]
 pub struct CoreHandle {
     /// Command channel into the engine thread.
@@ -523,6 +548,7 @@ impl Snapshot {
             room: RoomState::Idle,
             active_room_name: None,
             host_pairing_code: None,
+            listen_port: None,
             discovered: Vec::new(),
             saved_rooms: Vec::new(),
             trusted_peers: Vec::new(),
@@ -557,12 +583,12 @@ mod tests {
         assert_eq!(events.try_recv(), Err(TryRecvEventError::Empty));
 
         tx.try_send(Event::SnapshotChanged).unwrap();
-        tx.try_send(Event::Notice(Notice::NotYetAvailable)).unwrap();
+        tx.try_send(Event::Notice(Notice::AlreadyInRoom)).unwrap();
         tx.try_send(Event::Notice(Notice::RoomFull)).unwrap();
         assert_eq!(events.try_recv(), Ok(Event::SnapshotChanged));
         assert_eq!(
             events.recv_blocking(),
-            Ok(Event::Notice(Notice::NotYetAvailable))
+            Ok(Event::Notice(Notice::AlreadyInRoom))
         );
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_time()

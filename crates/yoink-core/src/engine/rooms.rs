@@ -1,0 +1,1072 @@
+//! The engine's room and network handling: room commands, network events,
+//! the tick, and carrying out the [`RoomAction`]s of the room machine.
+//!
+//! Links: [`LinkRegistry`] keeps one canonical connection per peer. Each
+//! accepted connection gets a control session task and a writer queue in
+//! `sessions`; events from a connection that is no longer canonical are
+//! ignored. Pins: the endpoint's [`PinSet`](yoink_net::PinSet) is always
+//! trusted peers ∪ the room's session fingerprints ∪ devices paired this
+//! run that could not be saved. Redialing: a member keeps one
+//! [`Redialer`] to the host while joining or in a room; it is paused
+//! while the host's canonical link is incoming and dropped on leaving.
+
+use std::collections::BTreeSet;
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
+
+use tokio::sync::{mpsc, watch};
+use tokio::time::timeout;
+use yoink_net::Alpn;
+use yoink_net::connector::{Direction, Offer, Redialer};
+use yoink_net::discovery::{AdvertisedRoom, MdnsAdvertiser, MdnsBrowser, sort_candidate_addrs};
+use yoink_net::endpoint::{
+    ERR_DUPLICATE, ERR_NORMAL, ERR_PROTOCOL, PeerConnection, TransportEndpoint,
+};
+use yoink_net::pairing::{HostPairingGate, PairingCode, PairingError};
+use yoink_net::trust::TrustedPeer;
+use yoink_proto::{
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion,
+    RoomId, WireDeviceInfo, WireMember,
+};
+
+use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
+use super::{Engine, HostLink, PendingPairing, Session, lock};
+use crate::contract::{Event, Notice, RoomState, RoomTarget};
+use crate::persistence::{MAX_SAVED_ROOMS, SavedRoom, save_saved_rooms};
+use crate::room::{RoomAction, RoomAdvert, RoomMachine};
+
+/// How long shutdown waits for close notifications to reach peers, so
+/// they notice at once instead of after the idle timeout.
+const SHUTDOWN_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Where a join goes, worked out from a [`RoomTarget`].
+struct ResolvedTarget {
+    /// The room asked for; `None` when joining by address.
+    room_id: Option<RoomId>,
+    /// Candidate addresses, best first.
+    addrs: Vec<SocketAddr>,
+    /// The host's id and certificate if it is already trusted, so no
+    /// pairing is needed.
+    trusted_host: Option<(DeviceId, CertFingerprint)>,
+    /// What the host's certificate must match when pairing.
+    check: HostCheck,
+    /// What to call the host in a notice.
+    label: String,
+}
+
+/// The notice for a failed join during pairing.
+fn join_failure_notice(failure: JoinFailure, label: String) -> Notice {
+    match failure {
+        JoinFailure::Unreachable => Notice::FirewallBlocked { peer_name: label },
+        JoinFailure::Rejected(code) => Notice::from_wire_error(code),
+        JoinFailure::Pairing(PairingError::InvalidCode) => Notice::PairingFailed,
+        JoinFailure::Pairing(PairingError::LockedOut { retry_after_secs }) => {
+            Notice::PairingLockedOut {
+                seconds: retry_after_secs,
+            }
+        }
+        JoinFailure::WrongHost | JoinFailure::Pairing(_) | JoinFailure::Transport => {
+            Notice::ProtocolError
+        }
+    }
+}
+
+impl Engine {
+    // ----- setup and teardown -----
+
+    /// Builds a fresh room machine for the current identity and name.
+    /// Only called while not in a room.
+    pub(super) fn rebuild_room_machine(&mut self) {
+        let name = self.device_name();
+        self.room = self.identity.as_ref().map(|identity| {
+            RoomMachine::new(
+                WireDeviceInfo {
+                    id: identity.device_id(),
+                    cert_fp: identity.cert_fingerprint(),
+                    name: name.clone(),
+                },
+                Arc::clone(&self.clock),
+            )
+        });
+        let remembered = self.remembered_devices();
+        if let Some(room) = &mut self.room {
+            room.set_remembered(remembered);
+        }
+        self.room_device_name = name;
+    }
+
+    /// Picks up a device name change once the device is out of any room.
+    pub(super) fn refresh_room_machine(&mut self) {
+        if self.room_state() == RoomState::Idle && self.room_device_name != self.device_name() {
+            self.rebuild_room_machine();
+        }
+    }
+
+    /// Devices the user chose to let into rooms without asking.
+    pub(super) fn remembered_devices(&self) -> BTreeSet<DeviceId> {
+        self.trust
+            .as_ref()
+            .map(|trust| {
+                trust
+                    .list()
+                    .into_iter()
+                    .filter(|p| p.remember_for_rooms)
+                    .map(|p| p.device_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Starts browsing for rooms when mDNS is on.
+    pub(super) fn start_discovery(&mut self) {
+        if !self.enable_mdns || self.browser.is_some() {
+            return;
+        }
+        let net = self.net_tx.clone();
+        let on_change = Box::new(move || {
+            // A full queue already holds a change to look at.
+            let _ = net.try_send(NetEvent::DiscoveryChanged);
+        });
+        match MdnsBrowser::start(Arc::clone(&self.discovery), on_change) {
+            Ok(browser) => self.browser = Some(browser),
+            Err(e) => tracing::warn!(error = %e, "mdns browsing unavailable"),
+        }
+    }
+
+    /// Binds the QUIC endpoint for the current identity and starts
+    /// accepting. A failure raises [`Notice::NetworkUnavailable`].
+    pub(super) fn start_endpoint(&mut self) {
+        self.recompute_pins();
+        let Some(identity) = &self.identity else {
+            return;
+        };
+        match TransportEndpoint::bind(self.bind_addr, identity, self.pins.clone()) {
+            Ok(endpoint) => {
+                let endpoint = Arc::new(endpoint);
+                self.listen_port = endpoint.local_addr().ok().map(|addr| addr.port());
+                tracing::info!(port = ?self.listen_port, "listening");
+                self.accept_task = Some(tokio::spawn(net::accept_loop(
+                    Arc::clone(&endpoint),
+                    self.net_tx.clone(),
+                )));
+                self.endpoint = Some(endpoint);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the network endpoint could not be opened");
+                self.raise(Notice::NetworkUnavailable);
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Closes the endpoint and every connection on it.
+    pub(super) fn stop_endpoint(&mut self) {
+        self.host_link = None;
+        if let Some(pairing) = self.pending_pairing.take() {
+            pairing.task.abort();
+        }
+        if let Some(task) = self.accept_task.take() {
+            task.abort();
+        }
+        self.sessions.clear();
+        if let Some(endpoint) = self.endpoint.take() {
+            endpoint.close();
+        }
+        self.listen_port = None;
+        self.dirty = true;
+    }
+
+    /// Stops networking when the last handle is gone. Connections close
+    /// at once (members see the connection drop and start reconnecting);
+    /// close notifications get a moment to go out.
+    ///
+    /// No goodbye is sent: a host's members go to `Reconnecting` and give
+    /// up after 30 s. For members to see "room closed by host" (or the
+    /// host to see a member leave) at once, the UI must send
+    /// `Command::LeaveRoom` and wait for a snapshot in `RoomState::Idle`
+    /// before dropping the last `CoreHandle`.
+    pub(super) async fn shutdown(&mut self) {
+        self.advertiser = None;
+        self.browser = None;
+        let endpoint = self.endpoint.clone();
+        self.stop_endpoint();
+        if let Some(endpoint) = endpoint {
+            let _ = timeout(SHUTDOWN_FLUSH, endpoint.wait_idle()).await;
+        }
+    }
+
+    /// Our `Hello` for every channel.
+    fn local_hello(&self) -> Option<Hello> {
+        let identity = self.identity.as_ref()?;
+        Some(Hello {
+            version: ProtocolVersion::V1,
+            capabilities: Capabilities::default(),
+            device: WireDeviceInfo {
+                id: identity.device_id(),
+                cert_fp: identity.cert_fingerprint(),
+                name: self.device_name(),
+            },
+        })
+    }
+
+    /// Replaces the endpoint's pins with trusted peers, the room's session
+    /// fingerprints and unsaved pairings.
+    pub(super) fn recompute_pins(&mut self) {
+        let mut pins: BTreeSet<CertFingerprint> = self
+            .trust
+            .as_ref()
+            .map(|trust| trust.list().into_iter().map(|p| p.cert_fp).collect())
+            .unwrap_or_default();
+        pins.extend(self.session_fps.iter().copied());
+        pins.extend(self.unsaved_pins.iter().copied());
+        self.pins.replace_all(pins);
+    }
+
+    /// The code to show while hosting.
+    pub(super) fn current_code(&self) -> Option<PairingCode> {
+        if self.room_state() != RoomState::Hosting {
+            return None;
+        }
+        let gate = self.gate.as_ref()?;
+        lock(gate).active_code().ok().cloned()
+    }
+
+    // ----- room commands -----
+
+    /// Whether room commands can run; raises the reason if not.
+    fn room_ready(&mut self) -> bool {
+        let notice = if self.identity_corrupted {
+            Notice::IdentityCorrupted
+        } else if self.identity.is_none() || self.room.is_none() {
+            // The identity could not be created (storage problem).
+            Notice::StorageUnavailable
+        } else if self.endpoint.is_none() {
+            Notice::NetworkUnavailable
+        } else {
+            return true;
+        };
+        self.raise(notice);
+        false
+    }
+
+    /// Hosts a new room.
+    pub(super) fn create_room(&mut self, name: &str) {
+        if !self.room_ready() {
+            return;
+        }
+        if self.room_state() != RoomState::Idle {
+            self.raise(Notice::AlreadyInRoom);
+            return;
+        }
+        let gate = match HostPairingGate::new(Arc::clone(&self.clock)) {
+            Ok(gate) => gate,
+            Err(e) => {
+                tracing::error!(error = %e, "no pairing code could be drawn");
+                self.raise(Notice::ProtocolError);
+                return;
+            }
+        };
+        let port = self.listen_port.unwrap_or_default();
+        let remembered = self.remembered_devices();
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        room.set_remembered(remembered);
+        match room.create_room(name, port) {
+            Ok(actions) => {
+                self.gate = Some(Arc::new(Mutex::new(gate)));
+                self.apply(actions);
+            }
+            Err(notice) => self.raise(notice),
+        }
+    }
+
+    /// Joins a room: at once if the host is trusted, else after pairing.
+    pub(super) fn join_room(&mut self, target: RoomTarget, code: Option<PairingCode>) {
+        if !self.room_ready() {
+            return;
+        }
+        if self.room_state() != RoomState::Idle {
+            self.raise(Notice::AlreadyInRoom);
+            return;
+        }
+        let resolved = match self.resolve_target(target) {
+            Ok(resolved) => resolved,
+            Err(notice) => {
+                self.raise(notice);
+                return;
+            }
+        };
+        if let Some((host, host_fp)) = resolved.trusted_host {
+            if resolved.addrs.is_empty() {
+                self.raise(Notice::FirewallBlocked {
+                    peer_name: resolved.label,
+                });
+                return;
+            }
+            self.begin_join(resolved.room_id, host, host_fp, resolved.addrs);
+            return;
+        }
+        let Some(code) = code else {
+            self.raise(Notice::AuthenticationRequired);
+            return;
+        };
+        if resolved.addrs.is_empty() {
+            self.raise(Notice::FirewallBlocked {
+                peer_name: resolved.label,
+            });
+            return;
+        }
+        let (Some(endpoint), Some(hello)) = (self.endpoint.clone(), self.local_hello()) else {
+            return;
+        };
+        self.next_attempt += 1;
+        let id = self.next_attempt;
+        let job = JoinerJob {
+            attempt: id,
+            endpoint,
+            addrs: resolved.addrs.clone(),
+            check: resolved.check,
+            code,
+            hello,
+        };
+        let task = tokio::spawn(net::joiner_pairing(job, self.net_tx.clone()));
+        self.pending_pairing = Some(PendingPairing {
+            id,
+            room_id: resolved.room_id,
+            addrs: resolved.addrs,
+            label: resolved.label,
+            task,
+        });
+        self.dirty = true;
+    }
+
+    /// Works out where a join goes.
+    fn resolve_target(&self, target: RoomTarget) -> Result<ResolvedTarget, Notice> {
+        match target {
+            RoomTarget::Address(addr) => Ok(ResolvedTarget {
+                room_id: None,
+                addrs: vec![addr],
+                trusted_host: None,
+                check: HostCheck::Any,
+                label: addr.to_string(),
+            }),
+            RoomTarget::Discovered {
+                room_id,
+                host_fp_prefix,
+            } => {
+                let prefix = host_fp_prefix.to_ascii_lowercase();
+                let seen = lock(&self.discovery)
+                    .rooms()
+                    .into_iter()
+                    .find(|r| r.room_id == room_id && r.host_fp_prefix == prefix);
+                // The prefix only picks the trusted peer; the redialer then
+                // insists on its full certificate.
+                let trusted_host = self.trust.as_ref().and_then(|trust| {
+                    trust
+                        .list()
+                        .into_iter()
+                        .find(|p| p.cert_fp.prefix_hex() == prefix)
+                        .map(|p| (p.device_id, p.cert_fp))
+                });
+                let (addrs, label) = match seen {
+                    Some(room) => (sort_candidate_addrs(&room.addrs, &[]), room.host_name),
+                    None => (Vec::new(), prefix.clone()),
+                };
+                Ok(ResolvedTarget {
+                    room_id: Some(room_id),
+                    addrs,
+                    trusted_host,
+                    check: HostCheck::Prefix(prefix),
+                    label,
+                })
+            }
+            RoomTarget::Saved(room_id) => {
+                let saved = self
+                    .view
+                    .saved_rooms
+                    .iter()
+                    .find(|r| r.room_id == room_id)
+                    .ok_or(Notice::ProtocolError)?;
+                let fp = saved.host_cert_fp;
+                let trusted = self
+                    .trust
+                    .as_ref()
+                    .is_some_and(|t| t.is_fingerprint_pinned(&fp))
+                    || self.unsaved_pins.contains(&fp);
+                Ok(ResolvedTarget {
+                    room_id: Some(room_id),
+                    addrs: saved.last_addrs.clone(),
+                    trusted_host: trusted.then_some((saved.host_device_id, fp)),
+                    check: HostCheck::Exact(fp),
+                    label: saved.host_name.clone(),
+                })
+            }
+        }
+    }
+
+    /// Starts joining a trusted host and dials it.
+    fn begin_join(
+        &mut self,
+        room_id: Option<RoomId>,
+        host: DeviceId,
+        host_fp: CertFingerprint,
+        addrs: Vec<SocketAddr>,
+    ) {
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        match room.begin_join(room_id, host) {
+            Ok(actions) => {
+                self.start_host_link(host, host_fp, addrs);
+                self.apply(actions);
+            }
+            Err(notice) => self.raise(notice),
+        }
+    }
+
+    /// The host's answer to a join request.
+    pub(super) fn answer_join(&mut self, device: DeviceId, allow: bool, remember: bool) {
+        if !self.room_ready() {
+            return;
+        }
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        let request = room
+            .pending_joins()
+            .iter()
+            .find(|p| p.device_id == device)
+            .cloned();
+        match room.answer_join(device, allow, remember) {
+            Ok(actions) => {
+                let admitted = room.roster().iter().any(|m| m.device_id == device);
+                // The request's certificate was checked against its
+                // connection on arrival; it must still be the one the
+                // device is connected with before it is remembered.
+                if let (true, true, Some(request)) = (allow && remember, admitted, request)
+                    && self.link_fp(&device) == Some(request.cert_fp)
+                {
+                    self.trust_peer(request.device_id, request.cert_fp, request.name, true);
+                }
+                self.apply(actions);
+            }
+            Err(notice) => self.raise(notice),
+        }
+    }
+
+    /// Leaves the room, or stops a join still pairing.
+    pub(super) fn leave_room(&mut self) {
+        if !self.room_ready() {
+            return;
+        }
+        if let Some(pairing) = self.pending_pairing.take() {
+            pairing.task.abort();
+            self.dirty = true;
+        }
+        if let Some(room) = &mut self.room {
+            let actions = room.leave_room();
+            self.apply(actions);
+        }
+    }
+
+    /// Removes a member from the hosted room.
+    pub(super) fn remove_member(&mut self, device: DeviceId) {
+        if !self.room_ready() {
+            return;
+        }
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        match room.remove_member(device) {
+            Ok(actions) => self.apply(actions),
+            Err(notice) => self.raise(notice),
+        }
+    }
+
+    // ----- network events -----
+
+    /// Handles one event from a network task.
+    pub(super) fn on_net(&mut self, event: NetEvent) {
+        match event {
+            NetEvent::Incoming(conn) => match conn.alpn {
+                Alpn::Pair => self.accept_pairing(conn),
+                Alpn::Yoink => self.adopt_link(conn, Direction::Incoming),
+            },
+            NetEvent::Outgoing(conn) => {
+                let wanted = self
+                    .host_link
+                    .as_ref()
+                    .is_some_and(|link| link.host == conn.peer_device_id);
+                if wanted {
+                    self.adopt_link(conn, Direction::Outgoing);
+                } else {
+                    conn.close(ERR_NORMAL, b"not needed");
+                }
+            }
+            NetEvent::Paired {
+                device_id,
+                cert_fp,
+                name,
+            } => {
+                self.pairings_in_flight = self.pairings_in_flight.saturating_sub(1);
+                self.trust_peer(device_id, cert_fp, name, false);
+            }
+            NetEvent::PairFailed => {
+                self.pairings_in_flight = self.pairings_in_flight.saturating_sub(1);
+                // The attempt used up the code.
+                self.dirty = true;
+            }
+            NetEvent::JoinerPaired {
+                attempt,
+                host_device_id,
+                host_fp,
+                host_name,
+                addr,
+            } => {
+                let Some(pairing) = self.take_pairing(attempt) else {
+                    return;
+                };
+                tracing::info!(host = %host_fp.prefix_hex(), "paired with host");
+                self.trust_peer(host_device_id, host_fp, host_name, false);
+                let mut addrs = vec![addr];
+                addrs.extend(pairing.addrs.iter().filter(|a| **a != addr));
+                self.begin_join(pairing.room_id, host_device_id, host_fp, addrs);
+            }
+            NetEvent::JoinerFailed { attempt, failure } => {
+                if let Some(pairing) = self.take_pairing(attempt) {
+                    self.raise(join_failure_notice(failure, pairing.label));
+                }
+            }
+            NetEvent::ControlUp {
+                peer,
+                stable_id,
+                addrs,
+            } => {
+                if self.is_current(&peer, stable_id)
+                    && let Some(room) = &mut self.room
+                {
+                    let actions = room.on_control_connected(peer, addrs);
+                    self.apply(actions);
+                }
+            }
+            NetEvent::Control {
+                peer,
+                stable_id,
+                msg,
+            } => {
+                if !self.is_current(&peer, stable_id) {
+                    return;
+                }
+                if !self.certificates_match_link(peer, &msg) {
+                    tracing::debug!(
+                        peer = %peer.short_hex(),
+                        "control message names a certificate the connection did not prove; dropped"
+                    );
+                    if let Some(conn) = self.links.get(&peer) {
+                        conn.close(ERR_PROTOCOL, b"certificate mismatch");
+                    }
+                    return;
+                }
+                if let Some(room) = &mut self.room {
+                    let actions = room.on_control_message(peer, msg);
+                    self.apply(actions);
+                }
+            }
+            NetEvent::ControlDown(conn) => self.on_control_down(&conn),
+            NetEvent::DiscoveryChanged => self.refresh_discovered(),
+        }
+    }
+
+    /// The pending pairing for `attempt`, removed; `None` if it is stale.
+    fn take_pairing(&mut self, attempt: u64) -> Option<PendingPairing> {
+        if self.pending_pairing.as_ref().map(|p| p.id) != Some(attempt) {
+            return None;
+        }
+        self.dirty = true;
+        self.pending_pairing.take()
+    }
+
+    /// Whether `stable_id` is the peer's canonical connection.
+    fn is_current(&self, peer: &DeviceId, stable_id: usize) -> bool {
+        self.links.get(peer).map(PeerConnection::stable_id) == Some(stable_id)
+    }
+
+    /// The certificate the peer's current connection proved in its TLS
+    /// handshake.
+    fn link_fp(&self, peer: &DeviceId) -> Option<CertFingerprint> {
+        self.links.get(peer).map(|conn| conn.peer_fp)
+    }
+
+    /// Checks the certificates a control message claims against what the
+    /// transport proved, before the room machine sees it (invariant I8).
+    /// Messages carry fingerprints as plain data; only the TLS handshake
+    /// proves one, so every fingerprint that ends up in a prompt, the
+    /// trust store, the roster or a saved room must pass here first.
+    ///
+    /// - `JoinRequest`: the sender must name itself with exactly the
+    ///   certificate of its connection.
+    /// - `Approved` and `RosterSync`: the sender's own roster entry (the
+    ///   host's) must carry the certificate of its connection, and our own
+    ///   entry ours. The other members' certificates cannot be checked
+    ///   here: they come from the host, which is the trust anchor for the
+    ///   room (it verified each one against that member's connection
+    ///   before admitting it).
+    fn certificates_match_link(&self, peer: DeviceId, msg: &ControlMessage) -> bool {
+        let Some(link_fp) = self.link_fp(&peer) else {
+            return false;
+        };
+        let own = self
+            .identity
+            .as_ref()
+            .map(|identity| (identity.device_id(), identity.cert_fingerprint()));
+        let roster_ok = |members: &[WireMember]| {
+            members.iter().all(|member| {
+                let device = &member.device;
+                if device.id == peer {
+                    device.cert_fp == link_fp
+                } else if let Some((own_id, own_fp)) = own
+                    && device.id == own_id
+                {
+                    device.cert_fp == own_fp
+                } else {
+                    true
+                }
+            })
+        };
+        match msg {
+            ControlMessage::JoinRequest { device, .. } => {
+                device.id == peer && device.cert_fp == link_fp
+            }
+            ControlMessage::JoinDecision(JoinDecision::Approved { members, .. })
+            | ControlMessage::RosterSync { members, .. } => roster_ok(members),
+            _ => true,
+        }
+    }
+
+    /// Serves an incoming pairing connection while hosting.
+    fn accept_pairing(&mut self, conn: PeerConnection) {
+        let gate = match (&self.gate, self.room_state()) {
+            (Some(gate), RoomState::Hosting) => Arc::clone(gate),
+            _ => {
+                conn.close(ERR_PROTOCOL, b"not hosting");
+                return;
+            }
+        };
+        if self.pairings_in_flight >= net::MAX_CONCURRENT_PAIRINGS {
+            tracing::debug!("pairing refused: too many in flight");
+            conn.close(ERR_NORMAL, b"busy");
+            return;
+        }
+        let (Some(hello), Some(identity)) = (self.local_hello(), self.identity.as_ref()) else {
+            conn.close(ERR_NORMAL, b"unavailable");
+            return;
+        };
+        let host_fp = identity.cert_fingerprint();
+        self.pairings_in_flight += 1;
+        tokio::spawn(net::host_pairing(
+            conn,
+            hello,
+            gate,
+            host_fp,
+            self.pins.clone(),
+            self.net_tx.clone(),
+        ));
+    }
+
+    /// Offers a `yoink/1` connection to the registry and, if it becomes
+    /// the canonical link, starts its control session.
+    fn adopt_link(&mut self, conn: PeerConnection, direction: Direction) {
+        let peer = conn.peer_device_id;
+        let stable_id = conn.stable_id();
+        match self.links.offer(conn.clone(), direction) {
+            Offer::Rejected => conn.close(ERR_DUPLICATE, b"duplicate"),
+            Offer::Accepted { replaced } => {
+                if let Some(old) = replaced {
+                    old.close(ERR_DUPLICATE, b"replaced");
+                    // The old link's own disconnect is now stale and will
+                    // be ignored, so report it here.
+                    self.on_link_replaced(peer);
+                }
+                if self.sessions.get(&peer).map(|s| s.stable_id) == Some(stable_id) {
+                    return;
+                }
+                let Some(hello) = self.local_hello() else {
+                    self.links.remove_if_current(&peer, stable_id);
+                    conn.close(ERR_NORMAL, b"unavailable");
+                    return;
+                };
+                let (writer, outbox) = mpsc::channel(net::WRITER_QUEUE);
+                self.sessions.insert(peer, Session { stable_id, writer });
+                tokio::spawn(net::control_session(
+                    conn,
+                    direction,
+                    hello,
+                    self.net_tx.clone(),
+                    outbox,
+                ));
+                if direction == Direction::Incoming
+                    && let Some(link) = &self.host_link
+                    && link.host == peer
+                {
+                    link.redialer.pause();
+                }
+            }
+        }
+    }
+
+    /// A new connection replaced a peer's canonical link before the old
+    /// one's disconnect was handled. For an established session (our
+    /// host while joined, or an online member while hosting) that counts
+    /// as a lost connection, so the member asks to rejoin on the new link
+    /// and the host marks it online again; otherwise a member could stay
+    /// "joined" on a link the host considers gone. A joiner still waiting
+    /// or a pending request just carries on over the new link.
+    fn on_link_replaced(&mut self, peer: DeviceId) {
+        let is_host = self
+            .host_link
+            .as_ref()
+            .is_some_and(|link| link.host == peer);
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        let established = match room.state() {
+            RoomState::Joined => is_host,
+            RoomState::Hosting => room
+                .roster()
+                .iter()
+                .any(|m| m.device_id == peer && m.online && !m.is_host),
+            _ => false,
+        };
+        if established {
+            let actions = room.on_peer_disconnected(peer);
+            self.apply(actions);
+        }
+    }
+
+    /// The certificate a device is known by: its trust entry, else its
+    /// current connection.
+    pub(super) fn known_fp(&self, device: &DeviceId) -> Option<CertFingerprint> {
+        self.trust
+            .as_ref()
+            .and_then(|trust| trust.get(device))
+            .map(|peer| peer.cert_fp)
+            .or_else(|| self.link_fp(device))
+    }
+
+    /// After the user forgot a paired device: it is no longer pinned or
+    /// remembered, and a live link to it is closed unless it is in the
+    /// current room. A roster member keeps its session, because the room
+    /// still vouches for it (its certificate stays pinned through
+    /// `AllowSessionFingerprints` until it leaves); it must pair again for
+    /// any later room. Closing goes through the normal disconnect path,
+    /// so a pending join request from it is dropped too.
+    pub(super) fn after_device_forgotten(&mut self, device: DeviceId, fp: Option<CertFingerprint>) {
+        if let Some(fp) = fp {
+            self.unsaved_pins.remove(&fp);
+        }
+        self.recompute_pins();
+        let remembered = self.remembered_devices();
+        let in_room = match &mut self.room {
+            Some(room) => {
+                room.set_remembered(remembered);
+                room.roster().iter().any(|m| m.device_id == device)
+            }
+            None => false,
+        };
+        if !in_room && let Some(conn) = self.links.get(&device) {
+            tracing::debug!(peer = %device.short_hex(), "closing the link to a forgotten device");
+            conn.close(ERR_NORMAL, b"forgotten");
+        }
+        self.dirty = true;
+    }
+
+    /// A control connection ended.
+    fn on_control_down(&mut self, conn: &PeerConnection) {
+        let peer = conn.peer_device_id;
+        let stable_id = conn.stable_id();
+        if !self.links.remove_if_current(&peer, stable_id) {
+            return;
+        }
+        if self.sessions.get(&peer).map(|s| s.stable_id) == Some(stable_id) {
+            self.sessions.remove(&peer);
+        }
+        if let Some(link) = &self.host_link
+            && link.host == peer
+        {
+            link.redialer.resume();
+        }
+        if let Some(room) = &mut self.room {
+            let actions = room.on_peer_disconnected(peer);
+            self.apply(actions);
+        }
+    }
+
+    /// Starts the redialer that keeps a link to the host.
+    fn start_host_link(
+        &mut self,
+        host: DeviceId,
+        host_fp: CertFingerprint,
+        addrs: Vec<SocketAddr>,
+    ) {
+        let Some(endpoint) = self.endpoint.clone() else {
+            return;
+        };
+        let (addrs_tx, addrs_rx) = watch::channel(addrs);
+        let (out_tx, out_rx) = mpsc::channel(net::REDIAL_QUEUE);
+        let redialer = Redialer::spawn(endpoint, Alpn::Yoink, host_fp, addrs_rx, out_tx);
+        let forward = tokio::spawn(net::forward_redialed(out_rx, self.net_tx.clone()));
+        self.host_link = Some(HostLink {
+            host,
+            redialer,
+            forward,
+            _addrs: addrs_tx,
+        });
+    }
+
+    /// Stores a paired device in the trust store (keeping an earlier
+    /// "remember for rooms" choice for the same certificate) and pins it.
+    fn trust_peer(
+        &mut self,
+        device_id: DeviceId,
+        cert_fp: CertFingerprint,
+        name: String,
+        remember_for_rooms: bool,
+    ) {
+        let existing = self
+            .trust
+            .as_ref()
+            .and_then(|t| t.get(&device_id))
+            .filter(|p| p.cert_fp == cert_fp)
+            .cloned();
+        let peer = TrustedPeer {
+            device_id,
+            cert_fp,
+            name,
+            paired_unix_secs: existing
+                .as_ref()
+                .map_or_else(|| self.clock.unix_secs(), |p| p.paired_unix_secs),
+            remember_for_rooms: remember_for_rooms
+                || existing.is_some_and(|p| p.remember_for_rooms),
+        };
+        let saved = self.trust.as_mut().map(|trust| trust.upsert(peer));
+        if !matches!(saved, Some(Ok(()))) {
+            if let Some(Err(e)) = saved {
+                tracing::warn!(error = %e, "paired device could not be saved");
+            }
+            self.unsaved_pins.insert(cert_fp);
+            self.raise(Notice::StorageUnavailable);
+        }
+        self.recompute_pins();
+        self.dirty = true;
+    }
+
+    // ----- timers -----
+
+    /// The periodic tick: room timers, code rotation, discovery expiry.
+    pub(super) fn on_tick(&mut self) {
+        if let Some(room) = &mut self.room {
+            let actions = room.on_tick();
+            if !actions.is_empty() {
+                self.apply(actions);
+            }
+        }
+        if self.current_code() != self.view.host_pairing_code {
+            self.dirty = true;
+        }
+        if lock(&self.discovery).prune_expired() {
+            self.refresh_discovered();
+        }
+    }
+
+    /// Copies the discovered rooms into the snapshot, without our own.
+    fn refresh_discovered(&mut self) {
+        let own = (self.room_state() == RoomState::Hosting)
+            .then(|| self.room.as_ref().and_then(RoomMachine::room_id))
+            .flatten();
+        let rooms: Vec<_> = lock(&self.discovery)
+            .rooms()
+            .into_iter()
+            .filter(|r| Some(r.room_id) != own)
+            .collect();
+        if rooms != self.view.discovered {
+            self.view.discovered = rooms;
+            self.dirty = true;
+        }
+    }
+
+    // ----- room actions -----
+
+    /// Carries out what the room machine asked for.
+    fn apply(&mut self, actions: Vec<RoomAction>) {
+        for action in actions {
+            match action {
+                RoomAction::SendControl { to, msg } => self.send_control(to, msg),
+                RoomAction::DisconnectPeer { peer } => self.disconnect_peer(peer),
+                RoomAction::AllowSessionFingerprints(fps) => {
+                    self.session_fps = fps;
+                    self.recompute_pins();
+                }
+                RoomAction::StartAdvertising(advert) => self.advertise(&advert),
+                RoomAction::StopAdvertising => self.advertiser = None,
+                RoomAction::EmitNotice(notice) => self.raise(notice),
+                RoomAction::EmitJoinRequested {
+                    device_id,
+                    name,
+                    fp_prefix,
+                } => self.outbox.push(Event::JoinRequested {
+                    device_id,
+                    name,
+                    fp_prefix,
+                }),
+                RoomAction::SaveRoom(saved) => self.save_room(saved),
+            }
+        }
+        self.after_room_change();
+        self.dirty = true;
+    }
+
+    /// Drops what only made sense in the previous room state.
+    fn after_room_change(&mut self) {
+        let state = self.room_state();
+        if !matches!(
+            state,
+            RoomState::Joining | RoomState::Joined | RoomState::Reconnecting
+        ) {
+            self.host_link = None;
+        }
+        if state != RoomState::Hosting {
+            self.gate = None;
+            self.advertiser = None;
+        }
+        if state == RoomState::Idle {
+            if !self.session_fps.is_empty() {
+                self.session_fps.clear();
+                self.recompute_pins();
+            }
+            self.refresh_room_machine();
+        }
+    }
+
+    /// Queues a control message for a peer's current session.
+    fn send_control(&mut self, to: DeviceId, msg: ControlMessage) {
+        #[cfg(test)]
+        let msg = self.tamper_outgoing(to, msg);
+        match self.sessions.get(&to) {
+            Some(session) => {
+                if session.writer.try_send(msg).is_err() {
+                    tracing::debug!(peer = %to.short_hex(), "control queue full or closed; message dropped");
+                }
+            }
+            None => tracing::debug!(peer = %to.short_hex(), "no session; message dropped"),
+        }
+    }
+
+    /// Closes the peer's current link after what was queued for it is
+    /// sent.
+    fn disconnect_peer(&mut self, peer: DeviceId) {
+        let session = self.sessions.remove(&peer);
+        if let Some(conn) = self.links.get(&peer).cloned() {
+            self.links.remove_if_current(&peer, conn.stable_id());
+            if session.is_none() {
+                conn.close(ERR_NORMAL, b"bye");
+            }
+        }
+        // Dropping the session's queue lets its writer flush and close.
+        drop(session);
+    }
+
+    /// Starts or updates the mDNS advert for the hosted room.
+    fn advertise(&mut self, advert: &RoomAdvert) {
+        if !self.enable_mdns {
+            return;
+        }
+        let Some(identity) = &self.identity else {
+            return;
+        };
+        let host_name = self.device_name();
+        let room = AdvertisedRoom {
+            protocol_major: ProtocolVersion::V1.major,
+            room_id: advert.room_id,
+            room_name: advert.room_name.clone(),
+            host_name: host_name.clone(),
+            member_count: advert.member_count,
+            host_fp_prefix: identity.cert_fingerprint().prefix_hex(),
+            port: advert.port,
+        };
+        match &mut self.advertiser {
+            Some(advertiser) => {
+                if let Err(e) = advertiser.update(&room) {
+                    tracing::warn!(error = %e, "mdns advert could not be updated");
+                }
+            }
+            None => match MdnsAdvertiser::start(&room, &host_name) {
+                Ok(advertiser) => self.advertiser = Some(advertiser),
+                Err(e) => tracing::warn!(error = %e, "mdns advertising unavailable"),
+            },
+        }
+    }
+
+    /// Stores a joined room, most recent first.
+    fn save_room(&mut self, saved: SavedRoom) {
+        // Only a host certificate its connection proved is ever stored.
+        if self.link_fp(&saved.host_device_id) != Some(saved.host_cert_fp) {
+            tracing::debug!(
+                host = %saved.host_device_id.short_hex(),
+                "room not saved: host certificate does not match its connection"
+            );
+            return;
+        }
+        let rooms = &mut self.view.saved_rooms;
+        rooms.retain(|r| r.room_id != saved.room_id);
+        rooms.insert(0, saved);
+        rooms.truncate(MAX_SAVED_ROOMS);
+        if let Err(e) = save_saved_rooms(&self.paths, &self.view.saved_rooms) {
+            tracing::warn!(error = %e, "saved rooms could not be written");
+            self.raise(Notice::StorageUnavailable);
+        }
+    }
+
+    /// Test builds: rewrites our own certificate in a message to the
+    /// tampered receiver, as a lying peer would.
+    #[cfg(test)]
+    fn tamper_outgoing(&mut self, to: DeviceId, mut msg: ControlMessage) -> ControlMessage {
+        let (Some(tamper), Some(identity)) = (&self.tamper, &self.identity) else {
+            return msg;
+        };
+        if tamper.to != to {
+            return msg;
+        }
+        let own = identity.device_id();
+        let fake = tamper.fake_fp;
+        let tampered = match &mut msg {
+            ControlMessage::JoinRequest { device, .. } => {
+                device.cert_fp = fake;
+                true
+            }
+            ControlMessage::JoinDecision(JoinDecision::Approved { members, .. })
+            | ControlMessage::RosterSync { members, .. } => {
+                for member in members.iter_mut().filter(|m| m.device.id == own) {
+                    member.device.cert_fp = fake;
+                }
+                true
+            }
+            _ => false,
+        };
+        if tampered && !tamper.persistent {
+            self.tamper = None;
+        }
+        msg
+    }
+
+    /// Test builds: closes every control connection abruptly.
+    #[cfg(test)]
+    pub(super) fn simulate_link_loss(&mut self) {
+        let peers: Vec<DeviceId> = self.sessions.keys().copied().collect();
+        for peer in peers {
+            if let Some(conn) = self.links.get(&peer) {
+                conn.close(ERR_NORMAL, b"link lost");
+            }
+        }
+    }
+}

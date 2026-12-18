@@ -5,29 +5,42 @@
 //!
 //! The thread runs a multi-thread Tokio runtime but drives the engine
 //! itself with `block_on`, so engine state never leaves the `yoink-core`
-//! thread and needs no locks. The worker threads are for tasks the engine
-//! spawns (the QUIC endpoint and connections from P1-T7b), so the engine's
-//! synchronous file writes never stall network I/O.
-//!
-//! Room commands are answered with [`Notice::NotYetAvailable`] until
-//! networking lands (P1-T7b).
+//! thread and needs no locks. The worker threads run the network tasks
+//! the engine spawns (accept loop, control sessions, pairing, redialers),
+//! so the engine's synchronous file writes never stall network I/O. Those
+//! tasks report back only through one channel of [`net::NetEvent`]s; the
+//! run loop selects over commands, network events and a one-second tick.
 
-use std::collections::BTreeMap;
-use std::sync::{Arc, mpsc};
+mod net;
+mod rooms;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::SocketAddr;
+use std::sync::{Arc, Mutex, PoisonError, mpsc as std_mpsc};
 use std::thread;
+use std::time::Duration;
 
+use tokio::sync::{mpsc, watch};
+use tokio::task::JoinHandle;
+use yoink_net::connector::{LinkRegistry, RedialerHandle};
+use yoink_net::discovery::{DiscoveryTable, MdnsAdvertiser, MdnsBrowser};
+use yoink_net::endpoint::{PinSet, TransportEndpoint};
 use yoink_net::identity::{DeviceIdentity, IdentityError, IdentityStore, default_device_name};
+use yoink_net::pairing::HostPairingGate;
 use yoink_net::trust::TrustStore;
-use yoink_platform::AppPaths;
-use yoink_proto::{DeviceId, MAX_NAME_CHARS, sanitize_name};
+use yoink_platform::{AppPaths, Clock};
+use yoink_proto::{
+    CertFingerprint, ControlMessage, DeviceId, MAX_NAME_CHARS, RoomId, sanitize_name,
+};
 
 use crate::contract::{
-    Command, DeviceInfo, EngineConfig, Event, MAX_NOTICES, Notice, Settings, SharedSnapshot,
-    Snapshot,
+    Command, DeviceInfo, EngineConfig, Event, MAX_NOTICES, Notice, RoomState, Settings,
+    SharedSnapshot, Snapshot,
 };
 use crate::persistence::{
     MAX_PER_DEVICE_ENTRIES, PersistedSettings, load_saved_rooms, load_settings, save_settings,
 };
+use crate::room::RoomMachine;
 
 /// Tokio worker threads beside the engine thread. The engine loop itself
 /// runs on the `yoink-core` thread; two workers carry the network tasks
@@ -36,6 +49,11 @@ const ENGINE_WORKER_THREADS: usize = 2;
 
 /// The device id shown while this device has no usable identity.
 const NO_DEVICE_ID: DeviceId = DeviceId([0; 32]);
+
+/// How often the room timers, the host's code rotation and discovery
+/// expiry are checked. The timers read the injected clock, so this only
+/// bounds how late a timeout is noticed.
+const TICK_INTERVAL: Duration = Duration::from_secs(1);
 
 /// Starts the engine thread and returns once it has published its first
 /// snapshot, or once it has failed to start. A failed start drops
@@ -46,7 +64,7 @@ pub(crate) fn start(
     events: async_channel::Sender<Event>,
     snapshot: SharedSnapshot,
 ) {
-    let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+    let (ready_tx, ready_rx) = std_mpsc::sync_channel::<()>(1);
     let spawned = thread::Builder::new()
         .name("yoink-core".into())
         .spawn(move || run_thread(config, commands, events, snapshot, ready_tx));
@@ -66,7 +84,7 @@ fn run_thread(
     commands: async_channel::Receiver<Command>,
     events: async_channel::Sender<Event>,
     snapshot: SharedSnapshot,
-    ready: mpsc::SyncSender<()>,
+    ready: std_mpsc::SyncSender<()>,
 ) {
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(ENGINE_WORKER_THREADS)
@@ -80,17 +98,81 @@ fn run_thread(
             return;
         }
     };
-    let mut engine = Engine::load(config, events, snapshot);
+    // Loading binds the endpoint and spawns its accept task, which needs
+    // the runtime; the first snapshot then already shows the port.
+    let mut engine = {
+        let _context = runtime.enter();
+        Engine::load(config, events, snapshot)
+    };
     engine.publish();
     let _ = ready.send(());
     runtime.block_on(engine.run(commands));
     tracing::info!("engine stopped: every handle was dropped");
 }
 
+/// The current control session with one peer.
+struct Session {
+    /// The connection's `stable_id`.
+    stable_id: usize,
+    /// Messages for the peer, written by the session's writer task.
+    /// Dropping it disconnects the peer gracefully.
+    writer: mpsc::Sender<ControlMessage>,
+}
+
+/// A join waiting for pairing with the host to finish.
+struct PendingPairing {
+    /// Matches the task's events to this attempt.
+    id: u64,
+    /// The room asked for; `None` when joining by address.
+    room_id: Option<RoomId>,
+    /// The host's other candidate addresses, for the redialer.
+    addrs: Vec<SocketAddr>,
+    /// What to call the host in a firewall notice.
+    label: String,
+    /// The pairing task.
+    task: JoinHandle<()>,
+}
+
+/// The member's outgoing link to the host: a redialer that keeps a
+/// connection up while this device joins or is in the room.
+struct HostLink {
+    /// The host.
+    host: DeviceId,
+    /// Keeps the connection; dropping it stops redialing.
+    redialer: RedialerHandle,
+    /// Passes the redialer's connections on to the engine.
+    forward: JoinHandle<()>,
+    /// The host's candidate addresses; kept so the list stays open.
+    _addrs: watch::Sender<Vec<SocketAddr>>,
+}
+
+/// Test builds: see `Command::TamperControl`.
+#[cfg(test)]
+struct Tamper {
+    /// The receiver whose messages are tampered with.
+    to: DeviceId,
+    /// The certificate claimed instead of ours.
+    fake_fp: CertFingerprint,
+    /// Every message, not just the next.
+    persistent: bool,
+}
+
+impl Drop for HostLink {
+    fn drop(&mut self) {
+        self.forward.abort();
+    }
+}
+
 /// All engine state. Lives on the `yoink-core` thread only.
 struct Engine {
     /// Where the engine's files live.
     paths: AppPaths,
+    /// The only time source.
+    clock: Arc<dyn Clock>,
+    /// Where the QUIC endpoint binds.
+    bind_addr: SocketAddr,
+    /// Whether mDNS advertising and browsing are on.
+    enable_mdns: bool,
     /// Loads and resets this device's identity.
     identity_store: IdentityStore,
     /// This device's identity; `None` while corrupted or unavailable.
@@ -99,10 +181,53 @@ struct Engine {
     identity_corrupted: bool,
     /// Paired devices; `None` if `trust.json` could not be read.
     trust: Option<TrustStore>,
+    /// Devices paired this run whose trust entry could not be saved; kept
+    /// pinned until exit.
+    unsaved_pins: BTreeSet<CertFingerprint>,
     /// Settings as stored in `config.toml`.
     settings: PersistedSettings,
     /// The computer name, used when the user has not chosen a name.
     computer_name: String,
+    /// The room lifecycle; `None` without an identity.
+    room: Option<RoomMachine>,
+    /// The device name the room machine was built with.
+    room_device_name: String,
+    /// Host: the pairing code and its attempt policy, shared with the
+    /// pairing tasks.
+    gate: Option<Arc<Mutex<HostPairingGate>>>,
+    /// Host: pairing connections being served.
+    pairings_in_flight: usize,
+    /// Joiner: pairing with the host is under way.
+    pending_pairing: Option<PendingPairing>,
+    /// The next join attempt id.
+    next_attempt: u64,
+    /// Member: the redialer to the host.
+    host_link: Option<HostLink>,
+    /// The QUIC endpoint; `None` without an identity or if binding failed.
+    endpoint: Option<Arc<TransportEndpoint>>,
+    /// The bound port.
+    listen_port: Option<u16>,
+    /// The accept loop.
+    accept_task: Option<JoinHandle<()>>,
+    /// Certificates accepted on `yoink/1`: trusted peers, the room roster
+    /// and `unsaved_pins`. Shared with the endpoint.
+    pins: PinSet,
+    /// The room's certificates from the last `AllowSessionFingerprints`.
+    session_fps: BTreeSet<CertFingerprint>,
+    /// The canonical connection per peer.
+    links: LinkRegistry,
+    /// The control session on each peer's canonical connection.
+    sessions: HashMap<DeviceId, Session>,
+    /// Network tasks report here.
+    net_tx: mpsc::Sender<NetEvent>,
+    /// Taken by [`Engine::run`].
+    net_rx: Option<mpsc::Receiver<NetEvent>>,
+    /// Rooms seen over mDNS.
+    discovery: Arc<Mutex<DiscoveryTable>>,
+    /// Advertises the hosted room.
+    advertiser: Option<MdnsAdvertiser>,
+    /// Browses for rooms.
+    browser: Option<MdnsBrowser>,
     /// The working copy of the snapshot. Fields derived from the state
     /// above are refreshed by [`Engine::publish`].
     view: Snapshot,
@@ -115,23 +240,35 @@ struct Engine {
     outbox: Vec<Event>,
     /// The state changed since the last publish.
     dirty: bool,
+    /// Test builds: a lie to tell in outgoing control messages.
+    #[cfg(test)]
+    tamper: Option<Tamper>,
+}
+
+use net::NetEvent;
+
+/// Locks a mutex shared with other threads, recovering it if a holder
+/// panicked: the guarded values (discovery table, pairing gate) stay
+/// consistent after any single update.
+fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Engine {
-    /// Loads settings, identity, trust store and saved rooms. Never fails:
-    /// each problem becomes a notice and the engine runs with defaults.
+    /// Loads settings, identity, trust store and saved rooms, then starts
+    /// the network. Never fails: each problem becomes a notice and the
+    /// engine runs with defaults. Must run inside the Tokio runtime.
     fn load(
         config: EngineConfig,
         events: async_channel::Sender<Event>,
         published: SharedSnapshot,
     ) -> Self {
-        // `bind_addr` and `enable_mdns` are used from P1-T7b.
         let EngineConfig {
             paths,
             secrets,
             clock,
-            bind_addr: _,
-            enable_mdns: _,
+            bind_addr,
+            enable_mdns,
         } = config;
         let mut notices = Vec::new();
 
@@ -191,19 +328,48 @@ impl Engine {
             }
         }
 
+        let (net_tx, net_rx) = mpsc::channel(net::NET_QUEUE);
+        let local_id = identity
+            .as_ref()
+            .map_or(NO_DEVICE_ID, DeviceIdentity::device_id);
         let mut engine = Self {
             paths,
+            discovery: Arc::new(Mutex::new(DiscoveryTable::new(Arc::clone(&clock)))),
+            clock,
+            bind_addr,
+            enable_mdns,
             identity_store,
             identity,
             identity_corrupted,
             trust,
+            unsaved_pins: BTreeSet::new(),
             settings,
             computer_name: default_device_name(),
+            room: None,
+            room_device_name: String::new(),
+            gate: None,
+            pairings_in_flight: 0,
+            pending_pairing: None,
+            next_attempt: 0,
+            host_link: None,
+            endpoint: None,
+            listen_port: None,
+            accept_task: None,
+            pins: PinSet::new(),
+            session_fps: BTreeSet::new(),
+            links: LinkRegistry::new(local_id),
+            sessions: HashMap::new(),
+            net_tx,
+            net_rx: Some(net_rx),
+            advertiser: None,
+            browser: None,
             view,
             published,
             events,
             outbox: Vec::new(),
             dirty: true,
+            #[cfg(test)]
+            tamper: None,
         };
         // One notice per kind of startup problem is enough.
         for notice in notices {
@@ -211,30 +377,49 @@ impl Engine {
                 engine.raise(notice);
             }
         }
+        engine.rebuild_room_machine();
+        engine.start_discovery();
+        engine.start_endpoint();
         engine
     }
 
-    /// The command loop. Ends when every handle is dropped.
-    ///
-    /// P1-T7b turns this into a `tokio::select!` over `commands` and the
-    /// network event sources, each arm calling a handler and then
-    /// [`Engine::publish_if_dirty`].
+    /// The event loop. Each command, network event and tick is applied in
+    /// turn and followed by a publish if anything changed. Ends when every
+    /// handle is dropped.
     async fn run(mut self, commands: async_channel::Receiver<Command>) {
-        while let Ok(command) = commands.recv().await {
-            self.handle(command);
+        let Some(mut net_rx) = self.net_rx.take() else {
+            return;
+        };
+        let mut tick = tokio::time::interval(TICK_INTERVAL);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Ok(command) => self.handle(command),
+                    Err(_) => break,
+                },
+                // The engine holds a sender, so this never ends.
+                Some(event) = net_rx.recv() => self.on_net(event),
+                _ = tick.tick() => self.on_tick(),
+            }
             self.publish_if_dirty();
         }
+        self.shutdown().await;
     }
 
     /// Applies one command to the state. Never blocks on the network.
     fn handle(&mut self, command: Command) {
         tracing::debug!(command = command_kind(&command), "command received");
         match command {
-            Command::CreateRoom { .. }
-            | Command::JoinRoom { .. }
-            | Command::AnswerJoinRequest { .. }
-            | Command::LeaveRoom
-            | Command::RemoveMember { .. } => self.refuse_room_command(),
+            Command::CreateRoom { name } => self.create_room(&name),
+            Command::JoinRoom { target, code } => self.join_room(target, code),
+            Command::AnswerJoinRequest {
+                device,
+                allow,
+                remember,
+            } => self.answer_join(device, allow, remember),
+            Command::LeaveRoom => self.leave_room(),
+            Command::RemoveMember { device } => self.remove_member(device),
             Command::DismissNotice { index } => {
                 if index < self.view.notices.len() {
                     self.view.notices.remove(index);
@@ -246,6 +431,7 @@ impl Engine {
                 // Nothing left means "use the computer name".
                 let chosen = (!clean.is_empty()).then_some(clean);
                 self.update_settings(|s| s.device_name = chosen);
+                self.refresh_room_machine();
             }
             Command::UpdateDevicePermissions { device, perms } => {
                 let key = device.to_hex();
@@ -266,20 +452,21 @@ impl Engine {
                 self.update_settings(|s| s.sharing_paused = paused);
             }
             Command::ConfirmResetIdentity => self.reset_identity(),
+            #[cfg(test)]
+            Command::SimulateLinkLoss => self.simulate_link_loss(),
+            #[cfg(test)]
+            Command::TamperControl {
+                to,
+                fake_fp,
+                persistent,
+            } => {
+                self.tamper = Some(Tamper {
+                    to,
+                    fake_fp,
+                    persistent,
+                });
+            }
         }
-    }
-
-    /// Answers a room command until networking lands (P1-T7b).
-    fn refuse_room_command(&mut self) {
-        let notice = if self.identity_corrupted {
-            Notice::IdentityCorrupted
-        } else if self.identity.is_none() {
-            // The identity could not be created (storage problem).
-            Notice::StorageUnavailable
-        } else {
-            Notice::NotYetAvailable
-        };
-        self.raise(notice);
     }
 
     /// Applies `change` to the settings and saves them if anything
@@ -299,12 +486,15 @@ impl Engine {
         }
     }
 
-    /// Forgets a paired device and its permissions.
+    /// Forgets a paired device and its permissions. It is no longer
+    /// pinned (unless it is in the current room) or remembered for rooms,
+    /// and a link to it outside the room is closed (see
+    /// [`Engine::after_device_forgotten`]).
     fn remove_trusted_device(&mut self, device: &DeviceId) {
+        let fp = self.known_fp(device);
         let removed = self.trust.as_mut().map(|trust| trust.remove(device));
         match removed {
-            Some(Ok(true)) => self.dirty = true,
-            Some(Ok(false)) | None => {}
+            Some(Ok(_)) | None => self.after_device_forgotten(*device, fp),
             Some(Err(e)) => {
                 // `TrustStore::remove` changes nothing when the write
                 // fails, so the device stays listed as paired.
@@ -318,16 +508,21 @@ impl Engine {
         });
     }
 
-    /// Replaces a corrupted identity after the user agreed.
+    /// Replaces a corrupted identity after the user agreed, then starts
+    /// the network with it.
     fn reset_identity(&mut self) {
         if !self.identity_corrupted {
             return;
         }
         match self.identity_store.confirm_reset_corrupted() {
             Ok((identity, _moved)) => {
+                self.links = LinkRegistry::new(identity.device_id());
                 self.identity = Some(identity);
                 self.identity_corrupted = false;
                 self.dirty = true;
+                self.stop_endpoint();
+                self.rebuild_room_machine();
+                self.start_endpoint();
             }
             Err(e) => {
                 tracing::warn!(error = %e, "identity could not be reset");
@@ -377,15 +572,19 @@ impl Engine {
         }
     }
 
-    /// Recomputes the snapshot fields that mirror engine state.
-    fn refresh_view(&mut self) {
-        let name = self
-            .settings
+    /// The effective, sanitised device name.
+    fn device_name(&self) -> String {
+        self.settings
             .device_name
             .as_deref()
             .map(|n| sanitize_name(n, MAX_NAME_CHARS))
             .filter(|n| !n.is_empty())
-            .unwrap_or_else(|| self.computer_name.clone());
+            .unwrap_or_else(|| self.computer_name.clone())
+    }
+
+    /// Recomputes the snapshot fields that mirror engine state.
+    fn refresh_view(&mut self) {
+        let name = self.device_name();
         self.view.this_device = match &self.identity {
             Some(identity) => DeviceInfo {
                 id: identity.device_id(),
@@ -417,6 +616,32 @@ impl Engine {
             close_to_tray: self.settings.close_to_tray,
             per_device,
         };
+        self.view.room = self.room_state();
+        match &self.room {
+            Some(room) => {
+                self.view.active_room_name = room.room_name().map(str::to_owned);
+                self.view.roster = room.roster().to_vec();
+                self.view.pending_joins = room.pending_joins().to_vec();
+            }
+            None => {
+                self.view.active_room_name = None;
+                self.view.roster = Vec::new();
+                self.view.pending_joins = Vec::new();
+            }
+        }
+        self.view.host_pairing_code = self.current_code();
+        self.view.listen_port = self.listen_port;
+    }
+
+    /// The room state the UI sees: the machine's, or `Joining` while
+    /// pairing with a host.
+    fn room_state(&self) -> RoomState {
+        if self.pending_pairing.is_some() {
+            return RoomState::Joining;
+        }
+        self.room
+            .as_ref()
+            .map_or(RoomState::Idle, RoomMachine::state)
     }
 }
 
@@ -435,6 +660,10 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetCloseToTray(_) => "SetCloseToTray",
         Command::SetSharingPaused(_) => "SetSharingPaused",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
+        #[cfg(test)]
+        Command::SimulateLinkLoss => "SimulateLinkLoss",
+        #[cfg(test)]
+        Command::TamperControl { .. } => "TamperControl",
     }
 }
 
@@ -444,7 +673,7 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::IdentityCorrupted => "IdentityCorrupted",
         Notice::SettingsRecoveredFromCorruption => "SettingsRecoveredFromCorruption",
         Notice::StorageUnavailable => "StorageUnavailable",
-        Notice::NotYetAvailable => "NotYetAvailable",
+        Notice::NetworkUnavailable => "NetworkUnavailable",
         Notice::AlreadyInRoom => "AlreadyInRoom",
         Notice::DuplicateDeviceSession => "DuplicateDeviceSession",
         Notice::AuthenticationRequired => "AuthenticationRequired",
@@ -470,6 +699,7 @@ mod tests {
 
     use std::collections::BTreeMap;
     use std::fs;
+    use std::net::SocketAddr;
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -479,7 +709,7 @@ mod tests {
     use yoink_net::pairing::PairingCode;
     use yoink_net::trust::{TrustStore, TrustedPeer};
     use yoink_platform::AppPaths;
-    use yoink_proto::{CertFingerprint, DeviceId};
+    use yoink_proto::{CertFingerprint, DeviceId, RoomId};
     use yoink_testkit::{FakeClock, MemSecretStore};
 
     use crate::contract::{
@@ -671,13 +901,14 @@ mod tests {
             reset.this_device.fp_prefix
         );
 
-        // Room commands now get past the identity check.
+        // Room commands now work: the endpoint was rebuilt for the new
+        // identity.
+        assert!(reset.listen_port.is_some());
         core.send(Command::CreateRoom {
             name: "Desk".into(),
         });
-        let after = wait_until(&core, &events, |s| {
-            s.notices.last() == Some(&Notice::NotYetAvailable)
-        });
+        let after = wait_until(&core, &events, |s| s.room == RoomState::Hosting);
+        assert_eq!(after.notices, refused.notices);
         // A second reset is ignored: the identity stays.
         core.send(Command::ConfirmResetIdentity);
         core.send(Command::SetSharingPaused(true));
@@ -921,10 +1152,9 @@ mod tests {
         );
         drain(&events);
 
-        // Dismissing removes exactly the given index.
-        core.send(Command::CreateRoom {
-            name: "Desk".into(),
-        });
+        // Dismissing removes exactly the given index. Joining by address
+        // without a code raises a notice and changes nothing else.
+        core.send(join_without_code());
         core.send(Command::DismissNotice { index: 1 });
         core.send(Command::SetSharingPaused(true));
         let dismissed = wait_until(&core, &events, |s| s.settings.sharing_paused);
@@ -934,19 +1164,20 @@ mod tests {
         // commands were all sent before the barrier's snapshot appeared.
         drain(&events);
         for _ in 0..MAX_NOTICES {
-            core.send(Command::CreateRoom {
-                name: "Desk".into(),
-            });
+            core.send(join_without_code());
         }
         // Each notice is also raised as an event, sent after its snapshot.
         let mut raised = 0;
         while raised < MAX_NOTICES {
-            if next_event(&events) == Event::Notice(Notice::NotYetAvailable) {
+            if next_event(&events) == Event::Notice(Notice::AuthenticationRequired) {
                 raised += 1;
             }
         }
         let capped = core.snapshot();
-        assert_eq!(capped.notices, vec![Notice::NotYetAvailable; MAX_NOTICES]);
+        assert_eq!(
+            capped.notices,
+            vec![Notice::AuthenticationRequired; MAX_NOTICES]
+        );
 
         // Out of range is ignored; in range removes one.
         core.send(Command::DismissNotice { index: MAX_NOTICES });
@@ -973,5 +1204,527 @@ mod tests {
         drop(clone);
         wait_closed(&events);
         assert_eq!(events.try_recv(), Err(TryRecvEventError::Closed));
+    }
+
+    // ----- headless networking (real loopback QUIC) -----
+
+    /// One engine with its own directory and clock.
+    struct Device {
+        core: CoreHandle,
+        events: EventReceiver,
+        clock: Arc<FakeClock>,
+        _dir: TestDir,
+    }
+
+    impl Device {
+        fn spawn(label: &str) -> Self {
+            let dir = TestDir::new(label);
+            let clock = Arc::new(FakeClock::new(NOW));
+            let mut cfg = config(&dir.app_paths());
+            cfg.clock = clock.clone();
+            let core = CoreHandle::spawn_with(cfg);
+            let events = core.events();
+            Self {
+                core,
+                events,
+                clock,
+                _dir: dir,
+            }
+        }
+
+        fn snap(&self) -> Arc<Snapshot> {
+            self.core.snapshot()
+        }
+
+        fn send(&self, command: Command) {
+            self.core.send(command);
+        }
+
+        fn wait(&self, pred: impl Fn(&Snapshot) -> bool) -> Arc<Snapshot> {
+            wait_until(&self.core, &self.events, pred)
+        }
+
+        /// Like [`Device::wait`], also returning every event read.
+        fn wait_collect(&self, pred: impl Fn(&Snapshot) -> bool) -> (Arc<Snapshot>, Vec<Event>) {
+            let mut seen = Vec::new();
+            let snapshot = block_on(async {
+                loop {
+                    let snapshot = self.core.snapshot();
+                    if pred(&snapshot) {
+                        return snapshot;
+                    }
+                    match self.events.recv().await {
+                        Ok(event) => seen.push(event),
+                        Err(_) => panic!("engine stopped first: {snapshot:?}"),
+                    }
+                }
+            });
+            seen.extend(drain(&self.events));
+            (snapshot, seen)
+        }
+
+        fn id(&self) -> DeviceId {
+            self.snap().this_device.id
+        }
+
+        /// This device's listening address on loopback.
+        fn address(&self) -> RoomTarget {
+            let port = self.snap().listen_port.expect("the endpoint is bound");
+            RoomTarget::Address(SocketAddr::from(([127, 0, 0, 1], port)))
+        }
+
+        /// The code this host shows.
+        fn code(&self) -> PairingCode {
+            self.snap()
+                .host_pairing_code
+                .clone()
+                .expect("hosting devices show a code")
+        }
+    }
+
+    /// A device hosting a room called "Desk".
+    fn host() -> Device {
+        let host = Device::spawn("host");
+        assert!(host.snap().listen_port.is_some());
+        host.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        let hosting = host.wait(|s| s.room == RoomState::Hosting);
+        assert_eq!(hosting.active_room_name.as_deref(), Some("Desk"));
+        assert!(hosting.host_pairing_code.is_some());
+        assert_eq!(hosting.roster.len(), 1);
+        host
+    }
+
+    /// A code that differs from `code` in its first digit.
+    fn wrong_code(code: &PairingCode) -> PairingCode {
+        let digits = code.expose_display();
+        let first = if digits.starts_with('0') { '1' } else { '0' };
+        PairingCode::parse(&format!("{first}{}", &digits[1..])).unwrap()
+    }
+
+    /// A join that always needs a code: by address, without one.
+    fn join_without_code() -> Command {
+        Command::JoinRoom {
+            target: RoomTarget::Address("127.0.0.1:9".parse().unwrap()),
+            code: None,
+        }
+    }
+
+    fn is_join_requested(event: &Event) -> bool {
+        matches!(event, Event::JoinRequested { .. })
+    }
+
+    /// Pairs `joiner` with `host` using the displayed code, approves it
+    /// and waits until both see it in the room.
+    fn join_and_approve(host: &Device, joiner: &Device, remember: bool) {
+        let before = host.snap().roster.len();
+        joiner.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        let joiner_id = joiner.id();
+        let (asked, events) =
+            host.wait_collect(|s| s.pending_joins.iter().any(|p| p.device_id == joiner_id));
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::JoinRequested { device_id, .. } if *device_id == joiner_id
+            )),
+            "{events:?}"
+        );
+        let request = asked
+            .pending_joins
+            .iter()
+            .find(|p| p.device_id == joiner_id)
+            .unwrap();
+        assert_eq!(
+            request.cert_fp.prefix_hex(),
+            joiner.snap().this_device.fp_prefix
+        );
+        host.send(Command::AnswerJoinRequest {
+            device: joiner_id,
+            allow: true,
+            remember,
+        });
+        host.wait(|s| s.roster.len() == before + 1 && s.pending_joins.is_empty());
+        joiner.wait(|s| s.room == RoomState::Joined && s.roster.len() == before + 1);
+    }
+
+    #[test]
+    fn headless_create_pair_approve_roster_sync_leave_and_rejoin_without_code() {
+        let host = host();
+        let joiner = Device::spawn("joiner");
+        let old_code = host.code();
+        join_and_approve(&host, &joiner, true);
+
+        let joined = joiner.snap();
+        assert_eq!(joined.active_room_name.as_deref(), Some("Desk"));
+        assert_eq!(joined.host_pairing_code, None);
+        let hosted = host.wait(|s| s.roster.iter().all(|m| m.online));
+        let ids = |s: &Snapshot| s.roster.iter().map(|m| m.device_id).collect::<Vec<_>>();
+        assert_eq!(ids(&hosted), [host.id(), joiner.id()]);
+        assert_eq!(ids(&joined), [host.id(), joiner.id()]);
+        assert!(joined.roster[0].is_host && !joined.roster[1].is_host);
+        // The code was used up by the attempt.
+        assert_ne!(hosted.host_pairing_code.as_ref(), Some(&old_code));
+        // Both remember each other; the host remembers the joiner for rooms.
+        assert!(
+            hosted
+                .trusted_peers
+                .iter()
+                .any(|p| p.device_id == joiner.id() && p.remember_for_rooms)
+        );
+        assert!(
+            joined
+                .trusted_peers
+                .iter()
+                .any(|p| p.device_id == host.id())
+        );
+        let saved = &joined.saved_rooms[0];
+        assert_eq!(joined.saved_rooms.len(), 1);
+        assert_eq!(saved.room_name, "Desk");
+        assert_eq!(saved.host_device_id, host.id());
+        assert!(saved.auto_rejoin);
+        let room_id = saved.room_id;
+        assert!(joined.notices.is_empty(), "{:?}", joined.notices);
+
+        // Leaving: both rosters shrink back.
+        joiner.send(Command::LeaveRoom);
+        let left = joiner.wait(|s| s.room == RoomState::Idle);
+        assert!(left.roster.is_empty());
+        assert_eq!(left.active_room_name, None);
+        host.wait(|s| s.roster.len() == 1);
+
+        // Rejoining the saved room needs no code and no approval.
+        drain(&host.events);
+        joiner.send(Command::JoinRoom {
+            target: RoomTarget::Saved(room_id),
+            code: None,
+        });
+        let again = joiner.wait(|s| s.room == RoomState::Joined && s.roster.len() == 2);
+        assert_eq!(again.saved_rooms.len(), 1);
+        let (hosted, events) = host.wait_collect(|s| s.roster.len() == 2);
+        assert!(hosted.pending_joins.is_empty());
+        assert!(!events.iter().any(is_join_requested), "{events:?}");
+        assert!(joiner.snap().notices.is_empty());
+    }
+
+    #[test]
+    fn headless_four_devices_sync_roster_and_sixth_is_refused() {
+        let host = host();
+        let members: Vec<Device> = (0..4)
+            .map(|n| Device::spawn(&format!("member-{n}")))
+            .collect();
+        for member in &members {
+            join_and_approve(&host, member, false);
+        }
+        let full = host.wait(|s| s.roster.len() == 5 && s.roster.iter().all(|m| m.online));
+        let mut expected: Vec<DeviceId> = full.roster.iter().map(|m| m.device_id).collect();
+        expected.sort();
+        for member in &members {
+            let seen = member.wait(|s| s.roster.len() == 5);
+            let mut ids: Vec<DeviceId> = seen.roster.iter().map(|m| m.device_id).collect();
+            ids.sort();
+            assert_eq!(ids, expected);
+            assert_eq!(seen.room, RoomState::Joined);
+        }
+
+        // A sixth device with a valid code is refused.
+        let sixth = Device::spawn("sixth");
+        drain(&host.events);
+        sixth.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        let refused = sixth.wait(|s| s.notices.contains(&Notice::RoomFull));
+        assert_eq!(refused.room, RoomState::Idle);
+        assert!(refused.roster.is_empty());
+        let after = host.snap();
+        assert_eq!(after.roster.len(), 5);
+        assert!(after.pending_joins.is_empty());
+        assert!(!drain(&host.events).iter().any(is_join_requested));
+    }
+
+    #[test]
+    fn headless_wrong_code_returns_joiner_to_idle_with_notice() {
+        let host = host();
+        let joiner = Device::spawn("joiner");
+        let shown = host.code();
+        joiner.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(wrong_code(&shown)),
+        });
+        let failed = joiner.wait(|s| s.notices.contains(&Notice::PairingFailed));
+        assert_eq!(failed.room, RoomState::Idle);
+        assert!(failed.trusted_peers.is_empty());
+        // The attempt used up the code: the host shows a new one.
+        let (hosted, events) = host.wait_collect(|s| s.host_pairing_code.as_ref() != Some(&shown));
+        assert!(hosted.host_pairing_code.is_some());
+        assert!(hosted.pending_joins.is_empty());
+        assert!(hosted.trusted_peers.is_empty());
+        assert!(!events.iter().any(is_join_requested));
+
+        // The joiner can try again with the new code.
+        join_and_approve(&host, &joiner, false);
+    }
+
+    #[test]
+    fn headless_join_without_code_for_untrusted_host_asks_for_code() {
+        let host = host();
+        let joiner = Device::spawn("joiner");
+        joiner.send(Command::JoinRoom {
+            target: host.address(),
+            code: None,
+        });
+        let asked = joiner.wait(|s| s.notices.contains(&Notice::AuthenticationRequired));
+        assert_eq!(asked.room, RoomState::Idle);
+        assert_eq!(asked.notices, [Notice::AuthenticationRequired]);
+        // A discovered room whose host is not trusted needs a code too.
+        joiner.send(Command::JoinRoom {
+            target: RoomTarget::Discovered {
+                room_id: RoomId([7; 16]),
+                host_fp_prefix: host.snap().this_device.fp_prefix.clone(),
+            },
+            code: None,
+        });
+        let asked = joiner.wait(|s| s.notices.len() == 2);
+        assert_eq!(asked.notices[1], Notice::AuthenticationRequired);
+        assert_eq!(asked.room, RoomState::Idle);
+        assert!(host.snap().pending_joins.is_empty());
+    }
+
+    #[test]
+    fn headless_host_drop_transitions_member_to_reconnecting_then_idle() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        let Device { core, events, .. } = host;
+        drop(core);
+        wait_closed(&events);
+
+        let lost = member.wait(|s| s.room == RoomState::Reconnecting);
+        assert!(lost.notices.contains(&Notice::ConnectionLostReconnecting));
+        assert_eq!(lost.roster.len(), 2);
+
+        member.clock.advance(Duration::from_secs(31));
+        let gone = member.wait(|s| s.room == RoomState::Idle);
+        assert!(gone.notices.contains(&Notice::DisconnectedTimeout));
+        assert!(gone.roster.is_empty());
+    }
+
+    /// Link loss is simulated with the test-only `SimulateLinkLoss`
+    /// command: the member abruptly closes its control connection, as a
+    /// dropped network would. Both engines see the connection die, the
+    /// member's redialer reconnects, and the host lets the member back in
+    /// because it is still on the roster (not remembered for rooms).
+    #[test]
+    fn headless_member_reconnects_after_link_loss_without_reapproval() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+        drain(&host.events);
+
+        member.send(Command::SimulateLinkLoss);
+        let back = member.wait(|s| {
+            s.notices.contains(&Notice::ConnectionLostReconnecting) && s.room == RoomState::Joined
+        });
+        assert_eq!(back.roster.len(), 2);
+        let member_id = member.id();
+        let (hosted, events) =
+            host.wait_collect(|s| s.roster.len() == 2 && s.roster.iter().all(|m| m.online));
+        assert!(hosted.roster.iter().any(|m| m.device_id == member_id));
+        assert!(hosted.pending_joins.is_empty());
+        assert!(!events.iter().any(is_join_requested), "{events:?}");
+    }
+
+    #[test]
+    fn headless_remove_member_returns_member_to_idle_with_notice() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        host.send(Command::RemoveMember {
+            device: member.id(),
+        });
+        let removed = member.wait(|s| s.room == RoomState::Idle);
+        assert!(removed.notices.contains(&Notice::RemovedByHost));
+        assert!(removed.roster.is_empty());
+        let hosted = host.wait(|s| s.roster.len() == 1);
+        assert_eq!(hosted.room, RoomState::Hosting);
+        assert!(hosted.notices.is_empty());
+    }
+
+    #[test]
+    fn headless_room_commands_rejected_when_not_idle() {
+        let host = host();
+        host.send(Command::CreateRoom {
+            name: "Second".into(),
+        });
+        let refused = host.wait(|s| s.notices.contains(&Notice::AlreadyInRoom));
+        assert_eq!(refused.room, RoomState::Hosting);
+        assert_eq!(refused.active_room_name.as_deref(), Some("Desk"));
+
+        let other = host_like("other");
+        host.send(Command::JoinRoom {
+            target: other.address(),
+            code: Some(other.code()),
+        });
+        let refused = host.wait(|s| s.notices.len() == 2);
+        assert_eq!(
+            refused.notices,
+            [Notice::AlreadyInRoom, Notice::AlreadyInRoom]
+        );
+        assert_eq!(refused.room, RoomState::Hosting);
+    }
+
+    /// Another host, with its own label.
+    fn host_like(label: &str) -> Device {
+        let device = Device::spawn(label);
+        device.send(Command::CreateRoom { name: label.into() });
+        device.wait(|s| s.room == RoomState::Hosting);
+        device
+    }
+
+    #[test]
+    fn headless_bind_failure_raises_network_unavailable_and_refuses_rooms() {
+        let first = Device::spawn("port-owner");
+        let port = first.snap().listen_port.unwrap();
+        let dir = TestDir::new("port-clash");
+        let mut cfg = config(&dir.app_paths());
+        cfg.bind_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let core = CoreHandle::spawn_with(cfg);
+        let events = core.events();
+        let start = core.snapshot();
+        assert_eq!(start.listen_port, None);
+        assert_eq!(start.notices, [Notice::NetworkUnavailable]);
+
+        core.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        let refused = wait_until(&core, &events, |s| s.notices.len() == 2);
+        assert_eq!(refused.notices[1], Notice::NetworkUnavailable);
+        assert_eq!(refused.room, RoomState::Idle);
+    }
+
+    /// A certificate no device here has.
+    const FAKE_FP: CertFingerprint = CertFingerprint([0xab; 32]);
+
+    /// The joiner lies about its certificate in every `JoinRequest`
+    /// (test-only `TamperControl`, which rewrites the room machine's own
+    /// outgoing message: the first `JoinRequest` is sent by the machine as
+    /// soon as the link is up, so a separately injected one would only be
+    /// ignored as a duplicate). The host must not prompt, store or relay
+    /// the claimed certificate; it closes the link, so the joiner gives up.
+    #[test]
+    fn join_request_with_spoofed_cert_fp_is_dropped() {
+        let host = host();
+        let joiner = Device::spawn("joiner");
+        let joiner_id = joiner.id();
+        let joiner_fp = joiner.snap().this_device.fp_prefix.clone();
+        joiner.send(Command::TamperControl {
+            to: host.id(),
+            fake_fp: FAKE_FP,
+            persistent: true,
+        });
+        joiner.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        let dropped = joiner.wait(|s| {
+            s.room == RoomState::Idle && s.notices.contains(&Notice::DisconnectedTimeout)
+        });
+        assert!(dropped.saved_rooms.is_empty());
+        assert!(dropped.roster.is_empty());
+
+        let (hosted, events) =
+            host.wait_collect(|s| s.trusted_peers.iter().any(|p| p.device_id == joiner_id));
+        assert!(!events.iter().any(is_join_requested), "{events:?}");
+        assert!(hosted.pending_joins.is_empty());
+        assert_eq!(hosted.roster.len(), 1);
+        // The trust entry holds the certificate pairing proved.
+        let entry = hosted
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == joiner_id)
+            .unwrap();
+        assert_eq!(entry.cert_fp.prefix_hex(), joiner_fp);
+        assert!(!entry.remember_for_rooms);
+        assert!(hosted.trusted_peers.iter().all(|p| p.cert_fp != FAKE_FP));
+    }
+
+    /// The host lies about its own certificate in a roster (test-only
+    /// `TamperControl`). A member drops the `RosterSync` and closes the
+    /// link, then rejoins and gets a truthful roster; a joiner drops the
+    /// `Approved` and never saves the room.
+    #[test]
+    fn roster_from_host_with_wrong_host_fp_is_dropped() {
+        let host = host();
+        let host_fp = host.snap().this_device.fp_prefix.clone();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        // The next RosterSync to the member is tampered with.
+        host.send(Command::TamperControl {
+            to: member.id(),
+            fake_fp: FAKE_FP,
+            persistent: false,
+        });
+        let second = Device::spawn("second");
+        join_and_approve(&host, &second, false);
+        let healed = member.wait(|s| {
+            s.notices.contains(&Notice::ConnectionLostReconnecting)
+                && s.room == RoomState::Joined
+                && s.roster.len() == 3
+        });
+        let host_entry = healed.roster.iter().find(|m| m.is_host).unwrap();
+        assert_eq!(host_entry.cert_fp.prefix_hex(), host_fp);
+        assert!(healed.roster.iter().all(|m| m.cert_fp != FAKE_FP));
+        assert_eq!(healed.saved_rooms[0].host_cert_fp.prefix_hex(), host_fp);
+
+        // Every Approved to a third joiner is tampered with.
+        let third = Device::spawn("third");
+        host.send(Command::TamperControl {
+            to: third.id(),
+            fake_fp: FAKE_FP,
+            persistent: true,
+        });
+        third.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        let third_id = third.id();
+        host.wait(|s| s.pending_joins.iter().any(|p| p.device_id == third_id));
+        host.send(Command::AnswerJoinRequest {
+            device: third_id,
+            allow: true,
+            remember: false,
+        });
+        let refused = third.wait(|s| {
+            s.room == RoomState::Idle && s.notices.contains(&Notice::DisconnectedTimeout)
+        });
+        assert!(refused.saved_rooms.is_empty());
+        assert!(refused.roster.is_empty());
+    }
+
+    /// Forgetting a device that is not in the room closes its link: here a
+    /// joiner waiting for approval, whose request then disappears.
+    #[test]
+    fn remove_trusted_device_disconnects_a_waiting_joiner() {
+        let host = host();
+        let joiner = Device::spawn("joiner");
+        let joiner_id = joiner.id();
+        joiner.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        host.wait(|s| s.pending_joins.iter().any(|p| p.device_id == joiner_id));
+
+        host.send(Command::RemoveTrustedDevice { device: joiner_id });
+        let forgotten = host.wait(|s| s.pending_joins.is_empty() && s.trusted_peers.is_empty());
+        assert_eq!(forgotten.roster.len(), 1);
+        let gone = joiner.wait(|s| s.room == RoomState::Idle);
+        assert!(gone.notices.contains(&Notice::DisconnectedTimeout));
     }
 }
