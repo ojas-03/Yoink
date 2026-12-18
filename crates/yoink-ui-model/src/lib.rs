@@ -87,6 +87,8 @@ pub(crate) mod test_support {
             roster: Vec::new(),
             pending_joins: Vec::new(),
             notices: Vec::new(),
+            layout: yoink_layout::Layout::default(),
+            broken_links: Vec::new(),
             settings: Settings {
                 device_name: "Desk PC".to_owned(),
                 sharing_paused: false,

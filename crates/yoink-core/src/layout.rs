@@ -20,7 +20,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use yoink_layout::{DeviceId, DisplayMap, Layout, LinkId, Monitor};
 use yoink_proto::DeviceId as ProtoDeviceId;
 
-use crate::contract::Notice;
 use crate::layout_wire::proto_device;
 
 /// Something the engine must do on behalf of the layout machine.
@@ -56,8 +55,6 @@ pub enum LayoutAction {
     },
     /// Persist the current layout to `layouts.json`.
     PersistLayout,
-    /// Tell the user something.
-    EmitNotice(Notice),
 }
 
 /// Why [`LayoutMachine::replace_layout`] refused a change.
@@ -207,6 +204,21 @@ impl LayoutMachine {
     /// watermark would silence every fresh report.
     pub fn on_member_offline(&mut self, device: DeviceId) {
         self.generations.remove(&device);
+    }
+
+    /// Every known display report as `(device, generation, monitors)` —
+    /// the catch-up a host sends to a member coming online so its
+    /// display map matches the room's. A device whose generation was
+    /// dropped (it is offline) is replayed at generation 0: its next
+    /// first-hand report always wins.
+    pub fn display_reports(&self) -> Vec<(ProtoDeviceId, u64, Vec<Monitor>)> {
+        self.displays
+            .iter()
+            .map(|(device, monitors)| {
+                let generation = self.generations.get(device).copied().unwrap_or(0);
+                (proto_device(*device), generation, monitors.to_vec())
+            })
+            .collect()
     }
 
     /// Member: the host sent a `LayoutSync`, a full replacement. Ignored

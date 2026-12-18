@@ -65,6 +65,10 @@ pub struct MemberInfo {
     pub online: bool,
     /// Where the device can be reached, at most [`MAX_MEMBER_ADDRS`].
     pub addrs: Vec<SocketAddr>,
+    /// The monitors this device last reported. The room machine never
+    /// fills this in; the engine patches each roster entry from the
+    /// layout machine's display map when publishing the snapshot.
+    pub monitors: Vec<yoink_layout::Monitor>,
 }
 
 /// A join request waiting for the host's user to answer.
@@ -292,6 +296,7 @@ impl RoomMachine {
             is_host: true,
             online: true,
             addrs: Vec::new(),
+            monitors: Vec::new(),
         }];
         Ok(vec![self.advert()])
     }
@@ -695,6 +700,7 @@ impl RoomMachine {
             is_host: false,
             online: true,
             addrs: self.peer_addrs.get(&device).cloned().unwrap_or_default(),
+            monitors: Vec::new(),
         });
         disambiguate(&mut self.roster);
         self.offline_since.remove(&device);
@@ -892,6 +898,7 @@ impl RoomMachine {
                 is_host: wire.is_host,
                 online: wire.online,
                 addrs,
+                monitors: Vec::new(),
             });
         }
         if !seen.contains(&host) || !seen.contains(&self.me.id) {
@@ -1259,6 +1266,7 @@ mod tests {
                 is_host: true,
                 online: true,
                 addrs: vec![],
+                monitors: vec![],
             }]
         );
         assert!(h.m(host).pending_joins().is_empty());

@@ -195,7 +195,9 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::PairingFailed
         | Notice::PairingLockedOut { .. }
         | Notice::RemovedByHost
-        | Notice::ConnectionLostReconnecting => Severity::Warning,
+        | Notice::ConnectionLostReconnecting
+        | Notice::LayoutUpdateRejected
+        | Notice::DisplaysUnavailable => Severity::Warning,
         Notice::AlreadyInRoom
         | Notice::AuthenticationRequired
         | Notice::JoinDenied
@@ -241,6 +243,12 @@ pub fn render_notice_text(notice: &Notice) -> String {
             "Couldn't reach {}. Check that Windows Firewall allows Yoink on both PCs.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
+        Notice::LayoutUpdateRejected => {
+            "The layout changed while you were editing, so that change was refused. Try again from the current layout.".to_owned()
+        }
+        Notice::DisplaysUnavailable => {
+            "Yoink couldn't see this PC's monitors, so other devices can't link to them. Check the display settings.".to_owned()
+        }
     }
 }
 
@@ -266,6 +274,7 @@ mod tests {
             is_host,
             online,
             addrs: Vec::new(),
+            monitors: Vec::new(),
         }
     }
 
@@ -298,6 +307,8 @@ mod tests {
             Notice::FirewallBlocked {
                 peer_name: "x".repeat(300),
             },
+            Notice::LayoutUpdateRejected,
+            Notice::DisplaysUnavailable,
         ]
     }
 
@@ -323,6 +334,8 @@ mod tests {
             Notice::ConnectionLostReconnecting => 17,
             Notice::DisconnectedTimeout => 18,
             Notice::FirewallBlocked { .. } => 19,
+            Notice::LayoutUpdateRejected => 20,
+            Notice::DisplaysUnavailable => 21,
         }
     }
 
@@ -366,7 +379,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 20);
+        assert_eq!(covered.len(), 22);
 
         let mut texts = HashSet::new();
         for notice in &notices {

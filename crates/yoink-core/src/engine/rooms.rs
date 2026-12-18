@@ -24,15 +24,20 @@ use yoink_net::endpoint::{
 };
 use yoink_net::pairing::{HostPairingGate, PairingCode, PairingError};
 use yoink_net::trust::TrustedPeer;
+use yoink_platform::DisplaysError;
 use yoink_proto::{
     Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion,
-    RoomId, WireDeviceInfo, WireMember,
+    RoomId, WireDeviceInfo, WireMember, check_layout,
 };
 
 use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
 use super::{Engine, HostLink, PendingPairing, Session, lock};
 use crate::contract::{Event, Notice, RoomState, RoomTarget};
-use crate::persistence::{MAX_SAVED_ROOMS, SavedRoom, save_saved_rooms};
+use crate::layout::LayoutAction;
+use crate::layout_wire::{
+    layout_device, layout_from_wire, layout_to_wire, monitor_from_wire, monitor_to_wire,
+};
+use crate::persistence::{MAX_SAVED_ROOMS, SavedRoom, load_layout, save_layout, save_saved_rooms};
 use crate::room::{RoomAction, RoomAdvert, RoomMachine};
 
 /// How long shutdown waits for close notifications to reach peers, so
@@ -188,6 +193,9 @@ impl Engine {
     pub(super) async fn shutdown(&mut self) {
         self.advertiser = None;
         self.browser = None;
+        if let Some(task) = self.displays_task.take() {
+            task.abort();
+        }
         let endpoint = self.endpoint.clone();
         self.stop_endpoint();
         if let Some(endpoint) = endpoint {
@@ -200,7 +208,7 @@ impl Engine {
         let identity = self.identity.as_ref()?;
         Some(Hello {
             version: ProtocolVersion::V1,
-            capabilities: Capabilities::default(),
+            capabilities: Capabilities::LAYOUT,
             device: WireDeviceInfo {
                 id: identity.device_id(),
                 cert_fp: identity.cert_fingerprint(),
@@ -275,6 +283,10 @@ impl Engine {
         match room.create_room(name, port) {
             Ok(actions) => {
                 self.gate = Some(Arc::new(Mutex::new(gate)));
+                // The stored layout must be restored before the report
+                // trigger in `after_room_change` runs, or this device
+                // would be auto-placed as if the room were new.
+                self.restore_layout();
                 self.apply(actions);
             }
             Err(notice) => self.raise(notice),
@@ -464,6 +476,11 @@ impl Engine {
             pairing.task.abort();
             self.dirty = true;
         }
+        // The host keeps the final layout in `layouts.json` before the
+        // machine forgets the room.
+        if self.room_state() == RoomState::Hosting {
+            self.persist_layout();
+        }
         if let Some(room) = &mut self.room {
             let actions = room.leave_room();
             self.apply(actions);
@@ -481,6 +498,32 @@ impl Engine {
         match room.remove_member(device) {
             Ok(actions) => self.apply(actions),
             Err(notice) => self.raise(notice),
+        }
+        // Same bookkeeping as a disconnect: a re-admitted member gets a
+        // fresh catch-up and its restarted generation counter is heard.
+        if self.room_state() == RoomState::Hosting {
+            self.layout.on_member_offline(layout_device(device));
+            self.catchup_sent.remove(&device);
+        }
+    }
+
+    /// Replaces the room layout (spec 3.5). Only the host writes the
+    /// layout, so the command is dropped anywhere else. A stale
+    /// `base_revision` or a rule-breaking layout raises
+    /// [`Notice::LayoutUpdateRejected`].
+    pub(super) fn replace_layout(&mut self, base_revision: u64, layout: yoink_layout::Layout) {
+        if self.room_state() != RoomState::Hosting {
+            return;
+        }
+        // The command's payload is UI input; bound it like a wire layout
+        // before the machine sees it.
+        if check_layout(&layout_to_wire(&layout)).is_err() {
+            self.raise(Notice::LayoutUpdateRejected);
+            return;
+        }
+        match self.layout.replace_layout(base_revision, layout) {
+            Ok(actions) => self.apply_layout(actions, 0),
+            Err(_) => self.raise(Notice::LayoutUpdateRejected),
         }
     }
 
@@ -568,12 +611,34 @@ impl Engine {
                     }
                     return;
                 }
-                if let Some(room) = &mut self.room {
-                    let actions = room.on_control_message(peer, msg);
-                    self.apply(actions);
+                // Display reports and layout syncs belong to the layout
+                // machine, not the room machine. QUIC delivers a
+                // connection's control messages in order and this dispatch
+                // applies them on the one engine thread, so a member
+                // always adopts the `LayoutSync` for revision N before
+                // processing the relayed report whose auto-placement
+                // produced revision N + 1; losing that order would leave
+                // the member with a locally computed position the host
+                // never corrects.
+                match msg {
+                    ControlMessage::DisplayReport {
+                        device,
+                        generation,
+                        monitors,
+                    } => self.on_display_report(peer, device, generation, monitors),
+                    ControlMessage::LayoutSync { layout, .. } => {
+                        self.on_layout_sync(peer, layout);
+                    }
+                    msg => {
+                        if let Some(room) = &mut self.room {
+                            let actions = room.on_control_message(peer, msg);
+                            self.apply(actions);
+                        }
+                    }
                 }
             }
             NetEvent::ControlDown(conn) => self.on_control_down(&conn),
+            NetEvent::LocalDisplays(result) => self.on_local_displays(result),
             NetEvent::DiscoveryChanged => self.refresh_discovered(),
         }
     }
@@ -742,6 +807,14 @@ impl Engine {
             let actions = room.on_peer_disconnected(peer);
             self.apply(actions);
         }
+        // The old link never reports ControlDown: this is the
+        // disconnect's bookkeeping, same as `on_control_down` — the
+        // rejoining member gets a catch-up and its restarted generation
+        // counter is heard.
+        if self.room_state() == RoomState::Hosting {
+            self.layout.on_member_offline(layout_device(peer));
+            self.catchup_sent.remove(&peer);
+        }
     }
 
     /// The certificate a device is known by: its trust entry, else its
@@ -799,6 +872,14 @@ impl Engine {
         if let Some(room) = &mut self.room {
             let actions = room.on_peer_disconnected(peer);
             self.apply(actions);
+        }
+        // The host forgets a disconnected member's report watermark so a
+        // returning member's restarted generation counter is not
+        // silenced; its monitors and links stay in the map (spec 1.6).
+        // The catch-up mark goes too: a rejoin re-sends everything.
+        if self.room_state() == RoomState::Hosting {
+            self.layout.on_member_offline(layout_device(peer));
+            self.catchup_sent.remove(&peer);
         }
     }
 
@@ -923,6 +1004,17 @@ impl Engine {
             }
         }
         self.after_room_change();
+        // A member that just came online — admitted, remembered and
+        // auto-admitted, or rejoining — missed every report sent before
+        // now; the catch-up brings its display map level with the room's.
+        // Reports still in flight are covered by the relay instead.
+        if self.room_state() == RoomState::Hosting {
+            for member in self.online_members() {
+                if self.catchup_sent.insert(member) {
+                    self.send_layout_catchup(member);
+                }
+            }
+        }
         self.dirty = true;
     }
 
@@ -939,11 +1031,31 @@ impl Engine {
             self.gate = None;
             self.advertiser = None;
         }
+        // Our monitors are reported once per stint: on becoming the host
+        // they feed back through the machine (which relays them to the
+        // members), on approval they go to the host. The flag resets
+        // outside those states so a member re-reporting after a link
+        // flap is not skipped — the host forgets a disconnected member's
+        // report watermark. When the monitors arrive later, the
+        // `LocalDisplays` event itself carries out the report.
+        if matches!(state, RoomState::Hosting | RoomState::Joined) {
+            if !self.layout_reported {
+                self.layout_reported = true;
+                if let Some(monitors) = self.local_monitors.clone() {
+                    let actions = self.layout.on_local_displays(monitors);
+                    self.apply_layout(actions, 0);
+                }
+            }
+        } else {
+            self.layout_reported = false;
+        }
         if state == RoomState::Idle {
             if !self.session_fps.is_empty() {
                 self.session_fps.clear();
                 self.recompute_pins();
             }
+            self.layout.reset();
+            self.catchup_sent.clear();
             self.refresh_room_machine();
         }
     }
@@ -1004,6 +1116,284 @@ impl Engine {
                 Ok(advertiser) => self.advertiser = Some(advertiser),
                 Err(e) => tracing::warn!(error = %e, "mdns advertising unavailable"),
             },
+        }
+    }
+
+    // ----- layout sync -----
+
+    /// The platform enumerated the local monitors (once at startup, then
+    /// after each debounced change event). The machine answers with
+    /// `SendDisplayReport`, which is carried out only in a room.
+    fn on_local_displays(&mut self, result: Result<Vec<yoink_layout::Monitor>, DisplaysError>) {
+        match result {
+            Ok(monitors) => {
+                self.displays_failed = false;
+                self.local_monitors = Some(monitors.clone());
+                let actions = self.layout.on_local_displays(monitors);
+                self.apply_layout(actions, 0);
+            }
+            Err(e) => {
+                // One notice per failure streak is enough.
+                if !self.displays_failed {
+                    self.displays_failed = true;
+                    tracing::warn!(error = %e, "display enumeration failed");
+                    self.raise(Notice::DisplaysUnavailable);
+                }
+            }
+        }
+    }
+
+    /// A `DisplayReport` arrived on `peer`'s session. The engine checks
+    /// direction (I8): while hosting only an online member may report,
+    /// and only its own monitors; while joined reports come from the
+    /// host, which relays every member's report (and its own) to the
+    /// whole room.
+    fn on_display_report(
+        &mut self,
+        sender: DeviceId,
+        device: DeviceId,
+        generation: u64,
+        wire: Vec<yoink_proto::WireMonitor>,
+    ) {
+        let monitors: Vec<yoink_layout::Monitor> =
+            match wire.iter().map(monitor_from_wire).collect() {
+                Ok(monitors) => monitors,
+                Err(e) => {
+                    tracing::debug!(
+                        peer = %sender.short_hex(),
+                        error = %e,
+                        "display report over the bounds; dropped"
+                    );
+                    return;
+                }
+            };
+        let accepted = match self.room_state() {
+            RoomState::Hosting => {
+                device == sender
+                    && self.room.as_ref().is_some_and(|room| {
+                        room.roster()
+                            .iter()
+                            .any(|m| m.device_id == sender && !m.is_host && m.online)
+                    })
+            }
+            // On a member, `sender` is the host relaying a first-hand
+            // report (`device` names the reporting device).
+            RoomState::Joined => self
+                .host_link
+                .as_ref()
+                .is_some_and(|link| link.host == sender),
+            _ => false,
+        };
+        if !accepted {
+            return;
+        }
+        let actions = self.layout.on_display_report(
+            layout_device(sender),
+            layout_device(device),
+            generation,
+            monitors,
+        );
+        self.apply_layout(actions, generation);
+    }
+
+    /// A `LayoutSync` arrived: a full layout replacement from the host.
+    /// Accepted only while joined and only from the host; the machine
+    /// keeps the highest revision.
+    fn on_layout_sync(&mut self, sender: DeviceId, wire: yoink_proto::WireLayout) {
+        if self.room_state() != RoomState::Joined
+            || !self
+                .host_link
+                .as_ref()
+                .is_some_and(|link| link.host == sender)
+        {
+            return;
+        }
+        let layout = match layout_from_wire(&wire) {
+            Ok(layout) => layout,
+            Err(e) => {
+                tracing::debug!(
+                    peer = %sender.short_hex(),
+                    error = %e,
+                    "layout sync over the bounds; dropped"
+                );
+                return;
+            }
+        };
+        let actions = self.layout.on_layout_sync(layout);
+        self.apply_layout(actions, 0);
+    }
+
+    /// Carries out what the layout machine asked for. `report_generation`
+    /// is the generation of the display report being processed; the host
+    /// relays it verbatim so every member tracks the same watermark.
+    ///
+    /// Member-side machines emit the same actions deterministically, but
+    /// only the host writes the layout (decision 1.4) and keeps
+    /// `layouts.json`, so `BroadcastLayoutSync`, `RelayDisplays` and
+    /// `PersistLayout` are carried out only while hosting.
+    fn apply_layout(&mut self, actions: Vec<LayoutAction>, report_generation: u64) {
+        for action in actions {
+            match action {
+                LayoutAction::BroadcastLayoutSync { revision, layout } => {
+                    if self.room_state() == RoomState::Hosting {
+                        self.send_all_members(ControlMessage::LayoutSync {
+                            revision,
+                            layout: layout_to_wire(&layout),
+                        });
+                    }
+                }
+                LayoutAction::RelayDisplays { from, monitors } => {
+                    if self.room_state() == RoomState::Hosting {
+                        self.send_all_members(ControlMessage::DisplayReport {
+                            device: from,
+                            generation: report_generation,
+                            monitors: monitors.iter().map(monitor_to_wire).collect(),
+                        });
+                    }
+                }
+                LayoutAction::SendDisplayReport { to, monitors } => {
+                    self.send_display_report(to, monitors);
+                }
+                LayoutAction::PersistLayout => {
+                    if self.room_state() == RoomState::Hosting {
+                        self.persist_layout();
+                    }
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Our monitors leave this device as a `DisplayReport`: to the host
+    /// while joined, or fed back through the machine while hosting — the
+    /// host's own display-map entry updates and the report reaches the
+    /// members as a relay.
+    fn send_display_report(&mut self, to: Option<DeviceId>, monitors: Vec<yoink_layout::Monitor>) {
+        let Some(me) = self
+            .identity
+            .as_ref()
+            .map(yoink_net::identity::DeviceIdentity::device_id)
+        else {
+            return;
+        };
+        match self.room_state() {
+            RoomState::Hosting => {
+                let generation = self.next_report_generation();
+                let me = layout_device(me);
+                let actions = self.layout.on_display_report(me, me, generation, monitors);
+                self.apply_layout(actions, generation);
+            }
+            // A member only ever reports to the host.
+            RoomState::Joined => {
+                let Some(host) = to.or_else(|| self.host_link.as_ref().map(|link| link.host))
+                else {
+                    return;
+                };
+                let generation = self.next_report_generation();
+                self.send_control(
+                    host,
+                    ControlMessage::DisplayReport {
+                        device: me,
+                        generation,
+                        monitors: monitors.iter().map(monitor_to_wire).collect(),
+                    },
+                );
+            }
+            _ => {}
+        }
+    }
+
+    /// The roster's online non-host members.
+    fn online_members(&self) -> BTreeSet<DeviceId> {
+        self.room
+            .as_ref()
+            .map(|room| {
+                room.roster()
+                    .iter()
+                    .filter(|m| !m.is_host && m.online)
+                    .map(|m| m.device_id)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Queues a control message for every online member — including the
+    /// device a relayed report came from: the echo is what puts a
+    /// member's own monitors into its display map.
+    fn send_all_members(&mut self, msg: ControlMessage) {
+        for to in self.online_members() {
+            self.send_control(to, msg.clone());
+        }
+    }
+
+    /// The catch-up a member coming online needs: the current layout as
+    /// a `LayoutSync`, then every stored display report. Sent on its
+    /// control stream right behind the `Approved` or `RosterSync` that
+    /// admitted it, so it has already turned `Joined` when these land
+    /// and its display map ends up identical to the room's.
+    fn send_layout_catchup(&mut self, member: DeviceId) {
+        let layout = self.layout.layout().clone();
+        if layout.revision > 0 {
+            self.send_control(
+                member,
+                ControlMessage::LayoutSync {
+                    revision: layout.revision,
+                    layout: layout_to_wire(&layout),
+                },
+            );
+        }
+        for (device, generation, monitors) in self.layout.display_reports() {
+            self.send_control(
+                member,
+                ControlMessage::DisplayReport {
+                    device,
+                    generation,
+                    monitors: monitors.iter().map(monitor_to_wire).collect(),
+                },
+            );
+        }
+    }
+
+    /// The generation for the next display report this device originates.
+    fn next_report_generation(&mut self) -> u64 {
+        self.report_generation = self.report_generation.saturating_add(1);
+        self.report_generation
+    }
+
+    /// Writes the current layout to `layouts.json` (host only).
+    fn persist_layout(&mut self) {
+        let wire = layout_to_wire(self.layout.layout());
+        if let Err(e) = save_layout(&self.paths, &wire) {
+            tracing::warn!(error = %e, "the layout could not be saved");
+            self.raise(Notice::StorageUnavailable);
+        }
+    }
+
+    /// Loads a stored `layouts.json` into the machine when a room is
+    /// created. Nothing is sent: members learn the layout through
+    /// `LayoutSync` (decision 1.5).
+    fn restore_layout(&mut self) {
+        match load_layout(&self.paths, self.clock.as_ref()) {
+            Ok(outcome) => {
+                if outcome.quarantined_corrupt.is_some() {
+                    self.raise(Notice::SettingsRecoveredFromCorruption);
+                }
+                if let Some(wire) = outcome.value {
+                    match layout_from_wire(&wire) {
+                        Ok(layout) => {
+                            self.layout.restore_persisted(layout);
+                            self.dirty = true;
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, "stored layout over the bounds; starting fresh")
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "stored layout could not be read");
+                self.raise(Notice::StorageUnavailable);
+            }
         }
     }
 

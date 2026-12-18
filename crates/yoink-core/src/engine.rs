@@ -37,6 +37,8 @@ use crate::contract::{
     Command, DeviceInfo, EngineConfig, Event, MAX_NOTICES, Notice, RoomState, Settings,
     SharedSnapshot, Snapshot,
 };
+use crate::layout::LayoutMachine;
+use crate::layout_wire::layout_device;
 use crate::persistence::{
     MAX_PER_DEVICE_ENTRIES, PersistedSettings, load_saved_rooms, load_settings, save_settings,
 };
@@ -190,6 +192,29 @@ struct Engine {
     computer_name: String,
     /// The room lifecycle; `None` without an identity.
     room: Option<RoomMachine>,
+    /// The room's shared layout: layout, per-device monitors and report
+    /// generations. Reset whenever this device leaves a room.
+    layout: LayoutMachine,
+    /// Members the layout catch-up was already sent to (host side).
+    /// Cleared when a member disconnects or the room ends, so a rejoin
+    /// re-sends everything.
+    catchup_sent: BTreeSet<DeviceId>,
+    /// The monitors last enumerated locally; reported on joining and
+    /// after each change.
+    local_monitors: Option<Vec<yoink_layout::Monitor>>,
+    /// The display-change watcher task; `None` without a `Displays`.
+    displays_task: Option<JoinHandle<()>>,
+    /// The generation stamped on the next display report this device
+    /// originates. Per-device and only increasing, so a stale report is
+    /// ignored; it survives rooms so a rejoin after the host forgot the
+    /// watermark is still accepted.
+    report_generation: u64,
+    /// An enumeration failure already raised
+    /// [`Notice::DisplaysUnavailable`]; reset on the next success.
+    displays_failed: bool,
+    /// Whether this device reported its monitors for the current stint
+    /// as host or member.
+    layout_reported: bool,
     /// The device name the room machine was built with.
     room_device_name: String,
     /// Host: the pairing code and its attempt policy, shared with the
@@ -269,6 +294,7 @@ impl Engine {
             clock,
             bind_addr,
             enable_mdns,
+            displays,
         } = config;
         let mut notices = Vec::new();
 
@@ -346,6 +372,13 @@ impl Engine {
             settings,
             computer_name: default_device_name(),
             room: None,
+            layout: LayoutMachine::new(),
+            catchup_sent: BTreeSet::new(),
+            local_monitors: None,
+            displays_task: None,
+            report_generation: 0,
+            displays_failed: false,
+            layout_reported: false,
             room_device_name: String::new(),
             gate: None,
             pairings_in_flight: 0,
@@ -380,6 +413,12 @@ impl Engine {
         engine.rebuild_room_machine();
         engine.start_discovery();
         engine.start_endpoint();
+        if let Some(displays) = displays {
+            engine.displays_task = Some(tokio::spawn(net::watch_displays(
+                displays,
+                engine.net_tx.clone(),
+            )));
+        }
         engine
     }
 
@@ -452,6 +491,10 @@ impl Engine {
                 self.update_settings(|s| s.sharing_paused = paused);
             }
             Command::ConfirmResetIdentity => self.reset_identity(),
+            Command::ReplaceLayout {
+                base_revision,
+                layout,
+            } => self.replace_layout(base_revision, layout),
             #[cfg(test)]
             Command::SimulateLinkLoss => self.simulate_link_loss(),
             #[cfg(test)]
@@ -621,6 +664,16 @@ impl Engine {
             Some(room) => {
                 self.view.active_room_name = room.room_name().map(str::to_owned);
                 self.view.roster = room.roster().to_vec();
+                // The room machine never fills `monitors`; the display
+                // map the layout machine keeps is the shared truth.
+                for member in &mut self.view.roster {
+                    member.monitors = self
+                        .layout
+                        .displays()
+                        .get(&layout_device(member.device_id))
+                        .map(<[yoink_layout::Monitor]>::to_vec)
+                        .unwrap_or_default();
+                }
                 self.view.pending_joins = room.pending_joins().to_vec();
             }
             None => {
@@ -629,6 +682,8 @@ impl Engine {
                 self.view.pending_joins = Vec::new();
             }
         }
+        self.view.layout = self.layout.layout().clone();
+        self.view.broken_links = self.layout.broken_links().into_iter().collect();
         self.view.host_pairing_code = self.current_code();
         self.view.listen_port = self.listen_port;
     }
@@ -660,6 +715,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetCloseToTray(_) => "SetCloseToTray",
         Command::SetSharingPaused(_) => "SetSharingPaused",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
+        Command::ReplaceLayout { .. } => "ReplaceLayout",
         #[cfg(test)]
         Command::SimulateLinkLoss => "SimulateLinkLoss",
         #[cfg(test)]
@@ -690,6 +746,8 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::ConnectionLostReconnecting => "ConnectionLostReconnecting",
         Notice::DisconnectedTimeout => "DisconnectedTimeout",
         Notice::FirewallBlocked { .. } => "FirewallBlocked",
+        Notice::LayoutUpdateRejected => "LayoutUpdateRejected",
+        Notice::DisplaysUnavailable => "DisplaysUnavailable",
     }
 }
 
@@ -708,14 +766,15 @@ mod tests {
     use yoink_net::identity::{IdentityStore, default_device_name};
     use yoink_net::pairing::PairingCode;
     use yoink_net::trust::{TrustStore, TrustedPeer};
-    use yoink_platform::AppPaths;
+    use yoink_platform::{AppPaths, Displays};
     use yoink_proto::{CertFingerprint, DeviceId, RoomId};
-    use yoink_testkit::{FakeClock, MemSecretStore};
+    use yoink_testkit::{FakeClock, FakeDisplays, MemSecretStore};
 
     use crate::contract::{
         Command, CoreHandle, EngineConfig, Event, EventReceiver, MAX_NOTICES, Notice, RoomState,
         RoomTarget, Snapshot, TryRecvEventError,
     };
+    use crate::layout_wire::layout_device;
     use crate::persistence::{DevicePermissions, PersistedSettings, load_settings, save_settings};
 
     /// The wall-clock time every test clock starts at.
@@ -763,6 +822,7 @@ mod tests {
             clock: Arc::new(FakeClock::new(NOW)),
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             enable_mdns: false,
+            displays: None,
         }
     }
 
@@ -787,17 +847,27 @@ mod tests {
         events: &EventReceiver,
         pred: impl Fn(&Snapshot) -> bool,
     ) -> Arc<Snapshot> {
-        block_on(async {
-            loop {
-                let snapshot = core.snapshot();
-                if pred(&snapshot) {
-                    return snapshot;
-                }
-                if events.recv().await.is_err() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let waiting = async {
+                loop {
                     let snapshot = core.snapshot();
-                    assert!(pred(&snapshot), "engine stopped first: {snapshot:?}");
-                    return snapshot;
+                    if pred(&snapshot) {
+                        return snapshot;
+                    }
+                    if events.recv().await.is_err() {
+                        let snapshot = core.snapshot();
+                        assert!(pred(&snapshot), "engine stopped first: {snapshot:?}");
+                        return snapshot;
+                    }
                 }
+            };
+            match tokio::time::timeout(HANG_GUARD, waiting).await {
+                Ok(snapshot) => snapshot,
+                Err(_) => panic!("timed out waiting; last snapshot: {:?}", core.snapshot()),
             }
         })
     }
@@ -1213,23 +1283,63 @@ mod tests {
         core: CoreHandle,
         events: EventReceiver,
         clock: Arc<FakeClock>,
+        displays: Option<Arc<FakeDisplays>>,
         _dir: TestDir,
     }
 
     impl Device {
         fn spawn(label: &str) -> Self {
-            let dir = TestDir::new(label);
-            let clock = Arc::new(FakeClock::new(NOW));
+            Self::spawn_parts(TestDir::new(label), Arc::new(FakeClock::new(NOW)), None)
+        }
+
+        /// A device whose platform reports `monitors` through a fake.
+        fn spawn_with_displays(label: &str, monitors: Vec<yoink_layout::Monitor>) -> Self {
+            Self::spawn_parts(
+                TestDir::new(label),
+                Arc::new(FakeClock::new(NOW)),
+                Some(Arc::new(FakeDisplays::new(monitors))),
+            )
+        }
+
+        fn spawn_parts(
+            dir: TestDir,
+            clock: Arc<FakeClock>,
+            displays: Option<Arc<FakeDisplays>>,
+        ) -> Self {
             let mut cfg = config(&dir.app_paths());
             cfg.clock = clock.clone();
+            cfg.displays = displays.clone().map(|d| d as Arc<dyn Displays>);
             let core = CoreHandle::spawn_with(cfg);
             let events = core.events();
             Self {
                 core,
                 events,
                 clock,
+                displays,
                 _dir: dir,
             }
+        }
+
+        /// Drops the engine, then starts a fresh one on the same data
+        /// directory — as a process restart would.
+        fn restart(self) -> Self {
+            let Device {
+                core,
+                events,
+                clock,
+                displays,
+                _dir,
+            } = self;
+            drop(core);
+            wait_closed(&events);
+            Self::spawn_parts(_dir, clock, displays)
+        }
+
+        /// The display fake this device was spawned with.
+        fn displays(&self) -> &FakeDisplays {
+            self.displays
+                .as_deref()
+                .expect("device was spawned without displays")
         }
 
         fn snap(&self) -> Arc<Snapshot> {
@@ -1726,5 +1836,366 @@ mod tests {
         assert_eq!(forgotten.roster.len(), 1);
         let gone = joiner.wait(|s| s.room == RoomState::Idle);
         assert!(gone.notices.contains(&Notice::DisconnectedTimeout));
+    }
+
+    // ----- layout sync (P2-T4c) -----
+
+    /// A monitor with a made-up stable id at a test rect.
+    fn monitor(id: &str, left: i32, top: i32, right: i32, bottom: i32) -> yoink_layout::Monitor {
+        yoink_layout::Monitor {
+            id: yoink_layout::MonitorId(id.to_owned()),
+            rect: yoink_layout::PxRect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            scale_percent: 100,
+            primary: false,
+        }
+    }
+
+    /// A device hosting a room called "Desk", reporting `monitors`.
+    fn host_with(monitors: Vec<yoink_layout::Monitor>) -> Device {
+        let host = Device::spawn_with_displays("host", monitors);
+        host.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        host.wait(|s| s.room == RoomState::Hosting);
+        host
+    }
+
+    /// A both-ways link across the whole of two edges.
+    fn link(
+        id: u64,
+        a_device: DeviceId,
+        a_monitor: &str,
+        a_side: yoink_layout::Side,
+        b_device: DeviceId,
+        b_monitor: &str,
+        b_side: yoink_layout::Side,
+    ) -> yoink_layout::Link {
+        let edge = |device: DeviceId, monitor: &str, side| yoink_layout::EdgeRef {
+            device: layout_device(device),
+            monitor: yoink_layout::MonitorId(monitor.to_owned()),
+            side,
+            span: yoink_layout::Span::FULL,
+        };
+        yoink_layout::Link {
+            id: yoink_layout::LinkId(id),
+            a: edge(a_device, a_monitor, a_side),
+            b: edge(b_device, b_monitor, b_side),
+            direction: yoink_layout::Direction::Both,
+        }
+    }
+
+    /// Every device shows the layout at `revision`, byte for byte.
+    fn converge(devices: &[&Device], revision: u64) {
+        for device in devices {
+            device.wait(|s| s.layout.revision == revision);
+        }
+        let layout = devices[0].snap().layout.clone();
+        for device in &devices[1..] {
+            assert_eq!(device.snap().layout, layout, "the layouts diverged");
+        }
+    }
+
+    /// The monitor set `device`'s roster entry for `peer` shows.
+    fn reported_monitors(snapshot: &Snapshot, peer: DeviceId) -> Vec<String> {
+        snapshot
+            .roster
+            .iter()
+            .find(|m| m.device_id == peer)
+            .map(|m| m.monitors.iter().map(|mon| mon.id.0.clone()).collect())
+            .unwrap_or_default()
+    }
+
+    /// Spec accept: three members converge to the same revision while
+    /// their display reports race each other.
+    #[test]
+    fn layout_sync_three_members_converge_same_revision() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let members: Vec<Device> = (0..3)
+            .map(|n| {
+                Device::spawn_with_displays(
+                    &format!("member-{n}"),
+                    vec![monitor(&format!("m{n}"), 0, 0, 1920, 1080)],
+                )
+            })
+            .collect();
+        for member in &members {
+            join_and_approve(&host, member, false);
+        }
+
+        // The host placed itself and auto-placed each member on its
+        // first report; every device adopts the same layout.
+        let hosted = host.wait(|s| s.layout.positions.len() == 4);
+        let revision = hosted.layout.revision;
+        let all: Vec<&Device> = std::iter::once(&host).chain(members.iter()).collect();
+        converge(&all, revision);
+
+        // Concurrent display changes still converge: every member grows
+        // a monitor and every device ends up seeing the same reports.
+        for (n, member) in members.iter().enumerate() {
+            member.displays().set_monitors(vec![
+                monitor(&format!("m{n}"), 0, 0, 1920, 1080),
+                monitor(&format!("m{n}b"), 1920, 0, 3840, 1080),
+            ]);
+        }
+        let settled = |s: &Snapshot| {
+            s.roster.len() == 4
+                && s.roster
+                    .iter()
+                    .all(|m| m.monitors.len() == if m.is_host { 1 } else { 2 })
+        };
+        host.wait(|s| settled(s));
+        for member in &members {
+            member.wait(|s| settled(s));
+        }
+        // Reports are not layout writes: the revision is undisturbed.
+        converge(&all, revision);
+    }
+
+    /// A member's report reaches the other members through the host's
+    /// relay — the roster entry carries the display map's copy.
+    #[test]
+    fn display_report_relayed_to_other_members() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 2560, 1440)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+
+        b.wait(|s| reported_monitors(s, a.id()) == ["a1"]);
+        a.wait(|s| reported_monitors(s, b.id()) == ["b1"]);
+        // Both see the host's monitors too.
+        b.wait(|s| reported_monitors(s, host.id()) == ["h1"]);
+    }
+
+    /// A monitor change on one member is reported to the host and
+    /// relayed to every peer.
+    #[test]
+    fn display_change_on_member_reaches_host_and_peers() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 2560, 1440)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+        b.wait(|s| reported_monitors(s, a.id()) == ["a1"]);
+
+        a.displays()
+            .set_monitors(vec![monitor("a2", 0, 0, 2560, 1440)]);
+        host.wait(|s| reported_monitors(s, a.id()) == ["a2"]);
+        b.wait(|s| reported_monitors(s, a.id()) == ["a2"]);
+    }
+
+    /// A `ReplaceLayout` whose base revision is behind the current one
+    /// is refused with a notice (decision 1.4).
+    #[test]
+    fn stale_base_revision_rejected_with_notice() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let me = layout_device(host.id());
+        let base = host.wait(|s| s.layout.positions.contains_key(&me));
+        let revision = base.layout.revision;
+
+        // A legitimate write lands: the revision increments.
+        let mut moved = base.layout.clone();
+        moved.positions.get_mut(&me).unwrap().x = 42.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: revision,
+            layout: moved,
+        });
+        host.wait(|s| s.layout.revision == revision + 1);
+
+        // Replaying the same base revision is stale and refused.
+        let mut replay = base.layout.clone();
+        replay.positions.get_mut(&me).unwrap().x = 99.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: revision,
+            layout: replay,
+        });
+        let refused = host.wait(|s| s.notices.contains(&Notice::LayoutUpdateRejected));
+        assert_eq!(refused.layout.revision, revision + 1);
+        assert_eq!(refused.layout.positions[&me].x, 42.0);
+    }
+
+    /// The host places a device whose first report arrives with no
+    /// known position (auto-placement, decision 1.8).
+    #[test]
+    fn new_member_auto_placed_by_host() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+
+        let me = layout_device(member.id());
+        let hosted = host.wait(|s| s.layout.positions.contains_key(&me));
+        let placed = hosted.layout.positions[&me];
+        // `suggest_position` lands right of the rightmost node.
+        let host_x = hosted.layout.positions[&layout_device(host.id())].x;
+        assert!(placed.x > host_x, "{placed:?}");
+
+        // The member adopted the same placement through `LayoutSync`.
+        let joined = member.wait(|s| s.layout.positions.contains_key(&me));
+        assert_eq!(joined.layout, hosted.layout);
+    }
+
+    /// The host's layout comes back from `layouts.json` after a
+    /// restart (decision 1.5).
+    #[test]
+    fn layout_survives_host_restart_via_layouts_json() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+
+        // The host writes a link; the change persists.
+        let converged = host.wait(|s| s.layout.positions.len() == 2);
+        let mut with_link = converged.layout.clone();
+        with_link.links.push(link(
+            1,
+            host.id(),
+            "h1",
+            yoink_layout::Side::Right,
+            member.id(),
+            "m1",
+            yoink_layout::Side::Left,
+        ));
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: with_link,
+        });
+        host.wait(|s| s.layout.links.len() == 1);
+        member.wait(|s| s.layout.links.len() == 1);
+
+        // The member loses the old host and times back out to Idle.
+        let host = host.restart();
+        member.wait(|s| s.room == RoomState::Reconnecting);
+        member.clock.advance(Duration::from_secs(31));
+        member.wait(|s| s.room == RoomState::Idle);
+
+        // A new room on the same data restores the stored layout at
+        // revision 1 (decision 1.5).
+        host.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        let restored = host.wait(|s| s.room == RoomState::Hosting && !s.layout.links.is_empty());
+        assert_eq!(restored.layout.revision, 1);
+        assert_eq!(restored.layout.links[0].id, yoink_layout::LinkId(1));
+        assert_eq!(restored.layout.positions.len(), 2);
+
+        // A rejoining member converges on the restored layout.
+        join_and_approve(&host, &member, false);
+        let seen = member.wait(|s| s.layout.links.len() == 1);
+        assert_eq!(seen.layout.links[0].id, yoink_layout::LinkId(1));
+    }
+
+    /// A member's `ReplaceLayout` is dropped: only the host writes
+    /// (decision 1.4).
+    #[test]
+    fn member_replace_layout_is_dropped() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+        let joined = member.wait(|s| s.layout.positions.len() == 2);
+        let revision = joined.layout.revision;
+
+        // A bogus write from the member.
+        let mut bogus = joined.layout.clone();
+        bogus.links.push(link(
+            77,
+            host.id(),
+            "h1",
+            yoink_layout::Side::Right,
+            member.id(),
+            "m1",
+            yoink_layout::Side::Left,
+        ));
+        member.send(Command::ReplaceLayout {
+            base_revision: 999,
+            layout: bogus,
+        });
+        // Command order on the member engine guarantees the write was
+        // processed once a later command takes effect.
+        member.send(Command::SetSharingPaused(true));
+        let after = member.wait(|s| s.settings.sharing_paused);
+        assert_eq!(after.layout.revision, revision);
+        assert!(after.layout.links.is_empty());
+        assert!(!after.notices.contains(&Notice::LayoutUpdateRejected));
+        // A snap() here could precede the host's own snapshot
+        // republish; wait so the assertion is not racing it.
+        host.wait(|s| s.layout.revision == revision);
+    }
+
+    /// A link whose monitor disappears is flagged broken and kept; it
+    /// heals when the monitor returns (spec edge case).
+    #[test]
+    fn monitor_removed_flags_broken_restores_on_return() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 2560, 1440)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+
+        // The host links its right edge to a's left edge.
+        let converged = host.wait(|s| s.layout.positions.len() == 3);
+        let mut linked = converged.layout.clone();
+        linked.links.push(link(
+            1,
+            host.id(),
+            "h1",
+            yoink_layout::Side::Right,
+            a.id(),
+            "a1",
+            yoink_layout::Side::Left,
+        ));
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: linked,
+        });
+        host.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
+        b.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
+
+        // a's monitor is unplugged: the link is kept but flagged.
+        a.displays().set_monitors(Vec::new());
+        let broken = host.wait(|s| s.broken_links == [yoink_layout::LinkId(1)]);
+        assert_eq!(broken.layout.links.len(), 1);
+        b.wait(|s| s.broken_links == [yoink_layout::LinkId(1)]);
+
+        // The same monitor id returning heals the link.
+        a.displays()
+            .set_monitors(vec![monitor("a1", 0, 0, 1920, 1080)]);
+        host.wait(|s| s.broken_links.is_empty());
+        b.wait(|s| s.broken_links.is_empty());
+        assert_eq!(host.snap().layout.links.len(), 1);
+    }
+
+    /// A member removed and re-admitted gets the catch-up again: its
+    /// display map ends up level with the room's, not just with
+    /// whatever reports happen to land after it rejoins.
+    #[test]
+    fn readmitted_member_gets_display_catchup() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 2560, 1440)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+        b.wait(|s| reported_monitors(s, a.id()) == ["a1"]);
+
+        // Remove b; while it is gone a grows a second monitor.
+        host.send(Command::RemoveMember { device: b.id() });
+        host.wait(|s| s.roster.len() == 2);
+        b.wait(|s| s.room == RoomState::Idle);
+        a.displays().set_monitors(vec![
+            monitor("a1", 0, 0, 1920, 1080),
+            monitor("a2", 1920, 0, 3840, 1080),
+        ]);
+        host.wait(|s| reported_monitors(s, a.id()) == ["a1", "a2"]);
+
+        // Re-admission replays the layout and every stored report.
+        join_and_approve(&host, &b, false);
+        b.wait(|s| {
+            reported_monitors(s, a.id()) == ["a1", "a2"]
+                && reported_monitors(s, host.id()) == ["h1"]
+        });
+        assert_eq!(b.snap().layout, host.snap().layout);
     }
 }

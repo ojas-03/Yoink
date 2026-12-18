@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use yoink_net::discovery::DiscoveredRoom;
 use yoink_net::pairing::PairingCode;
 use yoink_net::trust::TrustedPeer;
-use yoink_platform::{AppPaths, Clock, SecretStore, SystemClock};
+use yoink_platform::{AppPaths, Clock, Displays, SecretStore, SystemClock};
 use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 
 use crate::persistence::{DevicePermissions, SavedRoom};
@@ -79,6 +79,10 @@ pub struct EngineConfig {
     /// Whether to advertise and browse rooms over mDNS. Off in headless
     /// tests, which join by address.
     pub enable_mdns: bool,
+    /// Monitor enumeration and change notification, driving the room's
+    /// display reports (spec 3.4). `None` still converges on the shared
+    /// layout but this device never reports monitors.
+    pub displays: Option<Arc<dyn Displays>>,
 }
 
 impl EngineConfig {
@@ -91,6 +95,9 @@ impl EngineConfig {
             clock: Arc::new(SystemClock::new()),
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), DEFAULT_PORT),
             enable_mdns: true,
+            // yoink-core cannot name the platform's real implementation;
+            // the binary wires it in.
+            displays: None,
         }
     }
 }
@@ -186,6 +193,19 @@ pub enum Command {
     /// The user agreed to replace a damaged identity with a new one.
     /// Ignored unless [`Snapshot::identity_corrupted`] is set.
     ConfirmResetIdentity,
+    /// Replace the whole room layout (spec 3.5). Only the host writes
+    /// the layout, so the command is ignored on a member or outside a
+    /// room. `base_revision` must equal the revision in the current
+    /// [`Snapshot::layout`]; otherwise the change is refused with
+    /// [`Notice::LayoutUpdateRejected`] so two edits cannot silently
+    /// clobber each other.
+    ReplaceLayout {
+        /// The layout revision the edit was made against.
+        base_revision: u64,
+        /// The new layout. Its `revision` is ignored: the stored
+        /// revision becomes `base_revision + 1`.
+        layout: yoink_layout::Layout,
+    },
     /// Test builds only: abruptly closes every control connection, as if
     /// the network dropped, so tests can exercise reconnecting
     /// deterministically.
@@ -284,6 +304,13 @@ pub enum Notice {
         /// The other device's display name.
         peer_name: String,
     },
+    /// A [`Command::ReplaceLayout`] was refused: the layout changed under
+    /// the edit or the new layout breaks a rule. Re-apply on the current
+    /// [`Snapshot::layout`].
+    LayoutUpdateRejected,
+    /// This device's monitors could not be enumerated, so other devices
+    /// cannot see or link to them until enumeration succeeds again.
+    DisplaysUnavailable,
 }
 
 impl Notice {
@@ -366,6 +393,13 @@ pub struct Snapshot {
     /// Notices not yet dismissed, oldest first, at most
     /// [`MAX_NOTICES`].
     pub notices: Vec<Notice>,
+    /// The room's shared monitor layout (edge links and diagram
+    /// positions), identical on every device once it converges. Empty
+    /// outside a room.
+    pub layout: yoink_layout::Layout,
+    /// The links currently unusable because an end names a device or
+    /// monitor that has not reported displays. They heal when it returns.
+    pub broken_links: Vec<yoink_layout::LinkId>,
     /// Current settings.
     pub settings: Settings,
 }
@@ -397,6 +431,8 @@ impl fmt::Debug for Snapshot {
             .field("roster", &self.roster)
             .field("pending_joins", &self.pending_joins)
             .field("notices", &self.notices)
+            .field("layout", &self.layout)
+            .field("broken_links", &self.broken_links)
             .field("settings", &self.settings)
             .finish()
     }
@@ -555,6 +591,8 @@ impl Snapshot {
             roster: Vec::new(),
             pending_joins: Vec::new(),
             notices: Vec::new(),
+            layout: yoink_layout::Layout::default(),
+            broken_links: Vec::new(),
             settings: Settings {
                 device_name: name,
                 sharing_paused: false,
