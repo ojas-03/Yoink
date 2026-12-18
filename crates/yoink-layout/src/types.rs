@@ -367,6 +367,18 @@ pub struct DiagramSize {
     pub h: f32,
 }
 
+/// A rectangle in diagram space: a node's top-left corner plus its
+/// size. The editor produces node rects (monitor union × node scale)
+/// and hands them to layout helpers such as
+/// `suggest::suggest_links`, so this crate stays UI-free.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DiagramRect {
+    /// Top-left corner in diagram units.
+    pub origin: DiagramPoint,
+    /// Width and height in diagram units.
+    pub size: DiagramSize,
+}
+
 /// The room's monitor layout: links between device edges and where each
 /// device sits in the editor diagram (spec 3.5).
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
