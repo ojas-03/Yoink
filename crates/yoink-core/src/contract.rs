@@ -191,6 +191,18 @@ pub enum Command {
     /// deterministically.
     #[cfg(test)]
     SimulateLinkLoss,
+    /// Test builds only: makes this device lie about its own certificate
+    /// in the next `JoinRequest`, `Approved` or `RosterSync` it sends to
+    /// `to` (every one if `persistent`), as a malicious peer would.
+    #[cfg(test)]
+    TamperControl {
+        /// The receiver whose messages are tampered with.
+        to: DeviceId,
+        /// The certificate claimed instead of ours.
+        fake_fp: yoink_proto::CertFingerprint,
+        /// Tamper with every such message, not just the next.
+        persistent: bool,
+    },
 }
 
 /// Where this device is in the room lifecycle (spec 3.3).
@@ -456,6 +468,12 @@ pub(crate) type SharedSnapshot = Arc<RwLock<Arc<Snapshot>>>;
 
 /// The UI-facing handle into the engine (spec 3.3). Cheap to clone; the
 /// engine thread exits when every clone is dropped.
+///
+/// Dropping the last clone closes every connection without a goodbye, so
+/// members of a hosted room only see the connection drop (they reconnect
+/// for 30 s, then give up). To quit cleanly, send [`Command::LeaveRoom`]
+/// and wait for a snapshot in [`RoomState::Idle`] first; members then see
+/// "room closed by host" at once.
 #[derive(Clone)]
 pub struct CoreHandle {
     /// Command channel into the engine thread.

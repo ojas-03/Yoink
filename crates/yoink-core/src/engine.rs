@@ -146,6 +146,17 @@ struct HostLink {
     _addrs: watch::Sender<Vec<SocketAddr>>,
 }
 
+/// Test builds: see `Command::TamperControl`.
+#[cfg(test)]
+struct Tamper {
+    /// The receiver whose messages are tampered with.
+    to: DeviceId,
+    /// The certificate claimed instead of ours.
+    fake_fp: CertFingerprint,
+    /// Every message, not just the next.
+    persistent: bool,
+}
+
 impl Drop for HostLink {
     fn drop(&mut self) {
         self.forward.abort();
@@ -229,6 +240,9 @@ struct Engine {
     outbox: Vec<Event>,
     /// The state changed since the last publish.
     dirty: bool,
+    /// Test builds: a lie to tell in outgoing control messages.
+    #[cfg(test)]
+    tamper: Option<Tamper>,
 }
 
 use net::NetEvent;
@@ -354,6 +368,8 @@ impl Engine {
             events,
             outbox: Vec::new(),
             dirty: true,
+            #[cfg(test)]
+            tamper: None,
         };
         // One notice per kind of startup problem is enough.
         for notice in notices {
@@ -438,6 +454,18 @@ impl Engine {
             Command::ConfirmResetIdentity => self.reset_identity(),
             #[cfg(test)]
             Command::SimulateLinkLoss => self.simulate_link_loss(),
+            #[cfg(test)]
+            Command::TamperControl {
+                to,
+                fake_fp,
+                persistent,
+            } => {
+                self.tamper = Some(Tamper {
+                    to,
+                    fake_fp,
+                    persistent,
+                });
+            }
         }
     }
 
@@ -459,19 +487,14 @@ impl Engine {
     }
 
     /// Forgets a paired device and its permissions. It is no longer
-    /// pinned (unless it is in the current room) or remembered for rooms.
+    /// pinned (unless it is in the current room) or remembered for rooms,
+    /// and a link to it outside the room is closed (see
+    /// [`Engine::after_device_forgotten`]).
     fn remove_trusted_device(&mut self, device: &DeviceId) {
+        let fp = self.known_fp(device);
         let removed = self.trust.as_mut().map(|trust| trust.remove(device));
         match removed {
-            Some(Ok(true)) => {
-                self.dirty = true;
-                self.recompute_pins();
-                let remembered = self.remembered_devices();
-                if let Some(room) = &mut self.room {
-                    room.set_remembered(remembered);
-                }
-            }
-            Some(Ok(false)) | None => {}
+            Some(Ok(_)) | None => self.after_device_forgotten(*device, fp),
             Some(Err(e)) => {
                 // `TrustStore::remove` changes nothing when the write
                 // fails, so the device stays listed as paired.
@@ -639,6 +662,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         #[cfg(test)]
         Command::SimulateLinkLoss => "SimulateLinkLoss",
+        #[cfg(test)]
+        Command::TamperControl { .. } => "TamperControl",
     }
 }
 
@@ -1581,5 +1606,125 @@ mod tests {
         let refused = wait_until(&core, &events, |s| s.notices.len() == 2);
         assert_eq!(refused.notices[1], Notice::NetworkUnavailable);
         assert_eq!(refused.room, RoomState::Idle);
+    }
+
+    /// A certificate no device here has.
+    const FAKE_FP: CertFingerprint = CertFingerprint([0xab; 32]);
+
+    /// The joiner lies about its certificate in every `JoinRequest`
+    /// (test-only `TamperControl`, which rewrites the room machine's own
+    /// outgoing message: the first `JoinRequest` is sent by the machine as
+    /// soon as the link is up, so a separately injected one would only be
+    /// ignored as a duplicate). The host must not prompt, store or relay
+    /// the claimed certificate; it closes the link, so the joiner gives up.
+    #[test]
+    fn join_request_with_spoofed_cert_fp_is_dropped() {
+        let host = host();
+        let joiner = Device::spawn("joiner");
+        let joiner_id = joiner.id();
+        let joiner_fp = joiner.snap().this_device.fp_prefix.clone();
+        joiner.send(Command::TamperControl {
+            to: host.id(),
+            fake_fp: FAKE_FP,
+            persistent: true,
+        });
+        joiner.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        let dropped = joiner.wait(|s| {
+            s.room == RoomState::Idle && s.notices.contains(&Notice::DisconnectedTimeout)
+        });
+        assert!(dropped.saved_rooms.is_empty());
+        assert!(dropped.roster.is_empty());
+
+        let (hosted, events) =
+            host.wait_collect(|s| s.trusted_peers.iter().any(|p| p.device_id == joiner_id));
+        assert!(!events.iter().any(is_join_requested), "{events:?}");
+        assert!(hosted.pending_joins.is_empty());
+        assert_eq!(hosted.roster.len(), 1);
+        // The trust entry holds the certificate pairing proved.
+        let entry = hosted
+            .trusted_peers
+            .iter()
+            .find(|p| p.device_id == joiner_id)
+            .unwrap();
+        assert_eq!(entry.cert_fp.prefix_hex(), joiner_fp);
+        assert!(!entry.remember_for_rooms);
+        assert!(hosted.trusted_peers.iter().all(|p| p.cert_fp != FAKE_FP));
+    }
+
+    /// The host lies about its own certificate in a roster (test-only
+    /// `TamperControl`). A member drops the `RosterSync` and closes the
+    /// link, then rejoins and gets a truthful roster; a joiner drops the
+    /// `Approved` and never saves the room.
+    #[test]
+    fn roster_from_host_with_wrong_host_fp_is_dropped() {
+        let host = host();
+        let host_fp = host.snap().this_device.fp_prefix.clone();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        // The next RosterSync to the member is tampered with.
+        host.send(Command::TamperControl {
+            to: member.id(),
+            fake_fp: FAKE_FP,
+            persistent: false,
+        });
+        let second = Device::spawn("second");
+        join_and_approve(&host, &second, false);
+        let healed = member.wait(|s| {
+            s.notices.contains(&Notice::ConnectionLostReconnecting)
+                && s.room == RoomState::Joined
+                && s.roster.len() == 3
+        });
+        let host_entry = healed.roster.iter().find(|m| m.is_host).unwrap();
+        assert_eq!(host_entry.cert_fp.prefix_hex(), host_fp);
+        assert!(healed.roster.iter().all(|m| m.cert_fp != FAKE_FP));
+        assert_eq!(healed.saved_rooms[0].host_cert_fp.prefix_hex(), host_fp);
+
+        // Every Approved to a third joiner is tampered with.
+        let third = Device::spawn("third");
+        host.send(Command::TamperControl {
+            to: third.id(),
+            fake_fp: FAKE_FP,
+            persistent: true,
+        });
+        third.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        let third_id = third.id();
+        host.wait(|s| s.pending_joins.iter().any(|p| p.device_id == third_id));
+        host.send(Command::AnswerJoinRequest {
+            device: third_id,
+            allow: true,
+            remember: false,
+        });
+        let refused = third.wait(|s| {
+            s.room == RoomState::Idle && s.notices.contains(&Notice::DisconnectedTimeout)
+        });
+        assert!(refused.saved_rooms.is_empty());
+        assert!(refused.roster.is_empty());
+    }
+
+    /// Forgetting a device that is not in the room closes its link: here a
+    /// joiner waiting for approval, whose request then disappears.
+    #[test]
+    fn remove_trusted_device_disconnects_a_waiting_joiner() {
+        let host = host();
+        let joiner = Device::spawn("joiner");
+        let joiner_id = joiner.id();
+        joiner.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        host.wait(|s| s.pending_joins.iter().any(|p| p.device_id == joiner_id));
+
+        host.send(Command::RemoveTrustedDevice { device: joiner_id });
+        let forgotten = host.wait(|s| s.pending_joins.is_empty() && s.trusted_peers.is_empty());
+        assert_eq!(forgotten.roster.len(), 1);
+        let gone = joiner.wait(|s| s.room == RoomState::Idle);
+        assert!(gone.notices.contains(&Notice::DisconnectedTimeout));
     }
 }

@@ -25,8 +25,8 @@ use yoink_net::endpoint::{
 use yoink_net::pairing::{HostPairingGate, PairingCode, PairingError};
 use yoink_net::trust::TrustedPeer;
 use yoink_proto::{
-    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, ProtocolVersion, RoomId,
-    WireDeviceInfo,
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion,
+    RoomId, WireDeviceInfo, WireMember,
 };
 
 use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
@@ -179,6 +179,12 @@ impl Engine {
     /// Stops networking when the last handle is gone. Connections close
     /// at once (members see the connection drop and start reconnecting);
     /// close notifications get a moment to go out.
+    ///
+    /// No goodbye is sent: a host's members go to `Reconnecting` and give
+    /// up after 30 s. For members to see "room closed by host" (or the
+    /// host to see a member leave) at once, the UI must send
+    /// `Command::LeaveRoom` and wait for a snapshot in `RoomState::Idle`
+    /// before dropping the last `CoreHandle`.
     pub(super) async fn shutdown(&mut self) {
         self.advertiser = None;
         self.browser = None;
@@ -435,7 +441,12 @@ impl Engine {
         match room.answer_join(device, allow, remember) {
             Ok(actions) => {
                 let admitted = room.roster().iter().any(|m| m.device_id == device);
-                if let (true, true, Some(request)) = (allow && remember, admitted, request) {
+                // The request's certificate was checked against its
+                // connection on arrival; it must still be the one the
+                // device is connected with before it is remembered.
+                if let (true, true, Some(request)) = (allow && remember, admitted, request)
+                    && self.link_fp(&device) == Some(request.cert_fp)
+                {
                     self.trust_peer(request.device_id, request.cert_fp, request.name, true);
                 }
                 self.apply(actions);
@@ -544,9 +555,20 @@ impl Engine {
                 stable_id,
                 msg,
             } => {
-                if self.is_current(&peer, stable_id)
-                    && let Some(room) = &mut self.room
-                {
+                if !self.is_current(&peer, stable_id) {
+                    return;
+                }
+                if !self.certificates_match_link(peer, &msg) {
+                    tracing::debug!(
+                        peer = %peer.short_hex(),
+                        "control message names a certificate the connection did not prove; dropped"
+                    );
+                    if let Some(conn) = self.links.get(&peer) {
+                        conn.close(ERR_PROTOCOL, b"certificate mismatch");
+                    }
+                    return;
+                }
+                if let Some(room) = &mut self.room {
                     let actions = room.on_control_message(peer, msg);
                     self.apply(actions);
                 }
@@ -568,6 +590,58 @@ impl Engine {
     /// Whether `stable_id` is the peer's canonical connection.
     fn is_current(&self, peer: &DeviceId, stable_id: usize) -> bool {
         self.links.get(peer).map(PeerConnection::stable_id) == Some(stable_id)
+    }
+
+    /// The certificate the peer's current connection proved in its TLS
+    /// handshake.
+    fn link_fp(&self, peer: &DeviceId) -> Option<CertFingerprint> {
+        self.links.get(peer).map(|conn| conn.peer_fp)
+    }
+
+    /// Checks the certificates a control message claims against what the
+    /// transport proved, before the room machine sees it (invariant I8).
+    /// Messages carry fingerprints as plain data; only the TLS handshake
+    /// proves one, so every fingerprint that ends up in a prompt, the
+    /// trust store, the roster or a saved room must pass here first.
+    ///
+    /// - `JoinRequest`: the sender must name itself with exactly the
+    ///   certificate of its connection.
+    /// - `Approved` and `RosterSync`: the sender's own roster entry (the
+    ///   host's) must carry the certificate of its connection, and our own
+    ///   entry ours. The other members' certificates cannot be checked
+    ///   here: they come from the host, which is the trust anchor for the
+    ///   room (it verified each one against that member's connection
+    ///   before admitting it).
+    fn certificates_match_link(&self, peer: DeviceId, msg: &ControlMessage) -> bool {
+        let Some(link_fp) = self.link_fp(&peer) else {
+            return false;
+        };
+        let own = self
+            .identity
+            .as_ref()
+            .map(|identity| (identity.device_id(), identity.cert_fingerprint()));
+        let roster_ok = |members: &[WireMember]| {
+            members.iter().all(|member| {
+                let device = &member.device;
+                if device.id == peer {
+                    device.cert_fp == link_fp
+                } else if let Some((own_id, own_fp)) = own
+                    && device.id == own_id
+                {
+                    device.cert_fp == own_fp
+                } else {
+                    true
+                }
+            })
+        };
+        match msg {
+            ControlMessage::JoinRequest { device, .. } => {
+                device.id == peer && device.cert_fp == link_fp
+            }
+            ControlMessage::JoinDecision(JoinDecision::Approved { members, .. })
+            | ControlMessage::RosterSync { members, .. } => roster_ok(members),
+            _ => true,
+        }
     }
 
     /// Serves an incoming pairing connection while hosting.
@@ -610,6 +684,9 @@ impl Engine {
             Offer::Accepted { replaced } => {
                 if let Some(old) = replaced {
                     old.close(ERR_DUPLICATE, b"replaced");
+                    // The old link's own disconnect is now stale and will
+                    // be ignored, so report it here.
+                    self.on_link_replaced(peer);
                 }
                 if self.sessions.get(&peer).map(|s| s.stable_id) == Some(stable_id) {
                     return;
@@ -636,6 +713,72 @@ impl Engine {
                 }
             }
         }
+    }
+
+    /// A new connection replaced a peer's canonical link before the old
+    /// one's disconnect was handled. For an established session (our
+    /// host while joined, or an online member while hosting) that counts
+    /// as a lost connection, so the member asks to rejoin on the new link
+    /// and the host marks it online again; otherwise a member could stay
+    /// "joined" on a link the host considers gone. A joiner still waiting
+    /// or a pending request just carries on over the new link.
+    fn on_link_replaced(&mut self, peer: DeviceId) {
+        let is_host = self
+            .host_link
+            .as_ref()
+            .is_some_and(|link| link.host == peer);
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        let established = match room.state() {
+            RoomState::Joined => is_host,
+            RoomState::Hosting => room
+                .roster()
+                .iter()
+                .any(|m| m.device_id == peer && m.online && !m.is_host),
+            _ => false,
+        };
+        if established {
+            let actions = room.on_peer_disconnected(peer);
+            self.apply(actions);
+        }
+    }
+
+    /// The certificate a device is known by: its trust entry, else its
+    /// current connection.
+    pub(super) fn known_fp(&self, device: &DeviceId) -> Option<CertFingerprint> {
+        self.trust
+            .as_ref()
+            .and_then(|trust| trust.get(device))
+            .map(|peer| peer.cert_fp)
+            .or_else(|| self.link_fp(device))
+    }
+
+    /// After the user forgot a paired device: it is no longer pinned or
+    /// remembered, and a live link to it is closed unless it is in the
+    /// current room. A roster member keeps its session, because the room
+    /// still vouches for it (its certificate stays pinned through
+    /// `AllowSessionFingerprints` until it leaves); it must pair again for
+    /// any later room. Closing goes through the normal disconnect path,
+    /// so a pending join request from it is dropped too.
+    pub(super) fn after_device_forgotten(&mut self, device: DeviceId, fp: Option<CertFingerprint>) {
+        if let Some(fp) = fp {
+            self.unsaved_pins.remove(&fp);
+        }
+        self.recompute_pins();
+        let remembered = self.remembered_devices();
+        let in_room = match &mut self.room {
+            Some(room) => {
+                room.set_remembered(remembered);
+                room.roster().iter().any(|m| m.device_id == device)
+            }
+            None => false,
+        };
+        if !in_room && let Some(conn) = self.links.get(&device) {
+            tracing::debug!(peer = %device.short_hex(), "closing the link to a forgotten device");
+            conn.close(ERR_NORMAL, b"forgotten");
+        }
+        self.dirty = true;
     }
 
     /// A control connection ended.
@@ -807,6 +950,8 @@ impl Engine {
 
     /// Queues a control message for a peer's current session.
     fn send_control(&mut self, to: DeviceId, msg: ControlMessage) {
+        #[cfg(test)]
+        let msg = self.tamper_outgoing(to, msg);
         match self.sessions.get(&to) {
             Some(session) => {
                 if session.writer.try_send(msg).is_err() {
@@ -864,6 +1009,14 @@ impl Engine {
 
     /// Stores a joined room, most recent first.
     fn save_room(&mut self, saved: SavedRoom) {
+        // Only a host certificate its connection proved is ever stored.
+        if self.link_fp(&saved.host_device_id) != Some(saved.host_cert_fp) {
+            tracing::debug!(
+                host = %saved.host_device_id.short_hex(),
+                "room not saved: host certificate does not match its connection"
+            );
+            return;
+        }
         let rooms = &mut self.view.saved_rooms;
         rooms.retain(|r| r.room_id != saved.room_id);
         rooms.insert(0, saved);
@@ -872,6 +1025,38 @@ impl Engine {
             tracing::warn!(error = %e, "saved rooms could not be written");
             self.raise(Notice::StorageUnavailable);
         }
+    }
+
+    /// Test builds: rewrites our own certificate in a message to the
+    /// tampered receiver, as a lying peer would.
+    #[cfg(test)]
+    fn tamper_outgoing(&mut self, to: DeviceId, mut msg: ControlMessage) -> ControlMessage {
+        let (Some(tamper), Some(identity)) = (&self.tamper, &self.identity) else {
+            return msg;
+        };
+        if tamper.to != to {
+            return msg;
+        }
+        let own = identity.device_id();
+        let fake = tamper.fake_fp;
+        let tampered = match &mut msg {
+            ControlMessage::JoinRequest { device, .. } => {
+                device.cert_fp = fake;
+                true
+            }
+            ControlMessage::JoinDecision(JoinDecision::Approved { members, .. })
+            | ControlMessage::RosterSync { members, .. } => {
+                for member in members.iter_mut().filter(|m| m.device.id == own) {
+                    member.device.cert_fp = fake;
+                }
+                true
+            }
+            _ => false,
+        };
+        if tampered && !tamper.persistent {
+            self.tamper = None;
+        }
+        msg
     }
 
     /// Test builds: closes every control connection abruptly.
