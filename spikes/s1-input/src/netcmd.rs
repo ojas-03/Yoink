@@ -187,7 +187,7 @@ fn compute_rtt_stats(samples: &mut [u64]) -> Option<RttStats> {
 // drive
 // ---------------------------------------------------------------------------
 
-pub fn run_drive(addr: &str, seconds: u64, swallow: bool, ping_ms: u64) -> i32 {
+pub fn run_drive(addr: &str, seconds: u64, swallow: bool, ping_ms: u64, ping_only: bool) -> i32 {
     let stream = match TcpStream::connect(addr) {
         Ok(s) => s,
         Err(e) => {
@@ -263,14 +263,20 @@ pub fn run_drive(addr: &str, seconds: u64, swallow: bool, ping_ms: u64) -> i32 {
         rtts
     });
 
-    let hook = match crate::hooks::spawn() {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("hook thread: {e}");
-            stop_reader.store(true, Ordering::Release);
-            let _ = stream.shutdown(Shutdown::Both);
-            let _ = reader.join();
-            return 1;
+    // `--ping-only` measures the link without hooking: no local input is
+    // captured or sent, so the PC can be used normally during a run.
+    let hook = if ping_only {
+        None
+    } else {
+        match crate::hooks::spawn() {
+            Ok(h) => Some(h),
+            Err(e) => {
+                eprintln!("hook thread: {e}");
+                stop_reader.store(true, Ordering::Release);
+                let _ = stream.shutdown(Shutdown::Both);
+                let _ = reader.join();
+                return 1;
+            }
         }
     };
     if swallow {
@@ -278,7 +284,12 @@ pub fn run_drive(addr: &str, seconds: u64, swallow: bool, ping_ms: u64) -> i32 {
         SWALLOW_MOUSE.store(true, Ordering::SeqCst);
         println!("drive: MOUSE IS SWALLOWED (watchdog 2s, Ctrl+C always works)");
     }
-    println!("drive: streaming to {addr} for {seconds}s (ping every {ping_ms}ms)");
+    let mode = if ping_only {
+        "pings only, no input"
+    } else {
+        "input + pings"
+    };
+    println!("drive: streaming to {addr} for {seconds}s ({mode}, ping every {ping_ms}ms)");
     let deadline = now_ms() + seconds * 1000;
     let mut sent = 0u64;
     let mut next_ping = now_ms() + ping_ms.min(100);
@@ -313,7 +324,9 @@ pub fn run_drive(addr: &str, seconds: u64, swallow: bool, ping_ms: u64) -> i32 {
         thread::sleep(Duration::from_millis(2));
     }
     SWALLOW_MOUSE.store(false, Ordering::SeqCst);
-    hook.stop();
+    if let Some(hook) = hook {
+        hook.stop();
+    }
     stop_reader.store(true, Ordering::Release);
     let _ = stream.shutdown(Shutdown::Both);
     let mut rtts = reader.join().unwrap_or_default();
