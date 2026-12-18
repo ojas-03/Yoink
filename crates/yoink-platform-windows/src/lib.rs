@@ -4,11 +4,13 @@
 //! by an RAII wrapper, and no panic may cross an FFI boundary (I5).
 #![warn(missing_docs)]
 
+mod displays;
 mod dpapi;
 mod single_instance;
 mod tray;
 mod window;
 
+pub use displays::WinDisplays;
 pub use dpapi::DpapiSecretStore;
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
 pub use tray::{TrayError, TrayEvent, TrayIcon};

@@ -6436,8 +6436,10 @@ dependencies = [
 name = "yoink-platform"
 version = "0.0.0"
 dependencies = [
+ "async-channel",
  "dirs",
  "thiserror",
+ "yoink-layout",
 ]
 
 [[package]]
@@ -6447,6 +6449,7 @@ dependencies = [
  "async-channel",
  "thiserror",
  "windows 0.62.2",
+ "yoink-layout",
  "yoink-platform",
 ]
 
@@ -6465,6 +6468,8 @@ dependencies = [
 name = "yoink-testkit"
 version = "0.0.0"
 dependencies = [
+ "async-channel",
+ "yoink-layout",
  "yoink-net",
  "yoink-platform",
  "yoink-proto",
