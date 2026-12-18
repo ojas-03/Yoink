@@ -1,26 +1,27 @@
 //! The Yoink application entry point (spec 3.1): claim the single
 //! instance, start the core engine, then run the GPUI shell.
+//!
+//! Debug builds accept `YOINK_PROFILE=<name>` to run several instances on
+//! one PC; see [`profile`].
 #![forbid(unsafe_code)]
 
 mod app;
+mod profile;
+mod state;
 mod ui;
+mod views;
 
 use std::sync::Arc;
 
-use anyhow::anyhow;
 use yoink_platform_windows::{DpapiSecretStore, acquire_single_instance};
 
-/// Suffix of the kernel-object names used for single-instance. The
-/// `Local\` prefix makes the claim per user session (spec 3.1).
-const INSTANCE_NAME: &str = "App";
-
 fn main() -> anyhow::Result<()> {
-    let Some(instance) = acquire_single_instance(INSTANCE_NAME)? else {
+    let launch = profile::Launch::from_env()?;
+    let Some(instance) = acquire_single_instance(&launch.instance_name)? else {
         // A running instance owns the name and was signaled to focus.
         return Ok(());
     };
-    let paths = yoink_core::AppPaths::detect()
-        .ok_or_else(|| anyhow!("cannot find the user's AppData folders"))?;
-    let core = yoink_core::CoreHandle::spawn(paths, Arc::new(DpapiSecretStore));
-    app::run(core, instance)
+    let config = launch.engine_config(Arc::new(DpapiSecretStore))?;
+    let core = yoink_core::CoreHandle::spawn_with(config);
+    app::run(core, instance, launch.window_title)
 }

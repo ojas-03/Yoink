@@ -1,46 +1,85 @@
-//! The GPUI shell: one centered window titled "Yoink" rendering a line of
-//! state text read from the core snapshot (spec 3.3).
+//! The GPUI shell (spec 3.3, P1-T8): one window whose root view renders
+//! the core snapshot through the `yoink-ui-model` view models and sends
+//! `yoink_core::Command`s. The pages live in [`crate::views`]; this file
+//! owns the state they share and everything that is not drawing:
 //!
-//! Nothing here polls. Two cross-thread sources are awaited on the
-//! foreground executor:
+//! - **Events.** Nothing polls. The core raises events on its engine
+//!   thread; the root view awaits `EventReceiver::recv` on the foreground
+//!   executor, routes pairing notices and join requests, then re-renders.
+//! - **Tray.** A [`TrayIcon`] is spawned at startup. If the shell refuses
+//!   it there is no tray and closing the window quits. Tray events arrive
+//!   on an `async_channel` awaited by a foreground task.
+//! - **Close.** Closing the window hides it to the tray when "Keep running
+//!   in the tray" is on and the tray exists; otherwise it quits.
+//! - **Quit.** Leaves the room first and waits (at most
+//!   [`QUIT_LEAVE_TIMEOUT`]) for an idle snapshot, so members see "room
+//!   closed" at once instead of a dropped connection.
+//! - **Single instance.** A second launch signals the watcher thread,
+//!   which un-hides and focuses this window.
 //!
-//! - The single-instance watcher thread waits on the focus event. It must
-//!   never touch `App` or a window from that thread, so it sends into an
-//!   `async_channel`; a foreground task awaits it and activates the window.
-//! - The core raises events on its engine thread. The root view awaits
-//!   `EventReceiver::recv` and calls `cx.notify()` to re-render.
+//! Win32 show/hide (`show_own_window`, `hide_own_window`) is called only
+//! from foreground tasks, never inside a GPUI update: `ShowWindow` sends
+//! messages to the window synchronously and GPUI's handlers would find the
+//! app already borrowed.
 
 use std::thread;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Bounds, Context, Entity, FocusHandle, IntoElement, Task, TitlebarOptions, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, size,
+    App, AsyncApp, Bounds, Context, Entity, FocusHandle, IntoElement, Subscription, Task,
+    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, size,
 };
-use yoink_core::{CoreHandle, RoomState};
-use yoink_platform_windows::SingleInstance;
+use yoink_core::{Command, CoreHandle, Event, Notice, RoomTarget};
+use yoink_platform_windows::{
+    SingleInstance, TrayEvent, TrayIcon, hide_own_window, show_own_window,
+};
+use yoink_ui_model::{
+    HomeViewModel, ScreenKind, active_modal_from_snapshot, validate_pairing_code,
+};
 
-use crate::ui::{self, gallery::Gallery, theme};
+use crate::state::{
+    CodePrompt, ModalKey, Nav, Page, QUIT_LEAVE_TIMEOUT, QuitFlow, QuitStep, default_room_name,
+    lockout_remaining, pairing_notice_indices_desc,
+};
+use crate::ui::keys::Cancel;
+use crate::ui::{self, CharFilter, TextInput, TextInputEvent, gallery::Gallery, theme};
 
-/// Starts the GPUI application and blocks until it exits.
-pub fn run(core: CoreHandle, instance: SingleInstance) -> anyhow::Result<()> {
+/// Longest name the engine keeps (`yoink_proto::MAX_NAME_CHARS`).
+const MAX_NAME_CHARS: usize = 64;
+/// Longest "join by address" input: an IPv6 address with brackets and port.
+const MAX_ADDRESS_CHARS: usize = 64;
+/// Digits in a pairing code.
+const CODE_DIGITS: usize = 6;
+
+/// Starts the GPUI application and blocks until it exits. `title` names
+/// the window and the tray icon.
+pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow::Result<()> {
     gpui_platform::application().run(move |cx: &mut App| {
         ui::keys::bind_keys(cx);
+        let (tray_tx, tray_rx) = async_channel::unbounded::<TrayEvent>();
+        let tray = match TrayIcon::spawn(&title, tray_tx) {
+            Ok(tray) => Some(tray),
+            Err(error) => {
+                tracing::warn!(%error, "no tray icon; closing the window will quit");
+                None
+            }
+        };
         let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
-        let view_core = core.clone();
+        let view_title = title.clone();
         let window_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Yoink".into()),
+                    title: Some(title.clone().into()),
                     ..Default::default()
                 }),
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| YoinkView::new(view_core.clone(), window, cx)),
+            move |window, cx| cx.new(|cx| YoinkView::new(core, view_title, tray, window, cx)),
         );
         // The focus watcher owns the single-instance guard for the rest of
         // the process. It only sends on a channel: `App` and windows are
-        // touched exclusively by the foreground task below. Requests made
+        // touched exclusively by the foreground tasks below. Requests made
         // before the window exists wait in the channel.
         let (focus_tx, focus_rx) = async_channel::unbounded::<()>();
         let watcher = thread::Builder::new()
@@ -56,18 +95,24 @@ pub fn run(core: CoreHandle, instance: SingleInstance) -> anyhow::Result<()> {
             tracing::warn!(%error, "cannot start the single-instance focus watcher");
         }
         cx.spawn(async move |cx| {
-            let window_handle = match window_task.await {
-                Ok(window_handle) => window_handle,
+            let window = match window_task.await {
+                Ok(window) => window,
                 Err(error) => {
                     tracing::error!(%error, "cannot open the main window");
                     return;
                 }
             };
+            let tray_title = title.clone();
+            cx.spawn(async move |cx| {
+                while let Ok(event) = tray_rx.recv().await {
+                    if !on_tray_event(event, window, &tray_title, cx) {
+                        break;
+                    }
+                }
+            })
+            .detach();
             while focus_rx.recv().await.is_ok() {
-                if window_handle
-                    .update(cx, |_, window, _| window.activate_window())
-                    .is_err()
-                {
+                if !reveal_window(window, &title, cx) {
                     break;
                 }
             }
@@ -78,90 +123,555 @@ pub fn run(core: CoreHandle, instance: SingleInstance) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The root view: a centered line of state text read from the snapshot,
-/// or the UI kit gallery when `YOINK_UI_GALLERY=1`.
-struct YoinkView {
-    /// Handle into the running engine; only `snapshot()` is read here.
-    core: CoreHandle,
-    /// Keeps the root on the key dispatch path before anything else has
-    /// focus, so Tab reaches the traversal handlers.
+/// Handles one tray event. Returns `false` once the window is gone.
+fn on_tray_event(
+    event: TrayEvent,
+    window: WindowHandle<YoinkView>,
+    title: &str,
+    cx: &mut AsyncApp,
+) -> bool {
+    match event {
+        // May repeat for one gesture; revealing twice is harmless.
+        TrayEvent::OpenWindow => reveal_window(window, title, cx),
+        TrayEvent::TogglePauseSharing => window
+            .update(cx, |view, _, _| {
+                let paused = view.core.snapshot().settings.sharing_paused;
+                view.core.send(Command::SetSharingPaused(!paused));
+            })
+            .is_ok(),
+        TrayEvent::Quit => window.update(cx, |view, _, cx| view.begin_quit(cx)).is_ok(),
+    }
+}
+
+/// Shows (un-hides) and focuses the main window. Returns `false` once the
+/// window is gone. Must run outside any GPUI update (see the module docs).
+fn reveal_window(window: WindowHandle<YoinkView>, title: &str, cx: &mut AsyncApp) -> bool {
+    if let Err(error) = show_own_window(title) {
+        tracing::warn!(%error, "cannot show the main window");
+    }
+    window
+        .update(cx, |view, window, cx| {
+            view.hidden = false;
+            window.activate_window();
+            cx.notify();
+        })
+        .is_ok()
+}
+
+/// When the current pairing lockout started.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Lockout {
+    /// Seconds the host blocks pairing for.
+    seconds: u32,
+    /// When the notice arrived.
+    since: Instant,
+}
+
+/// What keyboard focus was last moved for; when it changes the root view
+/// moves focus into the new dialog or back to the page.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FocusKey {
+    /// A dialog is open.
+    Modal(ModalKey),
+    /// No dialog; this page and room screen are showing.
+    Page(Page, ScreenKind),
+}
+
+/// The root view. The page views in [`crate::views`] are `impl` blocks on
+/// it, so they share its fields.
+pub(crate) struct YoinkView {
+    /// Handle into the running engine.
+    pub(crate) core: CoreHandle,
+    /// The window title, used to hide and show the window.
+    title: String,
+    /// The tray icon; `None` if the shell refused it.
+    pub(crate) tray: Option<TrayIcon>,
+    /// The window is hidden to the tray.
+    pub(crate) hidden: bool,
+    /// Which page is open.
+    pub(crate) page: Page,
+    /// Root focus: keeps the root on the key dispatch path before anything
+    /// else has focus, so Tab reaches the traversal handlers.
     focus_handle: FocusHandle,
+    /// Marks the extent of the open dialog for its Tab trap.
+    pub(crate) modal_focus: FocusHandle,
+    /// The "Deny" button of the join approval dialog (focused first).
+    pub(crate) deny_focus: FocusHandle,
+    /// The "Create new identity" button.
+    pub(crate) reset_focus: FocusHandle,
+    /// Home: name of a new room.
+    pub(crate) room_name_input: Entity<TextInput>,
+    /// The user typed in the room name; stop filling in the default.
+    room_name_edited: bool,
+    /// Home: "join by address" field.
+    pub(crate) address_input: Entity<TextInput>,
+    /// Why the typed address was refused.
+    pub(crate) address_error: Option<String>,
+    /// Pairing-code dialog: the code field.
+    pub(crate) code_input: Entity<TextInput>,
+    /// Why the typed code was refused.
+    pub(crate) code_error: Option<String>,
+    /// The join attempt the code dialog belongs to.
+    pub(crate) code_prompt: CodePrompt,
+    /// The current pairing lockout, if any.
+    lockout: Option<Lockout>,
+    /// Re-renders once a second while a lockout counts down.
+    lockout_tick: Option<Task<()>>,
+    /// Settings: the device name field.
+    pub(crate) device_name_input: Entity<TextInput>,
+    /// The quit sequence.
+    pub(crate) quit: QuitFlow,
+    /// Quits anyway if leaving the room takes too long.
+    quit_timer: Option<Task<()>>,
+    /// The paused state last sent to the tray.
+    tray_paused: Option<bool>,
+    /// What focus was last moved for.
+    focus_key: Option<FocusKey>,
     /// The developer gallery, if requested.
     gallery: Option<Entity<Gallery>>,
-    /// Re-renders on every core event; dropped with the view.
+    /// Routes core events; dropped with the view.
     _event_pump: Task<()>,
+    /// Text input subscriptions.
+    _subscriptions: Vec<Subscription>,
 }
 
 impl YoinkView {
-    /// Creates the view bound to `core` and starts awaiting its events.
-    fn new(core: CoreHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// Creates the view bound to `core`, starts awaiting its events and
+    /// takes over the window's close button.
+    fn new(
+        core: CoreHandle,
+        title: String,
+        tray: Option<TrayIcon>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let events = core.events();
-        let event_pump = cx.spawn(async move |this, cx| {
-            while events.recv().await.is_ok() {
-                // Coalesce a burst into one re-render.
-                while events.try_recv().is_ok() {}
-                if this.update(cx, |_, cx| cx.notify()).is_err() {
+        let event_pump = cx.spawn_in(window, async move |this, cx| {
+            while let Ok(first) = events.recv().await {
+                let mut batch = vec![first];
+                while let Ok(event) = events.try_recv() {
+                    batch.push(event);
+                }
+                if this
+                    .update_in(cx, |view, window, cx| {
+                        view.on_core_events(batch, window, cx)
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
         });
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            // Hiding or the quit flow decide what happens, so the close is
+            // always vetoed while the view is alive.
+            this.update(cx, |view, cx| view.on_close_requested(cx))
+                .unwrap_or(true)
+        });
+
+        let device_name = core.snapshot().settings.device_name.clone();
+        let room_name_input = cx.new(|cx| {
+            let mut input = TextInput::new(cx, "Room name", MAX_NAME_CHARS, CharFilter::Any);
+            input.set_text(&default_room_name(&device_name), cx);
+            input
+        });
+        let address_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "192.168.1.20 or 192.168.1.20:47800",
+                MAX_ADDRESS_CHARS,
+                CharFilter::AsciiGraphic,
+            )
+        });
+        let code_input =
+            cx.new(|cx| TextInput::new(cx, "6-digit code", CODE_DIGITS, CharFilter::Digits));
+        let device_name_input =
+            cx.new(|cx| TextInput::new(cx, "Device name", MAX_NAME_CHARS, CharFilter::Any));
+        let subscriptions = vec![
+            cx.subscribe(
+                &room_name_input,
+                |this, _, event: &TextInputEvent, cx| match event {
+                    TextInputEvent::Changed => this.room_name_edited = true,
+                    TextInputEvent::Submitted => this.create_room(cx),
+                },
+            ),
+            cx.subscribe(
+                &address_input,
+                |this, _, event: &TextInputEvent, cx| match event {
+                    TextInputEvent::Changed => {
+                        if this.address_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::Submitted => this.join_by_address(cx),
+                },
+            ),
+            cx.subscribe(
+                &code_input,
+                |this, _, event: &TextInputEvent, cx| match event {
+                    TextInputEvent::Changed => {
+                        if this.code_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::Submitted => this.submit_code(cx),
+                },
+            ),
+            cx.subscribe(&device_name_input, |this, _, event: &TextInputEvent, cx| {
+                if *event == TextInputEvent::Submitted {
+                    this.save_device_name(cx);
+                }
+            }),
+        ];
+
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let gallery = ui::gallery::requested().then(|| cx.new(|cx| Gallery::new(window, cx)));
-        Self {
+        let mut view = Self {
             core,
+            title,
+            tray,
+            hidden: false,
+            page: Page::Main,
             focus_handle,
+            modal_focus: cx.focus_handle(),
+            deny_focus: cx.focus_handle(),
+            reset_focus: cx.focus_handle(),
+            room_name_input,
+            room_name_edited: false,
+            address_input,
+            address_error: None,
+            code_input,
+            code_error: None,
+            code_prompt: CodePrompt::default(),
+            lockout: None,
+            lockout_tick: None,
+            device_name_input,
+            quit: QuitFlow::default(),
+            quit_timer: None,
+            tray_paused: None,
+            focus_key: None,
             gallery,
             _event_pump: event_pump,
+            _subscriptions: subscriptions,
+        };
+        view.sync_with_snapshot(cx);
+        view
+    }
+
+    /// Handles a burst of core events, then re-renders once.
+    fn on_core_events(&mut self, batch: Vec<Event>, window: &mut Window, cx: &mut Context<Self>) {
+        for event in batch {
+            match event {
+                Event::SnapshotChanged => {}
+                Event::Notice(notice) => {
+                    if self.code_prompt.on_notice(&notice) {
+                        self.code_error = None;
+                        self.code_input
+                            .update(cx, |input, cx| input.set_text("", cx));
+                        if let Notice::PairingLockedOut { seconds } = notice {
+                            self.start_lockout(seconds, cx);
+                        }
+                    }
+                }
+                Event::JoinRequested { name, .. } => {
+                    // The dialog comes from the snapshot; the balloon makes
+                    // sure a host who is not looking sees the request
+                    // before the engine times it out.
+                    let unseen = self.hidden || !window.is_window_active();
+                    if let Some(tray) = self.tray.as_ref().filter(|_| unseen) {
+                        tray.show_balloon(
+                            "Join request",
+                            &format!("{name} wants to join your room"),
+                        );
+                    }
+                }
+            }
+        }
+        self.sync_with_snapshot(cx);
+        cx.notify();
+    }
+
+    /// Follows the latest snapshot: ends a finished join attempt, finishes
+    /// a pending quit, keeps the tray and the default room name current.
+    fn sync_with_snapshot(&mut self, cx: &mut Context<Self>) {
+        let snapshot = self.core.snapshot();
+        if self.code_prompt.on_room_state(snapshot.room) {
+            self.dismiss_pairing_notices();
+            self.lockout = None;
+        }
+        if self.quit.on_room_state(snapshot.room) {
+            self.finish_quit(cx);
+            return;
+        }
+        let paused = snapshot.settings.sharing_paused;
+        if self.tray_paused != Some(paused) {
+            if let Some(tray) = &self.tray {
+                tray.set_paused(paused);
+            }
+            self.tray_paused = Some(paused);
+        }
+        if !self.room_name_edited {
+            let name = default_room_name(&snapshot.settings.device_name);
+            if self.room_name_input.read(cx).text() != name {
+                self.room_name_input
+                    .update(cx, |input, cx| input.set_text(&name, cx));
+            }
         }
     }
 
-    /// The one-line status: device name, room state, paused flag.
-    fn status_line(&self) -> String {
-        let snapshot = self.core.snapshot();
-        let state = match snapshot.room {
-            RoomState::Idle => "no room",
-            RoomState::Hosting => "hosting",
-            RoomState::Joining => "joining",
-            RoomState::Joined => "joined",
-            RoomState::Reconnecting => "reconnecting",
-        };
-        let paused = if snapshot.settings.sharing_paused {
-            " · sharing paused"
+    /// Starts counting down a pairing lockout of `seconds`.
+    fn start_lockout(&mut self, seconds: u32, cx: &mut Context<Self>) {
+        self.lockout = Some(Lockout {
+            seconds,
+            since: Instant::now(),
+        });
+        self.lockout_tick = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let running = this.update(cx, |view, cx| {
+                    cx.notify();
+                    view.lockout_seconds_left() > 0
+                });
+                if !matches!(running, Ok(true)) {
+                    break;
+                }
+            }
+        }));
+    }
+
+    /// Seconds left of the current pairing lockout; 0 if none.
+    pub(crate) fn lockout_seconds_left(&self) -> u32 {
+        self.lockout
+            .map(|lockout| lockout_remaining(lockout.seconds, lockout.since.elapsed()))
+            .unwrap_or(0)
+    }
+
+    /// Dismisses every pairing notice in the snapshot.
+    fn dismiss_pairing_notices(&self) {
+        for index in pairing_notice_indices_desc(&self.core.snapshot().notices) {
+            self.core.send(Command::DismissNotice { index });
+        }
+    }
+
+    /// The window's close button (or Alt+F4). Returns `false` to veto the
+    /// close: the window is hidden or the quit flow quits the app.
+    fn on_close_requested(&mut self, cx: &mut Context<Self>) -> bool {
+        let close_to_tray = self.core.snapshot().settings.close_to_tray;
+        if close_to_tray && self.tray.is_some() {
+            self.hidden = true;
+            let title = self.title.clone();
+            // After this update returns; see the module docs.
+            cx.spawn(async move |_, _| {
+                if let Err(error) = hide_own_window(&title) {
+                    tracing::warn!(%error, "cannot hide the main window");
+                }
+            })
+            .detach();
         } else {
-            ""
+            self.begin_quit(cx);
+        }
+        false
+    }
+
+    /// Starts the quit flow (window close without a tray, or tray "Quit").
+    pub(crate) fn begin_quit(&mut self, cx: &mut Context<Self>) {
+        match self.quit.request(self.core.snapshot().room) {
+            QuitStep::AlreadyQuitting => {}
+            QuitStep::QuitNow => self.finish_quit(cx),
+            QuitStep::LeaveThenWait => {
+                self.core.send(Command::LeaveRoom);
+                self.quit_timer = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(QUIT_LEAVE_TIMEOUT).await;
+                    let _ = this.update(cx, |view, cx| {
+                        if view.quit.on_timeout() {
+                            view.finish_quit(cx);
+                        }
+                    });
+                }));
+                cx.notify();
+            }
+        }
+    }
+
+    /// Removes the tray icon and quits the app.
+    fn finish_quit(&mut self, cx: &mut Context<Self>) {
+        // Dropping the icon removes it now rather than leaving a ghost
+        // icon until the pointer passes over it.
+        drop(self.tray.take());
+        cx.quit();
+    }
+
+    /// Opens settings or goes back.
+    pub(crate) fn navigate(&mut self, nav: Nav, cx: &mut Context<Self>) {
+        let page = self.page.navigate(nav);
+        if page == Page::Settings && self.page != Page::Settings {
+            let name = self.core.snapshot().settings.device_name.clone();
+            self.device_name_input
+                .update(cx, |input, cx| input.set_text(&name, cx));
+        }
+        self.page = page;
+        cx.notify();
+    }
+
+    /// Home: "Create room", or Enter in the room name.
+    pub(crate) fn create_room(&mut self, cx: &mut Context<Self>) {
+        let typed = self.room_name_input.read(cx).text().trim().to_owned();
+        let name = if typed.is_empty() {
+            default_room_name(&self.core.snapshot().settings.device_name)
+        } else {
+            typed
         };
-        format!("{} — {state}{paused}", snapshot.this_device.name)
+        self.core.send(Command::CreateRoom { name });
+        cx.notify();
+    }
+
+    /// Home: a Join button on a discovered or saved room, or a valid
+    /// typed address. `label` is what the user saw for the room.
+    pub(crate) fn start_join(&mut self, target: RoomTarget, label: String, cx: &mut Context<Self>) {
+        self.code_prompt.started_join(target.clone(), label);
+        self.code_error = None;
+        self.lockout = None;
+        self.core.send(Command::JoinRoom { target, code: None });
+        cx.notify();
+    }
+
+    /// Home: "Join" next to the address field, or Enter in it.
+    pub(crate) fn join_by_address(&mut self, cx: &mut Context<Self>) {
+        let parsed = HomeViewModel::validate_join_address(self.address_input.read(cx).text());
+        match parsed {
+            Ok(addr) => {
+                self.address_error = None;
+                self.start_join(RoomTarget::Address(addr), addr.to_string(), cx);
+            }
+            Err(message) => {
+                self.address_error = Some(message);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Pairing dialog: "Join", or Enter.
+    pub(crate) fn submit_code(&mut self, cx: &mut Context<Self>) {
+        if self.lockout_seconds_left() > 0 {
+            return;
+        }
+        let Some((target, _)) = self.code_prompt.visible_target() else {
+            return;
+        };
+        let target = target.clone();
+        let parsed = validate_pairing_code(self.code_input.read(cx).text());
+        match parsed {
+            Ok(code) => {
+                self.code_error = None;
+                self.code_prompt.submitted();
+                self.code_input
+                    .update(cx, |input, cx| input.set_text("", cx));
+                self.core.send(Command::JoinRoom {
+                    target,
+                    code: Some(code),
+                });
+            }
+            Err(message) => self.code_error = Some(message),
+        }
+        cx.notify();
+    }
+
+    /// Pairing dialog: "Cancel", or Escape.
+    pub(crate) fn cancel_code(&mut self, cx: &mut Context<Self>) {
+        self.code_prompt.cancel();
+        self.code_error = None;
+        self.lockout = None;
+        self.code_input
+            .update(cx, |input, cx| input.set_text("", cx));
+        self.dismiss_pairing_notices();
+        cx.notify();
+    }
+
+    /// Room screen: "Leave room", "Close room", or "Cancel" while joining.
+    pub(crate) fn leave_room(&mut self, cx: &mut Context<Self>) {
+        self.code_prompt.cancel();
+        self.core.send(Command::LeaveRoom);
+        cx.notify();
+    }
+
+    /// Settings: "Save" next to the device name, or Enter in it.
+    pub(crate) fn save_device_name(&mut self, cx: &mut Context<Self>) {
+        let name = self.device_name_input.read(cx).text().to_owned();
+        self.core.send(Command::UpdateDeviceName { name });
+        cx.notify();
+    }
+
+    /// Moves keyboard focus when a dialog opens or closes or the page
+    /// changes: into the dialog's first control, or back to the root so
+    /// Tab starts from the top of the new page.
+    fn update_focus(&mut self, key: FocusKey, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_key.as_ref() == Some(&key) {
+            return;
+        }
+        let target = match &key {
+            FocusKey::Modal(ModalKey::Code(false)) => self.code_input.read(cx).focus_handle(),
+            FocusKey::Modal(ModalKey::Code(true)) => self.modal_focus.clone(),
+            FocusKey::Modal(ModalKey::Approve(_)) => self.deny_focus.clone(),
+            FocusKey::Modal(ModalKey::Reset) => self.reset_focus.clone(),
+            FocusKey::Page(..) => self.focus_handle.clone(),
+        };
+        // The first frame keeps the focus set in `new`.
+        let first_frame = self.focus_key.is_none();
+        self.focus_key = Some(key);
+        if !first_frame {
+            // After this frame, once the new elements are in the tree.
+            window.defer(cx, move |window, cx| window.focus(&target, cx));
+        }
     }
 }
 
 impl Render for YoinkView {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let line = self.status_line();
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let snapshot = self.core.snapshot();
         let root = ui::keys::with_focus_traversal(
             div()
                 .track_focus(&self.focus_handle)
+                .relative()
                 .flex()
                 .flex_col()
                 .size_full()
                 .bg(theme::color(theme::BG))
                 .text_color(theme::color(theme::TEXT)),
-        );
-        match &self.gallery {
-            Some(gallery) => root
-                .child(
-                    div()
-                        .px(theme::space(theme::SPACE_6))
-                        .pt(theme::space(theme::SPACE_4))
-                        .text_sm()
-                        .text_color(theme::color(theme::TEXT_MUTED))
-                        .child(line),
-                )
-                .child(div().flex_1().child(gallery.clone())),
-            None => root
-                .items_center()
-                .justify_center()
-                .child(div().child(line)),
+        )
+        .on_action(cx.listener(|this, _: &Cancel, _, cx| {
+            if this.page == Page::Settings {
+                this.navigate(Nav::Back, cx);
+            }
+        }));
+        if let Some(gallery) = &self.gallery {
+            return root
+                .child(div().flex_1().child(gallery.clone()))
+                .into_any_element();
+        }
+        let modal = active_modal_from_snapshot(&snapshot, self.code_prompt.visible_target());
+        let locked = self.lockout_seconds_left() > 0;
+        let screen = ScreenKind::from_room_state(snapshot.room);
+        let key = match &modal {
+            Some(modal) => FocusKey::Modal(ModalKey::of(modal, locked)),
+            None => FocusKey::Page(self.page, screen),
+        };
+        self.update_focus(key, window, cx);
+
+        let page = match (self.page, screen) {
+            (Page::Settings, _) => self.render_settings(&snapshot, cx),
+            (Page::Main, ScreenKind::Home) => self.render_home(&snapshot, cx),
+            (Page::Main, _) => self.render_room(&snapshot, cx),
+        };
+        let root = root
+            .child(self.render_header(&snapshot, cx))
+            .child(div().id("page").flex_1().overflow_y_scroll().child(page));
+        match modal {
+            Some(modal) => root
+                .child(self.render_modal(modal, locked, cx))
+                .into_any_element(),
+            None => root.into_any_element(),
         }
     }
 }
