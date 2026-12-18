@@ -6467,6 +6467,8 @@ version = "0.0.0"
 dependencies = [
  "yoink-core",
  "yoink-layout",
+ "yoink-net",
+ "yoink-proto",
 ]
 
 [[package]]

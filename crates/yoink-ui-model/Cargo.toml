@@ -14,3 +14,5 @@ workspace = true
 [dependencies]
 yoink-core = { path = "../yoink-core", version = "0.0.0" }
 yoink-layout = { path = "../yoink-layout", version = "0.0.0" }
+yoink-proto = { path = "../yoink-proto", version = "0.0.0" }
+yoink-net = { path = "../yoink-net", version = "0.0.0" }
