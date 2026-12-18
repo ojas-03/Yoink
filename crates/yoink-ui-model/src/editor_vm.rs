@@ -10,12 +10,13 @@
 //! between them. Each device node is drawn as its real monitor
 //! arrangement scaled by [`NODE_SCALE`] world units per physical pixel.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use yoink_core::{RoomState, Snapshot};
 use yoink_layout::{
-    DeviceId, DiagramPoint, DiagramSize, Direction, DisplayMap, EdgeRef, Layout, Link, LinkId,
-    Monitor, MonitorId, Side, Span, broken_links, is_valid, suggest_position, validate,
+    DeviceId, DiagramPoint, DiagramSize, Direction, DisplayMap, EdgeRef, ErrorKind, Layout,
+    LayoutError, Link, LinkId, Monitor, MonitorId, Side, Span, is_valid, suggest_links,
+    suggest_position, validate,
 };
 use yoink_proto::DEFAULT_DEVICE_NAME;
 
@@ -88,6 +89,10 @@ const HINT_NO_ROOM: &str =
 /// Shown when this PC is the room's only member.
 const HINT_ONE_DEVICE: &str =
     "Only this PC is in the room. Join the room from another PC to arrange its screens here.";
+
+/// Shown when several devices are in the room but the draft has no
+/// links yet (the same words the toolbar caption uses).
+const HINT_NO_LINKS: &str = "Drag a PC next to another to link its screens.";
 
 /// A point or delta. The same type serves view-space positions (pointer
 /// input, [`EditorView::pan`]) and small view-space deltas (scroll).
@@ -262,6 +267,10 @@ pub struct EditorView {
     pub selection: Option<Selection>,
     /// Plain-English guidance when the canvas is empty or near-empty.
     pub empty_hint: Option<String>,
+    /// Every validation issue in the draft — fatal violations and
+    /// recoverable broken links alike — for the view's banner row (see
+    /// [`layout_error_text`]).
+    pub issues: Vec<LayoutError>,
 }
 
 /// One device node in diagram space: its outer rect is the scaled union
@@ -547,7 +556,14 @@ impl EditorModel {
         let positions = self.positions();
         let geoms = self.node_geoms(&positions);
         let displays = self.display_map();
-        let broken = broken_links(&self.draft, &displays);
+        let issues = validate(&self.draft, &displays);
+        // The broken set is exactly the recoverable issues (the same
+        // `broken_links` computes), so one validation pass serves both.
+        let broken: BTreeSet<LinkId> = issues
+            .iter()
+            .filter(|e| e.is_broken())
+            .filter_map(|e| e.link)
+            .collect();
         EditorView {
             pan: self.pan,
             zoom: self.zoom,
@@ -589,8 +605,10 @@ impl EditorModel {
             empty_hint: match self.members.len() {
                 0 => Some(HINT_NO_ROOM.to_owned()),
                 1 => Some(HINT_ONE_DEVICE.to_owned()),
+                _ if self.draft.links.is_empty() => Some(HINT_NO_LINKS.to_owned()),
                 _ => None,
             },
+            issues,
         }
     }
 
@@ -1053,6 +1071,37 @@ impl EditorModel {
         if !is_valid(&validate(&layout, &self.display_map())) {
             return Vec::new();
         }
+        self.commit_layout(layout)
+    }
+
+    /// The toolbar's "suggest links" action: every still-unlinked
+    /// device gets a full-span [`Direction::Both`] link to its nearest
+    /// neighbour, pairing the closest opposing outer edges
+    /// ([`yoink_layout::suggest_links`], which also assigns fresh ids
+    /// continuing [`Layout::next_link_id`]). The suggestions are
+    /// computed from and merged onto the same layout — the base, like
+    /// every other commit path — and committed as ONE `ApplyLayout`,
+    /// so a single undo restores the unlinked layout. A no-op when the
+    /// model is read-only or nothing is suggested (every device
+    /// already linked or missing a position).
+    pub fn apply_suggested_links(&mut self) -> Vec<EditorOutput> {
+        if !self.editable {
+            return Vec::new();
+        }
+        let positions = self.positions();
+        let geoms = self.node_geoms(&positions);
+        let node_rect = |d: &DeviceId| {
+            geoms.get(d).map(|g| yoink_layout::DiagramRect {
+                origin: g.origin,
+                size: g.size,
+            })
+        };
+        let suggested = suggest_links(&self.display_map(), &self.base, node_rect);
+        if suggested.is_empty() {
+            return Vec::new();
+        }
+        let mut layout = self.base.clone();
+        layout.links.extend(suggested);
         self.commit_layout(layout)
     }
 
@@ -1561,6 +1610,36 @@ impl EditorModel {
             x: raw.x + best_dx.unwrap_or(0.0),
             y: raw.y + best_dy.unwrap_or(0.0),
         }
+    }
+}
+
+/// A [`LayoutError`] as one plain-English sentence for the validation
+/// banner. The offending link's id leads the sentence when the error
+/// carries one; the recoverable "broken link" kinds say when the link
+/// works again instead of what to fix, because nothing is wrong to fix.
+pub fn layout_error_text(err: &LayoutError) -> String {
+    let text = match err.kind {
+        ErrorKind::SameDevice => "links a PC to itself; a link must run between two different PCs",
+        ErrorKind::WrongSides => {
+            "does not join opposite edges; screens link left-to-right or top-to-bottom"
+        }
+        ErrorKind::InvalidSpan => {
+            "has an empty span or covers a screen edge another monitor already touches"
+        }
+        ErrorKind::OverlappingSpans => {
+            "leaves from a part of a screen edge another link already uses"
+        }
+        ErrorKind::DuplicateLinkId => "has the same id as another link",
+        ErrorKind::MissingDevice => {
+            "names a device that is no longer in the room; it will work again when the device returns"
+        }
+        ErrorKind::MissingMonitor => {
+            "names a monitor the device no longer reports; it will work again when the monitor returns"
+        }
+    };
+    match err.link {
+        Some(id) => format!("Link {} {text}.", id.0),
+        None => format!("A link {text}."),
     }
 }
 
@@ -3547,5 +3626,132 @@ mod tests {
         snap.roster[1].is_host = false;
         let st = EditorModel::state_from_snapshot(&snap);
         assert_eq!(st.host_device, device(2));
+    }
+
+    #[test]
+    fn guidance_text_for_each_empty_state() {
+        let mut m = EditorModel::new();
+        // Not in a room: no members at all.
+        assert_eq!(m.view().empty_hint.as_deref(), Some(HINT_NO_ROOM));
+
+        // In a room, but alone.
+        m.sync(&state(
+            1,
+            layout(1, &[(1, (0.0, 0.0))], vec![]),
+            vec![member(
+                1,
+                "Desk PC",
+                true,
+                vec![monitor("m1", 0, 0, 1000, 800)],
+            )],
+        ));
+        assert_eq!(m.view().empty_hint.as_deref(), Some(HINT_ONE_DEVICE));
+
+        // Several devices but nothing linked yet.
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+        assert_eq!(m.view().empty_hint.as_deref(), Some(HINT_NO_LINKS));
+
+        // Once a link exists there is nothing left to explain.
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        m.sync(&st);
+        assert_eq!(m.view().empty_hint, None);
+    }
+
+    #[test]
+    fn layout_error_text_covers_every_kind() {
+        // Keep all ErrorKind variants here: each must produce a
+        // distinct non-empty sentence naming the offending link.
+        let kinds = [
+            ErrorKind::SameDevice,
+            ErrorKind::WrongSides,
+            ErrorKind::InvalidSpan,
+            ErrorKind::OverlappingSpans,
+            ErrorKind::DuplicateLinkId,
+            ErrorKind::MissingDevice,
+            ErrorKind::MissingMonitor,
+        ];
+        let mut texts = BTreeSet::new();
+        for kind in kinds {
+            let text = layout_error_text(&LayoutError {
+                link: Some(LinkId(3)),
+                kind,
+            });
+            assert!(text.starts_with("Link 3 "), "{text}");
+            assert!(texts.insert(text), "duplicate text for {kind:?}");
+            // Without a link id the sentence still stands alone.
+            assert!(
+                !layout_error_text(&LayoutError { link: None, kind }).is_empty(),
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn suggest_links_action_merges_and_applies_once() {
+        // Three single-monitor PCs in a row; devices 1 and 2 are
+        // already linked, device 3 is not.
+        let members = vec![
+            member(1, "Desk PC", true, vec![monitor("m1", 0, 0, 1000, 800)]),
+            member(2, "Laptop", true, vec![monitor("m1", 0, 0, 1000, 800)]),
+            member(3, "Tablet", true, vec![monitor("m1", 0, 0, 1000, 800)]),
+        ];
+        let existing = link(
+            7,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        );
+        let st = state(
+            5,
+            layout(
+                5,
+                &[(1, (0.0, 0.0)), (2, (100.0, 0.0)), (3, (200.0, 0.0))],
+                vec![existing.clone()],
+            ),
+            members,
+        );
+
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        assert!(m.view().issues.is_empty());
+
+        let applied = applies_rev(m.apply_suggested_links());
+        assert_eq!(applied.len(), 1, "the whole suggestion set is one commit");
+        let (base_rev, merged) = &applied[0];
+        assert_eq!(*base_rev, 5);
+        assert_eq!(
+            merged.links.len(),
+            2,
+            "the original link plus the suggestion"
+        );
+        assert_eq!(merged.links[0], existing);
+        let new = &merged.links[1];
+        // Device 3 was unlinked and is nearest to device 2 (it sits to
+        // its right): the link is `a` = device 3's left edge, `b` =
+        // device 2's right edge, full spans on equal-length edges,
+        // two-way, with a fresh id continuing next_link_id.
+        assert_eq!(new.id, LinkId(8));
+        assert_eq!(new.direction, Direction::Both);
+        assert_eq!(new.a.device, device(3));
+        assert_eq!(new.b.device, device(2));
+        assert_eq!(new.a.side, Side::Left);
+        assert_eq!(new.b.side, Side::Right);
+        assert_eq!(new.a.span, Span::FULL);
+        assert_eq!(new.b.span, Span::FULL);
+        assert!(is_valid(&validate(merged, &m.display_map())));
+
+        // Every device is linked now: a second press has nothing to do.
+        assert!(m.apply_suggested_links().is_empty());
+
+        // A read-only member never emits.
+        let mut st = st;
+        st.editable = false;
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        assert!(m.apply_suggested_links().is_empty());
     }
 }

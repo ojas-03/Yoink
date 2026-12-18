@@ -27,7 +27,7 @@ use gpui::{
 use yoink_core::{Command, Snapshot};
 use yoink_ui_model::{
     DeviceId, DiagramPoint, DiagramRect, Direction, EditorInput, EditorKey, EditorOutput,
-    EditorView, MonitorId, PointerButton, Selection, Vec2, notice_banners,
+    EditorView, MonitorId, PointerButton, Selection, Vec2, layout_error_text, notice_banners,
 };
 
 use super::{badge, muted};
@@ -301,6 +301,13 @@ impl YoinkView {
         // Banners here matter most: a rejected layout update is a notice
         // the host sees while editing.
         let banners = notice_banners(snapshot);
+        // The draft's validation issues in words — broken links flag
+        // warning-yellow, fatal violations red.
+        let issues: Vec<(bool, String)> = view
+            .issues
+            .iter()
+            .map(|e| (e.is_broken(), layout_error_text(e)))
+            .collect();
 
         let mut toolbar = div()
             .flex()
@@ -359,6 +366,19 @@ impl YoinkView {
                         })),
                 );
         }
+        // "Suggest links" links every still-unlinked PC to its nearest
+        // neighbour — host only, like the link ops above; the model
+        // also refuses a read-only call.
+        if editable {
+            toolbar = toolbar.child(
+                Button::new("suggest-links", "Suggest links")
+                    .variant(ButtonVariant::Secondary)
+                    .on_press(cx.listener(|this, _: &(), _, cx| {
+                        let outputs = this.editor.apply_suggested_links();
+                        this.apply_editor_outputs(outputs, cx);
+                    })),
+            );
+        }
         toolbar = toolbar.child(
             Button::new("topology-fit", "Fit to view")
                 .variant(ButtonVariant::Secondary)
@@ -416,6 +436,35 @@ impl YoinkView {
             .flex_1()
             .min_h_0()
             .child(toolbar)
+            .when(!issues.is_empty(), |col| {
+                let mut list = div().flex().flex_col().gap(space(theme::SPACE_2));
+                for (broken, text) in &issues {
+                    list = list.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(space(theme::SPACE_3))
+                            .px(space(theme::SPACE_4))
+                            .py(space(theme::SPACE_2))
+                            .rounded(space(theme::RADIUS))
+                            .border_l_4()
+                            .border_color(color(if *broken {
+                                theme::FOCUS_RING
+                            } else {
+                                theme::DANGER
+                            }))
+                            .bg(color(theme::SURFACE_RAISED))
+                            .child(div().flex_1().text_sm().child(text.clone())),
+                    );
+                }
+                col.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(space(theme::SPACE_6))
+                        .pt(space(theme::SPACE_2))
+                        .child(list),
+                )
+            })
             .when(!banners.is_empty(), |col| {
                 col.child(
                     div()

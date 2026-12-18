@@ -24,6 +24,7 @@ pub use editor_vm::{
     BUTTON_BIT_LEFT, BUTTON_BIT_MIDDLE, DiagramRect, EditorInput, EditorKey, EditorMember,
     EditorModel, EditorOutput, EditorState, EditorView, HandleView, LinkPreview, LinkView,
     NODE_SCALE, NodeView, PointerButton, SNAP_DISTANCE, Selection, Vec2, ZOOM_MAX, ZOOM_MIN,
+    layout_error_text,
 };
 pub use rooms_vm::{
     ActiveModal, DiscoveredRoomRow, HomeViewModel, JOIN_CONSENT_WARNING, SavedRoomRow, ScreenKind,
@@ -37,7 +38,7 @@ pub use roster_vm::{
     render_notice_text,
 };
 pub use settings_vm::{PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow};
-pub use yoink_layout::{DeviceId, DiagramPoint, Direction, MonitorId};
+pub use yoink_layout::{DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-ui-model";
