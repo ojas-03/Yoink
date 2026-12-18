@@ -7,12 +7,18 @@
 #![warn(missing_docs)]
 
 pub mod contract;
+mod engine;
 pub mod persistence;
 pub mod room;
 
 pub use contract::{
-    Command, CoreHandle, DeviceInfo, Event, EventReceiver, Notice, RoomState, Settings, Snapshot,
+    Command, CoreHandle, DEFAULT_PORT, DeviceInfo, EngineConfig, Event, EventReceiver, MAX_NOTICES,
+    Notice, RecvEventError, RoomState, RoomTarget, Settings, Snapshot, TryRecvEventError,
 };
+
+/// The platform types needed to start the engine, re-exported so the
+/// binary needs no direct `yoink-platform` dependency.
+pub use yoink_platform::{AppPaths, SecretStore};
 
 pub use persistence::{
     DevicePermissions, LoadOutcome, MAX_PER_DEVICE_ENTRIES, MAX_PERSISTED_FILE_BYTES,
