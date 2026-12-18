@@ -6,9 +6,13 @@
 
 mod dpapi;
 mod single_instance;
+mod tray;
+mod window;
 
 pub use dpapi::DpapiSecretStore;
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
+pub use tray::{TrayError, TrayEvent, TrayIcon};
+pub use window::{WindowError, hide_own_window, show_own_window};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-platform-windows";
