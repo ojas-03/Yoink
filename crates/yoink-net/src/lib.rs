@@ -5,14 +5,20 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod connector;
 pub mod discovery;
 pub mod endpoint;
 pub mod identity;
+pub mod liveness;
 pub mod pairing;
 pub mod tls;
 pub mod trust;
 
-pub use endpoint::{Alpn, PeerConnection, PinSet, TransportEndpoint, TransportError};
+pub use connector::{Direction, LinkRegistry, Offer, Redialer, RedialerHandle};
+pub use endpoint::{
+    Alpn, ERR_DUPLICATE, PeerConnection, PinSet, TransportEndpoint, TransportError,
+};
+pub use liveness::{BackoffSchedule, dial_candidates_parallel, should_keep_outgoing_on_tie};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-net";

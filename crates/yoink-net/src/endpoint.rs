@@ -104,6 +104,10 @@ pub const ERR_VERSION: u32 = 2;
 /// `yoink/1`.
 pub const ERR_UNPINNED: u32 = 3;
 
+/// Connection close code: a second connection to the same peer lost the
+/// duplicate tie-break, or a newer session replaced this one.
+pub const ERR_DUPLICATE: u32 = 4;
+
 /// The two application protocols (spec 3.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Alpn {
@@ -182,6 +186,9 @@ pub enum TransportError {
     /// A transport setting is out of range.
     #[error("transport configuration error: {0}")]
     Config(&'static str),
+    /// A dial was asked to try an empty list of addresses.
+    #[error("no candidate addresses to dial")]
+    NoCandidates,
 }
 
 /// A connection error's text without the peer's free-form reason bytes.
@@ -926,6 +933,13 @@ impl PeerConnection {
     /// Waits until the connection is closed and returns why.
     pub async fn closed(&self) -> quinn::ConnectionError {
         self.conn.closed().await
+    }
+
+    /// An id for this connection, unique among the connections alive in
+    /// this process and fixed for its lifetime. Local only: the peer's id
+    /// for the same connection differs.
+    pub fn stable_id(&self) -> usize {
+        self.conn.stable_id()
     }
 
     /// Why the connection closed, or `None` while it is open.
