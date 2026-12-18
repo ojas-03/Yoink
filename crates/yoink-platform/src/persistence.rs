@@ -75,6 +75,11 @@ impl AppPaths {
         self.config_dir.join("rooms.json")
     }
 
+    /// The host's last accepted monitor layout.
+    pub fn layouts_json(&self) -> PathBuf {
+        self.config_dir.join("layouts.json")
+    }
+
     /// The rolling log directory.
     pub fn logs_dir(&self) -> PathBuf {
         self.local_data_dir.join("logs")
@@ -303,6 +308,10 @@ mod tests {
         );
         assert_eq!(paths.trust_json(), Path::new("C:/cfg").join("trust.json"));
         assert_eq!(paths.rooms_json(), Path::new("C:/cfg").join("rooms.json"));
+        assert_eq!(
+            paths.layouts_json(),
+            Path::new("C:/cfg").join("layouts.json")
+        );
         assert_eq!(paths.logs_dir(), Path::new("C:/local").join("logs"));
 
         // The real locations end in the app folder; nothing is created.

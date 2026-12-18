@@ -29,3 +29,4 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macr
 [dev-dependencies]
 yoink-testkit = { path = "../yoink-testkit", version = "0.0.0" }
 tokio = { workspace = true, features = ["test-util"] }
+proptest.workspace = true
