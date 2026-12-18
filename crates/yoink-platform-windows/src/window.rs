@@ -1,0 +1,286 @@
+//! Hide and show this process's own top-level window by title (spec 3.1:
+//! closing the main window hides Yoink to the tray).
+//!
+//! GPUI's Windows backend has no public way to hide a window:
+//! `Platform::hide` is a no-op (`gpui_platform_windows` 0.3.0,
+//! `platform.rs:729`), and raw `HWND`s must not travel between crates. So
+//! `yoink-app` calls [`hide_own_window`] / [`show_own_window`] with its main
+//! window's title, and this module finds the window itself.
+//!
+//! Only top-level windows owned by the current process are considered, so
+//! another program's window with the same title is never touched.
+//!
+//! Call both functions on the thread that owns the window (for `yoink-app`,
+//! the GPUI main thread): `ShowWindow` on a window owned by another thread
+//! waits for that thread to process the request.
+
+use std::panic::{AssertUnwindSafe, catch_unwind};
+
+use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SetForegroundWindow, ShowWindow,
+};
+use windows::core::BOOL;
+
+/// Errors returned by [`hide_own_window`] and [`show_own_window`].
+#[derive(Debug, thiserror::Error)]
+pub enum WindowError {
+    /// The title to look for may not be empty: helper windows without a
+    /// title (such as the tray host window) must never match.
+    #[error("window title must not be empty")]
+    EmptyTitle,
+
+    /// A Windows call failed.
+    #[error("{call} failed with HRESULT 0x{hresult:08X}")]
+    Os {
+        /// The API call that failed, for diagnostics.
+        call: &'static str,
+        /// The failure code as an `HRESULT`.
+        hresult: u32,
+    },
+}
+
+/// Hides every top-level window of this process whose title is exactly
+/// `title` (`ShowWindow(SW_HIDE)`). The window keeps running and can be
+/// shown again with [`show_own_window`].
+///
+/// Returns `Ok(true)` if at least one window was found, `Ok(false)` if none.
+pub fn hide_own_window(title: &str) -> Result<bool, WindowError> {
+    let windows = find_own_windows(title)?;
+    for &hwnd in &windows {
+        // SAFETY: `hwnd` was just reported by `EnumWindows` as a top-level
+        // window of this process. If it has been destroyed since, the call
+        // fails harmlessly. The return value is the previous visibility,
+        // not an error.
+        let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+    }
+    Ok(!windows.is_empty())
+}
+
+/// Shows every top-level window of this process whose title is exactly
+/// `title`, restoring it if it was minimised, and tries to bring it to the
+/// foreground. Bringing it forward is best effort: Windows may refuse if
+/// this process does not currently have the right to take focus.
+///
+/// Returns `Ok(true)` if at least one window was found, `Ok(false)` if none.
+pub fn show_own_window(title: &str) -> Result<bool, WindowError> {
+    let windows = find_own_windows(title)?;
+    for &hwnd in &windows {
+        // SAFETY: as in `hide_own_window`, `hwnd` is a top-level window of
+        // this process; on a stale handle each call fails harmlessly.
+        // `ShowWindow` and `SetForegroundWindow` return states, not errors.
+        unsafe {
+            let command = if IsIconic(hwnd).as_bool() {
+                SW_RESTORE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(hwnd, command);
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+    Ok(!windows.is_empty())
+}
+
+/// State shared with [`enum_windows_proc`] for one `EnumWindows` pass.
+struct Search {
+    /// The current process id.
+    pid: u32,
+    /// The wanted title in UTF-16, without a terminating NUL.
+    title: Vec<u16>,
+    /// Matching windows, in enumeration order.
+    found: Vec<HWND>,
+}
+
+impl Search {
+    /// Records `hwnd` if it belongs to this process and has the wanted
+    /// title.
+    fn visit(&mut self, hwnd: HWND) {
+        let mut pid = 0u32;
+        // SAFETY: `hwnd` comes from `EnumWindows`; `pid` is a live local the
+        // call writes the owning process id into.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if pid != self.pid {
+            return;
+        }
+        // One spare slot beyond the title plus NUL, so a longer title is
+        // truncated to `title.len() + 1` characters and cannot match.
+        let mut buffer = vec![0u16; self.title.len() + 2];
+        // SAFETY: `hwnd` comes from `EnumWindows`; `buffer` is a live,
+        // writable slice whose length bounds the copy. Unlike
+        // `GetWindowTextW`, `InternalGetWindowText` reads the stored title
+        // without sending a message to the owning thread, so it cannot
+        // block on a busy thread.
+        let copied = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
+        let Ok(copied) = usize::try_from(copied) else {
+            return;
+        };
+        if buffer.get(..copied) == Some(self.title.as_slice()) {
+            self.found.push(hwnd);
+        }
+    }
+}
+
+/// Lists the top-level windows of this process titled exactly `title`.
+fn find_own_windows(title: &str) -> Result<Vec<HWND>, WindowError> {
+    if title.is_empty() {
+        return Err(WindowError::EmptyTitle);
+    }
+    let mut search = Search {
+        // SAFETY: `GetCurrentProcessId` has no preconditions.
+        pid: unsafe { GetCurrentProcessId() },
+        title: title.encode_utf16().collect(),
+        found: Vec::new(),
+    };
+    // SAFETY: `enum_windows_proc` matches `WNDENUMPROC`. The `LPARAM`
+    // points to `search`, which outlives the call; `EnumWindows` invokes
+    // the callback synchronously on this thread only, so the `&mut`
+    // created there is the sole access while it runs.
+    unsafe { EnumWindows(Some(enum_windows_proc), LPARAM(&raw mut search as isize)) }
+        .map_err(|error| os_error("EnumWindows", &error))?;
+    Ok(search.found)
+}
+
+/// `EnumWindows` callback. Always continues the enumeration, so a `FALSE`
+/// result from `EnumWindows` always means a real failure. Panics are caught
+/// here and never cross into the OS (I5).
+unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        // SAFETY: `lparam` is the `&raw mut search` passed by
+        // `find_own_windows`, which is alive and not otherwise accessed
+        // while `EnumWindows` runs.
+        let search = unsafe { &mut *(lparam.0 as *mut Search) };
+        search.visit(hwnd);
+    }));
+    TRUE
+}
+
+/// Builds a [`WindowError::Os`] from a failed `windows` call.
+fn os_error(call: &'static str, error: &windows::core::Error) -> WindowError {
+    WindowError::Os {
+        call,
+        hresult: error.code().0 as u32,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use windows::Win32::Foundation::{LRESULT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, RegisterClassW, WNDCLASSW,
+        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::{PCWSTR, w};
+
+    /// A title unique to this test run, so parallel tests never collide.
+    fn unique_title(tag: &str) -> String {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        format!("Yoink.Test.{tag}.{}.{nanos}", std::process::id())
+    }
+
+    unsafe extern "system" fn test_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: forwarding to the default procedure with the arguments
+        // the OS gave us.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    /// A hidden 1x1 tool window placed far off-screen, destroyed on drop.
+    struct TestWindow(HWND);
+
+    impl TestWindow {
+        fn create(title: &str) -> Self {
+            let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
+            // SAFETY: standard class registration and window creation on
+            // this thread; the class name and title outlive the calls. A
+            // repeat registration fails harmlessly and the class is reused.
+            unsafe {
+                let instance = GetModuleHandleW(PCWSTR::null()).unwrap().into();
+                let class = WNDCLASSW {
+                    lpfnWndProc: Some(test_wndproc),
+                    hInstance: instance,
+                    lpszClassName: w!("Yoink.WindowTest"),
+                    ..Default::default()
+                };
+                let _ = RegisterClassW(&class);
+                let hwnd = CreateWindowExW(
+                    WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                    w!("Yoink.WindowTest"),
+                    PCWSTR(title.as_ptr()),
+                    WS_POPUP,
+                    -20_000,
+                    -20_000,
+                    1,
+                    1,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )
+                .unwrap();
+                Self(hwnd)
+            }
+        }
+
+        fn visible(&self) -> bool {
+            // SAFETY: `self.0` is a live window owned by this thread.
+            unsafe { IsWindowVisible(self.0) }.as_bool()
+        }
+    }
+
+    impl Drop for TestWindow {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` was created on this thread and is destroyed
+            // exactly once.
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+
+    #[test]
+    fn hide_and_show_unknown_title_returns_false() {
+        let title = unique_title("unknown");
+        assert!(matches!(hide_own_window(&title), Ok(false)));
+        assert!(matches!(show_own_window(&title), Ok(false)));
+        assert!(matches!(hide_own_window(""), Err(WindowError::EmptyTitle)));
+        assert!(matches!(show_own_window(""), Err(WindowError::EmptyTitle)));
+    }
+
+    #[test]
+    fn hide_and_show_own_test_window() {
+        let title = unique_title("own");
+        let window = TestWindow::create(&title);
+        assert!(!window.visible());
+
+        assert!(show_own_window(&title).unwrap());
+        assert!(window.visible());
+
+        assert!(hide_own_window(&title).unwrap());
+        assert!(!window.visible());
+
+        assert!(show_own_window(&title).unwrap());
+        assert!(window.visible());
+
+        // A title that is only a prefix or an extension does not match.
+        assert!(!hide_own_window(&title[..title.len() - 1]).unwrap());
+        assert!(!hide_own_window(&format!("{title}x")).unwrap());
+        assert!(window.visible());
+
+        drop(window);
+        assert!(!hide_own_window(&title).unwrap());
+    }
+}
