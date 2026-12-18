@@ -4,6 +4,18 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod crossing;
+pub mod suggest;
+pub mod types;
+pub mod validate;
+
+pub use suggest::{AUTO_PLACE_GAP, suggest_position};
+pub use types::{
+    DeviceId, DiagramPoint, DiagramSize, Direction, DisplayMap, EdgeRef, Layout, Link, LinkId,
+    Monitor, MonitorId, PxPoint, PxRect, PxVector, Side, Span,
+};
+pub use validate::{ErrorKind, LayoutError, broken_links, is_valid, validate};
+
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-layout";
 

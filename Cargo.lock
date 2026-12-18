@@ -6399,6 +6399,12 @@ dependencies = [
 [[package]]
 name = "yoink-layout"
 version = "0.0.0"
+dependencies = [
+ "postcard",
+ "proptest",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "yoink-media"
