@@ -55,7 +55,8 @@ impl CharFilter {
 }
 
 /// The editing model of a single-line field: text, selection, limits.
-#[derive(Clone, Debug)]
+/// `Debug` never prints the text: fields may hold pairing codes (I6).
+#[derive(Clone)]
 pub struct EditBuffer {
     text: String,
     /// Byte range of the selection; empty means a caret.
@@ -64,6 +65,18 @@ pub struct EditBuffer {
     reversed: bool,
     max_chars: usize,
     filter: CharFilter,
+}
+
+impl std::fmt::Debug for EditBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EditBuffer")
+            .field("chars", &self.text.chars().count())
+            .field("selection", &self.selection)
+            .field("reversed", &self.reversed)
+            .field("max_chars", &self.max_chars)
+            .field("filter", &self.filter)
+            .finish()
+    }
 }
 
 impl EditBuffer {
@@ -108,15 +121,15 @@ impl EditBuffer {
     }
 
     /// Cleans `input` for this field: `\n` and `\t` become a space, `\r`
-    /// is dropped, then characters the filter rejects are dropped. Not
-    /// length-limited.
-    pub fn sanitize(&self, input: &str) -> String {
+    /// is dropped, then characters the filter rejects are dropped. Lazy and
+    /// not length-limited, so callers can stop early instead of copying a
+    /// huge paste.
+    fn sanitized_chars<'a>(&'a self, input: &'a str) -> impl Iterator<Item = char> + 'a {
         input
             .chars()
             .filter(|&c| c != '\r')
             .map(|c| if c == '\n' || c == '\t' { ' ' } else { c })
             .filter(|&c| self.filter.accepts(c))
-            .collect()
     }
 
     /// Replaces all text (sanitized and truncated) and puts the caret at
@@ -145,7 +158,8 @@ impl EditBuffer {
         let removed_chars = self.text[range.clone()].chars().count();
         let kept_chars = self.text.chars().count() - removed_chars;
         let room = self.max_chars.saturating_sub(kept_chars);
-        let insert: String = self.sanitize(input).chars().take(room).collect();
+        // Stream, so a huge paste never becomes a huge allocation.
+        let insert: String = self.sanitized_chars(input).take(room).collect();
         self.text.replace_range(range.clone(), &insert);
         let end = range.start + insert.len();
         self.selection = end..end;
@@ -1040,7 +1054,10 @@ mod tests {
     #[test]
     fn paste_strips_newlines_and_respects_filter() {
         let mut name = EditBuffer::new(64, CharFilter::Any);
-        assert_eq!(name.sanitize("a\r\nb\tc\u{7}"), "a b c");
+        assert_eq!(
+            name.sanitized_chars("a\r\nb\tc\u{7}").collect::<String>(),
+            "a b c"
+        );
         name.insert("Ojas\r\nLaptop\n");
         assert_eq!(name.text(), "Ojas Laptop ");
         assert!(!name.text().contains('\n'));
@@ -1052,5 +1069,21 @@ mod tests {
         let mut ip = EditBuffer::new(32, CharFilter::AsciiGraphic);
         ip.insert("10.0.0.5\r\n");
         assert_eq!(ip.text(), "10.0.0.5");
+    }
+
+    #[test]
+    fn edit_buffer_debug_never_prints_the_text() {
+        let mut code = EditBuffer::new(6, CharFilter::Digits);
+        code.set_text("472915");
+        let shown = format!("{code:?} {code:#?}");
+        assert!(!shown.contains("472915"), "{shown}");
+        assert!(shown.contains("chars: 6"), "{shown}");
+    }
+
+    #[test]
+    fn huge_paste_is_truncated_to_max_chars() {
+        let mut code = EditBuffer::new(6, CharFilter::Digits);
+        code.replace(0..0, &"9".repeat(1_000_000));
+        assert_eq!(code.text(), "999999");
     }
 }
