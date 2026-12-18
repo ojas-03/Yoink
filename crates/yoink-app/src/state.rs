@@ -17,7 +17,7 @@ use yoink_ui_model::{ActiveModal, prompts_for_pairing_code};
 pub const QUIT_LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The page the main window shows. The room screens follow the room
-/// state; only the settings page is chosen by the user.
+/// state; the settings and topology pages are chosen by the user.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
     /// Home or the room screen, whichever the room state calls for.
@@ -25,6 +25,8 @@ pub enum Page {
     Main,
     /// The settings page.
     Settings,
+    /// The screen layout diagram (spec §1.10).
+    Topology,
 }
 
 /// A navigation request from the header or the keyboard.
@@ -32,6 +34,8 @@ pub enum Page {
 pub enum Nav {
     /// "Settings" was pressed.
     OpenSettings,
+    /// "Layout" was pressed.
+    OpenTopology,
     /// "Back" or Escape on the settings page.
     Back,
 }
@@ -41,6 +45,7 @@ impl Page {
     pub fn navigate(self, nav: Nav) -> Page {
         match nav {
             Nav::OpenSettings => Page::Settings,
+            Nav::OpenTopology => Page::Topology,
             Nav::Back => Page::Main,
         }
     }
@@ -274,6 +279,17 @@ mod tests {
         assert_eq!(Page::Settings.navigate(Nav::Back), Page::Main);
         assert_eq!(Page::Main.navigate(Nav::Back), Page::Main);
         assert_eq!(Page::Settings.navigate(Nav::OpenSettings), Page::Settings);
+    }
+
+    #[test]
+    fn page_navigation_opens_topology_and_goes_back() {
+        assert_eq!(Page::Main.navigate(Nav::OpenTopology), Page::Topology);
+        assert_eq!(Page::Settings.navigate(Nav::OpenTopology), Page::Topology);
+        assert_eq!(Page::Topology.navigate(Nav::Back), Page::Main);
+        assert_eq!(Page::Topology.navigate(Nav::OpenSettings), Page::Settings);
+        // "Layout" is hidden while idle, but the page still answers the
+        // request — it explains that a room is needed (spec §1.10).
+        assert_eq!(Page::Topology.navigate(Nav::OpenTopology), Page::Topology);
     }
 
     #[test]

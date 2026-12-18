@@ -12,6 +12,7 @@
 
 use std::collections::BTreeMap;
 
+use yoink_core::{RoomState, Snapshot};
 use yoink_layout::{
     DeviceId, DiagramPoint, DiagramSize, Direction, DisplayMap, EdgeRef, Layout, Link, LinkId,
     Monitor, MonitorId, Side, Span, broken_links, is_valid, suggest_position, validate,
@@ -470,6 +471,48 @@ impl EditorModel {
         // Drop a selection that names a gone device or link.
         if self.selection_gone() {
             self.selection = None;
+        }
+    }
+
+    /// The [`EditorState`] the snapshot carries, in the layout ids the
+    /// model works in (`yoink_proto` and `yoink_layout` ids are bytewise
+    /// equal; no conversion trait can exist for two foreign types).
+    /// `editable` is true only while this device hosts the room —
+    /// members share the diagram read-only. The roster's `is_host`
+    /// entry names the host; without one (no room) the fallback is this
+    /// device. `broken_links` is NOT taken in: [`EditorModel::view`]
+    /// recomputes it from the same data, like the engine does.
+    pub fn state_from_snapshot(snapshot: &Snapshot) -> EditorState {
+        let this_device = DeviceId(snapshot.this_device.id.0);
+        EditorState {
+            this_device,
+            host_device: snapshot
+                .roster
+                .iter()
+                .find(|m| m.is_host)
+                .map(|m| DeviceId(m.device_id.0))
+                .unwrap_or(this_device),
+            editable: snapshot.room == RoomState::Hosting,
+            revision: snapshot.layout.revision,
+            layout: snapshot.layout.clone(),
+            members: snapshot
+                .roster
+                .iter()
+                .map(|m| {
+                    let name = display_name(&m.name, DEFAULT_DEVICE_NAME);
+                    EditorMember {
+                        device: DeviceId(m.device_id.0),
+                        // Same label as the roster list: a duplicate name
+                        // gets the short-id disambiguator.
+                        name: match &m.display_disambiguator {
+                            Some(short_id) => format!("{name} (#{short_id})"),
+                            None => name,
+                        },
+                        online: m.online,
+                        monitors: m.monitors.clone(),
+                    }
+                })
+                .collect(),
         }
     }
 
@@ -3442,5 +3485,67 @@ mod tests {
         assert_eq!(m.selection(), Some(Selection::Device(device(1))));
         // Still nothing applied.
         assert_eq!(m.view().links.len(), 1);
+    }
+
+    #[test]
+    fn from_snapshot_maps_members_displays_and_flags() {
+        let mut snap = crate::test_support::snapshot();
+        snap.room = yoink_core::RoomState::Hosting;
+        snap.layout = layout(7, &[(1, (10.0, 20.0)), (2, (300.0, 0.0))], vec![]);
+        let info =
+            |n: u8, name: &str, is_host: bool, online: bool, monitors| yoink_core::MemberInfo {
+                device_id: crate::test_support::device(n),
+                cert_fp: crate::test_support::cert(n),
+                name: name.to_owned(),
+                display_disambiguator: None,
+                is_host,
+                online,
+                addrs: Vec::new(),
+                monitors,
+            };
+        snap.roster = vec![
+            info(
+                1,
+                "Desk PC",
+                true,
+                true,
+                vec![monitor("m1", 0, 0, 1920, 1080)],
+            ),
+            info(2, "", false, false, vec![monitor("m1", 0, 0, 1366, 768)]),
+        ];
+
+        let st = EditorModel::state_from_snapshot(&snap);
+        assert_eq!(st.this_device, device(1));
+        assert_eq!(st.host_device, device(1));
+        assert!(st.editable);
+        assert_eq!(st.revision, 7);
+        assert_eq!(st.layout, snap.layout);
+        assert_eq!(st.members.len(), 2);
+        assert_eq!(st.members[0].device, device(1));
+        assert_eq!(st.members[0].name, "Desk PC");
+        assert!(st.members[0].online);
+        assert_eq!(st.members[0].monitors.len(), 1);
+        assert_eq!(st.members[0].monitors[0].rect.right, 1920);
+        // The empty name is sanitised to the fallback; `online` and the
+        // member's reported monitors carry through unchanged.
+        assert_eq!(st.members[1].device, device(2));
+        assert_eq!(st.members[1].name, DEFAULT_DEVICE_NAME);
+        assert!(!st.members[1].online);
+        assert_eq!(st.members[1].monitors[0].rect.right, 1366);
+
+        // A member sees the same diagram read-only.
+        snap.room = yoink_core::RoomState::Joined;
+        snap.this_device.id = crate::test_support::device(2);
+        let st = EditorModel::state_from_snapshot(&snap);
+        assert!(!st.editable);
+        assert_eq!(st.this_device, device(2));
+        assert_eq!(st.host_device, device(1));
+
+        // With no `is_host` roster entry the host falls back to this
+        // device (the no-room empty editor).
+        snap.roster[0].is_host = false;
+        snap.roster[1].is_host = false;
+        let st = EditorModel::state_from_snapshot(&snap);
+        assert_eq!(st.host_device, device(2));
     }
 }

@@ -7,6 +7,7 @@
 //!   address.
 //! - [`room`]: hosting, joining, joined and reconnecting.
 //! - [`settings`]: device name, sharing, tray, paired devices.
+//! - [`topology`]: the screen layout diagram (spec §1.10).
 //! - [`modals`]: pairing code, join approval, identity reset.
 //!
 //! This file holds the header and the pieces every page shares.
@@ -15,9 +16,10 @@ pub mod home;
 pub mod modals;
 pub mod room;
 pub mod settings;
+pub mod topology;
 
 use gpui::{Context, Div, IntoElement, SharedString, div, prelude::*};
-use yoink_core::{Command, Snapshot};
+use yoink_core::{Command, RoomState, Snapshot};
 use yoink_ui_model::{HomeViewModel, NoticeBanner, Severity};
 
 use crate::app::YoinkView;
@@ -129,7 +131,7 @@ impl YoinkView {
             Page::Main => Button::new("open-settings", "Settings")
                 .variant(ButtonVariant::Secondary)
                 .on_press(cx.listener(|this, _: &(), _, cx| this.navigate(Nav::OpenSettings, cx))),
-            Page::Settings => Button::new("settings-back", "Back")
+            Page::Settings | Page::Topology => Button::new("page-back", "Back")
                 .variant(ButtonVariant::Secondary)
                 .on_press(cx.listener(|this, _: &(), _, cx| this.navigate(Nav::Back, cx))),
         };
@@ -147,6 +149,19 @@ impl YoinkView {
             .when(self.quit.is_quitting(), |bar| {
                 bar.child(muted("Closing the room before Yoink quits…"))
             })
+            // The topology page exists only inside a room (spec §1.10).
+            .when(
+                snapshot.room != RoomState::Idle && self.page != Page::Topology,
+                |bar| {
+                    bar.child(
+                        Button::new("open-topology", "Layout")
+                            .variant(ButtonVariant::Secondary)
+                            .on_press(cx.listener(|this, _: &(), _, cx| {
+                                this.navigate(Nav::OpenTopology, cx)
+                            })),
+                    )
+                },
+            )
             .child(nav_button)
     }
 

@@ -22,19 +22,23 @@
 //! messages to the window synchronously and GPUI's handlers would find the
 //! app already borrowed.
 
+use std::cell::Cell;
+use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AsyncApp, Bounds, Context, Entity, FocusHandle, IntoElement, Subscription, Task,
-    TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div, prelude::*, px, size,
+    App, AsyncApp, Bounds, Context, Entity, FocusHandle, HitboxId, IntoElement, Pixels, Point,
+    Size, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
+    div, point, prelude::*, px, size,
 };
 use yoink_core::{Command, CoreHandle, Event, Notice, RoomTarget};
 use yoink_platform_windows::{
     SingleInstance, TrayEvent, TrayIcon, hide_own_window, show_own_window,
 };
 use yoink_ui_model::{
-    HomeViewModel, ScreenKind, active_modal_from_snapshot, validate_pairing_code,
+    EditorModel, EditorState, HomeViewModel, ScreenKind, active_modal_from_snapshot,
+    validate_pairing_code,
 };
 
 use crate::state::{
@@ -193,6 +197,26 @@ pub(crate) struct YoinkView {
     /// Root focus: keeps the root on the key dispatch path before anything
     /// else has focus, so Tab reaches the traversal handlers.
     focus_handle: FocusHandle,
+    /// The topology scene: focused while the page is open so editor keys
+    /// (Tab, arrows, Space) reach it.
+    pub(crate) topology_focus: FocusHandle,
+    /// The topology editor's state machine (spec P2-T5).
+    pub(crate) editor: EditorModel,
+    /// The state the editor last synced from, kept for the monitor data
+    /// the paint needs (scale, primary) that `EditorView` omits.
+    pub(crate) editor_state: EditorState,
+    /// Window-space origin of the topology scene, captured in canvas
+    /// prepaint so mouse events (window coords) map to scene-local units.
+    pub(crate) scene_origin: Rc<Cell<Point<Pixels>>>,
+    /// The scene's size, for the "Fit to view" viewport.
+    pub(crate) scene_size: Rc<Cell<Size<Pixels>>>,
+    /// The hitbox the scene's canvas inserts each prepaint; captured on
+    /// pointer-down so drags track outside the window.
+    pub(crate) scene_hitbox: Rc<Cell<Option<HitboxId>>>,
+    /// Buttons currently held on the scene (`PointerButton::bit`) —
+    /// `MouseMoveEvent` reports only one pressed button, so the view
+    /// tracks the set itself.
+    pub(crate) held_buttons: u8,
     /// Marks the extent of the open dialog for its Tab trap.
     pub(crate) modal_focus: FocusHandle,
     /// The "Deny" button of the join approval dialog (focused first).
@@ -328,6 +352,7 @@ impl YoinkView {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
         let gallery = ui::gallery::requested().then(|| cx.new(|cx| Gallery::new(window, cx)));
+        let editor_state = EditorModel::state_from_snapshot(&core.snapshot());
         let mut view = Self {
             core,
             title,
@@ -335,6 +360,13 @@ impl YoinkView {
             hidden: false,
             page: Page::Main,
             focus_handle,
+            topology_focus: cx.focus_handle(),
+            editor: EditorModel::new(),
+            editor_state,
+            scene_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
+            scene_size: Rc::new(Cell::new(size(px(0.0), px(0.0)))),
+            scene_hitbox: Rc::new(Cell::new(None)),
+            held_buttons: 0,
             modal_focus: cx.focus_handle(),
             deny_focus: cx.focus_handle(),
             reset_focus: cx.focus_handle(),
@@ -394,9 +426,13 @@ impl YoinkView {
     }
 
     /// Follows the latest snapshot: ends a finished join attempt, finishes
-    /// a pending quit, keeps the tray and the default room name current.
+    /// a pending quit, keeps the tray, the editor model and the default
+    /// room name current.
     fn sync_with_snapshot(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.core.snapshot();
+        let editor_state = EditorModel::state_from_snapshot(&snapshot);
+        self.editor.sync(&editor_state);
+        self.editor_state = editor_state;
         if self.code_prompt.on_room_state(snapshot.room) {
             self.dismiss_pairing_notices();
             self.lockout = None;
@@ -615,6 +651,8 @@ impl YoinkView {
             FocusKey::Modal(ModalKey::Code(true)) => self.modal_focus.clone(),
             FocusKey::Modal(ModalKey::Approve(_)) => self.deny_focus.clone(),
             FocusKey::Modal(ModalKey::Reset) => self.reset_focus.clone(),
+            // The topology scene takes focus so its keys reach the editor.
+            FocusKey::Page(Page::Topology, _) => self.topology_focus.clone(),
             FocusKey::Page(..) => self.focus_handle.clone(),
         };
         // The first frame keeps the page focus set in `new`, but a dialog
@@ -668,14 +706,33 @@ impl Render for YoinkView {
         };
         self.update_focus(key, window, cx);
 
-        let page = match (self.page, screen) {
-            (Page::Settings, _) => self.render_settings(&snapshot, cx),
-            (Page::Main, ScreenKind::Home) => self.render_home(&snapshot, cx),
-            (Page::Main, _) => self.render_room(&snapshot, cx),
+        let root = root.child(self.render_header(&snapshot, cx));
+        let root = match (self.page, screen) {
+            // The canvas needs exact bounds; a scroll container would
+            // size it to content instead of the window.
+            (Page::Topology, _) => root.child(self.render_topology(&snapshot, cx)),
+            (Page::Settings, _) => root.child(
+                div()
+                    .id("page")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(self.render_settings(&snapshot, cx)),
+            ),
+            (Page::Main, ScreenKind::Home) => root.child(
+                div()
+                    .id("page")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(self.render_home(&snapshot, cx)),
+            ),
+            (Page::Main, _) => root.child(
+                div()
+                    .id("page")
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(self.render_room(&snapshot, cx)),
+            ),
         };
-        let root = root
-            .child(self.render_header(&snapshot, cx))
-            .child(div().id("page").flex_1().overflow_y_scroll().child(page));
         match modal {
             Some(modal) => root
                 .child(self.render_modal(modal, locked, cx))

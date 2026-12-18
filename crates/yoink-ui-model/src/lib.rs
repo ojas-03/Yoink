@@ -30,11 +30,14 @@ pub use rooms_vm::{
     active_modal_from_snapshot, format_pairing_code, prompts_for_pairing_code,
     validate_pairing_code,
 };
+// `yoink-app` must not name `yoink-layout` (or `yoink-proto`): the types
+// the editor's paint data exposes come through here.
 pub use roster_vm::{
     MemberRow, NoticeBanner, RoomScreenViewModel, Severity, notice_banners, notice_severity,
     render_notice_text,
 };
 pub use settings_vm::{PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow};
+pub use yoink_layout::{DeviceId, DiagramPoint, Direction, MonitorId};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-ui-model";
