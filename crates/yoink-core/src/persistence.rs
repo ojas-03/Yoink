@@ -171,7 +171,8 @@ pub fn load_settings(
 /// [`PersistenceError::Serialize`] and nothing is written.
 pub fn save_settings(paths: &AppPaths, s: &PersistedSettings) -> Result<(), PersistenceError> {
     validate_settings(s).map_err(|reason| PersistenceError::Serialize(reason.to_string()))?;
-    let body = toml::to_string(s).map_err(|e| PersistenceError::Serialize(e.to_string()))?;
+    let body = toml::to_string(s)
+        .map_err(|_| PersistenceError::Serialize("settings could not be encoded".into()))?;
     // A root key before everything else is always valid TOML.
     let text = format!("{SCHEMA_VERSION_KEY} = {SETTINGS_SCHEMA_VERSION}\n{body}");
     atomic_write(&paths.config_toml(), text.as_bytes())
@@ -201,8 +202,8 @@ pub fn save_saved_rooms(paths: &AppPaths, rooms: &[SavedRoom]) -> Result<(), Per
         schema_version: ROOMS_SCHEMA_VERSION,
         rooms,
     };
-    let bytes =
-        serde_json::to_vec_pretty(&file).map_err(|e| PersistenceError::Serialize(e.to_string()))?;
+    let bytes = serde_json::to_vec_pretty(&file)
+        .map_err(|_| PersistenceError::Serialize("saved rooms could not be encoded".into()))?;
     atomic_write(&paths.rooms_json(), &bytes)
 }
 
