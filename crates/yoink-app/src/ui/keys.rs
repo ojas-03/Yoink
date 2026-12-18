@@ -9,6 +9,7 @@
 //! | [`PRESSABLE_CONTEXT`]  | `Button`, `Toggle`      | Space = [`Activate`]                   |
 //! | [`TEXT_INPUT_CONTEXT`] | `TextInput`             | editing keys (arrows, Home, Ctrl+V...) |
 //! | [`MODAL_CONTEXT`]      | `Modal`                 | none; handles Tab, Enter, Escape       |
+//! | [`TOPOLOGY_CONTEXT`]   | topology scene          | `NoAction`s shadow Tab/Sh-Tab/Esc      |
 //!
 //! Dispatch runs from the focused element up to the window root, and the
 //! first element with a handler for the action consumes it. So Enter on a
@@ -20,7 +21,7 @@
 //! Space is only bound inside [`PRESSABLE_CONTEXT`] so typing a space in a
 //! text input still inserts a space.
 
-use gpui::{App, InteractiveElement, KeyBinding, Window, actions};
+use gpui::{App, InteractiveElement, KeyBinding, NoAction, Window, actions};
 
 /// Key context of buttons and toggles.
 pub const PRESSABLE_CONTEXT: &str = "YoinkPressable";
@@ -28,6 +29,13 @@ pub const PRESSABLE_CONTEXT: &str = "YoinkPressable";
 pub const TEXT_INPUT_CONTEXT: &str = "YoinkTextInput";
 /// Key context of a modal dialog.
 pub const MODAL_CONTEXT: &str = "YoinkModal";
+/// Key context of the topology scene. Inside it `NoAction` bindings
+/// shadow the global Tab / Shift+Tab / Escape so the keystrokes reach
+/// the scene's `on_key_down` for the editor's own uses (cycle the
+/// selection, deselect — spec "Editor behaviour"). The focused scene is
+/// the deepest dispatch node, so these bindings tie the global ones on
+/// depth and win on registration order (they are listed last below).
+pub const TOPOLOGY_CONTEXT: &str = "YoinkTopology";
 
 actions!(
     yoink,
@@ -83,6 +91,7 @@ actions!(
 /// Every binding the app registers, in one list so tests can inspect it.
 pub fn key_bindings() -> Vec<KeyBinding> {
     let text = Some(TEXT_INPUT_CONTEXT);
+    let topo = Some(TOPOLOGY_CONTEXT);
     vec![
         KeyBinding::new("tab", FocusNext, None),
         KeyBinding::new("shift-tab", FocusPrev, None),
@@ -105,6 +114,12 @@ pub fn key_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-c", Copy, text),
         KeyBinding::new("ctrl-insert", Copy, text),
         KeyBinding::new("ctrl-x", Cut, text),
+        // Shadow the globals inside the topology scene; see
+        // [`TOPOLOGY_CONTEXT`]. These must come last: same-depth ties
+        // go to the later binding.
+        KeyBinding::new("tab", NoAction, topo),
+        KeyBinding::new("shift-tab", NoAction, topo),
+        KeyBinding::new("escape", NoAction, topo),
     ]
 }
 
@@ -164,10 +179,20 @@ mod tests {
 
     #[test]
     fn bindings_cover_tab_shift_tab_enter_escape() {
-        assert_eq!(find("tab"), [("yoink::FocusNext", None)]);
-        assert_eq!(find("shift-tab"), [("yoink::FocusPrev", None)]);
+        let topo = Some(TOPOLOGY_CONTEXT.to_owned());
+        assert_eq!(
+            find("tab"),
+            [("yoink::FocusNext", None), ("zed::NoAction", topo.clone())]
+        );
+        assert_eq!(
+            find("shift-tab"),
+            [("yoink::FocusPrev", None), ("zed::NoAction", topo.clone())]
+        );
         assert_eq!(find("enter"), [("yoink::Confirm", None)]);
-        assert_eq!(find("escape"), [("yoink::Cancel", None)]);
+        assert_eq!(
+            find("escape"),
+            [("yoink::Cancel", None), ("zed::NoAction", topo)]
+        );
         // Space must stay scoped: a global binding would swallow spaces
         // typed into text inputs.
         assert_eq!(
