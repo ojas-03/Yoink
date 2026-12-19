@@ -1703,8 +1703,8 @@ impl NodeGeom {
             Some((l, t, r, b)) => Self {
                 origin,
                 size: DiagramSize {
-                    w: (r - l) as f32 * NODE_SCALE,
-                    h: (b - t) as f32 * NODE_SCALE,
+                    w: scaled_px(l, r),
+                    h: scaled_px(t, b),
                 },
                 bbox_left_px: l,
                 bbox_top_px: t,
@@ -1725,15 +1725,22 @@ impl NodeGeom {
     fn monitor_rect(&self, m: &Monitor) -> DiagramRect {
         DiagramRect {
             origin: DiagramPoint {
-                x: self.origin.x + (m.rect.left - self.bbox_left_px) as f32 * NODE_SCALE,
-                y: self.origin.y + (m.rect.top - self.bbox_top_px) as f32 * NODE_SCALE,
+                x: self.origin.x + scaled_px(self.bbox_left_px, m.rect.left),
+                y: self.origin.y + scaled_px(self.bbox_top_px, m.rect.top),
             },
             size: DiagramSize {
-                w: m.rect.width() as f32 * NODE_SCALE,
-                h: m.rect.height() as f32 * NODE_SCALE,
+                w: scaled_px(m.rect.left, m.rect.right),
+                h: scaled_px(m.rect.top, m.rect.bottom),
             },
         }
     }
+}
+
+/// The pixel distance `to - from` scaled to diagram space. Computed in
+/// `i64` because monitor rects come from peers and may span the whole
+/// `i32` range, where the `i32` difference overflows.
+fn scaled_px(from: i32, to: i32) -> f32 {
+    (i64::from(to) - i64::from(from)) as f32 * NODE_SCALE
 }
 
 /// One exposed (outer) run of a monitor edge: the geometric source of
@@ -2774,6 +2781,70 @@ mod tests {
         // The offline second member is neither self nor host and greyed.
         let n2 = &v.nodes[1];
         assert!(!n2.online && !n2.is_self && !n2.is_host);
+    }
+
+    /// Asserts every size in `v` is finite and positive and every
+    /// position finite.
+    fn assert_view_finite(v: &EditorView) {
+        for n in &v.nodes {
+            assert!(n.origin.x.is_finite() && n.origin.y.is_finite());
+            assert!(n.size.w.is_finite() && n.size.w > 0.0, "{:?}", n.size);
+            assert!(n.size.h.is_finite() && n.size.h > 0.0, "{:?}", n.size);
+            for (_, r) in &n.monitors {
+                assert!(r.origin.x.is_finite() && r.origin.y.is_finite());
+                assert!(r.size.w.is_finite() && r.size.w > 0.0, "{:?}", r.size);
+                assert!(r.size.h.is_finite() && r.size.h > 0.0, "{:?}", r.size);
+            }
+        }
+        for h in &v.handles {
+            assert!(h.strip.origin.x.is_finite() && h.strip.origin.y.is_finite());
+            assert!(h.strip.size.w.is_finite() && h.strip.size.h.is_finite());
+        }
+    }
+
+    #[test]
+    fn hostile_extreme_monitor_rects_do_not_overflow() {
+        // Peer-supplied rects pass the wire check with `right > left`
+        // and `bottom > top` alone, so the full i32 range must be safe:
+        // one monitor spanning it, and two at opposite extremes.
+        let members = vec![
+            member(
+                1,
+                "Huge",
+                true,
+                vec![monitor("m", i32::MIN, i32::MIN, i32::MAX, i32::MAX)],
+            ),
+            member(
+                2,
+                "Split",
+                true,
+                vec![
+                    monitor("a", i32::MIN, i32::MIN, i32::MIN + 1000, i32::MIN + 1000),
+                    monitor("b", i32::MAX - 1000, i32::MAX - 1000, i32::MAX, i32::MAX),
+                ],
+            ),
+        ];
+        let st = state(
+            1,
+            layout(1, &[(1, (0.0, 0.0)), (2, (0.0, 0.0))], vec![]),
+            members,
+        );
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        let v = m.view();
+        assert_eq!(v.nodes.len(), 2);
+        assert_view_finite(&v);
+        // The extents are the full 2^32 - 1 px, not a wrapped value.
+        let full = (u32::MAX as f32) * NODE_SCALE;
+        assert!(close(v.nodes[0].size.w / full, 1.0));
+        assert!(close(v.nodes[1].size.h / full, 1.0));
+        // Monitor `b` sits at the far corner of its node.
+        let (_, b) = &v.nodes[1].monitors[1];
+        assert!(close((b.origin.x + b.size.w) / full, 1.0));
+
+        assert!(!v.handles.is_empty());
+        m.fit_to_view(Vec2 { x: 800.0, y: 600.0 });
+        assert_view_finite(&m.view());
     }
 
     /// Selects `dev` with a click at `pos` and returns the handle strip

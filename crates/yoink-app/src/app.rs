@@ -61,7 +61,7 @@ pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow:
     gpui_platform::application().run(move |cx: &mut App| {
         ui::keys::bind_keys(cx);
         let (tray_tx, tray_rx) = async_channel::unbounded::<TrayEvent>();
-        let tray = match TrayIcon::spawn(&title, tray_tx) {
+        let tray = match TrayIcon::spawn(&title, &title, tray_tx) {
             Ok(tray) => Some(tray),
             Err(error) => {
                 tracing::warn!(%error, "no tray icon; closing the window will quit");
