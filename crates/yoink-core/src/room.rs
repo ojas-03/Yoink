@@ -255,6 +255,9 @@ pub struct RoomMachine {
     /// Admitting them without a prompt arrives with the graceful-leave
     /// work (HM-T3).
     inherited_remembered: Vec<WireRememberedDevice>,
+    /// The last original host named by a succession record, kept for
+    /// display across the gap until the host's new record arrives.
+    last_original_host: Option<DeviceId>,
 }
 
 /// At most `max` addresses, without duplicates, in order.
@@ -328,6 +331,7 @@ impl RoomMachine {
             peer_caps: BTreeMap::new(),
             succession: None,
             inherited_remembered: Vec::new(),
+            last_original_host: None,
         }
     }
 
@@ -362,6 +366,32 @@ impl RoomMachine {
     /// not speak migration.
     pub fn succession(&self) -> Option<&Succession> {
         self.succession.as_ref()
+    }
+
+    /// The device that created the room and takes it back when it
+    /// returns (ADR 0009 §1.2): the succession record's original host,
+    /// or this device while it hosts a room whose first record has not
+    /// been built yet (a room it just created). `None` outside a room
+    /// and under a host that does not speak migration.
+    pub fn original_host(&self) -> Option<DeviceId> {
+        if !self.has_room {
+            return None;
+        }
+        match &self.succession {
+            Some(record) => Some(record.original_host.id),
+            // Between `Approved`/`RosterSync` and the host's next record
+            // the last known original host still applies.
+            None => self
+                .last_original_host
+                .or_else(|| (self.state == RoomState::Hosting).then_some(self.me.id)),
+        }
+    }
+
+    /// Who hosts the room if the current host leaves now: the first
+    /// candidate of the succession record still online in the roster
+    /// (ADR 0009 §1.2). `None` without a record or a live candidate.
+    pub fn next_host(&self) -> Option<DeviceId> {
+        next_host(self.succession.as_ref()?, &self.roster, &BTreeSet::new())
     }
 
     /// Host: the devices that may join without a prompt (the trust store's
@@ -783,6 +813,7 @@ impl RoomMachine {
             None => (self.me.clone(), Vec::new(), Vec::new()),
         };
         let candidates = rank_order(&self.roster, original_host.id, &self.peer_caps);
+        self.last_original_host = Some(original_host.id);
         self.succession = Some(Succession {
             revision: self.revision,
             original_host,
@@ -1058,6 +1089,7 @@ impl RoomMachine {
                 if wire.revision == self.revision
                     && let Some(record) = Succession::from_wire(&wire, &self.roster, from)
                 {
+                    self.last_original_host = Some(record.original_host.id);
                     self.succession = Some(record);
                 }
                 Vec::new()
@@ -1098,6 +1130,12 @@ impl RoomMachine {
         self.revision = revision;
         self.roster = roster;
         self.expected_room = room_id;
+        // The walk landed: decide the banner while the record that names
+        // the original host is still here (ADR 0009 §1.9).
+        let reclaim = self
+            .succession
+            .as_ref()
+            .is_some_and(|r| r.original_host.id == host.device_id);
         self.succession = None;
         self.host_link_up = true;
         // A walk that landed under a different host is announced; landing
@@ -1116,8 +1154,14 @@ impl RoomMachine {
         if let Some(walk) = walk
             && host.device_id != walk.origin
         {
-            actions.push(RoomAction::EmitNotice(Notice::HostChanged {
-                host_name: host.name,
+            actions.push(RoomAction::EmitNotice(if reclaim {
+                Notice::HostReclaimed {
+                    host_name: host.name,
+                }
+            } else {
+                Notice::HostChanged {
+                    host_name: host.name,
+                }
             }));
         }
         actions

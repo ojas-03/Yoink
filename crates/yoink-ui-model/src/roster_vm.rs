@@ -51,6 +51,10 @@ pub struct MemberRow {
     pub display_name: String,
     /// The device hosts the room.
     pub is_host: bool,
+    /// The device created the room and takes it back automatically when
+    /// it returns (host migration, ADR 0009); show an "original host"
+    /// badge.
+    pub is_original_host: bool,
     /// The device is this PC.
     pub is_self: bool,
     /// The host has a connection to the device.
@@ -78,8 +82,15 @@ pub struct RoomScreenViewModel {
     pub members: Vec<MemberRow>,
     /// Notices to show as banners, oldest first.
     pub notice_banners: Vec<NoticeBanner>,
-    /// Show a "Leave room" action ("Close room" while hosting).
+    /// Show a "Leave room" action.
     pub can_leave: bool,
+    /// Beside "Leave room", who takes over when the host leaves, e.g.
+    /// `"Laptop will host"`. `Some` only while this PC hosts with an
+    /// online migration successor (ADR 0009 §1.2); members get no hint.
+    pub leave_hint: Option<String>,
+    /// Show a "Close room for everyone" action: only this room's host
+    /// may end the room for all members (ADR 0009 §1.11).
+    pub can_close_room: bool,
 }
 
 impl fmt::Debug for RoomScreenViewModel {
@@ -95,6 +106,8 @@ impl fmt::Debug for RoomScreenViewModel {
             .field("members", &self.members)
             .field("notice_banners", &self.notice_banners)
             .field("can_leave", &self.can_leave)
+            .field("leave_hint", &self.leave_hint)
+            .field("can_close_room", &self.can_close_room)
             .finish()
     }
 }
@@ -126,6 +139,7 @@ impl RoomScreenViewModel {
                     device_id: member.device_id,
                     display_name,
                     is_host: member.is_host,
+                    is_original_host: s.original_host == Some(member.device_id),
                     is_self,
                     online: member.online,
                     can_remove: viewer_hosts && !is_self,
@@ -140,6 +154,16 @@ impl RoomScreenViewModel {
         } else {
             None
         };
+        // The named successor is a roster member by construction; a
+        // missing entry means the hint cannot name anyone, so none is
+        // shown.
+        let leave_hint = if viewer_hosts {
+            s.next_host
+                .and_then(|next| s.roster.iter().find(|m| m.device_id == next))
+                .map(|m| format!("{} will host", display_name(&m.name, DEFAULT_DEVICE_NAME)))
+        } else {
+            None
+        };
         Self {
             state: s.room,
             room_title: display_name(
@@ -151,6 +175,8 @@ impl RoomScreenViewModel {
             members,
             notice_banners: notice_banners(s),
             can_leave: s.room != RoomState::Idle,
+            leave_hint,
+            can_close_room: viewer_hosts,
         }
     }
 }
@@ -168,6 +194,9 @@ fn status_badge(state: RoomState) -> &'static str {
 
 /// The notices in a snapshot as banners, oldest first.
 pub fn notice_banners(s: &Snapshot) -> Vec<NoticeBanner> {
+    // Promotion vs reclaim is decided where the notice is emitted
+    // (`HostChanged` vs `HostReclaimed`, ADR 0009 §1.9), so a banner
+    // still showing later can never be rewritten by newer state.
     s.notices
         .iter()
         .enumerate()
@@ -206,7 +235,8 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::RoomClosedByHost
         | Notice::NowHosting
         | Notice::HostingAgain
-        | Notice::HostChanged { .. } => Severity::Info,
+        | Notice::HostChanged { .. }
+        | Notice::HostReclaimed { .. } => Severity::Info,
     }
 }
 
@@ -258,6 +288,10 @@ pub fn render_notice_text(notice: &Notice) -> String {
         Notice::HostingAgain => "You're hosting again.".to_owned(),
         Notice::HostChanged { host_name } => format!(
             "{} now hosts the room.",
+            display_name(host_name, DEFAULT_DEVICE_NAME)
+        ),
+        Notice::HostReclaimed { host_name } => format!(
+            "{} took the room back.",
             display_name(host_name, DEFAULT_DEVICE_NAME)
         ),
     }
@@ -325,6 +359,9 @@ mod tests {
             Notice::HostChanged {
                 host_name: "Office PC".to_owned(),
             },
+            Notice::HostReclaimed {
+                host_name: "Workshop".to_owned(),
+            },
         ]
     }
 
@@ -355,6 +392,7 @@ mod tests {
             Notice::NowHosting => 22,
             Notice::HostingAgain => 23,
             Notice::HostChanged { .. } => 24,
+            Notice::HostReclaimed { .. } => 25,
         }
     }
 
@@ -398,7 +436,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 25);
+        assert_eq!(covered.len(), 26);
 
         let mut texts = HashSet::new();
         for notice in &notices {
@@ -509,6 +547,140 @@ mod tests {
         let idle = RoomScreenViewModel::from_snapshot(&snapshot());
         assert!(!idle.can_leave);
         assert!(idle.members.is_empty());
+    }
+
+    #[test]
+    fn host_change_and_reclaim_notices_render() {
+        // The promotion and reclaim notices named by ADR 0009 §1.7.
+        assert_eq!(
+            render_notice_text(&Notice::NowHosting),
+            "You now host this room. Approve joins and arrange screens here."
+        );
+        assert_eq!(
+            render_notice_text(&Notice::HostingAgain),
+            "You're hosting again."
+        );
+
+        // A member whose walk landed under a successor (not the
+        // original host): "now hosts the room". The variant decides the
+        // wording, so later roster state cannot rewrite it.
+        let mut s = snapshot();
+        s.room = RoomState::Joined;
+        s.original_host = Some(device(3));
+        s.roster = vec![
+            member(2, "Office PC", true, true),
+            member(1, "Desk PC", false, true),
+            member(3, "Workshop", false, true),
+        ];
+        s.notices = vec![Notice::HostChanged {
+            host_name: "Office PC".to_owned(),
+        }];
+        assert_eq!(notice_banners(&s)[0].text, "Office PC now hosts the room.");
+
+        // The original host took the room back.
+        s.roster[0].is_host = false;
+        s.roster[2].is_host = true;
+        s.notices = vec![Notice::HostReclaimed {
+            host_name: "Workshop".to_owned(),
+        }];
+        let banners = notice_banners(&s);
+        assert_eq!(banners[0].text, "Workshop took the room back.");
+        assert_eq!(banners[0].severity, Severity::Info);
+
+        // A promotion banner still displayed when the original host
+        // reclaims keeps its wording — it is not rewritten to "took the
+        // room back".
+        s.notices = vec![
+            Notice::HostChanged {
+                host_name: "Office PC".to_owned(),
+            },
+            Notice::HostReclaimed {
+                host_name: "Workshop".to_owned(),
+            },
+        ];
+        let banners = notice_banners(&s);
+        assert_eq!(banners[0].text, "Office PC now hosts the room.");
+        assert_eq!(banners[1].text, "Workshop took the room back.");
+    }
+
+    #[test]
+    fn close_room_for_everyone_shown_to_host_only() {
+        let roster = || {
+            vec![
+                member(2, "Office PC", true, true),
+                member(1, "Desk PC", false, true),
+            ]
+        };
+        let mut host = snapshot();
+        host.room = RoomState::Hosting;
+        host.roster = vec![
+            member(1, "Desk PC", true, true),
+            member(2, "Laptop", false, true),
+        ];
+        let vm = RoomScreenViewModel::from_snapshot(&host);
+        assert!(vm.can_close_room);
+        assert!(vm.can_leave);
+
+        // Members — joined or reconnecting — get neither the close
+        // action nor the next-host leave hint, only "Leave room".
+        for state in [RoomState::Joined, RoomState::Reconnecting] {
+            let mut s = snapshot();
+            s.room = state;
+            s.roster = roster();
+            s.next_host = Some(device(1));
+            let vm = RoomScreenViewModel::from_snapshot(&s);
+            assert!(!vm.can_close_room, "{state:?}");
+            assert!(vm.leave_hint.is_none(), "{state:?}");
+            assert!(vm.can_leave, "{state:?}");
+        }
+    }
+
+    #[test]
+    fn leave_hint_names_next_host() {
+        let mut s = snapshot();
+        s.room = RoomState::Hosting;
+        s.roster = vec![
+            member(1, "Desk PC", true, true),
+            member(2, "Laptop", false, true),
+            member(3, "Tablet", false, false),
+        ];
+        s.next_host = Some(device(2));
+        let vm = RoomScreenViewModel::from_snapshot(&s);
+        assert_eq!(vm.leave_hint.as_deref(), Some("Laptop will host"));
+
+        // The hint names the original host when it is next in line.
+        s.roster.push(member(4, "Workshop", false, true));
+        s.original_host = Some(device(4));
+        s.next_host = Some(device(4));
+        let vm = RoomScreenViewModel::from_snapshot(&s);
+        assert_eq!(vm.leave_hint.as_deref(), Some("Workshop will host"));
+
+        // No online successor, or one the roster cannot name: no hint.
+        s.next_host = None;
+        assert_eq!(RoomScreenViewModel::from_snapshot(&s).leave_hint, None);
+        s.next_host = Some(device(9));
+        assert_eq!(RoomScreenViewModel::from_snapshot(&s).leave_hint, None);
+    }
+
+    #[test]
+    fn original_host_badge_marks_room_creator() {
+        let mut s = snapshot();
+        s.room = RoomState::Joined;
+        s.original_host = Some(device(3));
+        s.roster = vec![
+            member(2, "Office PC", true, true),
+            member(1, "Desk PC", false, true),
+            member(3, "Workshop", false, true),
+        ];
+        let vm = RoomScreenViewModel::from_snapshot(&s);
+        let flags: Vec<bool> = vm.members.iter().map(|m| m.is_original_host).collect();
+        assert_eq!(flags, [false, false, true]);
+
+        // Without a record (a host that does not speak migration, or
+        // one that has not sent it yet) nothing is badged.
+        s.original_host = None;
+        let vm = RoomScreenViewModel::from_snapshot(&s);
+        assert!(vm.members.iter().all(|m| !m.is_original_host));
     }
 
     #[test]

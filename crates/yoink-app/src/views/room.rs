@@ -19,7 +19,6 @@ impl YoinkView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let vm = RoomScreenViewModel::from_snapshot(snapshot);
-        let hosting = vm.state == RoomState::Hosting;
 
         let title = div()
             .flex()
@@ -54,12 +53,27 @@ impl YoinkView {
             }
         };
 
-        let leave_label = if hosting { "Close room" } else { "Leave room" };
-        let leave = div().flex().child(
-            Button::new("leave-room", leave_label)
-                .variant(ButtonVariant::Danger)
-                .on_press(cx.listener(|this, _: &(), _, cx| this.leave_room(cx))),
-        );
+        // The host leaves without ending the room: a migration
+        // successor takes over, so "Leave room" is labelled with who
+        // hosts next. "Close room for everyone" ends it instead
+        // (ADR 0009 §1.11); members see neither.
+        let leave = div()
+            .flex()
+            .items_center()
+            .gap(space(theme::SPACE_4))
+            .child(
+                Button::new("leave-room", "Leave room")
+                    .variant(ButtonVariant::Danger)
+                    .on_press(cx.listener(|this, _: &(), _, cx| this.leave_room(cx))),
+            )
+            .when_some(vm.leave_hint.clone(), |row, hint| row.child(muted(hint)))
+            .when(vm.can_close_room, |row| {
+                row.child(div().flex_1()).child(
+                    Button::new("close-room", "Close room for everyone")
+                        .variant(ButtonVariant::Danger)
+                        .on_press(cx.listener(|this, _: &(), _, cx| this.close_room(cx))),
+                )
+            });
 
         page_column()
             .when(!vm.notice_banners.is_empty(), |page| {
@@ -120,6 +134,11 @@ impl YoinkView {
                 member.status_text.clone(),
                 member.is_host || member.online,
             ))
+            // The room's creator takes the room back automatically when
+            // it returns (host migration, ADR 0009).
+            .when(member.is_original_host, |row| {
+                row.child(badge("Original host", false))
+            })
             .when(member.can_remove, |row| {
                 row.child(
                     Button::new(("remove-member", index), "Remove")

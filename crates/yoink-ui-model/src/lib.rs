@@ -89,6 +89,8 @@ pub(crate) mod test_support {
             saved_rooms: Vec::new(),
             trusted_peers: Vec::new(),
             roster: Vec::new(),
+            original_host: None,
+            next_host: None,
             pending_joins: Vec::new(),
             notices: Vec::new(),
             layout: yoink_layout::Layout::default(),

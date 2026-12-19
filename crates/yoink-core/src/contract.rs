@@ -156,6 +156,12 @@ pub enum Command {
     },
     /// Leave the current room (closing it when hosting).
     LeaveRoom,
+    /// End the hosted room for everyone (host only, ADR 0009 §1.11):
+    /// every member is told the room closed and pending joins are
+    /// denied, so members go `Idle` instead of walking the succession
+    /// candidates, and the room is not reclaimed afterwards. Ignored
+    /// unless this device is hosting.
+    CloseRoom,
     /// Remove a member from the hosted room.
     RemoveMember {
         /// The member to remove.
@@ -335,6 +341,12 @@ pub enum Notice {
         /// The new host's display name.
         host_name: String,
     },
+    /// The room's original host returned and took the room back (host
+    /// migration, ADR 0009 §1.9).
+    HostReclaimed {
+        /// The original host's display name.
+        host_name: String,
+    },
 }
 
 impl Notice {
@@ -412,6 +424,16 @@ pub struct Snapshot {
     pub trusted_peers: Vec<TrustedPeer>,
     /// The devices in the current room.
     pub roster: Vec<MemberInfo>,
+    /// The device that created the room and takes it back automatically
+    /// when it returns (host migration, ADR 0009). `None` outside a
+    /// room and under a host that does not speak migration — such a
+    /// room has no succession record.
+    pub original_host: Option<DeviceId>,
+    /// Who hosts the room if the current host leaves now: the first
+    /// candidate of the succession record still online in the roster
+    /// (ADR 0009 §1.2). `None` outside a room, without a succession
+    /// record, or when no candidate is online.
+    pub next_host: Option<DeviceId>,
     /// Join requests waiting for an answer (host only).
     pub pending_joins: Vec<PendingJoin>,
     /// Notices not yet dismissed, oldest first, at most
@@ -453,6 +475,8 @@ impl fmt::Debug for Snapshot {
             .field("saved_rooms", &self.saved_rooms)
             .field("trusted_peers", &self.trusted_peers)
             .field("roster", &self.roster)
+            .field("original_host", &self.original_host)
+            .field("next_host", &self.next_host)
             .field("pending_joins", &self.pending_joins)
             .field("notices", &self.notices)
             .field("layout", &self.layout)
@@ -613,6 +637,8 @@ impl Snapshot {
             saved_rooms: Vec::new(),
             trusted_peers: Vec::new(),
             roster: Vec::new(),
+            original_host: None,
+            next_host: None,
             pending_joins: Vec::new(),
             notices: Vec::new(),
             layout: yoink_layout::Layout::default(),

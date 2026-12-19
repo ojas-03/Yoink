@@ -487,6 +487,19 @@ impl Engine {
         }
     }
 
+    /// Ends the hosted room for every member (host only, ADR 0009
+    /// §1.11). `RoomMachine::close_room` lands with graceful handover
+    /// (HM-T3); until then the `Hosting` branch of `leave_room` is
+    /// exactly that — `RoomClosed` to all members and pending joins
+    /// denied — so this delegates to it. The dedicated machine path
+    /// replaces the body when it merges.
+    pub(super) fn close_room(&mut self) {
+        if self.room_state() != RoomState::Hosting {
+            return;
+        }
+        self.leave_room();
+    }
+
     /// Removes a member from the hosted room.
     pub(super) fn remove_member(&mut self, device: DeviceId) {
         if !self.room_ready() {
