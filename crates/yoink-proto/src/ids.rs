@@ -35,10 +35,10 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// The first protocol version, 1.2: minor 1 adds layout sync
-    /// (phase 2), minor 2 host migration; minor differences stay
-    /// compatible.
-    pub const V1: Self = Self { major: 1, minor: 2 };
+    /// The first protocol version, now 1.3: minor 1 adds layout sync
+    /// (phase 2), minor 2 host migration, minor 3 input sharing
+    /// (phase 3); minor differences stay compatible.
+    pub const V1: Self = Self { major: 1, minor: 3 };
 }
 
 /// A bit set of optional protocol features a device supports (spec 3.6).
@@ -54,6 +54,11 @@ impl Capabilities {
     /// `RoomSuccession`, `HostHandover` and `HostIs` messages, and only
     /// then.
     pub const MIGRATION: Capabilities = Capabilities(0b10);
+
+    /// The device speaks input sharing (minor 3, phase 3): an input
+    /// channel may be opened to it and `InputMessage`s exchanged, and
+    /// only then.
+    pub const INPUT: Capabilities = Capabilities(0b100);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -431,6 +436,57 @@ mod tests {
         const COMMON: Capabilities = Capabilities(0b0011).intersection(Capabilities(0b0110));
         const { assert!(COMMON.contains(Capabilities(0b0010))) };
         assert_eq!(COMMON, Capabilities(0b0010));
+    }
+
+    #[test]
+    fn protocol_minor_3_advertises_input() {
+        use crate::{Hello, WireDeviceInfo};
+
+        // Input sharing made V1 minor 3.
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 3 });
+        // The next free flag after LAYOUT and MIGRATION.
+        assert_eq!(Capabilities::INPUT, Capabilities(0b100));
+        assert_eq!(Capabilities::LAYOUT, Capabilities(0b001));
+        assert_eq!(Capabilities::MIGRATION, Capabilities(0b010));
+
+        let hello = |major: u16, minor: u16, caps: Capabilities| Hello {
+            version: ProtocolVersion { major, minor },
+            capabilities: caps,
+            device: WireDeviceInfo {
+                id: DeviceId([1; 32]),
+                cert_fp: CertFingerprint([2; 32]),
+                name: "desk".to_string(),
+            },
+        };
+        let all = Capabilities(
+            Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0 | Capabilities::INPUT.0,
+        );
+        let pre_input = Capabilities(Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0);
+
+        // Two input peers share every flag, INPUT included.
+        assert_eq!(
+            hello(1, 3, all).check_compatible(ProtocolVersion::V1, all),
+            Ok(all)
+        );
+        // Gating: a 1.2 peer's Hello negotiates the common flags without
+        // INPUT, so an input channel must never be opened to it.
+        let shared = hello(1, 2, pre_input)
+            .check_compatible(ProtocolVersion::V1, all)
+            .unwrap();
+        assert_eq!(shared, pre_input);
+        assert!(!shared.contains(Capabilities::INPUT));
+        // The same drop happens when the 1.2 *local* side checks a 1.3
+        // peer advertising INPUT.
+        let shared = hello(1, 3, all)
+            .check_compatible(ProtocolVersion { major: 1, minor: 2 }, pre_input)
+            .unwrap();
+        assert_eq!(shared, pre_input);
+        assert!(!shared.contains(Capabilities::INPUT));
+        // A 1.3 peer that does not advertise INPUT gets no INPUT either.
+        let shared = hello(1, 3, pre_input)
+            .check_compatible(ProtocolVersion::V1, all)
+            .unwrap();
+        assert!(!shared.contains(Capabilities::INPUT));
     }
 
     proptest! {

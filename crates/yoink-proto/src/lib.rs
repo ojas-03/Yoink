@@ -4,8 +4,10 @@
 //! against the protocol limits (invariant I8).
 //!
 //! A frame is a 4-byte big-endian payload length followed by a postcard
-//! payload. [`PairMessage`] is only valid on ALPN `yoink-pair/1` and
-//! [`ControlMessage`] only on `yoink/1`. Decoded messages are checked
+//! payload. [`PairMessage`] is only valid on ALPN `yoink-pair/1`;
+//! [`ControlMessage`] only on `yoink/1`, and [`InputMessage`] on the
+//! input channel's stream of the same connection (motion travels as
+//! unframed QUIC datagrams). Decoded messages are checked
 //! against the limits below and their names sanitised before use.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -13,16 +15,23 @@
 pub mod error;
 pub mod frame;
 pub mod ids;
+pub mod input_wire;
 pub mod layout_wire;
 pub mod messages;
 pub mod sanitize;
 
 pub use error::CodecError;
 pub use frame::{
-    check_frame_len, decode_control_frame, decode_control_payload, decode_pair_frame,
-    decode_pair_payload, encode_control, encode_pair,
+    check_frame_len, check_frame_len_within, decode_control_frame, decode_control_payload,
+    decode_pair_frame, decode_pair_payload, encode_control, encode_pair,
 };
 pub use ids::{Capabilities, CertFingerprint, DeviceId, ProtocolVersion, RoomId};
+pub use input_wire::{
+    BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2, DATAGRAM_TAG_MOTION,
+    EnterAnswer, FaultKind, InputMessage, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT,
+    MOD_RCTRL, MOD_RSHIFT, MOD_RWIN, MotionDatagram, Refusal, decode_input_frame,
+    decode_input_payload, decode_motion, encode_input, encode_motion,
+};
 pub use layout_wire::{
     WireEdgeRef, WireLayout, WireLink, WireLinkDirection, WireMonitor, WirePosition, WireSide,
     WireSpan, check_layout, check_monitors,
@@ -38,6 +47,12 @@ pub use sanitize::{
 /// Largest payload a control or pairing frame may carry (spec 3.6). The
 /// length header is checked against it before the body is read.
 pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
+
+/// Largest payload an input frame may carry, and the bound a motion
+/// datagram is checked against (phase-3 plan §1.17). Input messages are
+/// small fixed-size records; the tight bound keeps a misbehaving peer
+/// from making us buffer large frames on the input stream.
+pub const MAX_INPUT_FRAME_BYTES: usize = 1_024;
 
 /// Longest device or room name, in characters: room for any real computer
 /// name while still fitting on one line of the UI.
