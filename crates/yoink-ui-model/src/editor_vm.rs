@@ -255,9 +255,11 @@ pub struct EditorView {
     pub nodes: Vec<NodeView>,
     /// One per layout link, with each end's edge strip.
     pub links: Vec<LinkView>,
-    /// Draggable outer-edge handles: for the selected device normally,
-    /// for every device while a link drag is in flight (empty unless
-    /// the model is editable).
+    /// Draggable outer-edge handles: one per exposed monitor edge of
+    /// every device whenever the model is editable — grabbing any of
+    /// them starts a link drag, no prior selection needed. While a
+    /// drag is in flight `compatible`/`source` mark the drop targets
+    /// and the origin edge.
     pub handles: Vec<HandleView>,
     /// The in-flight handle→edge link drag: endpoints for the
     /// rubber-band line, the compatible target under the pointer and
@@ -271,6 +273,10 @@ pub struct EditorView {
     /// recoverable broken links alike — for the view's banner row (see
     /// [`layout_error_text`]).
     pub issues: Vec<LayoutError>,
+    /// Whether "Suggest links" would change anything right now —
+    /// `false` when the model is read-only or every device is already
+    /// linked (the button is disabled then instead of no-op'ing).
+    pub suggest_available: bool,
 }
 
 /// One device node in diagram space: its outer rect is the scaled union
@@ -320,7 +326,7 @@ pub struct LinkView {
     pub broken: bool,
 }
 
-/// A draggable outer-edge handle on the selected device.
+/// A draggable outer-edge handle on a device node.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HandleView {
     /// The device owning the edge.
@@ -335,10 +341,13 @@ pub struct HandleView {
     /// Where to draw the handle: a thin strip just outside the edge.
     pub strip: DiagramRect,
     /// Whether a link dragged onto it now would be accepted. Only
-    /// meaningful while a link drag is in flight (every device's
-    /// handles are emitted then and incompatible ones are dimmed);
-    /// always `true` otherwise.
+    /// meaningful while a link drag is in flight (incompatible edges
+    /// are dimmed); always `true` otherwise.
     pub compatible: bool,
+    /// The edge the in-flight link drag started from — painted
+    /// highlighted so the link reads start → end. Always `false`
+    /// when no link drag is in flight.
+    pub source: bool,
 }
 
 /// A link being drawn or proposed.
@@ -416,9 +425,9 @@ enum Drag {
         grab: Vec2,
         start: DiagramPoint,
     },
-    /// Drawing a link from an edge handle of the selected device.
-    /// `from` is the grabbed outer edge segment; `to` is the latest
-    /// pointer position in world units.
+    /// Drawing a link from a grabbed edge handle. `from` is the
+    /// grabbed outer edge segment; `to` is the latest pointer
+    /// position in world units.
     Link { from: EdgeSeg, to: Vec2 },
 }
 
@@ -430,9 +439,10 @@ enum Hit {
     Node(DeviceId),
     /// A link's edge strip.
     Link(LinkId),
-    /// An edge handle of the selected device; carries the grabbed
-    /// segment so a press can start a link drag. It must still beat the
-    /// node body underneath even when nothing comes of the press.
+    /// A device's edge handle; carries the grabbed segment so a press
+    /// can start a link drag. Handles lose to existing link strips
+    /// (a linked edge can't take another link) but still beat node
+    /// bodies — a strip can overlap a neighbour's body.
     Handle(EdgeSeg),
 }
 
@@ -609,6 +619,7 @@ impl EditorModel {
                 _ => None,
             },
             issues,
+            suggest_available: self.editable && !self.suggested_links(&geoms).is_empty(),
         }
     }
 
@@ -679,17 +690,23 @@ impl EditorModel {
         }
         let world = self.to_world(pos);
         match self.hit_test(world) {
-            // Grabbing an edge handle of the selected device starts a
-            // link drag (handles only exist while editable).
+            // Grabbing any device's edge handle starts a link drag
+            // (handles only exist while editable).
             Hit::Handle(seg) => {
                 if !self.editable {
                     return Vec::new();
                 }
+                // Select the grabbed device too — the focus ring marks
+                // which end of the link is the start.
+                let mut out = self.set_selection(Some(Selection::Device(seg.device)));
                 self.drag = Some(Drag::Link {
                     from: seg,
                     to: world,
                 });
-                vec![EditorOutput::NeedsRepaint]
+                if out.is_empty() {
+                    out.push(EditorOutput::NeedsRepaint);
+                }
+                out
             }
             Hit::Node(d) => {
                 let out = self.set_selection(Some(Selection::Device(d)));
@@ -1090,19 +1107,25 @@ impl EditorModel {
         }
         let positions = self.positions();
         let geoms = self.node_geoms(&positions);
-        let node_rect = |d: &DeviceId| {
-            geoms.get(d).map(|g| yoink_layout::DiagramRect {
-                origin: g.origin,
-                size: g.size,
-            })
-        };
-        let suggested = suggest_links(&self.display_map(), &self.base, node_rect);
+        let suggested = self.suggested_links(&geoms);
         if suggested.is_empty() {
             return Vec::new();
         }
         let mut layout = self.base.clone();
         layout.links.extend(suggested);
         self.commit_layout(layout)
+    }
+
+    /// The links "suggest links" would add right now — shared by
+    /// [`Self::apply_suggested_links`] and [`EditorView::suggest_available`].
+    fn suggested_links(&self, geoms: &BTreeMap<DeviceId, NodeGeom>) -> Vec<Link> {
+        let node_rect = |d: &DeviceId| {
+            geoms.get(d).map(|g| yoink_layout::DiagramRect {
+                origin: g.origin,
+                size: g.size,
+            })
+        };
+        suggest_links(&self.display_map(), &self.base, node_rect)
     }
 
     /// Step back to the previously committed layout: the restored state
@@ -1413,39 +1436,16 @@ impl EditorModel {
             .collect()
     }
 
-    /// What a world-space point hits, in paint-priority order: the
-    /// selected device's edge handles, then node bodies topmost first,
-    /// then link strips.
+    /// What a world-space point hits, in pick-priority order: existing
+    /// link strips first (a linked edge can't take another link, so the
+    /// press should select it), then every device's edge handles, then
+    /// node bodies topmost first.
     fn hit_test(&self, world: Vec2) -> Hit {
         let positions = self.positions();
         let geoms = self.node_geoms(&positions);
-        if self.editable
-            && let Some(Selection::Device(d)) = self.selection
-            && let Some(member) = self.members.iter().find(|m| m.device == d)
-            && let Some(geom) = geoms.get(&d)
-        {
-            for side in SIDES {
-                for seg in edge_segs(member, geom, side) {
-                    if rect_contains(seg.strip, world) {
-                        return Hit::Handle(seg);
-                    }
-                }
-            }
-        }
-        for &i in self.paint_order().iter().rev() {
-            let Some(geom) = geoms.get(&self.members[i].device) else {
-                continue;
-            };
-            if rect_contains(
-                DiagramRect {
-                    origin: geom.origin,
-                    size: geom.size,
-                },
-                world,
-            ) {
-                return Hit::Node(self.members[i].device);
-            }
-        }
+        // Existing links first: a link's strip overlaps the same edge's
+        // handle strip, and an already-linked edge can't take another
+        // link — the press should select the link.
         for link in &self.draft.links {
             for end in [&link.a, &link.b] {
                 let strip = self.edge_strip(end, &geoms);
@@ -1462,6 +1462,38 @@ impl EditorModel {
                 if rect_contains(padded, world) {
                     return Hit::Link(link.id);
                 }
+            }
+        }
+        // Every device's edge handles are grabbable — no prior
+        // selection needed. A handle strip sits just outside its own
+        // node (it can overlap a neighbour's body), so handles are hit
+        // before node bodies.
+        if self.editable {
+            for m in &self.members {
+                let Some(geom) = geoms.get(&m.device) else {
+                    continue;
+                };
+                for side in SIDES {
+                    for seg in edge_segs(m, geom, side) {
+                        if rect_contains(seg.strip, world) {
+                            return Hit::Handle(seg);
+                        }
+                    }
+                }
+            }
+        }
+        for &i in self.paint_order().iter().rev() {
+            let Some(geom) = geoms.get(&self.members[i].device) else {
+                continue;
+            };
+            if rect_contains(
+                DiagramRect {
+                    origin: geom.origin,
+                    size: geom.size,
+                },
+                world,
+            ) {
+                return Hit::Node(self.members[i].device);
             }
         }
         Hit::Empty
@@ -1523,50 +1555,40 @@ impl EditorModel {
     }
 
     /// Edge handles for the view when the model is editable: one per
-    /// exposed (outer) segment of each monitor's edges. While a link
-    /// drag is in flight every device's handles are emitted with
-    /// `compatible` marking where the other end may land; otherwise
-    /// only the selected device's handles appear, all `compatible`.
+    /// exposed (outer) segment of every device's monitor edges. While
+    /// a link drag is in flight `compatible` marks where the other end
+    /// may land and `source` marks the edge it started from.
     fn handles(&self, geoms: &BTreeMap<DeviceId, NodeGeom>) -> Vec<HandleView> {
         if !self.editable {
             return Vec::new();
         }
-        let to_view = |seg: &EdgeSeg, compatible: bool| HandleView {
+        let to_view = |seg: &EdgeSeg, compatible: bool, source: bool| HandleView {
             device: seg.device,
             monitor: seg.monitor.clone(),
             side: seg.side,
             span_px: (seg.start_px, seg.end_px),
             strip: seg.strip,
             compatible,
-        };
-        if let Some(Drag::Link { from, .. }) = &self.drag {
-            let mut out = Vec::new();
-            for m in &self.members {
-                let Some(geom) = geoms.get(&m.device) else {
-                    continue;
-                };
-                for side in SIDES {
-                    for seg in edge_segs(m, geom, side) {
-                        let compatible = self.segs_compatible(from, &seg);
-                        out.push(to_view(&seg, compatible));
-                    }
-                }
-            }
-            return out;
-        }
-        let Some(Selection::Device(d)) = self.selection else {
-            return Vec::new();
-        };
-        let Some(member) = self.members.iter().find(|m| m.device == d) else {
-            return Vec::new();
-        };
-        let Some(geom) = geoms.get(&d) else {
-            return Vec::new();
+            source,
         };
         let mut out = Vec::new();
-        for side in SIDES {
-            for seg in edge_segs(member, geom, side) {
-                out.push(to_view(&seg, true));
+        for m in &self.members {
+            let Some(geom) = geoms.get(&m.device) else {
+                continue;
+            };
+            for side in SIDES {
+                for seg in edge_segs(m, geom, side) {
+                    if let Some(Drag::Link { from, .. }) = &self.drag {
+                        let source = seg.device == from.device
+                            && seg.monitor == from.monitor
+                            && seg.side == from.side
+                            && seg.start_px == from.start_px
+                            && seg.end_px == from.end_px;
+                        out.push(to_view(&seg, self.segs_compatible(from, &seg), source));
+                    } else {
+                        out.push(to_view(&seg, true, false));
+                    }
+                }
             }
         }
         out
@@ -2302,7 +2324,7 @@ mod tests {
             .view()
             .handles
             .iter()
-            .find(|h| h.side == Side::Left)
+            .find(|h| h.device == device(2) && h.side == Side::Left)
             .map(|h| h.strip)
             .unwrap();
         assert!(strip.origin.x >= 26.0 && strip.origin.x < 30.0);
@@ -3036,6 +3058,129 @@ mod tests {
             committed[0].positions.get(&device(2)),
             Some(&DiagramPoint { x: 40.0, y: 0.0 })
         );
+    }
+
+    #[test]
+    fn edge_handles_exist_for_every_device() {
+        // No selection needed: every device's exposed edges show a
+        // handle so an edge can be grabbed directly.
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+        let v = m.view();
+        assert!(m.selection().is_none());
+        for dev in [device(1), device(2)] {
+            for side in SIDES {
+                assert!(
+                    v.handles.iter().any(|h| h.device == dev && h.side == side),
+                    "missing handle for {dev:?} {side:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn grabbing_an_unselected_edge_selects_and_marks_the_source() {
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+
+        // Grab d2's left-edge handle directly — no prior selection.
+        let strip = m
+            .view()
+            .handles
+            .iter()
+            .find(|h| h.device == device(2) && h.side == Side::Left)
+            .map(|h| h.strip)
+            .unwrap();
+        let grab = at(
+            strip.origin.x + strip.size.w / 2.0,
+            strip.origin.y + strip.size.h / 2.0,
+        );
+        let out = m.handle(EditorInput::PointerDown {
+            pos: grab,
+            button: PointerButton::Left,
+        });
+        assert_eq!(out, vec![EditorOutput::NeedsRepaint]);
+        // The grabbed device is selected and the link drag is live.
+        assert_eq!(m.selection(), Some(Selection::Device(device(2))));
+        assert!(m.view().preview.is_some());
+
+        // Exactly one handle is the source — the grabbed edge.
+        let v = m.view();
+        let sources: Vec<&HandleView> = v.handles.iter().filter(|h| h.source).collect();
+        assert_eq!(sources.len(), 1);
+        assert_eq!(sources[0].device, device(2));
+        assert_eq!(sources[0].side, Side::Left);
+        assert_eq!(sources[0].strip, strip);
+
+        // The drag still commits on a compatible release.
+        let target = m
+            .view()
+            .handles
+            .iter()
+            .find(|h| h.device == device(1) && h.side == Side::Right)
+            .map(|h| h.strip)
+            .unwrap();
+        let drop = at(target.origin.x + 1.0, target.origin.y + 10.0);
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let out = m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        });
+        let committed = applies(out);
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links.len(), 1);
+        assert_eq!((committed[0].links[0].a.device), device(2));
+    }
+
+    #[test]
+    fn suggest_available_mirrors_whether_suggest_would_apply() {
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+        assert!(m.view().suggest_available);
+
+        // Once every device is linked there is nothing to suggest.
+        let committed = applies(m.apply_suggested_links());
+        assert_eq!(committed.len(), 1);
+        assert!(!m.view().suggest_available);
+        assert!(m.apply_suggested_links().is_empty());
+
+        // Members (read-only) never see it as available.
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.editable = false;
+        let mut ro = EditorModel::new();
+        ro.sync(&st);
+        assert!(!ro.view().suggest_available);
+    }
+
+    #[test]
+    fn clicking_a_linked_edge_selects_the_link_not_a_drag() {
+        // A link's strip overlaps its edge's handle strip: the press
+        // must select the link — the edge can't take another link —
+        // not start a link drag.
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        let strip = m.view().links[0].a;
+        let press = at(strip.origin.x + strip.size.w / 2.0, 20.0);
+        m.handle(EditorInput::PointerDown {
+            pos: press,
+            button: PointerButton::Left,
+        });
+        assert!(m.view().preview.is_none());
+        m.handle(EditorInput::PointerUp {
+            pos: press,
+            button: PointerButton::Left,
+        });
+        assert_eq!(m.selection(), Some(Selection::Link(LinkId(1))));
     }
 
     #[test]
