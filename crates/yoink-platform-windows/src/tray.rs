@@ -24,10 +24,14 @@
 //!
 //! Dropping [`TrayIcon`] removes the icon and destroys the window on the
 //! tray thread before it exits (I10), and waits a bounded time for it.
+//! The icon is identified to the shell by a GUID rather than by its window,
+//! so after a crash the next start can remove the icon left behind, whose
+//! window no longer exists (I10); see [`icon_guid`].
 
 use std::cell::Cell;
 use std::cell::RefCell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -39,9 +43,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE,
-    NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY, NOTIFYICON_VERSION_4,
-    NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
+    NIF_GUID, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_BALLOONUSERCLICK, NIN_SELECT, NINF_KEY,
+    NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -51,7 +55,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
     WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
-use windows::core::{HRESULT, PCWSTR, w};
+use windows::core::{GUID, HRESULT, PCWSTR, w};
 
 /// Callback message the shell sends to the host window for icon events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -60,8 +64,13 @@ const WM_TRAY_COMMAND: u32 = WM_APP + 2;
 /// Asks the tray thread to remove the icon and exit.
 const WM_TRAY_SHUTDOWN: u32 = WM_APP + 3;
 
-/// `uID` of the single icon the host window owns.
+/// `uID` of the single icon the host window owns. Identifies the icon only
+/// if the shell refuses its GUID.
 const TRAY_ID: u32 = 1;
+
+/// Mixed into every tray icon GUID (see [`icon_guid`]). Generated once for
+/// Yoink; changing it orphans the icons' notification-area settings.
+const ICON_GUID_NAMESPACE: u128 = 0x2f41_8e9d_9673_4c92_8754_df6a_a546_9447;
 
 /// Keyboard selection of the icon (`NIN_SELECT | NINF_KEY`); the `windows`
 /// crate has no named constant for it.
@@ -148,12 +157,15 @@ pub struct TrayIcon {
     commands: mpsc::Sender<Command>,
     /// The tray thread; `None` once joined or detached.
     thread: Option<JoinHandle<()>>,
+    /// Whether the shell accepted the icon under its GUID.
+    by_guid: bool,
 }
 
 impl std::fmt::Debug for TrayIcon {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("TrayIcon")
             .field("thread_id", &self.thread_id)
+            .field("by_guid", &self.by_guid)
             .finish_non_exhaustive()
     }
 }
@@ -170,16 +182,24 @@ impl TrayIcon {
     ///
     /// The icon is the executable's icon resource 1, or the stock
     /// application icon if there is none.
+    ///
+    /// `instance` names this instance among instances of the same
+    /// executable that may run at the same time (such as developer
+    /// profiles), and must be the same on every start: with the executable
+    /// path it picks the icon's GUID (see [`icon_guid`]). An icon left under
+    /// that GUID by an instance that crashed is removed first.
     pub fn spawn(
         tooltip: &str,
+        instance: &str,
         events: async_channel::Sender<TrayEvent>,
     ) -> Result<Self, TrayError> {
         let tooltip = sanitize_text(tooltip);
+        let guid = exe_icon_guid(instance);
         let (commands, command_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("yoink-tray".to_string())
-            .spawn(move || run_tray_thread(tooltip, events, command_rx, ready_tx))
+            .spawn(move || run_tray_thread(tooltip, guid, events, command_rx, ready_tx))
             .map_err(TrayError::Thread)?;
         match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
             Ok(Ok(ready)) => Ok(Self {
@@ -187,6 +207,7 @@ impl TrayIcon {
                 thread_id: ready.thread_id,
                 commands,
                 thread: Some(thread),
+                by_guid: ready.by_guid,
             }),
             Ok(Err(error)) => {
                 join_bounded(thread);
@@ -276,26 +297,34 @@ struct Ready {
     hwnd: isize,
     /// Win32 thread id of the tray thread.
     thread_id: u32,
+    /// Whether the shell accepted the icon under its GUID.
+    by_guid: bool,
 }
 
 /// Body of the tray thread: window, icon, message loop, cleanup.
 fn run_tray_thread(
     tooltip: String,
+    guid: GUID,
     events: async_channel::Sender<TrayEvent>,
     commands: mpsc::Receiver<Command>,
     ready: mpsc::Sender<Result<Ready, TrayError>>,
 ) {
     // Locals drop in reverse order: the state leaves the thread-local slot
     // first, then `window` removes the icon and destroys the window.
-    let window = match HostWindow::create() {
+    let window = match HostWindow::create(guid) {
         Ok(window) => window,
         Err(error) => {
             let _ = ready.send(Err(error));
             return;
         }
     };
+    // Best effort: remove an icon a crashed instance left under the GUID,
+    // which would otherwise linger and make the shell refuse the GUID.
+    delete_icon(window.hwnd, Some(guid));
     let state = Rc::new(TrayState {
         hwnd: window.hwnd,
+        guid,
+        by_guid: Cell::new(false),
         icon: load_icon(window.instance),
         tooltip,
         paused: Cell::new(false),
@@ -315,6 +344,7 @@ fn run_tray_thread(
         hwnd: window.hwnd.0 as isize,
         // SAFETY: `GetCurrentThreadId` has no preconditions.
         thread_id: unsafe { GetCurrentThreadId() },
+        by_guid: state.by_guid.get(),
     };
     if ready.send(Ok(report)).is_err() {
         // `spawn` gave up waiting; clean up and exit.
@@ -351,12 +381,14 @@ struct HostWindow {
     hwnd: HWND,
     /// The module the window class is registered in.
     instance: HINSTANCE,
+    /// The GUID of the icon the window owns.
+    guid: GUID,
 }
 
 impl HostWindow {
     /// Registers the window class (once per process) and creates the
-    /// hidden window on the current thread.
-    fn create() -> Result<Self, TrayError> {
+    /// hidden window, owner of the icon `guid`, on the current thread.
+    fn create(guid: GUID) -> Result<Self, TrayError> {
         // SAFETY: a null module name returns this executable's handle,
         // which needs no release.
         let instance: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null()) }
@@ -384,13 +416,17 @@ impl HostWindow {
             )
         }
         .map_err(|error| os_error("CreateWindowExW", &error))?;
-        Ok(Self { hwnd, instance })
+        Ok(Self {
+            hwnd,
+            instance,
+            guid,
+        })
     }
 }
 
 impl Drop for HostWindow {
     fn drop(&mut self) {
-        delete_icon(self.hwnd);
+        delete_icon(self.hwnd, Some(self.guid));
         // SAFETY: `self.hwnd` was created on this thread by `create` and is
         // destroyed exactly once, here.
         unsafe {
@@ -444,24 +480,76 @@ fn load_icon(instance: HINSTANCE) -> HICON {
         .unwrap_or_default()
 }
 
-/// A `NOTIFYICONDATAW` identifying this thread's icon, with nothing else
-/// set.
-fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
-    NOTIFYICONDATAW {
+/// The GUID of the tray icon of `instance` of this executable; see
+/// [`icon_guid`]. An unknown executable path hashes as empty.
+fn exe_icon_guid(instance: &str) -> GUID {
+    let exe = std::env::current_exe().unwrap_or_default();
+    icon_guid(&exe, instance)
+}
+
+/// The GUID identifying the tray icon of `instance` of the executable at
+/// `exe_path`: FNV-1a over [`ICON_GUID_NAMESPACE`], the lowercased path
+/// and `instance`, stamped as an RFC 9562 version 8 (custom) UUID. Stable
+/// across runs, builds and Rust versions (`DefaultHasher` is not), so the
+/// next start finds the icon of an instance that crashed.
+///
+/// Windows ties a `NIF_GUID` icon to the path of the executable that
+/// registered it and refuses the GUID from any other path (see the
+/// `guidItem` remarks of `NOTIFYICONDATAW`). Hashing the path in gives a
+/// copy elsewhere (an installed build beside a development build, another
+/// checkout, a moved executable) its own GUID instead of a refused one.
+/// The cost: a moved executable starts over with the shell's settings for
+/// the icon (such as keeping it visible) and cannot remove an icon a crash
+/// left at the old path. Paths are case-insensitive on Windows, so case
+/// does not matter.
+fn icon_guid(exe_path: &Path, instance: &str) -> GUID {
+    const FNV_OFFSET: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
+    const FNV_PRIME: u128 = 0x0000_0000_0100_0000_0000_0000_0000_013b;
+    let path = exe_path.to_string_lossy().to_lowercase();
+    // 0xFF never occurs in UTF-8, so it separates path and instance
+    // unambiguously.
+    let bytes = ICON_GUID_NAMESPACE
+        .to_le_bytes()
+        .into_iter()
+        .chain(path.bytes())
+        .chain([0xFF])
+        .chain(instance.bytes());
+    let hash = bytes.fold(FNV_OFFSET, |hash, byte| {
+        (hash ^ u128::from(byte)).wrapping_mul(FNV_PRIME)
+    });
+    // Version 8 in bits 76..80, variant `10` in bits 62..64.
+    let hash = (hash & !(0xF << 76)) | (0x8 << 76);
+    let hash = (hash & !(0b11 << 62)) | (0b10 << 62);
+    GUID::from_u128(hash)
+}
+
+/// A `NOTIFYICONDATAW` identifying an icon, with nothing else set: by
+/// `guid` (`NIF_GUID`) when given, else by `hwnd` plus [`TRAY_ID`].
+/// Callers add their flags with `|=` so the identity is kept.
+fn icon_data(hwnd: HWND, guid: Option<GUID>) -> NOTIFYICONDATAW {
+    let mut data = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
         uID: TRAY_ID,
         ..Default::default()
+    };
+    if let Some(guid) = guid {
+        data.uFlags = NIF_GUID;
+        data.guidItem = guid;
     }
+    data
 }
 
-/// Removes the icon owned by `hwnd`, if any.
-fn delete_icon(hwnd: HWND) {
-    let data = icon_data(hwnd);
-    // SAFETY: `data` is a fully initialised `NOTIFYICONDATAW` with the
-    // right `cbSize`, alive for the call. Deleting a missing icon fails
-    // harmlessly.
-    let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+/// Removes the icon identified by `guid`, if given, and the icon owned by
+/// `hwnd`. The GUID icon may be one a crashed instance left behind.
+fn delete_icon(hwnd: HWND, guid: Option<GUID>) {
+    for id in guid.map(Some).into_iter().chain([None]) {
+        let data = icon_data(hwnd, id);
+        // SAFETY: `data` is a fully initialised `NOTIFYICONDATAW` with the
+        // right `cbSize`, alive for the call. Deleting a missing icon fails
+        // harmlessly.
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+    }
 }
 
 /// Per-thread state reached from the window procedure. Lives only on the
@@ -471,6 +559,11 @@ fn delete_icon(hwnd: HWND) {
 struct TrayState {
     /// The host window.
     hwnd: HWND,
+    /// The icon's GUID; see [`icon_guid`].
+    guid: GUID,
+    /// Whether the shell accepted the icon under `guid`; if not, it is
+    /// identified by `hwnd` plus [`TRAY_ID`].
+    by_guid: Cell<bool>,
     /// Shared icon from `LoadIconW`; never destroyed.
     icon: HICON,
     /// Sanitised base tooltip.
@@ -503,19 +596,31 @@ impl TrayState {
         }
     }
 
-    /// Adds the icon and asks for version 4 behaviour. Returns `false` if
-    /// the shell refused the icon.
+    /// A `NOTIFYICONDATAW` identifying the icon the way it was added.
+    fn icon_data(&self) -> NOTIFYICONDATAW {
+        icon_data(self.hwnd, self.by_guid.get().then_some(self.guid))
+    }
+
+    /// Adds the icon and asks for version 4 behaviour. The icon goes
+    /// under its GUID, or under the window if the shell refuses the GUID,
+    /// so the tray keeps working. Returns `false` if the shell refused the
+    /// icon both ways.
     fn add_icon(&self) -> bool {
-        let mut data = icon_data(self.hwnd);
-        data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
-        data.uCallbackMessage = WM_TRAY_CALLBACK;
-        data.hIcon = self.icon;
-        copy_utf16_truncated(&mut data.szTip, &self.tooltip_text());
-        // SAFETY: `data` is fully initialised with the right `cbSize` and
-        // alive for the call; the shell copies what it needs.
-        if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
+        let added = [true, false].into_iter().any(|by_guid| {
+            self.by_guid.set(by_guid);
+            let mut data = self.icon_data();
+            data.uFlags |= NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
+            data.uCallbackMessage = WM_TRAY_CALLBACK;
+            data.hIcon = self.icon;
+            copy_utf16_truncated(&mut data.szTip, &self.tooltip_text());
+            // SAFETY: `data` is fully initialised with the right `cbSize`
+            // and alive for the call; the shell copies what it needs.
+            unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool()
+        });
+        if !added {
             return false;
         }
+        let mut data = self.icon_data();
         data.Anonymous = NOTIFYICONDATAW_0 {
             uVersion: NOTIFYICON_VERSION_4,
         };
@@ -527,8 +632,8 @@ impl TrayState {
 
     /// Updates the tooltip after a change of sharing state.
     fn update_tooltip(&self) {
-        let mut data = icon_data(self.hwnd);
-        data.uFlags = NIF_TIP | NIF_SHOWTIP;
+        let mut data = self.icon_data();
+        data.uFlags |= NIF_TIP | NIF_SHOWTIP;
         copy_utf16_truncated(&mut data.szTip, &self.tooltip_text());
         // SAFETY: `data` is fully initialised with the right `cbSize` and
         // alive for the call.
@@ -541,8 +646,8 @@ impl TrayState {
         if body.is_empty() {
             return;
         }
-        let mut data = icon_data(self.hwnd);
-        data.uFlags = NIF_INFO;
+        let mut data = self.icon_data();
+        data.uFlags |= NIF_INFO;
         data.dwInfoFlags = NIIF_INFO;
         copy_utf16_truncated(&mut data.szInfoTitle, title);
         copy_utf16_truncated(&mut data.szInfo, body);
@@ -598,7 +703,7 @@ impl TrayState {
 
     /// Removes and re-adds the icon after Explorer restarts.
     fn readd_icon(&self) {
-        delete_icon(self.hwnd);
+        delete_icon(self.hwnd, Some(self.guid));
         let _ = self.add_icon();
     }
 }
@@ -791,7 +896,7 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             Some(LRESULT(0))
         }
         WM_DESTROY => {
-            delete_icon(hwnd);
+            delete_icon(hwnd, current_state().map(|state| state.guid));
             // SAFETY: affects only this thread's message queue.
             unsafe { PostQuitMessage(0) };
             Some(LRESULT(0))
@@ -870,8 +975,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+    use std::path::Path;
     use windows::Win32::UI::Shell::NOTIFY_ICON_DATA_FLAGS;
-    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WM_MOUSEMOVE};
+    use windows::Win32::UI::WindowsAndMessaging::{IsWindow, WINDOW_EX_STYLE, WM_MOUSEMOVE};
 
     /// The text a NUL-terminated buffer holds.
     fn text_of(buffer: &[u16]) -> String {
@@ -974,7 +1080,7 @@ mod tests {
     /// shell refuses the icon; the test is then skipped. Anywhere else a
     /// failure is a test failure.
     fn spawn_or_skip(events: async_channel::Sender<TrayEvent>) -> Option<TrayIcon> {
-        match TrayIcon::spawn("Yoink test", events) {
+        match TrayIcon::spawn("Yoink test", "Yoink test spawn", events) {
             Ok(tray) => Some(tray),
             Err(TrayError::ShellUnavailable) if std::env::var_os("CI").is_some() => {
                 eprintln!("skipped: this runner has no notification area");
@@ -984,10 +1090,10 @@ mod tests {
         }
     }
 
-    /// Whether the shell still knows an icon for `hwnd`.
-    fn icon_exists(hwnd: HWND) -> bool {
-        let mut data = icon_data(hwnd);
-        data.uFlags = NOTIFY_ICON_DATA_FLAGS(0);
+    /// Whether the shell still knows the icon identified by `hwnd` or,
+    /// when given, `guid`.
+    fn icon_exists(hwnd: HWND, guid: Option<GUID>) -> bool {
+        let data = icon_data(hwnd, guid);
         // SAFETY: a fully initialised probe that changes nothing.
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool()
     }
@@ -1011,7 +1117,9 @@ mod tests {
             return;
         };
         let hwnd = tray.hwnd();
-        assert!(icon_exists(hwnd));
+        assert!(tray.by_guid);
+        let guid = exe_icon_guid("Yoink test spawn");
+        assert!(icon_exists(hwnd, Some(guid)));
         assert!(format!("{tray:?}").contains("TrayIcon"));
 
         tray.set_paused(true);
@@ -1031,12 +1139,11 @@ mod tests {
 
         drop(tray);
         // The window and the thread are gone, and the thread dropped its
-        // sender, which closes the channel. (The probe below cannot tell
-        // a leftover icon apart once the window handle is invalid; see
-        // `delete_icon_removes_a_live_icon` for that.)
+        // sender, which closes the channel. The probe finds the icon by
+        // GUID, so it would see a leftover even with the window gone.
         // SAFETY: `IsWindow` accepts any handle value.
         assert!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
-        assert!(!icon_exists(hwnd));
+        assert!(!icon_exists(hwnd, Some(guid)));
         assert!(rx.is_closed());
     }
 
@@ -1044,9 +1151,10 @@ mod tests {
     fn delete_icon_removes_a_live_icon() {
         // The removal `HostWindow::drop` runs before destroying the window
         // (I10), checked while the window still exists.
-        let window = HostWindow::create().unwrap();
-        let mut data = icon_data(window.hwnd);
-        data.uFlags = NIF_TIP;
+        let guid = exe_icon_guid("Yoink test delete");
+        let window = HostWindow::create(guid).unwrap();
+        let mut data = icon_data(window.hwnd, Some(guid));
+        data.uFlags |= NIF_TIP;
         copy_utf16_truncated(&mut data.szTip, "Yoink test");
         // SAFETY: a fully initialised `NOTIFYICONDATAW` for a live window
         // owned by this thread.
@@ -1058,10 +1166,105 @@ mod tests {
             eprintln!("skipped: this runner has no notification area");
             return;
         }
-        assert!(icon_exists(window.hwnd));
-        delete_icon(window.hwnd);
-        assert!(!icon_exists(window.hwnd));
+        assert!(icon_exists(window.hwnd, Some(guid)));
+        delete_icon(window.hwnd, Some(guid));
+        assert!(!icon_exists(window.hwnd, Some(guid)));
         drop(window);
+    }
+
+    #[test]
+    fn icon_data_identifies_the_icon_by_guid_when_given() {
+        let hwnd = HWND(std::ptr::without_provenance_mut(0x1234));
+        let guid = GUID::from_u128(0x0123_4567_89ab_cdef_0123_4567_89ab_cdef);
+        let data = icon_data(hwnd, Some(guid));
+        assert_eq!(data.cbSize as usize, std::mem::size_of::<NOTIFYICONDATAW>());
+        assert_eq!(data.uFlags, NIF_GUID);
+        assert_eq!(data.guidItem, guid);
+        assert_eq!((data.hWnd, data.uID), (hwnd, TRAY_ID));
+
+        let data = icon_data(hwnd, None);
+        assert_eq!(data.uFlags, NOTIFY_ICON_DATA_FLAGS(0));
+        assert_eq!(data.guidItem, GUID::zeroed());
+        assert_eq!((data.hWnd, data.uID), (hwnd, TRAY_ID));
+    }
+
+    #[test]
+    fn icon_guid_is_stable_per_executable_path_and_instance() {
+        let exe = Path::new(r"C:\Program Files\Yoink\yoink.exe");
+        let guid = icon_guid(exe, "Yoink");
+        // Pinned: a crashed instance's icon is only found again if the
+        // next start derives the same GUID, across builds and toolchains.
+        assert_eq!(guid.to_u128(), 0xf5d0_fd07_9303_8327_b862_b881_99ed_8f76);
+        assert_eq!(icon_guid(exe, "Yoink"), guid);
+        // Windows paths are case-insensitive.
+        assert_eq!(
+            icon_guid(Path::new(r"c:\program files\YOINK\Yoink.EXE"), "Yoink"),
+            guid
+        );
+        // Another instance of the same executable, or a copy elsewhere,
+        // gets its own GUID.
+        assert_ne!(icon_guid(exe, "Yoink (host)"), guid);
+        assert_ne!(icon_guid(Path::new(r"D:\yoink.exe"), "Yoink"), guid);
+        // The path and instance are not just concatenated.
+        assert_ne!(
+            icon_guid(Path::new("ab"), "c"),
+            icon_guid(Path::new("a"), "bc")
+        );
+        // A well-formed RFC 9562 version 8 (custom) UUID.
+        assert_eq!(guid.data3 >> 12, 8);
+        assert_eq!(guid.data4[0] >> 6, 0b10);
+    }
+
+    #[test]
+    fn startup_replaces_an_icon_left_by_a_crashed_instance() {
+        // A "crashed" instance: an icon under this executable's GUID whose
+        // owner window is destroyed without removing it. `STATIC` windows
+        // know nothing of tray icons.
+        let instance = "Yoink test crash";
+        let guid = exe_icon_guid(instance);
+        // SAFETY: a plain hidden child-less window of a system class.
+        let ghost = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("STATIC"),
+                PCWSTR::null(),
+                WS_OVERLAPPED,
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let mut data = icon_data(ghost, Some(guid));
+        data.uFlags |= NIF_TIP;
+        copy_utf16_truncated(&mut data.szTip, "Yoink test ghost");
+        // SAFETY: a fully initialised `NOTIFYICONDATAW` for a live window.
+        if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
+            // SAFETY: `ghost` was created above and is destroyed once.
+            let _ = unsafe { DestroyWindow(ghost) };
+            assert!(
+                std::env::var_os("CI").is_some(),
+                "the shell refused a tray icon"
+            );
+            eprintln!("skipped: this runner has no notification area");
+            return;
+        }
+        // SAFETY: as above.
+        unsafe { DestroyWindow(ghost) }.unwrap();
+        assert!(icon_exists(ghost, Some(guid)));
+
+        // The next start clears it and takes the GUID over.
+        let (tx, _rx) = async_channel::unbounded();
+        let tray = TrayIcon::spawn("Yoink test", instance, tx).unwrap();
+        assert!(tray.by_guid);
+        assert!(icon_exists(tray.hwnd(), Some(guid)));
+        drop(tray);
+        assert!(!icon_exists(ghost, Some(guid)));
     }
 
     /// Shows a real notification on the desktop. Run by hand with
@@ -1070,7 +1273,7 @@ mod tests {
     #[ignore = "shows a desktop notification; run by hand"]
     fn tray_balloon_shows_notification_manually() {
         let (tx, _rx) = async_channel::unbounded();
-        let tray = TrayIcon::spawn("Yoink test", tx).unwrap();
+        let tray = TrayIcon::spawn("Yoink test", "Yoink test balloon", tx).unwrap();
         tray.set_paused(true);
         tray.show_balloon("Yoink test", "Join request from \u{202E}Test PC\r\n");
         std::thread::sleep(Duration::from_secs(4));
