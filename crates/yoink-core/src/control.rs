@@ -115,8 +115,8 @@ pub enum ControlAction {
     /// on a homeward crossing, else the point the first crossing fired
     /// at (§1.6 `show_at`).
     ShowCursorAt(PxPoint),
-    /// Make sure a direct link to `target` exists (§1.13). A stub until
-    /// T7 — the engine no-ops it while the canonical link suffices.
+    /// Make sure a direct link to `target` exists (§1.13): a no-op where a
+    /// canonical link stands, else the engine dials a member link.
     EnsurePeerLink(DeviceId),
     /// Open the input channel to `target` (§1.1). The writer queues the
     /// `Enter` that follows until the stream is up.
@@ -598,11 +598,10 @@ impl ControlMachine {
     /// used it (§1.12, the phase-2 deferred edge case); a dropped hop
     /// link cancels only the pending `Enter`.
     pub fn on_layout(&mut self, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
-        let me = layout_device(self.self_id);
         match self.phase {
             ControlPhase::Entering {
                 target, session, ..
-            } if !link_admits(ctx.layout, ctx.displays, &me, &layout_device(target)) => {
+            } if !self.link_into(ctx, target) => {
                 self.phase = ControlPhase::Local;
                 vec![
                     Self::send(target, InputMessage::Leave { session }),
@@ -614,7 +613,7 @@ impl ControlMachine {
             ControlPhase::Remote {
                 target, pending, ..
             } => {
-                if !link_admits(ctx.layout, ctx.displays, &me, &layout_device(target)) {
+                if !self.link_into(ctx, target) {
                     let mut actions = self.drop_remote_leg(self.home, true);
                     // The hop survives as `Entering` only while its own
                     // link still admits it.
@@ -623,7 +622,7 @@ impl ControlMachine {
                         session: hop_session,
                         ..
                     } = self.phase
-                        && !link_admits(ctx.layout, ctx.displays, &me, &layout_device(hop))
+                        && !self.link_into(ctx, hop)
                     {
                         self.phase = ControlPhase::Local;
                         actions.push(Self::send(
@@ -639,7 +638,7 @@ impl ControlMachine {
                     return actions;
                 }
                 if let Some(p) = pending
-                    && !link_admits(ctx.layout, ctx.displays, &me, &layout_device(p.target))
+                    && !self.link_into(ctx, p.target)
                 {
                     self.clear_pending();
                     return vec![
@@ -651,9 +650,7 @@ impl ControlMachine {
                 }
                 Vec::new()
             }
-            ControlPhase::ControlledBy { controller, .. }
-                if !link_admits(ctx.layout, ctx.displays, &layout_device(controller), &me) =>
-            {
+            ControlPhase::ControlledBy { .. } if !self.link_into(ctx, self.self_id) => {
                 self.end_controlled(true)
             }
             _ => Vec::new(),
@@ -829,7 +826,7 @@ impl ControlMachine {
     }
 
     /// The actions that open an `Enter` attempt on `target`: the link
-    /// (T7 stub), the input channel, then the `Enter` itself carrying the
+    /// (§1.13), the input channel, then the `Enter` itself carrying the
     /// live forwarded modifier set (§1.11).
     fn open_enter(&self, target: DeviceId, session: u32, entry: PxPoint) -> Vec<ControlAction> {
         vec![
@@ -907,13 +904,10 @@ impl ControlMachine {
         } else if !ctx.online.contains(&from) {
             // (2) not an online roster member.
             Some(EnterAnswer::Refused(Refusal::NotPermitted))
-        } else if !link_admits(
-            ctx.layout,
-            ctx.displays,
-            &layout_device(from),
-            &layout_device(self.self_id),
-        ) {
-            // (3) no non-broken link admits `from → me`.
+        } else if !self.link_into(ctx, self.self_id) {
+            // (3) no non-broken link from a room member leads into me
+            // (ADR 0010: a hop A→B→C arrives over B's link, so the link
+            // need not start at the controller).
             Some(EnterAnswer::Refused(Refusal::NoLink))
         } else if !ctx.allow_control
             || !ctx
@@ -1216,6 +1210,19 @@ impl ControlMachine {
     /// Ends the `ControlledBy` leg: the injector's `release_all` runs and
     /// the badge comes down (§1.7). `send_leave` is false when the
     /// controller already ended it.
+    /// I9 check 3 and the in-use-link check (ADR 0010): whether a
+    /// non-broken link from an online room member — this device counts —
+    /// leads into `to`. A hop A→B→C arrives over B's link, so the link
+    /// need not start at the controller; consent to the controller
+    /// itself stays with check 2 and the allow-control settings.
+    fn link_into(&self, ctx: &ControlInputs<'_>, to: DeviceId) -> bool {
+        let to = layout_device(to);
+        std::iter::once(self.self_id)
+            .chain(ctx.online.iter().copied())
+            .map(layout_device)
+            .any(|from| from != to && link_admits(ctx.layout, ctx.displays, &from, &to))
+    }
+
     fn end_controlled(&mut self, send_leave: bool) -> Vec<ControlAction> {
         let ControlPhase::ControlledBy {
             controller,
@@ -1769,9 +1776,9 @@ mod tests {
         );
         assert_eq!(m.phase(), ControlPhase::Local);
 
-        // Inbound: an online member with no link into us gets NoLink.
+        // Inbound: with no member's link leading into us at all, NoLink.
         let mut no_link = Env::new();
-        no_link.layout.links.retain(|l| l.id != LinkId(2));
+        no_link.layout.links.clear();
         let actions = m.on_input(
             device(3),
             &InputMessage::Enter {
@@ -1793,9 +1800,11 @@ mod tests {
                 }
             }]
         );
-        // A one-way link pointing the other way never admits either.
+        // One-way links that only lead out of us never admit either.
         let mut one_way = Env::new();
-        one_way.layout.links[1].direction = Direction::AToB;
+        for l in &mut one_way.layout.links {
+            l.direction = Direction::AToB;
+        }
         let actions = m.on_input(
             device(3),
             &InputMessage::Enter {
@@ -1817,6 +1826,32 @@ mod tests {
                 ..
             }]
         ));
+        // ADR 0010 (hop A→B→C): a member with no link of its own is
+        // granted while another member's link leads into us.
+        let mut hop = Env::new();
+        hop.layout.links.retain(|l| l.id != LinkId(2));
+        let mut m = machine();
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::Enter {
+                session: 9,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &hop.inputs(),
+        );
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Granted,
+                    ..
+                },
+                ..
+            }
+        )));
     }
 
     #[test]
@@ -2077,9 +2112,10 @@ mod tests {
             }]
         ));
 
-        // (3) link before (4) allow_control: an online member with no
-        // admitting link hears NoLink even with the master toggle off.
+        // (3) link before (4) allow_control: with no link leading in,
+        // NoLink even with the master toggle off.
         let mut env = Env::new();
+        env.layout.links.clear();
         env.online.insert(device(4));
         env.allow_control = false;
         let mut m = machine();
@@ -3144,11 +3180,16 @@ mod tests {
                 .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
         );
         assert_eq!(m.phase(), ControlPhase::Local);
-        // ControlledBy side: dropping the controller's link into us ends it.
+        // ControlledBy side (ADR 0010): while another member's link
+        // still leads into us the session stands; dropping the last one
+        // ends it.
         let mut env = Env::new();
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
         env.layout.links.retain(|l| l.id != LinkId(1));
+        assert!(m.on_layout(&env.inputs()).is_empty());
+        assert!(matches!(m.phase(), ControlPhase::ControlledBy { .. }));
+        env.layout.links.clear();
         let actions = m.on_layout(&env.inputs());
         assert!(
             actions
