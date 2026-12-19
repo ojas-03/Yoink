@@ -216,6 +216,9 @@ pub(crate) struct YoinkView {
     /// The state the editor last synced from, kept for the monitor data
     /// the paint needs (scale, primary) that `EditorView` omits.
     pub(crate) editor_state: EditorState,
+    /// False until the editor has seen room state once: the very first
+    /// sync loads whatever layout exists regardless of role.
+    pub(crate) editor_seeded: bool,
     /// Window-space origin of the topology scene, captured in canvas
     /// prepaint so mouse events (window coords) map to scene-local units.
     pub(crate) scene_origin: Rc<Cell<Point<Pixels>>>,
@@ -394,6 +397,7 @@ impl YoinkView {
             topology_focus: cx.focus_handle(),
             editor: EditorModel::new(),
             editor_state,
+            editor_seeded: false,
             scene_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
             scene_size: Rc::new(Cell::new(size(px(0.0), px(0.0)))),
             scene_hitbox: Rc::new(Cell::new(None)),
@@ -465,7 +469,22 @@ impl YoinkView {
     fn sync_with_snapshot(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.core.snapshot();
         let editor_state = EditorModel::state_from_snapshot(&snapshot);
-        self.editor.sync(&editor_state);
+        // Host edits stay in the draft until Sync; members see the room
+        // layout at join and on Refresh (or when the roster or their
+        // role changes — a handover hands over the new truth either
+        // way). A newer room revision in between flags the toolbar
+        // hint instead of redrawing under them.
+        let same_members = self
+            .editor_state
+            .members
+            .iter()
+            .map(|m| m.device)
+            .eq(editor_state.members.iter().map(|m| m.device));
+        let role_changed = self.editor_state.editable != editor_state.editable;
+        if editor_state.editable || role_changed || !same_members || !self.editor_seeded {
+            self.editor.sync(&editor_state);
+            self.editor_seeded = true;
+        }
         self.editor_state = editor_state;
         if self.code_prompt.on_room_state(snapshot.room) {
             self.dismiss_pairing_notices();

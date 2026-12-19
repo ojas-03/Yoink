@@ -334,6 +334,12 @@ pub enum ControlMessage {
         /// Who hosts it.
         host: DeviceId,
     },
+    /// A member's receipt for the `LayoutSync` it just adopted, so the
+    /// host's Sync button can say who has the layout (member to host).
+    LayoutAck {
+        /// The adopted layout revision.
+        revision: u64,
+    },
 }
 
 impl ControlMessage {
@@ -364,7 +370,8 @@ impl ControlMessage {
             | Self::Pong { .. }
             | Self::Error { .. }
             | Self::HostHandover { .. }
-            | Self::HostIs { .. } => Ok(()),
+            | Self::HostIs { .. }
+            | Self::LayoutAck { .. } => Ok(()),
         }
     }
 
