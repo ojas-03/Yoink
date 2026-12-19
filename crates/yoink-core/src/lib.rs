@@ -8,6 +8,7 @@
 
 pub mod contract;
 pub mod control;
+pub mod edge;
 mod engine;
 pub mod layout;
 pub mod layout_wire;
@@ -29,6 +30,7 @@ pub use control::{
     ControlAction, ControlInputs, ControlMachine, ControlPhase, ENTER_DEADLINE_MS, PendingEnter,
     SESSION_LEASE_MS, SESSION_PING_MS,
 };
+pub use edge::{CORNER_DEAD_PX, DRAG_PUSH_MS, DRAG_PUSH_PX, EdgeInputs, EdgeTrigger};
 pub use layout::{LayoutAction, LayoutMachine, LayoutReject};
 pub use layout_wire::{
     LayoutWireError, layout_device, layout_from_wire, layout_to_wire, monitor_from_wire,

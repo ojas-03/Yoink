@@ -269,6 +269,9 @@ struct Engine {
     /// The local cursor's last reported position, kept so local
     /// button-ups on a `Remote` return go where the cursor is.
     cursor_pos: yoink_layout::PxPoint,
+    /// The §1.10 edge trigger fed by raw capture deltas; its crossings
+    /// drive the control machine.
+    edge: crate::edge::EdgeTrigger,
     /// The sink `InputCapture::start` is given when capture starts
     /// (phase-3 §1.4); `forward_capture` already drains its receiver
     /// into [`NetEvent::LocalInput`]. `None` without input devices.
@@ -493,6 +496,7 @@ impl Engine {
             control,
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
+            edge: crate::edge::EdgeTrigger::new(),
             capture_sink: None,
             report_generation: 0,
             displays_failed: false,
@@ -3687,6 +3691,89 @@ mod tests {
                 .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
                 .then_some(())
         });
+    }
+
+    /// §1.10 end to end: real motion over the linked edge — the hook's
+    /// position then a raw outward delta — fires the trigger, and the
+    /// session starts on both sides. Pushing the virtual cursor back
+    /// over the target's linked edge is the homeward crossing.
+    #[test]
+    fn headless_edge_push_starts_and_ends_a_control_session() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        let (a_id, b_id) = (a.id(), b.id());
+        let push = |event| a.input().capture.push_event(CaptureEvent::Input(event));
+
+        push(InputEvent::MouseMove { x: 1919, y: 540 });
+        push(InputEvent::MouseDelta { dx: 4, dy: 0 });
+
+        a.wait(|s| s.control == ControlState::Controlling(b_id));
+        b.wait(|s| s.control == ControlState::ControlledBy(a_id));
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Swallow)
+        );
+        // `vpos` anchored at the mapped entry, 2 px inside b1's left edge.
+        push(InputEvent::MouseDelta { dx: 1, dy: 0 });
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 1923, y: 540 })
+                .then_some(())
+        });
+
+        // Back over b1's left edge: home, at the mapped re-entry.
+        push(InputEvent::MouseDelta { dx: -10, dy: 0 });
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        assert!(
+            a.input()
+                .cursor
+                .calls()
+                .contains(&CursorCall::ShownAt(PxPoint { x: 1918, y: 540 }))
+        );
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Observe)
+        );
+    }
+
+    /// The lock-cursor hotkey suppresses crossings (§1.10). The toggle
+    /// rides the same capture queue as the motion, so once the unlock is
+    /// visible the locked push has been processed.
+    #[test]
+    fn headless_locked_cursor_does_not_cross() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        let b_id = b.id();
+        let capture = &a.input().capture;
+
+        capture.push_event(CaptureEvent::LockCursorToggled);
+        a.wait(|s| s.cursor_locked);
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseMove {
+            x: 1919,
+            y: 540,
+        }));
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+            dx: 30,
+            dy: 0,
+        }));
+        capture.push_event(CaptureEvent::LockCursorToggled);
+        let unlocked = a.wait(|s| !s.cursor_locked);
+
+        assert_eq!(unlocked.control, ControlState::Local);
+        assert_eq!(capture.modes(), [CaptureMode::Observe]);
+        assert_eq!(b.snap().control, ControlState::Local);
+
+        // Unlocked, the very same push crosses.
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+            dx: 30,
+            dy: 0,
+        }));
+        a.wait(|s| s.control == ControlState::Controlling(b_id));
     }
 
     /// The target advertises no INPUT capability (no input stack), so
