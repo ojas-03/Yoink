@@ -10,6 +10,11 @@
 //! * [`capture`] — [`WinInputCapture`], the [`InputCapture`] impl wiring
 //!   both threads plus the ring drain into a [`CaptureSink`].
 //!
+//! Injection (phase-3 P3-T3, §1.5) is [`inject`]: [`WinInputInjector`]
+//! sends `SendInput` batches built against the cached monitor bounds,
+//! tracks held keys/buttons for `release_all` (I3) and mirrors held
+//! keys to the [`journal`] crash file (I10).
+//!
 //! Pure, separately testable pieces: [`state`] (the shared atomics the
 //! callbacks read), [`ringbuf`] (the two SPSC rings by drop policy),
 //! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
@@ -18,6 +23,8 @@
 mod capture;
 mod hooks;
 mod hotkey;
+mod inject;
+mod journal;
 mod probe;
 mod raw;
 mod ringbuf;
@@ -25,3 +32,4 @@ mod state;
 mod watchdog;
 
 pub use capture::{WinInputCapture, WinInputHeartbeat};
+pub use inject::WinInputInjector;
