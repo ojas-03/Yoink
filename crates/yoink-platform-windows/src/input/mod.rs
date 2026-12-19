@@ -22,6 +22,10 @@
 //! [`WinCursorPresenter`] hides the cursor under a shim window on its
 //! own thread while `Remote`.
 //!
+//! The "controlled by" badge (phase-3 P3-T9, §1.15) is [`badge`]:
+//! [`WinSessionBadge`] shows a click-through topmost pill on its own
+//! thread while a peer controls this PC.
+//!
 //! Session and power notifications (phase-3 P3-T8, §1.14) are
 //! [`sys_events`]: [`WinSessionEvents`] runs its own hidden window and
 //! pump, independent of whether capture is started.
@@ -31,6 +35,7 @@
 //! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
 //! [`probe`] (per-hook miss counting).
 
+mod badge;
 mod capture;
 mod cursor;
 mod devices;
@@ -46,6 +51,7 @@ mod state;
 mod sys_events;
 mod watchdog;
 
+pub use badge::WinSessionBadge;
 pub use capture::{WinInputCapture, WinInputHeartbeat};
 pub use cursor::WinCursorPresenter;
 pub use devices::input_devices;

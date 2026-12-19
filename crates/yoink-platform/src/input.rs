@@ -377,6 +377,20 @@ impl Hotkey {
         }
         have_key.then_some(hotkey)
     }
+
+    /// Whether this chord works as a global hotkey (I2): the key must be
+    /// an ordinary key the keyboard hook sees — not a modifier (holding
+    /// it changes the held set the match needs exactly, so the chord
+    /// either never fires or fires on every press of that modifier) and
+    /// not a mouse button — and Ctrl, Alt or Win must be part of it, so
+    /// ordinary typing cannot set it off.
+    pub fn is_usable(&self) -> bool {
+        let modifier_or_mouse = matches!(
+            self.vk,
+            0x01..=0x06 | 0x10..=0x12 | 0x5b | 0x5c | 0xa0..=0xa5
+        );
+        !modifier_or_mouse && (self.ctrl || self.alt || self.win)
+    }
 }
 
 impl fmt::Debug for Hotkey {
@@ -452,6 +466,17 @@ pub struct CaptureConfig {
     pub panic_hotkey: Hotkey,
     /// Toggles whether the cursor is pinned to this device.
     pub lock_cursor_hotkey: Hotkey,
+}
+
+impl CaptureConfig {
+    /// Whether both hotkeys are usable and distinct: the panic hotkey
+    /// (I2) must always be reachable, so a pair that fails this is never
+    /// applied.
+    pub fn is_usable(&self) -> bool {
+        self.panic_hotkey.is_usable()
+            && self.lock_cursor_hotkey.is_usable()
+            && self.panic_hotkey != self.lock_cursor_hotkey
+    }
 }
 
 impl Default for CaptureConfig {
@@ -681,6 +706,40 @@ mod tests {
         for leaked in ["0x1e", "30", "0x41", "65"] {
             assert!(!text.contains(leaked), "{leaked:?} leaks in {text:?}");
         }
+    }
+
+    #[test]
+    fn hotkey_usability_rejects_modifier_mouse_and_bare_keys() {
+        let usable = |t: &str| Hotkey::parse(t).is_some_and(|h| h.is_usable());
+        assert!(Hotkey::DEFAULT_PANIC.is_usable());
+        assert!(Hotkey::DEFAULT_LOCK_CURSOR.is_usable());
+        assert!(usable("ctrl+shift+f9"));
+        assert!(usable("win+f2"));
+        // A modifier as the key: never matches, or matches every press.
+        for t in [
+            "ctrl+vk0xa0",
+            "ctrl+vk0xa2",
+            "alt+vk0x10",
+            "win+vk0x5c",
+            "ctrl+vk0x12",
+        ] {
+            assert!(!usable(t), "{t}");
+        }
+        // Mouse buttons never reach the keyboard hook.
+        assert!(!usable("ctrl+vk0x01"));
+        assert!(!usable("ctrl+alt+vk0x06"));
+        // No Ctrl/Alt/Win: ordinary typing.
+        assert!(!usable("h"));
+        assert!(!usable("shift+h"));
+        let pair = |p: Hotkey, l: Hotkey| {
+            CaptureConfig {
+                panic_hotkey: p,
+                lock_cursor_hotkey: l,
+            }
+            .is_usable()
+        };
+        assert!(pair(Hotkey::DEFAULT_PANIC, Hotkey::DEFAULT_LOCK_CURSOR));
+        assert!(!pair(Hotkey::DEFAULT_PANIC, Hotkey::DEFAULT_PANIC));
     }
 
     #[test]

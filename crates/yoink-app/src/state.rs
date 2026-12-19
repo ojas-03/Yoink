@@ -226,6 +226,27 @@ impl ModalKey {
     }
 }
 
+/// What the tray menu reflects, so the root view tells the tray only
+/// about changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TrayMenu {
+    /// "Resume sharing" instead of "Pause sharing".
+    pub paused: bool,
+    /// "Leave room" is enabled: this PC is in a room, joining included
+    /// (leaving then cancels the join, like the room screen's Cancel).
+    pub leave_enabled: bool,
+}
+
+impl TrayMenu {
+    /// The menu for this room state and sharing pause.
+    pub fn new(room: RoomState, paused: bool) -> Self {
+        Self {
+            paused,
+            leave_enabled: room != RoomState::Idle,
+        }
+    }
+}
+
 /// The positions of every pairing notice in `notices`, highest first, so
 /// sending `DismissNotice` for each in order removes exactly those (the
 /// engine handles commands in order and lower indices do not move).
@@ -437,6 +458,26 @@ mod tests {
             explanation: String::new(),
         };
         assert_eq!(ModalKey::of(&reset, false), ModalKey::Reset);
+    }
+
+    #[test]
+    fn tray_leave_room_enabled_only_in_room() {
+        for (room, enabled) in [
+            (RoomState::Idle, false),
+            (RoomState::Joining, true),
+            (RoomState::Hosting, true),
+            (RoomState::Joined, true),
+            (RoomState::Reconnecting, true),
+        ] {
+            let menu = TrayMenu::new(room, false);
+            assert_eq!(menu.leave_enabled, enabled, "{room:?}");
+            assert!(!menu.paused);
+        }
+        assert!(TrayMenu::new(RoomState::Idle, true).paused);
+        assert_ne!(
+            TrayMenu::new(RoomState::Idle, false),
+            TrayMenu::new(RoomState::Joined, false)
+        );
     }
 
     #[test]

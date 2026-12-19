@@ -32,18 +32,18 @@ use gpui::{
     Size, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
     div, point, prelude::*, px, size,
 };
-use yoink_core::{Command, CoreHandle, Event, Notice, RoomTarget};
+use yoink_core::{Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget};
 use yoink_platform_windows::{
     SingleInstance, TrayEvent, TrayIcon, hide_own_window, show_own_window,
 };
 use yoink_ui_model::{
-    EditorModel, EditorState, HomeViewModel, ScreenKind, active_modal_from_snapshot,
+    EditorModel, EditorState, HomeViewModel, HotkeyField, ScreenKind, active_modal_from_snapshot,
     validate_pairing_code,
 };
 
 use crate::state::{
-    CodePrompt, ModalKey, Nav, Page, QUIT_LEAVE_TIMEOUT, QuitFlow, QuitStep, default_room_name,
-    lockout_remaining, pairing_notice_indices_desc,
+    CodePrompt, ModalKey, Nav, Page, QUIT_LEAVE_TIMEOUT, QuitFlow, QuitStep, TrayMenu,
+    default_room_name, lockout_remaining, pairing_notice_indices_desc,
 };
 use crate::ui::keys::Cancel;
 use crate::ui::{self, CharFilter, TextInput, TextInputEvent, gallery::Gallery, theme};
@@ -54,6 +54,8 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Digits in a pairing code.
 const CODE_DIGITS: usize = 6;
+/// Longest hotkey field input; `ctrl+alt+shift+win+scrolllock` fits.
+const MAX_HOTKEY_CHARS: usize = 40;
 
 /// Starts the GPUI application and blocks until it exits. `title` names
 /// the window and the tray icon.
@@ -141,6 +143,15 @@ fn on_tray_event(
             .update(cx, |view, _, _| {
                 let paused = view.core.snapshot().settings.sharing_paused;
                 view.core.send(Command::SetSharingPaused(!paused));
+            })
+            .is_ok(),
+        TrayEvent::LeaveRoom => window
+            .update(cx, |view, _, cx| {
+                // The menu item is greyed out outside a room; a click
+                // racing a state change is dropped here.
+                if view.core.snapshot().room != RoomState::Idle {
+                    view.leave_room(cx);
+                }
             })
             .is_ok(),
         TrayEvent::Quit => window.update(cx, |view, _, cx| view.begin_quit(cx)).is_ok(),
@@ -243,12 +254,18 @@ pub(crate) struct YoinkView {
     lockout_tick: Option<Task<()>>,
     /// Settings: the device name field.
     pub(crate) device_name_input: Entity<TextInput>,
+    /// Settings: the take-back-control hotkey field.
+    panic_hotkey_input: Entity<TextInput>,
+    /// Settings: the lock-cursor hotkey field.
+    lock_hotkey_input: Entity<TextInput>,
+    /// Why the typed hotkey was refused, per [`HotkeyField::ALL`] slot.
+    hotkey_errors: [Option<String>; 2],
     /// The quit sequence.
     pub(crate) quit: QuitFlow,
     /// Quits anyway if leaving the room takes too long.
     quit_timer: Option<Task<()>>,
-    /// The paused state last sent to the tray.
-    tray_paused: Option<bool>,
+    /// The menu state last sent to the tray.
+    tray_menu: Option<TrayMenu>,
     /// What focus was last moved for.
     focus_key: Option<FocusKey>,
     /// The developer gallery, if requested.
@@ -312,6 +329,18 @@ impl YoinkView {
             cx.new(|cx| TextInput::new(cx, "6-digit code", CODE_DIGITS, CharFilter::Digits));
         let device_name_input =
             cx.new(|cx| TextInput::new(cx, "Device name", MAX_NAME_CHARS, CharFilter::Any));
+        let hotkey_input = |placeholder: Hotkey, cx: &mut Context<Self>| {
+            cx.new(|cx| {
+                TextInput::new(
+                    cx,
+                    placeholder.to_string(),
+                    MAX_HOTKEY_CHARS,
+                    CharFilter::AsciiGraphic,
+                )
+            })
+        };
+        let panic_hotkey_input = hotkey_input(Hotkey::DEFAULT_PANIC, cx);
+        let lock_hotkey_input = hotkey_input(Hotkey::DEFAULT_LOCK_CURSOR, cx);
         let subscriptions = vec![
             cx.subscribe(
                 &room_name_input,
@@ -347,6 +376,8 @@ impl YoinkView {
                     this.save_device_name(cx);
                 }
             }),
+            Self::subscribe_hotkey(&panic_hotkey_input, HotkeyField::Panic, cx),
+            Self::subscribe_hotkey(&lock_hotkey_input, HotkeyField::LockCursor, cx),
         ];
 
         let focus_handle = cx.focus_handle();
@@ -380,9 +411,12 @@ impl YoinkView {
             lockout: None,
             lockout_tick: None,
             device_name_input,
+            panic_hotkey_input,
+            lock_hotkey_input,
+            hotkey_errors: [None, None],
             quit: QuitFlow::default(),
             quit_timer: None,
-            tray_paused: None,
+            tray_menu: None,
             focus_key: None,
             gallery,
             _event_pump: event_pump,
@@ -441,12 +475,13 @@ impl YoinkView {
             self.finish_quit(cx);
             return;
         }
-        let paused = snapshot.settings.sharing_paused;
-        if self.tray_paused != Some(paused) {
+        let menu = TrayMenu::new(snapshot.room, snapshot.settings.sharing_paused);
+        if self.tray_menu != Some(menu) {
             if let Some(tray) = &self.tray {
-                tray.set_paused(paused);
+                tray.set_paused(menu.paused);
+                tray.set_in_room(menu.leave_enabled);
             }
-            self.tray_paused = Some(paused);
+            self.tray_menu = Some(menu);
         }
         if !self.room_name_edited {
             let name = default_room_name(&snapshot.settings.device_name);
@@ -543,9 +578,15 @@ impl YoinkView {
     pub(crate) fn navigate(&mut self, nav: Nav, cx: &mut Context<Self>) {
         let page = self.page.navigate(nav);
         if page == Page::Settings && self.page != Page::Settings {
-            let name = self.core.snapshot().settings.device_name.clone();
+            let settings = self.core.snapshot().settings.clone();
             self.device_name_input
-                .update(cx, |input, cx| input.set_text(&name, cx));
+                .update(cx, |input, cx| input.set_text(&settings.device_name, cx));
+            for field in HotkeyField::ALL {
+                let text = field.current(&settings).to_string();
+                self.hotkey_input(field)
+                    .update(cx, |input, cx| input.set_text(&text, cx));
+            }
+            self.hotkey_errors = [None, None];
         }
         self.page = page;
         cx.notify();
@@ -643,6 +684,56 @@ impl YoinkView {
     pub(crate) fn save_device_name(&mut self, cx: &mut Context<Self>) {
         let name = self.device_name_input.read(cx).text().to_owned();
         self.core.send(Command::UpdateDeviceName { name });
+        cx.notify();
+    }
+
+    /// Settings: a hotkey field's text input.
+    pub(crate) fn hotkey_input(&self, field: HotkeyField) -> &Entity<TextInput> {
+        match field {
+            HotkeyField::Panic => &self.panic_hotkey_input,
+            HotkeyField::LockCursor => &self.lock_hotkey_input,
+        }
+    }
+
+    /// Settings: why a hotkey field's text was refused.
+    pub(crate) fn hotkey_error(&mut self, field: HotkeyField) -> &mut Option<String> {
+        &mut self.hotkey_errors[field as usize]
+    }
+
+    /// Clears a hotkey field's error on edit and saves it on Enter.
+    fn subscribe_hotkey(
+        input: &Entity<TextInput>,
+        field: HotkeyField,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(
+            input,
+            move |this, _, event: &TextInputEvent, cx| match event {
+                TextInputEvent::Changed => {
+                    if this.hotkey_error(field).take().is_some() {
+                        cx.notify();
+                    }
+                }
+                TextInputEvent::Submitted => this.save_hotkey(field, cx),
+            },
+        )
+    }
+
+    /// Settings: "Save" next to a hotkey field, or Enter in it. Text that
+    /// does not make a usable hotkey shows an error and is not sent.
+    pub(crate) fn save_hotkey(&mut self, field: HotkeyField, cx: &mut Context<Self>) {
+        let text = self.hotkey_input(field).read(cx).text().to_owned();
+        match field.parse(&text, &self.core.snapshot().settings) {
+            Ok(hotkey) => {
+                *self.hotkey_error(field) = None;
+                self.core.send(field.command(hotkey));
+                // Shows the canonical spelling of what was saved.
+                let canonical = hotkey.to_string();
+                self.hotkey_input(field)
+                    .update(cx, |input, cx| input.set_text(&canonical, cx));
+            }
+            Err(message) => *self.hotkey_error(field) = Some(message),
+        }
         cx.notify();
     }
 

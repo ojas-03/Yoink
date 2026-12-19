@@ -29,7 +29,7 @@ use yoink_net::endpoint::{PinSet, TransportEndpoint};
 use yoink_net::identity::{DeviceIdentity, IdentityError, IdentityStore, default_device_name};
 use yoink_net::pairing::HostPairingGate;
 use yoink_net::trust::TrustStore;
-use yoink_platform::{AppPaths, Clock, InputDevices};
+use yoink_platform::{AppPaths, CaptureConfig, Clock, InputDevices};
 use yoink_proto::{
     Capabilities, CertFingerprint, ControlMessage, DeviceId, InputMessage, MAX_NAME_CHARS, RoomId,
     sanitize_name,
@@ -659,14 +659,14 @@ impl Engine {
             }
             // The new combo applies to the live capture as well; the
             // setting is what `CaptureConfig` is built from.
-            Command::SetPanicHotkey(hotkey) => {
-                self.update_settings(|s| s.panic_hotkey = hotkey);
-                self.reconfigure_capture();
-            }
-            Command::SetLockCursorHotkey(hotkey) => {
-                self.update_settings(|s| s.lock_cursor_hotkey = hotkey);
-                self.reconfigure_capture();
-            }
+            Command::SetPanicHotkey(hotkey) => self.set_hotkeys(CaptureConfig {
+                panic_hotkey: hotkey,
+                lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
+            }),
+            Command::SetLockCursorHotkey(hotkey) => self.set_hotkeys(CaptureConfig {
+                panic_hotkey: self.settings.panic_hotkey,
+                lock_cursor_hotkey: hotkey,
+            }),
             // A runtime toggle: §1.10 suppresses edge crossings while
             // the cursor is locked.
             Command::SetCursorLocked(locked) => {
@@ -1260,6 +1260,32 @@ mod tests {
             text.contains("redacted") && !text.contains("135791"),
             "{text}"
         );
+    }
+
+    #[test]
+    fn unusable_hotkeys_are_refused_and_the_panic_key_survives() {
+        use yoink_platform::Hotkey;
+        let dir = TestDir::new("hotkeys");
+        let paths = dir.app_paths();
+        let core = CoreHandle::spawn_with(config(&paths));
+        let events = core.events();
+        let hk = |t: &str| Hotkey::parse(t).unwrap();
+        // A modifier as the key, a bare key, and a clash with the
+        // lock-cursor hotkey are all refused; a usable one lands.
+        core.send(Command::SetPanicHotkey(hk("ctrl+vk0xa0")));
+        core.send(Command::SetPanicHotkey(hk("h")));
+        core.send(Command::SetPanicHotkey(Hotkey::DEFAULT_LOCK_CURSOR));
+        core.send(Command::SetLockCursorHotkey(hk("ctrl+vk0xa2")));
+        core.send(Command::SetPanicHotkey(hk("ctrl+shift+f9")));
+        let changed = wait_until(&core, &events, |s| {
+            s.settings.panic_hotkey != Hotkey::DEFAULT_PANIC
+        });
+        assert_eq!(changed.settings.panic_hotkey, hk("ctrl+shift+f9"));
+        assert_eq!(
+            changed.settings.lock_cursor_hotkey,
+            Hotkey::DEFAULT_LOCK_CURSOR
+        );
+        drop(core);
     }
 
     #[test]

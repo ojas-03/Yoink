@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 use yoink_platform::{
-    AppPaths, Clock, Hotkey, PersistenceError, atomic_write, quarantine_corrupt_file, read_bounded,
+    AppPaths, CaptureConfig, Clock, Hotkey, PersistenceError, atomic_write,
+    quarantine_corrupt_file, read_bounded,
 };
 use yoink_proto::{
     CertFingerprint, DeviceId, MAX_SUCCESSION_CANDIDATES, RoomId, WireLayout, check_layout,
@@ -329,10 +330,21 @@ fn parse_settings(bytes: &[u8]) -> Result<PersistedSettings, &'static str> {
     for step in SETTINGS_MIGRATIONS.iter().skip(version as usize) {
         table = step(table)?;
     }
-    let settings: PersistedSettings = Value::Table(table)
+    let mut settings: PersistedSettings = Value::Table(table)
         .try_into()
         .map_err(|_| "wrong field types")?;
     validate_settings(&settings)?;
+    // I2: a hand-edited or older file must not leave the panic hotkey
+    // unreachable; only the hotkeys reset, the rest of the file stands.
+    let hotkeys = CaptureConfig {
+        panic_hotkey: settings.panic_hotkey,
+        lock_cursor_hotkey: settings.lock_cursor_hotkey,
+    };
+    if !hotkeys.is_usable() {
+        tracing::warn!("saved hotkeys cannot work; using the defaults");
+        settings.panic_hotkey = Hotkey::DEFAULT_PANIC;
+        settings.lock_cursor_hotkey = Hotkey::DEFAULT_LOCK_CURSOR;
+    }
     Ok(settings)
 }
 
@@ -773,6 +785,21 @@ mod tests {
         // And the values round-trip through save.
         save_settings(&paths, &loaded.value).unwrap();
         assert_eq!(load_settings(&paths, &clock).unwrap().value, loaded.value);
+
+        // A hand-edited pair that cannot work resets only the hotkeys.
+        plant(
+            &paths.config_toml(),
+            b"schema_version = 1
+allow_control = false
+panic_hotkey = \"ctrl+vk0xa0\"
+lock_cursor_hotkey = \"win+f2\"
+",
+        );
+        let reset = load_settings(&paths, &clock).unwrap();
+        assert_eq!(reset.quarantined_corrupt, None);
+        assert!(!reset.value.allow_control);
+        assert_eq!(reset.value.panic_hotkey, Hotkey::DEFAULT_PANIC);
+        assert_eq!(reset.value.lock_cursor_hotkey, Hotkey::DEFAULT_LOCK_CURSOR);
     }
 
     #[test]

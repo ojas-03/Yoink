@@ -1,6 +1,7 @@
 //! The room screen, one layout per room state: hosting (the pairing code
 //! and members), joining (waiting for the host), joined (members) and
-//! reconnecting (members, connection lost).
+//! reconnecting (members, connection lost). Chips beside the status say
+//! who has the mouse and keyboard (phase-3 §1.15).
 
 use gpui::{AnyElement, Context, Div, IntoElement, div, prelude::*};
 use yoink_core::{Command, RoomState, Snapshot};
@@ -9,7 +10,7 @@ use yoink_ui_model::{HomeViewModel, MemberRow, RoomScreenViewModel};
 use super::{badge, card, muted, page_column, row, row_text};
 use crate::app::YoinkView;
 use crate::ui::theme::{self, color, space};
-use crate::ui::{Button, ButtonVariant};
+use crate::ui::{Button, ButtonVariant, Toggle};
 
 impl YoinkView {
     /// Renders the room screen for the current state.
@@ -25,7 +26,12 @@ impl YoinkView {
             .items_center()
             .gap(space(theme::SPACE_3))
             .child(div().text_2xl().child(vm.room_title.clone()))
-            .child(badge(vm.status_badge.clone(), true));
+            .child(badge(vm.status_badge.clone(), true))
+            .children(
+                vm.control_chips
+                    .iter()
+                    .map(|chip| badge(chip.text.clone(), chip.accent)),
+            );
 
         let body = match vm.state {
             RoomState::Joining => card("Joining")
@@ -80,6 +86,9 @@ impl YoinkView {
                 page.child(self.render_banners(&vm.notice_banners, cx))
             })
             .child(title)
+            .when_some(vm.control_hint.clone(), |page, hint| {
+                page.child(muted(hint))
+            })
             .when(vm.state == RoomState::Reconnecting, |page| {
                 page.child(
                     div()
@@ -107,6 +116,23 @@ impl YoinkView {
                 )
             })
             .child(body)
+            .when(vm.state != RoomState::Joining, |page| {
+                page.child(
+                    div().flex().child(
+                        Toggle::new(
+                            "lock-cursor",
+                            "Keep the cursor on this PC",
+                            vm.cursor_locked,
+                        )
+                        .on_toggle(cx.listener(
+                            |this, on: &bool, _, cx| {
+                                this.core.send(Command::SetCursorLocked(*on));
+                                cx.notify();
+                            },
+                        )),
+                    ),
+                )
+            })
             .when(vm.can_leave && vm.state != RoomState::Joining, |page| {
                 page.child(leave)
             })

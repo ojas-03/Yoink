@@ -5,10 +5,11 @@
 //! - [`rooms_vm`]: the home screen (discovered and saved rooms, join by
 //!   address) and the modal dialogs (pairing code, join approval,
 //!   identity reset).
-//! - [`roster_vm`]: the room screen (status, pairing code, members) and
-//!   plain-English notice text.
-//! - [`settings_vm`]: the settings screen (device name, sharing, paired
-//!   devices and their permissions).
+//! - [`roster_vm`]: the room screen (status, pairing code, members, the
+//!   control-state chips) and plain-English notice text.
+//! - [`settings_vm`]: the settings screen (device name, sharing, mouse
+//!   and keyboard control and hotkeys, paired devices and their
+//!   permissions).
 //! - [`editor_vm`]: the topology editor model — a pure state machine over
 //!   a `yoink_layout::Layout` draft (nodes, viewport, hit testing,
 //!   dragging, snapping).
@@ -34,10 +35,12 @@ pub use rooms_vm::{
 // `yoink-app` must not name `yoink-layout` (or `yoink-proto`): the types
 // the editor's paint data exposes come through here.
 pub use roster_vm::{
-    MemberRow, NoticeBanner, RoomScreenViewModel, Severity, notice_banners, notice_severity,
-    render_notice_text,
+    ControlChip, MemberRow, NoticeBanner, RoomScreenViewModel, Severity, control_chips,
+    notice_banners, notice_severity, render_notice_text,
 };
-pub use settings_vm::{PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow};
+pub use settings_vm::{
+    HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
+};
 pub use yoink_layout::{DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId};
 
 /// The name of this crate, for smoke tests and diagnostics.

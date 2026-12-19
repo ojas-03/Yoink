@@ -1,7 +1,9 @@
 //! The settings screen: this device's name, sharing pause, tray
-//! behaviour, and the paired devices with what each may do.
+//! behaviour, mouse and keyboard sharing (the global allow-control
+//! switch and the two hotkeys), and the paired devices with what each
+//! may do.
 
-use yoink_core::{DevicePermissions, Snapshot};
+use yoink_core::{Command, DevicePermissions, Hotkey, Settings, Snapshot};
 use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId};
 
 use crate::display_name;
@@ -61,6 +63,84 @@ impl PermissionKind {
     }
 }
 
+/// One of the two hotkey text fields. The text is parsed by
+/// [`Hotkey::parse`] (`ctrl+alt+shift+h`); text that does not parse, or
+/// that would make a poor hotkey, shows an error and is not sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeyField {
+    /// Takes control back to this PC at once (I2).
+    Panic,
+    /// Toggles keeping the cursor on this PC.
+    LockCursor,
+}
+
+impl HotkeyField {
+    /// Both fields, in the order the settings screen lists them.
+    pub const ALL: [Self; 2] = [Self::Panic, Self::LockCursor];
+
+    /// The field's caption.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Panic => "Take back control",
+            Self::LockCursor => "Keep the cursor on this PC",
+        }
+    }
+
+    /// What the hotkey does, in plain words.
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Panic => "Press it at any time to bring the mouse and keyboard back to this PC.",
+            Self::LockCursor => {
+                "Press it to stop the cursor crossing to other PCs; press it again to unlock."
+            }
+        }
+    }
+
+    /// The hotkey currently set for this field.
+    pub fn current(self, settings: &Settings) -> Hotkey {
+        match self {
+            Self::Panic => settings.panic_hotkey,
+            Self::LockCursor => settings.lock_cursor_hotkey,
+        }
+    }
+
+    /// The other field's hotkey, which this one must not repeat.
+    fn other(self, settings: &Settings) -> Hotkey {
+        match self {
+            Self::Panic => settings.lock_cursor_hotkey,
+            Self::LockCursor => settings.panic_hotkey,
+        }
+    }
+
+    /// Parses `text` for this field. `Err` is the message to show under
+    /// the field. Besides parsing, the hotkey must pass
+    /// [`Hotkey::is_usable`] — Ctrl, Alt or Win plus one ordinary key —
+    /// and differ from the other hotkey; the engine enforces the same.
+    pub fn parse(self, text: &str, settings: &Settings) -> Result<Hotkey, String> {
+        let hotkey = Hotkey::parse(text)
+            .ok_or_else(|| "Type a key combination such as ctrl+alt+shift+h.".to_owned())?;
+        if !hotkey.is_usable() {
+            return Err(
+                "Use ctrl, alt or win plus one ordinary key, such as ctrl+alt+shift+h.".to_owned(),
+            );
+        }
+        if hotkey == self.other(settings) {
+            return Err(
+                "That's already the other hotkey. Choose a different combination.".to_owned(),
+            );
+        }
+        Ok(hotkey)
+    }
+
+    /// The command that saves `hotkey` for this field.
+    pub fn command(self, hotkey: Hotkey) -> Command {
+        match self {
+            Self::Panic => Command::SetPanicHotkey(hotkey),
+            Self::LockCursor => Command::SetLockCursorHotkey(hotkey),
+        }
+    }
+}
+
 /// One permission switch on a paired device's row.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PermissionToggle {
@@ -100,6 +180,16 @@ pub struct SettingsViewModel {
     pub sharing_paused: bool,
     /// Closing the window hides Yoink to the tray.
     pub close_to_tray: bool,
+    /// The global switch (I9): paired devices may control this PC only
+    /// while on, whatever their own permission says.
+    pub allow_control: bool,
+    /// The take-back-control hotkey as `ctrl+alt+shift+h`.
+    pub panic_hotkey: String,
+    /// The lock-cursor hotkey as `ctrl+alt+l`.
+    pub lock_cursor_hotkey: String,
+    /// Input capture and injection are unavailable in this (Remote
+    /// Desktop) session.
+    pub remote_session: bool,
     /// Paired devices, in snapshot order.
     pub trusted_devices: Vec<TrustedDeviceRow>,
 }
@@ -139,7 +229,102 @@ impl SettingsViewModel {
             device_name: display_name(&s.settings.device_name, DEFAULT_DEVICE_NAME),
             sharing_paused: s.settings.sharing_paused,
             close_to_tray: s.settings.close_to_tray,
+            allow_control: s.settings.allow_control,
+            panic_hotkey: s.settings.panic_hotkey.to_string(),
+            lock_cursor_hotkey: s.settings.lock_cursor_hotkey.to_string(),
+            remote_session: s.remote_session,
             trusted_devices,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use crate::test_support::snapshot;
+
+    #[test]
+    fn allow_control_toggle_and_hotkey_fields() {
+        let mut s = snapshot();
+        let vm = SettingsViewModel::from_snapshot(&s);
+        assert!(vm.allow_control);
+        assert_eq!(vm.panic_hotkey, "ctrl+alt+shift+h");
+        assert_eq!(vm.lock_cursor_hotkey, "ctrl+alt+l");
+        assert!(!vm.remote_session);
+
+        s.settings.allow_control = false;
+        s.remote_session = true;
+        let vm = SettingsViewModel::from_snapshot(&s);
+        assert!(!vm.allow_control);
+        assert!(vm.remote_session);
+
+        // Each field shows its own current hotkey.
+        assert_eq!(
+            HotkeyField::Panic.current(&s.settings),
+            Hotkey::DEFAULT_PANIC
+        );
+        assert_eq!(
+            HotkeyField::LockCursor.current(&s.settings),
+            Hotkey::DEFAULT_LOCK_CURSOR
+        );
+
+        // Valid text parses (case and spacing forgiven) into the command
+        // to send.
+        let parsed = HotkeyField::Panic
+            .parse(" Ctrl + F12 ", &s.settings)
+            .unwrap();
+        assert_eq!(parsed.to_string(), "ctrl+f12");
+        assert!(matches!(
+            HotkeyField::Panic.command(parsed),
+            Command::SetPanicHotkey(h) if h == parsed
+        ));
+        let lock = HotkeyField::LockCursor.parse("win+l", &s.settings).unwrap();
+        assert!(matches!(
+            HotkeyField::LockCursor.command(lock),
+            Command::SetLockCursorHotkey(h) if h == lock
+        ));
+        // Re-saving the field's own current value is fine.
+        assert_eq!(
+            HotkeyField::Panic.parse("ctrl+alt+shift+h", &s.settings),
+            Ok(Hotkey::DEFAULT_PANIC)
+        );
+
+        // Invalid text gets a message and no hotkey.
+        let unknown = "Type a key combination such as ctrl+alt+shift+h.";
+        for bad in ["", "ctrl+alt", "ctrl+banana", "ctrl+a+b", "hello"] {
+            assert_eq!(
+                HotkeyField::Panic.parse(bad, &s.settings).unwrap_err(),
+                unknown,
+                "{bad:?}"
+            );
+        }
+        for bare in ["h", "shift+h", "f5"] {
+            assert!(
+                HotkeyField::LockCursor
+                    .parse(bare, &s.settings)
+                    .unwrap_err()
+                    .contains("ctrl, alt or win"),
+                "{bare:?}"
+            );
+        }
+        // The two hotkeys must differ.
+        assert!(
+            HotkeyField::Panic
+                .parse("ctrl+alt+l", &s.settings)
+                .unwrap_err()
+                .contains("other hotkey")
+        );
+        assert!(
+            HotkeyField::LockCursor
+                .parse("CTRL+ALT+SHIFT+H", &s.settings)
+                .unwrap_err()
+                .contains("other hotkey")
+        );
+
+        let labels: Vec<&str> = HotkeyField::ALL.iter().map(|f| f.label()).collect();
+        assert_eq!(labels, ["Take back control", "Keep the cursor on this PC"]);
+        assert!(HotkeyField::ALL.iter().all(|f| f.hint().ends_with('.')));
     }
 }

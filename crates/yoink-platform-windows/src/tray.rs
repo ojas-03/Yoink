@@ -7,8 +7,9 @@
 //! loop. Clicks and menu choices become [`TrayEvent`]s sent over an
 //! `async_channel`, so `yoink-app` can `recv().await` them from a GPUI task
 //! without polling. Requests from other threads ([`TrayIcon::show_balloon`],
-//! [`TrayIcon::set_paused`]) go through a command queue plus a posted wake-up
-//! message, so `NOTIFYICONDATAW` is only ever touched on the tray thread.
+//! [`TrayIcon::set_paused`], [`TrayIcon::set_in_room`]) go through a command
+//! queue plus a posted wake-up message, so `NOTIFYICONDATAW` is only ever
+//! touched on the tray thread.
 //!
 //! Differences from the spike:
 //! - The host window is a hidden top-level tool window, not a message-only
@@ -50,10 +51,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU, IDI_APPLICATION, LoadIconW,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
+    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 use windows::core::{GUID, HRESULT, PCWSTR, w};
 
@@ -81,6 +83,7 @@ const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
 const MENU_OPEN: u32 = 1;
 const MENU_TOGGLE_PAUSE: u32 = 2;
 const MENU_QUIT: u32 = 3;
+const MENU_LEAVE_ROOM: u32 = 4;
 
 /// Icon resource id tried first in the executable; the stock application
 /// icon is used if it is missing.
@@ -105,6 +108,9 @@ pub enum TrayEvent {
     /// "Pause sharing" or "Resume sharing" in the menu. The app decides
     /// the new state and reports it back with [`TrayIcon::set_paused`].
     TogglePauseSharing,
+    /// "Leave room" in the menu. Offered (enabled) only while the app
+    /// reports being in a room with [`TrayIcon::set_in_room`].
+    LeaveRoom,
     /// "Quit" in the menu.
     Quit,
 }
@@ -143,6 +149,8 @@ enum Command {
     Balloon { title: String, body: String },
     /// Update the menu label and tooltip for the sharing state.
     SetPaused(bool),
+    /// Enable or grey out "Leave room".
+    SetInRoom(bool),
 }
 
 /// A live tray icon. Dropping it removes the icon and stops its thread.
@@ -242,6 +250,12 @@ impl TrayIcon {
         self.send(Command::SetPaused(paused));
     }
 
+    /// Tells the tray whether this PC is in a room: "Leave room" is
+    /// greyed out otherwise. Best effort, like [`TrayIcon::show_balloon`].
+    pub fn set_in_room(&self, in_room: bool) {
+        self.send(Command::SetInRoom(in_room));
+    }
+
     /// Queues `command` and wakes the tray thread.
     fn send(&self, command: Command) {
         if self.commands.send(command).is_ok() {
@@ -328,6 +342,7 @@ fn run_tray_thread(
         icon: load_icon(window.instance),
         tooltip,
         paused: Cell::new(false),
+        in_room: Cell::new(false),
         version_4: Cell::new(false),
         // SAFETY: the argument is a static NUL-terminated string. Zero
         // (failure) is never a real message id and is ignored below.
@@ -570,6 +585,8 @@ struct TrayState {
     tooltip: String,
     /// Whether sharing is paused, as last reported by the app.
     paused: Cell<bool>,
+    /// Whether this PC is in a room, as last reported by the app.
+    in_room: Cell<bool>,
     /// Whether the shell accepted `NOTIFYICON_VERSION_4`.
     version_4: Cell<bool>,
     /// Id of the `TaskbarCreated` broadcast, or 0 if unavailable.
@@ -665,6 +682,7 @@ impl TrayState {
                     self.paused.set(paused);
                     self.update_tooltip();
                 }
+                Command::SetInRoom(in_room) => self.in_room.set(in_room),
             }
         }
     }
@@ -672,7 +690,7 @@ impl TrayState {
     /// Shows the popup menu at `anchor` (screen coordinates) and sends the
     /// chosen item's event.
     fn show_menu(&self, anchor: POINT) {
-        let Some(menu) = PopupMenu::build(self.paused.get()) else {
+        let Some(menu) = PopupMenu::build(self.paused.get(), self.in_room.get()) else {
             return;
         };
         // SAFETY: `menu` and `self.hwnd` are live and owned by this thread.
@@ -712,8 +730,8 @@ impl TrayState {
 struct PopupMenu(HMENU);
 
 impl PopupMenu {
-    /// Builds the tray menu for the given sharing state.
-    fn build(paused: bool) -> Option<Self> {
+    /// Builds the tray menu for the given sharing and room state.
+    fn build(paused: bool, in_room: bool) -> Option<Self> {
         // SAFETY: creates an empty menu owned by the returned wrapper.
         let menu = Self(unsafe { CreatePopupMenu() }.ok()?);
         let pause_label = if paused {
@@ -726,6 +744,13 @@ impl PopupMenu {
         unsafe {
             AppendMenuW(menu.0, MF_STRING, MENU_OPEN as usize, w!("&Open Yoink")).ok()?;
             AppendMenuW(menu.0, MF_STRING, MENU_TOGGLE_PAUSE as usize, pause_label).ok()?;
+            AppendMenuW(
+                menu.0,
+                leave_flags(in_room),
+                MENU_LEAVE_ROOM as usize,
+                w!("&Leave room"),
+            )
+            .ok()?;
             AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()).ok()?;
             AppendMenuW(menu.0, MF_STRING, MENU_QUIT as usize, w!("&Quit")).ok()?;
         }
@@ -812,11 +837,22 @@ fn classify(event: u32, version_4: bool) -> Option<Gesture> {
     }
 }
 
+/// "Leave room" is greyed out — shown but not choosable — outside a
+/// room.
+fn leave_flags(in_room: bool) -> MENU_ITEM_FLAGS {
+    if in_room {
+        MF_STRING
+    } else {
+        MF_STRING | MF_GRAYED
+    }
+}
+
 /// The event for a chosen menu command id.
 fn menu_event(id: u32) -> Option<TrayEvent> {
     match id {
         MENU_OPEN => Some(TrayEvent::OpenWindow),
         MENU_TOGGLE_PAUSE => Some(TrayEvent::TogglePauseSharing),
+        MENU_LEAVE_ROOM => Some(TrayEvent::LeaveRoom),
         MENU_QUIT => Some(TrayEvent::Quit),
         _ => None,
     }
@@ -1070,6 +1106,9 @@ mod tests {
             Some(TrayEvent::TogglePauseSharing)
         );
         assert_eq!(menu_event(MENU_QUIT), Some(TrayEvent::Quit));
+        assert_eq!(menu_event(MENU_LEAVE_ROOM), Some(TrayEvent::LeaveRoom));
+        assert_eq!(leave_flags(true), MF_STRING);
+        assert_eq!(leave_flags(false), MF_STRING | MF_GRAYED);
 
         let anchor = anchor_from_wparam(0x0010_FFF6);
         assert_eq!((anchor.x, anchor.y), (-10, 16));
@@ -1124,6 +1163,8 @@ mod tests {
 
         tray.set_paused(true);
         tray.set_paused(false);
+        tray.set_in_room(true);
+        tray.set_in_room(false);
 
         // A simulated double click and an unrelated mouse move go through
         // the real window procedure and channel.
