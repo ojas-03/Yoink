@@ -65,7 +65,10 @@ pub const PAIRING_CODE_TTL_MS: u64 = 5 * 60 * 1_000;
 /// leaves room for a slow network while a silent peer cannot hold a host
 /// attempt (and the used-up code) open indefinitely.
 pub const PAIRING_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(30);
-/// Consecutive failed attempts that start a lockout.
+/// Consecutive failed guesses that start a lockout. Only a joiner key
+/// confirmation that fails to verify (or another message in its place)
+/// counts: nothing derived from the key reaches the joiner before that,
+/// so earlier failures test no guess.
 pub const PAIRING_MAX_FAILURES: u32 = 5;
 /// How long a lockout lasts.
 pub const PAIRING_LOCKOUT_MS: u64 = 60_000;
@@ -385,7 +388,8 @@ impl HostPairingGate {
 
     /// Starts one attempt and returns the current, unexpired code, which
     /// is replaced at the same moment so the next attempt needs the new
-    /// code. Report the result with [`HostPairingGate::record_outcome`].
+    /// code. Report a wrong code with [`HostPairingGate::record_outcome`];
+    /// an attempt that never reaches key confirmation records nothing.
     ///
     /// Errors: [`PairingError::LockedOut`] during a lockout, and
     /// [`PairingError::RandomUnavailable`] if the expired code or the
@@ -673,8 +677,8 @@ enum HostState {
 
 /// The host side of a pairing session (SPAKE2 side B). The session
 /// records its own outcome in the [`HostPairingGate`]. If the connection
-/// ends before the session finishes, call [`HostPairing::abandon`] so the
-/// used-up attempt counts as a failure.
+/// ends before the session finishes, call [`HostPairing::abandon`]; the
+/// used-up code stays spent, but no failure is counted.
 pub struct HostPairing {
     /// Where the protocol is.
     state: HostState,
@@ -686,8 +690,10 @@ impl HostPairing {
     /// an `Outcome(LockedOut)` to send; if the OS random source fails
     /// ([`PairingError::RandomUnavailable`]) nothing is sent. `host_fp` is this device's
     /// certificate fingerprint and `joiner_fp` the one the joiner presented
-    /// on this connection. On error, send the returned messages (possibly
-    /// none) and close.
+    /// on this connection. A malformed SPAKE2 message uses up the code but
+    /// does not count as a failure: no guess was tested, and counting it
+    /// would let any peer lock pairing with junk. On error, send the
+    /// returned messages (possibly none) and close.
     pub fn on_first_message(
         gate: &mut HostPairingGate,
         host_fp: &CertFingerprint,
@@ -719,8 +725,7 @@ impl HostPairing {
         drop(code);
         let msg_b = spake_payload(&msg);
         let Ok(spake_key) = spake.finish(&msg_a) else {
-            // The attempt used up the code, so it counts.
-            gate.record_outcome(false);
+            // The code is used up, but no guess was tested: not counted.
             return Err((PairingError::Crypto, Vec::new()));
         };
         let (joiner_key, host_key) = derive_confirm_keys(spake_key);
@@ -779,15 +784,12 @@ impl HostPairing {
         }
     }
 
-    /// Ends a session the connection dropped. If its outcome was not
-    /// recorded yet, the attempt counts as a failure, so cutting the
-    /// connection after seeing the host's SPAKE2 message does not escape
-    /// the lockout.
-    pub fn abandon(self, gate: &mut HostPairingGate) {
-        if matches!(self.state, HostState::AwaitingJoinerConfirm { .. }) {
-            gate.record_outcome(false);
-        }
-    }
+    /// Ends a session the connection dropped. Records nothing: the code is
+    /// already spent, and a joiner that leaves before sending its key
+    /// confirmation has seen nothing derived from the key, so it tested no
+    /// guess and cannot test one offline. Counting it would let any peer
+    /// lock pairing by connecting and disconnecting.
+    pub fn abandon(self, _gate: &mut HostPairingGate) {}
 }
 
 impl fmt::Debug for HostPairing {
@@ -875,10 +877,11 @@ async fn joiner_exchange(
 /// `Outcome(LockedOut)` during a lockout). The lock is held only for each
 /// synchronous step, never across an `.await`, and a poisoned lock is
 /// recovered. Outcomes the protocol defines (`InvalidCode`, `LockedOut`)
-/// are sent to the joiner before the error is returned. If the session
-/// ends early for any reason after the attempt started (stream closed,
-/// transport error, timeout), the attempt counts as a failure, so
-/// disconnecting cannot dodge the lockout.
+/// are sent to the joiner before the error is returned. Only a wrong key
+/// confirmation (or another message in its place) counts toward the
+/// lockout. A session that ends early for any other reason (malformed
+/// SPAKE2 message, stream closed, transport error, timeout) spends the
+/// code but counts nothing, because no guess was tested.
 ///
 /// `Ok` means the joiner proved it knows the shown code over this very
 /// TLS connection; the caller then asks the user to approve the device and
@@ -918,8 +921,7 @@ async fn run_host_pairing_with_timeout(
         host_exchange(tx, rx, gate, host_fp, joiner_fp, &mut session),
     )
     .await;
-    // A session whose outcome is not recorded yet counts as a failure;
-    // for a finished session this changes nothing.
+    // Ends a session whose outcome is not recorded yet; nothing counts.
     if let Some(session) = session {
         with_gate(gate, |g| session.abandon(g));
     }
@@ -1538,8 +1540,8 @@ mod tests {
         assert_eq!(gate.active_code().unwrap(), &shown);
         assert_eq!(gate.consecutive_failures(), 0);
 
-        // Host: a garbage or reflected-side payload is a crypto error, and
-        // it used up an attempt.
+        // Host: a garbage or reflected-side payload is a crypto error. It
+        // used up the code but tested no guess, so it does not count.
         let mut b_side = [0xffu8; 33];
         b_side[0] = 0x42;
         for payload in [[0xffu8; 33], [0u8; 33], b_side] {
@@ -1552,7 +1554,8 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, PairingError::Crypto);
         }
-        assert_eq!(gate.consecutive_failures(), 3);
+        assert_ne!(gate.active_code().unwrap(), &shown, "the code was used up");
+        assert_eq!(gate.consecutive_failures(), 0);
         // A side-A message that is not a valid point: never panics.
         let mut a_side = [0xffu8; 33];
         a_side[0] = 0x41;
@@ -1650,23 +1653,104 @@ mod tests {
             Err(PairingError::UnexpectedMessage)
         );
 
-        // A host session dropped mid-way still counts as a failed attempt;
-        // abandoning a finished one changes nothing.
+        // A host session dropped mid-way tested no guess and does not
+        // count; abandoning a finished one changes nothing either.
         let (_clock, mut gate) = self::gate();
         let code = gate.active_code().unwrap().clone();
         let (_joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
         let (host, _) =
             HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap();
         host.abandon(&mut gate);
-        assert_eq!(gate.consecutive_failures(), 1);
+        assert_eq!(gate.consecutive_failures(), 0);
         let code = gate.active_code().unwrap().clone();
         let (_joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
         let (mut host, _) =
             HostPairing::on_first_message(&mut gate, &HOST_FP, &JOINER_FP, first).unwrap();
         let _ = host.on_message(&mut gate, hello()).unwrap_err();
-        assert_eq!(gate.consecutive_failures(), 2);
+        assert_eq!(gate.consecutive_failures(), 1);
         host.abandon(&mut gate);
-        assert_eq!(gate.consecutive_failures(), 2);
+        assert_eq!(gate.consecutive_failures(), 1);
+    }
+
+    /// Feeds the host a first message that is not a valid SPAKE2 message.
+    fn junk_first_message(gate: &mut HostPairingGate) {
+        let (err, msgs) = HostPairing::on_first_message(
+            gate,
+            &HOST_FP,
+            &JOINER_FP,
+            PairMessage::SpakeMsg {
+                payload: [0xff; 33],
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, PairingError::Crypto);
+        assert!(msgs.is_empty());
+    }
+
+    /// Starts a session with a joiner that knows the shown code, receives
+    /// the host's SPAKE2 reply, then drops the connection.
+    fn abandon_after_host_reply(gate: &mut HostPairingGate) {
+        let code = gate.active_code().unwrap().clone();
+        let (_joiner, first) = JoinerPairing::start(&code, &JOINER_FP, &HOST_FP);
+        let (host, msgs) =
+            HostPairing::on_first_message(gate, &HOST_FP, &JOINER_FP, first).unwrap();
+        assert!(matches!(msgs[..], [PairMessage::SpakeMsg { .. }]));
+        host.abandon(gate);
+    }
+
+    #[test]
+    fn junk_first_messages_never_lock_out() {
+        let (_clock, mut gate) = gate();
+        for _ in 0..PAIRING_MAX_FAILURES * 4 {
+            let before = gate.active_code().unwrap().clone();
+            junk_first_message(&mut gate);
+            assert_ne!(
+                gate.active_code().unwrap(),
+                &before,
+                "each attempt uses up its code"
+            );
+        }
+        assert_eq!(gate.is_locked_out(), None);
+        assert_eq!(gate.consecutive_failures(), 0);
+
+        // An honest joiner can still pair right away.
+        let code = gate.active_code().unwrap().clone();
+        assert_eq!(honest(&mut gate, &code).host, Some(Ok(())));
+    }
+
+    #[test]
+    fn abandon_after_receiving_host_spake_does_not_count() {
+        let (_clock, mut gate) = gate();
+        for _ in 0..PAIRING_MAX_FAILURES * 4 {
+            let before = gate.active_code().unwrap().clone();
+            abandon_after_host_reply(&mut gate);
+            assert_ne!(
+                gate.active_code().unwrap(),
+                &before,
+                "each attempt uses up its code"
+            );
+        }
+        assert_eq!(gate.is_locked_out(), None);
+        assert_eq!(gate.consecutive_failures(), 0);
+
+        let code = gate.active_code().unwrap().clone();
+        assert_eq!(honest(&mut gate, &code).host, Some(Ok(())));
+    }
+
+    #[test]
+    fn five_wrong_code_key_confirms_lock_out_despite_junk_and_abandons() {
+        let (_clock, mut gate) = gate();
+        // Junk and abandoned sessions in between neither count nor reset
+        // the streak of real wrong guesses.
+        for _ in 0..PAIRING_MAX_FAILURES - 1 {
+            fail_once(&mut gate);
+            junk_first_message(&mut gate);
+            abandon_after_host_reply(&mut gate);
+        }
+        assert_eq!(gate.consecutive_failures(), PAIRING_MAX_FAILURES - 1);
+        assert_eq!(gate.is_locked_out(), None);
+        fail_once(&mut gate);
+        assert_eq!(gate.is_locked_out(), Some(60));
     }
 
     fn broken_source() -> Result<PairingCode, PairingError> {
@@ -1966,7 +2050,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn quic_joiner_disconnect_mid_session_counts_as_failure() {
+        async fn quic_joiner_disconnect_mid_session_does_not_count() {
             let (mut joiner, mut host) = open_channel().await;
             let gate = new_gate();
             let code = shown_code(&gate);
@@ -1995,7 +2079,11 @@ mod tests {
                 matches!(h, Err(PairingError::Transport(_))),
                 "expected a transport error, got {h:?}"
             );
-            assert_eq!(failures(&gate), before + 1, "the abandoned attempt counts");
+            assert_eq!(
+                failures(&gate),
+                before,
+                "the abandoned attempt does not count"
+            );
             assert_ne!(shown_code(&gate), code, "the code was used up");
         }
 
@@ -2030,7 +2118,7 @@ mod tests {
             })
             .await;
             assert_eq!(h, Err(PairingError::TimedOut));
-            assert_eq!(failures(&gate), 1, "the timed-out attempt counts");
+            assert_eq!(failures(&gate), 0, "the timed-out attempt does not count");
             assert!(
                 joiner.conn.close_reason().is_none(),
                 "joiner stayed connected"
