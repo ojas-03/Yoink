@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use yoink_layout::PxPoint;
+use yoink_layout::{PxPoint, PxVector};
 use yoink_net::endpoint::PeerConnection;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, HeldState, InputDevices, InputError, InputEvent,
@@ -22,7 +22,9 @@ use yoink_proto::{Capabilities, DeviceId, InputMessage, MotionDatagram};
 use super::Engine;
 use super::net;
 use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase};
+use crate::edge::EdgeInputs;
 use crate::layout::LayoutMachine;
+use crate::layout_wire::proto_device;
 use crate::persistence::{DevicePermissions, PersistedSettings};
 
 /// Ordered messages queued while a peer's `input_out` channel is still
@@ -243,10 +245,18 @@ impl Engine {
     pub(super) fn on_capture_event(&mut self, event: CaptureEvent) {
         match event {
             CaptureEvent::Input(input) => {
-                if let InputEvent::MouseMove { x, y } = input {
-                    self.cursor_pos = PxPoint { x, y };
+                match input {
+                    InputEvent::MouseMove { x, y } => self.cursor_pos = PxPoint { x, y },
+                    InputEvent::MouseButton { button, down, .. } => {
+                        self.edge.on_button(button, down);
+                    }
+                    _ => {}
                 }
                 self.drive_control_ctx(|machine, ctx| machine.on_local_input(input, ctx));
+                // After the machine: a `Remote` delta has moved `vpos`.
+                if let InputEvent::MouseDelta { dx, dy } = input {
+                    self.on_edge_push(PxVector { dx, dy });
+                }
             }
             CaptureEvent::PanicHotkey => {
                 // I2: the hook already restored `Observe` without
@@ -265,6 +275,46 @@ impl Engine {
                 self.dirty = true;
             }
         }
+    }
+
+    /// Runs a raw delta through the §1.10 edge trigger and starts any
+    /// crossing it fires. Raw deltas are the only motion that still
+    /// arrives while the cursor is pinned at a screen edge (§1.4); the
+    /// pointer is the hook's last cursor position while `Local` and the
+    /// machine's `vpos` while `Remote`.
+    fn on_edge_push(&mut self, delta: PxVector) {
+        let (Some(machine), Some(identity)) = (&self.control, &self.identity) else {
+            return;
+        };
+        let phase = machine.phase();
+        let pos = match phase {
+            ControlPhase::Remote { .. } => machine.vpos(),
+            _ => self.cursor_pos,
+        };
+        let sessions = &self.sessions;
+        let lacks_input = |peer: DeviceId| {
+            sessions
+                .get(&peer)
+                .is_some_and(|s| !s.capabilities.contains(Capabilities::INPUT))
+        };
+        let ctx = EdgeInputs {
+            layout: self.layout.layout(),
+            displays: self.layout.displays(),
+            self_id: identity.device_id(),
+            phase,
+            cursor_locked: self.view.cursor_locked,
+            sharing_paused: self.settings.sharing_paused,
+            foreground: self.input.as_ref().map(|input| &*input.foreground),
+            lacks_input: &lacks_input,
+        };
+        let now = self.clock.now_ms();
+        let Some(crossing) = self.edge.on_move(&ctx, pos, delta, now) else {
+            return;
+        };
+        let at = self.cursor_pos;
+        self.drive_control(|machine| {
+            machine.on_crossing(proto_device(crossing.to), crossing.entry, at, now)
+        });
     }
 
     /// A session/power notification (§1.14): every one ends all input
@@ -586,8 +636,7 @@ impl Engine {
     }
 
     /// Test builds: feeds `Command::SimulateCrossing` to the machine —
-    /// the call the §1.10 edge trigger makes once the detector is wired
-    /// to capture.
+    /// the call [`Engine::on_edge_push`] makes, minus the geometry.
     #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn simulate_crossing(&mut self, target: DeviceId, entry: PxPoint, at: PxPoint) {
         let now = self.clock.now_ms();

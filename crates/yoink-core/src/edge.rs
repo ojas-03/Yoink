@@ -1,0 +1,685 @@
+//! The edge trigger (phase-3 plan §1.10): decides, from raw pointer
+//! motion, when the cursor crosses a linked edge.
+//!
+//! Pure like [`ControlMachine`](crate::ControlMachine): no I/O, no clock.
+//! The engine feeds it every raw delta together with an [`EdgeInputs`]
+//! snapshot of what may suppress a crossing, and hands any [`Crossing`] it
+//! returns to [`ControlMachine::on_crossing`](crate::ControlMachine::on_crossing).
+//!
+//! The pointer is the local cursor while `Local` and the virtual cursor
+//! (`vpos`, target space) while `Remote` — the latter is how hops and the
+//! homeward crossing fire.
+
+use yoink_layout::crossing::{Crossing, resolve_crossing};
+use yoink_layout::{DisplayMap, Layout, LinkId, PxPoint, PxVector, Side};
+use yoink_platform::{ForegroundState, MouseButton};
+use yoink_proto::DeviceId;
+
+use crate::control::ControlPhase;
+use crate::layout_wire::{layout_device, proto_device};
+
+/// Outward travel, in pixels, a held button needs before a crossing fires
+/// (§1.17): a drag that merely touches an edge stays local.
+pub const DRAG_PUSH_PX: i64 = 48;
+
+/// The window [`DRAG_PUSH_PX`] must accumulate within (§1.17).
+pub const DRAG_PUSH_MS: u64 = 400;
+
+/// Pixels at either end of a monitor edge where no crossing fires
+/// (§1.17), so flinging the cursor into a corner never leaves the device.
+pub const CORNER_DEAD_PX: i64 = 4;
+
+/// What one trigger call consults: the layout, the phase and every
+/// §1.10 suppression input. The engine builds one per raw delta.
+pub struct EdgeInputs<'a> {
+    /// The room layout.
+    pub layout: &'a Layout,
+    /// The monitors every device last reported.
+    pub displays: &'a DisplayMap,
+    /// This device.
+    pub self_id: DeviceId,
+    /// The control machine's phase: `Local` pushes against this device's
+    /// edges, `Remote` without a pending hop against the target's; every
+    /// other phase has an `Enter` outstanding or is controlled.
+    pub phase: ControlPhase,
+    /// The "lock cursor to this PC" toggle.
+    pub cursor_locked: bool,
+    /// `Settings::sharing_paused`.
+    pub sharing_paused: bool,
+    /// Exclusive-fullscreen detection; `None` without an input stack.
+    /// Queried only once a push would otherwise count.
+    pub foreground: Option<&'a dyn ForegroundState>,
+    /// Whether `peer`'s negotiated capabilities are known to lack INPUT.
+    /// A peer with no link yet is not known to lack it.
+    pub lacks_input: &'a dyn Fn(DeviceId) -> bool,
+}
+
+impl EdgeInputs<'_> {
+    /// The device whose edges the pointer pushes against, or `None` while
+    /// crossings are suppressed outright.
+    fn source(&self) -> Option<DeviceId> {
+        if self.cursor_locked || self.sharing_paused {
+            return None;
+        }
+        match self.phase {
+            ControlPhase::Local => Some(self.self_id),
+            ControlPhase::Remote {
+                target,
+                pending: None,
+                ..
+            } => Some(target),
+            _ => None,
+        }
+    }
+}
+
+/// An outward push being accumulated, or the edge a crossing just fired
+/// at (kept so pushing on does not fire again).
+#[derive(Debug, Clone, Copy)]
+struct Push {
+    /// The device whose edge it is.
+    from: DeviceId,
+    /// The link pushed against.
+    link: LinkId,
+    /// The source end's side, for telling inward from sideways motion.
+    side: Side,
+    /// When the window opened.
+    since_ms: u64,
+    /// Outward pixels accumulated in the window.
+    sum: i64,
+    /// The crossing already fired; re-armed only once the pointer moves
+    /// back inward or onto another edge.
+    fired: bool,
+}
+
+/// The §1.10 detector: fires on the first outward push past a linked span
+/// with no button held, and after [`DRAG_PUSH_PX`] of outward travel
+/// within [`DRAG_PUSH_MS`] with one held.
+#[derive(Debug, Default)]
+pub struct EdgeTrigger {
+    /// Bit per [`MouseButton`] the capture reports held.
+    held: u8,
+    /// The push at the current edge, if any.
+    push: Option<Push>,
+}
+
+impl EdgeTrigger {
+    /// A trigger with no buttons held and no push under way.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A button transition from the capture. Any transition restarts the
+    /// sustained push: a press at the edge must earn its crossing anew.
+    pub fn on_button(&mut self, button: MouseButton, down: bool) {
+        let bit = 1u8 << button as u8;
+        if down {
+            self.held |= bit;
+        } else {
+            self.held &= !bit;
+        }
+        if let Some(push) = &mut self.push {
+            push.since_ms = 0;
+            push.sum = 0;
+        }
+    }
+
+    /// Forgets the push under way (the room or the session context
+    /// changed). Held buttons keep tracking the capture.
+    pub fn reset(&mut self) {
+        self.push = None;
+    }
+
+    /// A raw delta moved the pointer, now at `pos` in the source device's
+    /// space. Returns the crossing to start, if this push fires one.
+    pub fn on_move(
+        &mut self,
+        ctx: &EdgeInputs<'_>,
+        pos: PxPoint,
+        delta: PxVector,
+        now_ms: u64,
+    ) -> Option<Crossing> {
+        let Some(from) = ctx.source() else {
+            self.push = None;
+            return None;
+        };
+        let hit = resolve_crossing(ctx.layout, ctx.displays, &layout_device(from), pos, delta)
+            .and_then(|crossing| {
+                let side = outside_corners(ctx, from, crossing.link, pos)?;
+                Some((crossing, side))
+            });
+        let Some((crossing, side)) = hit else {
+            // Sideways jitter while pressed against the edge keeps the
+            // push; moving back inward or to another device ends it.
+            if self
+                .push
+                .is_some_and(|p| p.from != from || outward(p.side, delta) < 0)
+            {
+                self.push = None;
+            }
+            return None;
+        };
+        let to = proto_device(crossing.to);
+        let blocked = (to != ctx.self_id && (ctx.lacks_input)(to))
+            // A local fullscreen app pins only the local cursor; it must
+            // never keep a `Remote` pointer from coming home.
+            || (from == ctx.self_id && ctx.foreground.is_some_and(|f| f.exclusive_fullscreen()));
+        if blocked {
+            self.push = None;
+            return None;
+        }
+        let same_edge = |p: &Push| p.from == from && p.link == crossing.link;
+        let mut push = match self.push {
+            Some(p) if same_edge(&p) && p.fired => return None,
+            Some(p)
+                if same_edge(&p)
+                    && p.sum > 0
+                    && now_ms.saturating_sub(p.since_ms) <= DRAG_PUSH_MS =>
+            {
+                p
+            }
+            _ => Push {
+                from,
+                link: crossing.link,
+                side,
+                since_ms: now_ms,
+                sum: 0,
+                fired: false,
+            },
+        };
+        push.sum += outward(side, delta);
+        push.fired = self.held == 0 || push.sum >= DRAG_PUSH_PX;
+        self.push = Some(push);
+        push.fired.then_some(crossing)
+    }
+}
+
+/// The outward component of `delta` through an edge on `side`.
+fn outward(side: Side, delta: PxVector) -> i64 {
+    match side {
+        Side::Left => -i64::from(delta.dx),
+        Side::Right => i64::from(delta.dx),
+        Side::Top => -i64::from(delta.dy),
+        Side::Bottom => i64::from(delta.dy),
+    }
+}
+
+/// The side of `link`'s end on `from` when `pos` lies clear of that
+/// monitor edge's corner dead zones, else `None`.
+fn outside_corners(
+    ctx: &EdgeInputs<'_>,
+    from: DeviceId,
+    link: LinkId,
+    pos: PxPoint,
+) -> Option<Side> {
+    let from = layout_device(from);
+    let link = ctx.layout.links.iter().find(|l| l.id == link)?;
+    // `resolve_crossing` never joins a device to itself, so exactly one
+    // end is on `from`.
+    let end = if link.a.device == from {
+        &link.a
+    } else {
+        &link.b
+    };
+    let rect = ctx
+        .displays
+        .get(&from)?
+        .iter()
+        .find(|m| m.id == end.monitor)?
+        .rect;
+    let (along, len) = match end.side {
+        Side::Left | Side::Right => (
+            i64::from(pos.y) - i64::from(rect.top),
+            i64::from(rect.height()),
+        ),
+        Side::Top | Side::Bottom => (
+            i64::from(pos.x) - i64::from(rect.left),
+            i64::from(rect.width()),
+        ),
+    };
+    (CORNER_DEAD_PX..len - CORNER_DEAD_PX)
+        .contains(&along)
+        .then_some(end.side)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use yoink_layout::{Direction, EdgeRef, Link, Monitor, MonitorId, PxRect, Span};
+    use yoink_testkit::FakeForegroundState;
+
+    use super::*;
+    use crate::control::PendingEnter;
+
+    const ME: DeviceId = DeviceId([1; 32]);
+    const PEER: DeviceId = DeviceId([2; 32]);
+    const THIRD: DeviceId = DeviceId([3; 32]);
+
+    fn monitor(id: &str, rect: (i32, i32, i32, i32), scale_percent: u16) -> Monitor {
+        Monitor {
+            id: MonitorId(id.to_string()),
+            rect: PxRect {
+                left: rect.0,
+                top: rect.1,
+                right: rect.2,
+                bottom: rect.3,
+            },
+            scale_percent,
+            primary: false,
+        }
+    }
+
+    fn end(device: DeviceId, monitor: &str, side: Side) -> EdgeRef {
+        EdgeRef {
+            device: layout_device(device),
+            monitor: MonitorId(monitor.to_string()),
+            side,
+            span: Span::FULL,
+        }
+    }
+
+    fn link(id: u64, a: EdgeRef, b: EdgeRef, direction: Direction) -> Link {
+        Link {
+            id: LinkId(id),
+            a,
+            b,
+            direction,
+        }
+    }
+
+    /// The trigger's world, owned so `inputs()` can lend it.
+    struct Env {
+        layout: Layout,
+        displays: DisplayMap,
+        phase: ControlPhase,
+        cursor_locked: bool,
+        sharing_paused: bool,
+        foreground: FakeForegroundState,
+        no_input: BTreeSet<DeviceId>,
+    }
+
+    impl Env {
+        /// `ME` has "main" (0,0)-(1920,1080) at 100 % and, to its left,
+        /// "side" (-1920,-200)-(0,880). `PEER` has one 1280x720 monitor
+        /// "p1". Both links run `Both`: main's right edge to p1's left
+        /// (link 1), side's left edge to p1's right (link 2).
+        fn new() -> Self {
+            let mut displays = DisplayMap::new();
+            displays.set(
+                layout_device(ME),
+                vec![
+                    monitor("main", (0, 0, 1920, 1080), 100),
+                    monitor("side", (-1920, -200, 0, 880), 100),
+                ],
+            );
+            displays.set(
+                layout_device(PEER),
+                vec![monitor("p1", (0, 0, 1280, 720), 100)],
+            );
+            Self::with(
+                displays,
+                vec![
+                    link(
+                        1,
+                        end(ME, "main", Side::Right),
+                        end(PEER, "p1", Side::Left),
+                        Direction::Both,
+                    ),
+                    link(
+                        2,
+                        end(ME, "side", Side::Left),
+                        end(PEER, "p1", Side::Right),
+                        Direction::Both,
+                    ),
+                ],
+            )
+        }
+
+        fn with(displays: DisplayMap, links: Vec<Link>) -> Self {
+            Self {
+                layout: Layout {
+                    revision: 1,
+                    links,
+                    positions: BTreeMap::new(),
+                },
+                displays,
+                phase: ControlPhase::Local,
+                cursor_locked: false,
+                sharing_paused: false,
+                foreground: FakeForegroundState::new(false),
+                no_input: BTreeSet::new(),
+            }
+        }
+
+        fn push(
+            &self,
+            trigger: &mut EdgeTrigger,
+            pos: (i32, i32),
+            delta: (i32, i32),
+            now_ms: u64,
+        ) -> Option<Crossing> {
+            let lacks_input = |peer: DeviceId| self.no_input.contains(&peer);
+            let ctx = EdgeInputs {
+                layout: &self.layout,
+                displays: &self.displays,
+                self_id: ME,
+                phase: self.phase,
+                cursor_locked: self.cursor_locked,
+                sharing_paused: self.sharing_paused,
+                foreground: Some(&self.foreground),
+                lacks_input: &lacks_input,
+            };
+            trigger.on_move(
+                &ctx,
+                PxPoint { x: pos.0, y: pos.1 },
+                PxVector {
+                    dx: delta.0,
+                    dy: delta.1,
+                },
+                now_ms,
+            )
+        }
+
+        /// Whether a fresh trigger fires on this one push.
+        fn fires(&self, pos: (i32, i32), delta: (i32, i32)) -> bool {
+            self.push(&mut EdgeTrigger::new(), pos, delta, 0).is_some()
+        }
+    }
+
+    fn remote(target: DeviceId) -> ControlPhase {
+        ControlPhase::Remote {
+            target,
+            session: 1,
+            pending: None,
+        }
+    }
+
+    #[test]
+    fn unheld_crossing_fires_immediately() {
+        let env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        // Arriving in the rightmost column is no push yet; sideways or
+        // inward motion there never fires.
+        assert_eq!(env.push(&mut trigger, (1919, 540), (0, 3), 0), None);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (-3, 0), 0), None);
+        // The first outward pixel fires, landing mid-height on p1.
+        let crossing = env.push(&mut trigger, (1919, 540), (1, 0), 10).unwrap();
+        assert_eq!(crossing.to, layout_device(PEER));
+        assert_eq!(crossing.link, LinkId(1));
+        assert_eq!(crossing.entry, PxPoint { x: 2, y: 360 });
+        // Pushing on does not fire again until the pointer backs off.
+        assert_eq!(env.push(&mut trigger, (1919, 540), (5, 0), 20), None);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (0, 2), 30), None);
+        assert_eq!(env.push(&mut trigger, (1915, 540), (-4, 0), 40), None);
+        assert!(env.push(&mut trigger, (1919, 540), (4, 0), 50).is_some());
+
+        // Mid-screen motion, or an edge with no link, never fires.
+        assert!(!env.fires((960, 540), (50, 0)));
+        assert!(!env.fires((960, 1079), (0, 50)));
+        assert!(!env.fires((960, 0), (0, -50)));
+    }
+
+    /// Phase-0 lesson: the far column and row, negative coordinates and
+    /// mixed scaling are where off-by-ones hide.
+    #[test]
+    fn far_edges_negative_coordinates_and_mixed_scaling() {
+        let env = Env::new();
+        // The last physical column and a reading just past the line.
+        assert!(env.fires((1919, 300), (2, 0)));
+        assert!(env.fires((1920, 300), (2, 0)));
+        // A negative-coordinate monitor's left edge.
+        let crossing = env.push(&mut EdgeTrigger::new(), (-1920, 340), (-3, 0), 0);
+        assert_eq!(
+            crossing.map(|c| (c.link, c.entry)),
+            Some((LinkId(2), PxPoint { x: 1278, y: 360 }))
+        );
+        assert!(env.fires((-1919, -196), (-3, 0)));
+
+        // The bottom row of a 4K monitor at 150 % next to a 100 % one:
+        // geometry stays in physical pixels.
+        let mut displays = DisplayMap::new();
+        displays.set(
+            layout_device(ME),
+            vec![monitor("4k", (-3840, -2160, 0, 0), 150)],
+        );
+        displays.set(
+            layout_device(PEER),
+            vec![monitor("p1", (0, 0, 1280, 720), 100)],
+        );
+        let env = Env::with(
+            displays,
+            vec![link(
+                1,
+                end(ME, "4k", Side::Bottom),
+                end(PEER, "p1", Side::Top),
+                Direction::Both,
+            )],
+        );
+        let crossing = env.push(&mut EdgeTrigger::new(), (-1920, -1), (0, 1), 0);
+        assert_eq!(crossing.map(|c| c.entry), Some(PxPoint { x: 640, y: 2 }));
+        assert!(env.fires((-3840 + 4, -1), (0, 1)));
+        assert!(!env.fires((-3, -1), (0, 1)));
+        assert!(!env.fires((-1920, -1), (1, 0)));
+    }
+
+    #[test]
+    fn held_button_needs_48px_in_400ms() {
+        let env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        // 47 px of overshoot inside the window is not enough...
+        for (i, dx) in [10, 10, 10, 10, 7].into_iter().enumerate() {
+            let now = i as u64 * 50;
+            assert_eq!(env.push(&mut trigger, (1919, 540), (dx, 0), now), None);
+        }
+        // ...the 48th pixel, still within 400 ms, fires.
+        let crossing = env.push(&mut trigger, (1919, 540), (1, 0), 400);
+        assert_eq!(crossing.map(|c| c.to), Some(layout_device(PEER)));
+
+        // Releasing the button makes the next push fire at once.
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Right, true);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (40, 0), 0), None);
+        trigger.on_button(MouseButton::Right, false);
+        assert!(env.push(&mut trigger, (1919, 540), (1, 0), 10).is_some());
+
+        // Backing off the edge throws the accumulated push away.
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (40, 0), 0), None);
+        assert_eq!(env.push(&mut trigger, (1910, 540), (-9, 0), 10), None);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (40, 0), 20), None);
+        assert!(env.push(&mut trigger, (1919, 540), (8, 0), 30).is_some());
+    }
+
+    #[test]
+    fn held_push_too_slow_does_not_fire() {
+        let env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        // 10 px every 150 ms: 160 px in total, never 48 within 400 ms.
+        for i in 0..16 {
+            assert_eq!(
+                env.push(&mut trigger, (1919, 540), (10, 0), i * 150),
+                None,
+                "step {i}"
+            );
+        }
+        // 47 px, then the window lapses before the 48th.
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::X1, true);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (47, 0), 0), None);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (1, 0), 401), None);
+    }
+
+    #[test]
+    fn corner_dead_zone_suppresses() {
+        let env = Env::new();
+        // main's right edge is 1080 rows: rows 0..4 and 1076..1080 are
+        // dead, 4 and 1075 are the first live rows.
+        for (y, fires) in [
+            (0, false),
+            (3, false),
+            (4, true),
+            (540, true),
+            (1075, true),
+            (1076, false),
+            (1079, false),
+        ] {
+            assert_eq!(env.fires((1919, y), (5, 0)), fires, "y = {y}");
+        }
+        // side's left edge spans -200..880.
+        for (y, fires) in [
+            (-200, false),
+            (-197, false),
+            (-196, true),
+            (875, true),
+            (876, false),
+        ] {
+            assert_eq!(env.fires((-1920, y), (-5, 0)), fires, "y = {y}");
+        }
+        // A held push in the dead zone accumulates nothing.
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        assert_eq!(env.push(&mut trigger, (1919, 2), (60, 0), 0), None);
+        assert_eq!(env.push(&mut trigger, (1919, 6), (10, 0), 10), None);
+    }
+
+    #[test]
+    fn lock_toggle_and_paused_and_fullscreen_suppress() {
+        let mut env = Env::new();
+        assert!(env.fires((1919, 540), (5, 0)));
+
+        env.cursor_locked = true;
+        assert!(!env.fires((1919, 540), (5, 0)));
+        env.cursor_locked = false;
+
+        env.sharing_paused = true;
+        assert!(!env.fires((1919, 540), (5, 0)));
+        env.sharing_paused = false;
+
+        env.foreground.set_exclusive(true);
+        assert!(!env.fires((1919, 540), (5, 0)));
+        // A pushed-against edge counts nothing while suppressed: the
+        // held push starts from zero once fullscreen ends.
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (40, 0), 0), None);
+        env.foreground.set_exclusive(false);
+        assert_eq!(env.push(&mut trigger, (1919, 540), (40, 0), 10), None);
+        assert!(env.push(&mut trigger, (1919, 540), (8, 0), 20).is_some());
+
+        // While `Remote`, the local fullscreen app does not pin the
+        // virtual cursor: the homeward crossing still fires. The lock
+        // does pin it.
+        env.foreground.set_exclusive(true);
+        env.phase = remote(PEER);
+        let home = env.push(&mut EdgeTrigger::new(), (0, 360), (-5, 0), 0);
+        assert_eq!(
+            home.map(|c| (c.to, c.entry)),
+            Some((layout_device(ME), PxPoint { x: 1918, y: 540 }))
+        );
+        env.cursor_locked = true;
+        assert!(!env.fires((0, 360), (-5, 0)));
+    }
+
+    /// One `Enter` outstanding at a time and none while controlled
+    /// (§1.7): every other phase suppresses.
+    #[test]
+    fn busy_phases_suppress() {
+        let mut env = Env::new();
+        let pending = PendingEnter {
+            target: THIRD,
+            session: 2,
+            entry: PxPoint::default(),
+            deadline_ms: 2_000,
+        };
+        for phase in [
+            ControlPhase::Entering {
+                target: PEER,
+                session: 1,
+                entry: PxPoint::default(),
+                deadline_ms: 2_000,
+            },
+            ControlPhase::ControlledBy {
+                controller: PEER,
+                session: 1,
+            },
+            ControlPhase::Remote {
+                target: PEER,
+                session: 1,
+                pending: Some(pending),
+            },
+        ] {
+            env.phase = phase;
+            assert!(!env.fires((1919, 540), (5, 0)), "{phase:?}");
+            assert!(!env.fires((0, 360), (-5, 0)), "{phase:?}");
+        }
+        // `Remote` pushes against the target's edges, not this device's.
+        env.phase = remote(PEER);
+        assert!(!env.fires((1919, 540), (5, 0)));
+        assert!(env.fires((1279, 360), (5, 0)));
+    }
+
+    #[test]
+    fn non_input_peer_never_fires() {
+        let mut env = Env::new();
+        env.no_input.insert(PEER);
+        assert!(!env.fires((1919, 540), (5, 0)));
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        for i in 0..10 {
+            assert_eq!(env.push(&mut trigger, (1919, 540), (20, 0), i), None);
+        }
+        // This device is always a valid destination: the homeward
+        // crossing never consults the peer table.
+        env.no_input.insert(ME);
+        env.phase = remote(PEER);
+        assert!(env.fires((0, 360), (-5, 0)));
+    }
+
+    #[test]
+    fn one_way_link_wrong_direction_never_fires() {
+        let mut env = Env::new();
+        // Link 1 now runs PEER → ME only.
+        env.layout.links[0] = link(
+            1,
+            end(PEER, "p1", Side::Left),
+            end(ME, "main", Side::Right),
+            Direction::AToB,
+        );
+        assert!(!env.fires((1919, 540), (5, 0)));
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        for i in 0..10 {
+            assert_eq!(env.push(&mut trigger, (1919, 540), (20, 0), i), None);
+        }
+        // The allowed direction: from PEER's left edge home to ME.
+        env.phase = remote(PEER);
+        assert!(env.fires((0, 360), (-5, 0)));
+
+        // ME → PEER only: the same edge fires outbound but never home.
+        env.layout.links[0] = link(
+            1,
+            end(ME, "main", Side::Right),
+            end(PEER, "p1", Side::Left),
+            Direction::AToB,
+        );
+        assert!(!env.fires((0, 360), (-5, 0)));
+        env.phase = ControlPhase::Local;
+        assert!(env.fires((1919, 540), (5, 0)));
+    }
+
+    #[test]
+    fn reset_rearms_a_fired_edge() {
+        let env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        assert!(env.push(&mut trigger, (1919, 540), (5, 0), 0).is_some());
+        assert_eq!(env.push(&mut trigger, (1919, 540), (5, 0), 10), None);
+        trigger.reset();
+        assert!(env.push(&mut trigger, (1919, 540), (5, 0), 20).is_some());
+    }
+}

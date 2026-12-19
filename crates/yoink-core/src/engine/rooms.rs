@@ -1512,6 +1512,7 @@ impl Engine {
             if let Some(control) = &mut self.control {
                 control.reset();
             }
+            self.edge.reset();
         }
         if state == RoomState::Idle {
             if !self.session_fps.is_empty() {

@@ -15,12 +15,16 @@
 //! tracks held keys/buttons for `release_all` (I3) and mirrors held
 //! keys to the [`journal`] crash file (I10).
 //!
+//! [`foreground`] answers the edge trigger's exclusive-fullscreen
+//! question (§1.10) through `SHQueryUserNotificationState`.
+//!
 //! Pure, separately testable pieces: [`state`] (the shared atomics the
 //! callbacks read), [`ringbuf`] (the two SPSC rings by drop policy),
 //! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
 //! [`probe`] (per-hook miss counting).
 
 mod capture;
+mod foreground;
 mod hooks;
 mod hotkey;
 mod inject;
@@ -32,4 +36,5 @@ mod state;
 mod watchdog;
 
 pub use capture::{WinInputCapture, WinInputHeartbeat};
+pub use foreground::WinForegroundState;
 pub use inject::WinInputInjector;
