@@ -1,0 +1,275 @@
+//! The `xtask release` subcommand: builds the statically linked app and
+//! packages it with the licenses into `dist/`, plus a `SHA256SUMS.txt`.
+
+use std::io::{self, Cursor, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus};
+
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
+
+/// The workspace version; xtask inherits it through `version.workspace`.
+pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The app binary as it appears in the build output and in the zip.
+const EXE: &str = "yoink-app.exe";
+/// License files at the workspace root, shipped next to the binary.
+const LICENSES: [&str; 2] = ["LICENSE-APACHE", "LICENSE-MIT"];
+/// The sums file written next to the zip.
+pub const SUMS: &str = "SHA256SUMS.txt";
+/// Links the MSVC C runtime statically, so the zip runs without the VC++
+/// redistributable.
+const RUSTFLAGS: &str = "-C target-feature=+crt-static";
+const BUILD_ARGS: [&str; 4] = ["build", "--release", "--package", "yoink-app"];
+
+/// Why `release` stopped.
+#[derive(Debug, thiserror::Error)]
+pub enum ReleaseError {
+    /// `--version` was missing or malformed.
+    #[error("usage: cargo xtask release --version X.Y.Z")]
+    Usage,
+    /// The requested version is not the one in the root `Cargo.toml`.
+    #[error("version {given} does not match the workspace version {workspace}")]
+    VersionMismatch {
+        /// The version passed on the command line.
+        given: String,
+        /// The `[workspace.package]` version.
+        workspace: &'static str,
+    },
+    /// The release build could not start or reported failure.
+    #[error("release build failed: {0}")]
+    Build(String),
+    /// Reading an input or writing an output failed.
+    #[error("{}: {source}", path.display())]
+    Io {
+        /// The file or directory involved.
+        path: PathBuf,
+        /// The underlying error.
+        source: io::Error,
+    },
+    /// The zip writer failed.
+    #[error("zip: {0}")]
+    Zip(#[from] zip::result::ZipError),
+}
+
+/// Parse `--version X.Y.Z`, build the app and package it into `dist/`.
+pub fn run_release(args: impl IntoIterator<Item = String>) -> Result<(), ReleaseError> {
+    let version = requested_version(args, WORKSPACE_VERSION)?;
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap_or(Path::new("."));
+    println!(
+        "=== build: RUSTFLAGS=\"{RUSTFLAGS}\" cargo {}",
+        BUILD_ARGS.join(" ")
+    );
+    if std::env::var_os(crate::ci::DRY_RUN_ENV).is_some_and(|v| v == "1") {
+        return Ok(());
+    }
+    let status = Command::new("cargo")
+        .args(BUILD_ARGS)
+        .current_dir(root)
+        .env("RUSTFLAGS", RUSTFLAGS)
+        .status()
+        .map_err(|e| ReleaseError::Build(e.to_string()))?;
+    check_status(status)?;
+    let target =
+        std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
+    let zip = package(
+        &version,
+        &target.join("release").join(EXE),
+        root,
+        &root.join("dist"),
+    )?;
+    println!("=== wrote {} and {SUMS}", zip.display());
+    Ok(())
+}
+
+fn check_status(status: ExitStatus) -> Result<(), ReleaseError> {
+    if status.success() {
+        Ok(())
+    } else {
+        Err(ReleaseError::Build(status.to_string()))
+    }
+}
+
+/// The value of `--version`, which must equal `workspace`.
+fn requested_version(
+    args: impl IntoIterator<Item = String>,
+    workspace: &'static str,
+) -> Result<String, ReleaseError> {
+    let mut args = args.into_iter();
+    let given = match (args.next().as_deref(), args.next(), args.next()) {
+        (Some("--version"), Some(v), None) => v,
+        _ => return Err(ReleaseError::Usage),
+    };
+    if given == workspace {
+        Ok(given)
+    } else {
+        Err(ReleaseError::VersionMismatch { given, workspace })
+    }
+}
+
+/// The zip's file name for `version`.
+pub fn zip_name(version: &str) -> String {
+    format!("yoink-{version}-windows-x64.zip")
+}
+
+/// Zip `exe` with the license files under `root` into `out`, then write the
+/// sums file for the zip. Returns the zip's path.
+pub fn package(
+    version: &str,
+    exe: &Path,
+    root: &Path,
+    out: &Path,
+) -> Result<PathBuf, ReleaseError> {
+    let mut files = vec![(EXE, exe.to_path_buf())];
+    files.extend(LICENSES.map(|name| (name, root.join(name))));
+    let bytes = zip_files(&files)?;
+    let name = zip_name(version);
+    let zip = out.join(&name);
+    std::fs::create_dir_all(out).map_err(io_at(out))?;
+    std::fs::write(&zip, &bytes).map_err(io_at(&zip))?;
+    let sums = out.join(SUMS);
+    std::fs::write(&sums, sums_line(&bytes, &name)).map_err(io_at(&sums))?;
+    Ok(zip)
+}
+
+fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ReleaseError + '_ {
+    move |source| ReleaseError::Io {
+        path: path.to_path_buf(),
+        source,
+    }
+}
+
+/// A deflated zip of `files`, each stored flat under its archive name.
+/// Timestamps are the zip epoch, so equal inputs give equal bytes.
+fn zip_files(files: &[(&str, PathBuf)]) -> Result<Vec<u8>, ReleaseError> {
+    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+    for (name, path) in files {
+        let data = std::fs::read(path).map_err(io_at(path))?;
+        zip.start_file(*name, options)?;
+        zip.write_all(&data).map_err(io_at(path))?;
+    }
+    Ok(zip.finish()?.into_inner())
+}
+
+/// One line in `sha256sum` format: lowercase hex, two spaces, file name.
+pub fn sums_line(bytes: &[u8], name: &str) -> String {
+    let digest = ring::digest::digest(&ring::digest::SHA256, bytes);
+    let hex: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    format!("{hex}  {name}\n")
+}
+
+#[cfg(test)]
+mod tests {
+    // The workspace denies panic/unwrap/expect in production code; test
+    // modules opt back in per spec 4.1.
+    #![allow(clippy::panic, clippy::unwrap_used, clippy::expect_used)]
+
+    use super::*;
+
+    /// A fresh fixture dir holding a fake exe and both license files.
+    fn fixture(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("yoink-xtask-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(EXE), b"MZ fake exe").unwrap();
+        for name in LICENSES {
+            std::fs::write(dir.join(name), format!("{name} text")).unwrap();
+        }
+        dir
+    }
+
+    fn args(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn zip_contains_exe_and_licenses() {
+        let dir = fixture("zip");
+        let zip = package("1.2.3", &dir.join(EXE), &dir, &dir.join("dist")).unwrap();
+        assert_eq!(zip, dir.join("dist").join("yoink-1.2.3-windows-x64.zip"));
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap();
+        let mut names: Vec<String> = archive
+            .file_names()
+            .map(|n| n.unwrap().into_owned())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["LICENSE-APACHE", "LICENSE-MIT", EXE]);
+        let mut exe = Vec::new();
+        io::copy(&mut archive.by_name(EXE).unwrap(), &mut exe).unwrap();
+        assert_eq!(exe, b"MZ fake exe");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sums_file_matches_zip() {
+        let dir = fixture("sums");
+        let zip = package("1.2.3", &dir.join(EXE), &dir, &dir.join("dist")).unwrap();
+        let sums = std::fs::read_to_string(dir.join("dist").join(SUMS)).unwrap();
+        let (hex, name) = sums.strip_suffix('\n').unwrap().split_once("  ").unwrap();
+        assert_eq!(name, "yoink-1.2.3-windows-x64.zip");
+        assert_eq!(hex.len(), 64);
+        assert!(
+            hex.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        );
+        assert_eq!(sums, sums_line(&std::fs::read(zip).unwrap(), name));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sums_line_uses_sha256sum_format() {
+        assert_eq!(
+            sums_line(b"abc", "f.zip"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  f.zip\n"
+        );
+    }
+
+    #[test]
+    fn version_mismatch_is_refused() {
+        match requested_version(args(&["--version", "9.9.9"]), "0.1.0") {
+            Err(ReleaseError::VersionMismatch { given, workspace }) => {
+                assert_eq!((given.as_str(), workspace), ("9.9.9", "0.1.0"));
+            }
+            other => panic!("expected a version mismatch, got {other:?}"),
+        }
+        assert!(matches!(
+            requested_version(args(&["--version", "v0.1.0"]), "0.1.0"),
+            Err(ReleaseError::VersionMismatch { .. })
+        ));
+        assert_eq!(
+            requested_version(args(&["--version", "0.1.0"]), "0.1.0").unwrap(),
+            "0.1.0"
+        );
+    }
+
+    #[test]
+    fn missing_version_is_a_usage_error() {
+        for bad in [
+            &[][..],
+            &["--version"],
+            &["0.1.0"],
+            &["--version", "0.1.0", "x"],
+        ] {
+            assert!(matches!(
+                requested_version(args(bad), "0.1.0"),
+                Err(ReleaseError::Usage)
+            ));
+        }
+    }
+
+    #[test]
+    fn missing_license_fails_without_writing() {
+        let dir = fixture("nolicense");
+        std::fs::remove_file(dir.join("LICENSE-MIT")).unwrap();
+        let out = dir.join("dist");
+        assert!(matches!(
+            package("1.2.3", &dir.join(EXE), &dir, &out),
+            Err(ReleaseError::Io { .. })
+        ));
+        assert!(!out.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}

@@ -1,6 +1,6 @@
 [package]
 name = "yoink-net"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,8 +12,8 @@ description = "Identity, trust store, discovery, pairing and transport."
 workspace = true
 
 [dependencies]
-yoink-proto = { path = "../yoink-proto", version = "0.0.0" }
-yoink-platform = { path = "../yoink-platform", version = "0.0.0" }
+yoink-proto = { path = "../yoink-proto", version = "0.1.0" }
+yoink-platform = { path = "../yoink-platform", version = "0.1.0" }
 serde.workspace = true
 serde_json.workspace = true
 postcard.workspace = true
@@ -29,5 +29,5 @@ mdns-sd.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 
 [dev-dependencies]
-yoink-testkit = { path = "../yoink-testkit", version = "0.0.0" }
+yoink-testkit = { path = "../yoink-testkit", version = "0.1.0" }
 tokio = { workspace = true, features = ["test-util"] }

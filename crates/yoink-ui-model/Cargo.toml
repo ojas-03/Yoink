@@ -1,6 +1,6 @@
 [package]
 name = "yoink-ui-model"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ description = "View models for the UI, with no GPUI dependency."
 workspace = true
 
 [dependencies]
-yoink-core = { path = "../yoink-core", version = "0.0.0" }
-yoink-layout = { path = "../yoink-layout", version = "0.0.0" }
-yoink-proto = { path = "../yoink-proto", version = "0.0.0" }
-yoink-net = { path = "../yoink-net", version = "0.0.0" }
+yoink-core = { path = "../yoink-core", version = "0.1.0" }
+yoink-layout = { path = "../yoink-layout", version = "0.1.0" }
+yoink-proto = { path = "../yoink-proto", version = "0.1.0" }
+yoink-net = { path = "../yoink-net", version = "0.1.0" }

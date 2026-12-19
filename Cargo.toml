@@ -4,6 +4,7 @@ members = ["crates/*", "xtask"]
 exclude = ["spikes"]
 
 [workspace.package]
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0 OR MIT"
@@ -48,7 +49,8 @@ mdns-sd = "0.22.1"
 # Pairing key exchange (spec 3.6).
 spake2 = "0.4"
 # HMAC-SHA256 key confirmation, SHA-256 fingerprints and constant-time
-# comparison. Already required by rustls and quinn.
+# comparison; SHA256SUMS for `cargo xtask release`. Already required by
+# rustls and quinn.
 ring = "0.17"
 # OS randomness for pairing codes, room ids and backoff jitter.
 rand = "0.9"
@@ -62,6 +64,13 @@ tracing = "0.1"
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "env-filter", "std"] }
 # Property tests (spec 4.3). Dev-dependency only.
 proptest = "1"
+# Release zip for `cargo xtask release` (xtask only). Deflate via flate2
+# only: default features pull bzip2, zstd, lzma and AES. Pinned exactly:
+# 9.10.0 is too new.
+zip = { version = "=9.9.0", default-features = false, features = ["deflate-flate2"] }
+# Selects the pure-Rust deflate backend for `zip`, the one GPUI already
+# builds. xtask only.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 
 [workspace.lints.cargo]
 # Inter-crate dependencies are declared up front to lock in the spec 3.2
