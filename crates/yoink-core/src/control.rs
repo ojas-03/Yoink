@@ -3098,6 +3098,37 @@ mod tests {
         assert_eq!(m.phase(), ControlPhase::Local);
     }
 
+    /// Every §1.14 notification (lock, sleep, resume, remote switch)
+    /// lands as `on_session_event` and ends whatever leg is live, fail
+    /// open; the follow-up of a pair (unlock, the second resume) finds
+    /// `Local` and does nothing.
+    #[test]
+    fn lock_sleep_resume_remote_switch_end_session() {
+        let env = Env::new();
+        // Controller: capture restored and the cursor shown again.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_session_event();
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(actions.contains(&ControlAction::SetCapture(CaptureMode::Observe)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ShowCursorAt(_)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(m.on_session_event().is_empty());
+        // Target: held input released and the badge down.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_session_event();
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(actions.contains(&ControlAction::ReleaseAll));
+        assert!(actions.contains(&ControlAction::Badge(None)));
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(m.on_session_event().is_empty());
+    }
+
     #[test]
     fn layout_edit_removing_active_link_ends_session() {
         let mut env = Env::new();

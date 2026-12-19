@@ -6,7 +6,7 @@
 //!   the message pump, the two-hook liveness probes and the stall watch.
 //! * [`raw`] — the raw-input thread: a message-only `RIDEV_INPUTSINK`
 //!   window delivering mouse deltas the clamped hook position cannot
-//!   express (T8's `sys_events` reuses this window and pump, §1.14).
+//!   express.
 //! * [`capture`] — [`WinInputCapture`], the [`InputCapture`] impl wiring
 //!   both threads plus the ring drain into a [`CaptureSink`].
 //!
@@ -21,6 +21,10 @@
 //! Cursor presentation (phase-3 P3-T6, §1.6) is [`cursor`]:
 //! [`WinCursorPresenter`] hides the cursor under a shim window on its
 //! own thread while `Remote`.
+//!
+//! Session and power notifications (phase-3 P3-T8, §1.14) are
+//! [`sys_events`]: [`WinSessionEvents`] runs its own hidden window and
+//! pump, independent of whether capture is started.
 //!
 //! Pure, separately testable pieces: [`state`] (the shared atomics the
 //! callbacks read), [`ringbuf`] (the two SPSC rings by drop policy),
@@ -38,9 +42,11 @@ mod probe;
 mod raw;
 mod ringbuf;
 mod state;
+mod sys_events;
 mod watchdog;
 
 pub use capture::{WinInputCapture, WinInputHeartbeat};
 pub use cursor::WinCursorPresenter;
 pub use foreground::WinForegroundState;
 pub use inject::WinInputInjector;
+pub use sys_events::WinSessionEvents;
