@@ -203,7 +203,10 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::JoinDenied
         | Notice::JoinTimedOut
         | Notice::RoomFull
-        | Notice::RoomClosedByHost => Severity::Info,
+        | Notice::RoomClosedByHost
+        | Notice::NowHosting
+        | Notice::HostingAgain
+        | Notice::HostChanged { .. } => Severity::Info,
     }
 }
 
@@ -249,6 +252,14 @@ pub fn render_notice_text(notice: &Notice) -> String {
         Notice::DisplaysUnavailable => {
             "Yoink couldn't see this PC's monitors, so other devices can't link to them. Check the display settings.".to_owned()
         }
+        Notice::NowHosting => {
+            "You now host this room. Approve joins and arrange screens here.".to_owned()
+        }
+        Notice::HostingAgain => "You're hosting again.".to_owned(),
+        Notice::HostChanged { host_name } => format!(
+            "{} now hosts the room.",
+            display_name(host_name, DEFAULT_DEVICE_NAME)
+        ),
     }
 }
 
@@ -309,6 +320,11 @@ mod tests {
             },
             Notice::LayoutUpdateRejected,
             Notice::DisplaysUnavailable,
+            Notice::NowHosting,
+            Notice::HostingAgain,
+            Notice::HostChanged {
+                host_name: "Office PC".to_owned(),
+            },
         ]
     }
 
@@ -336,6 +352,9 @@ mod tests {
             Notice::FirewallBlocked { .. } => 19,
             Notice::LayoutUpdateRejected => 20,
             Notice::DisplaysUnavailable => 21,
+            Notice::NowHosting => 22,
+            Notice::HostingAgain => 23,
+            Notice::HostChanged { .. } => 24,
         }
     }
 
@@ -379,7 +398,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 22);
+        assert_eq!(covered.len(), 25);
 
         let mut texts = HashSet::new();
         for notice in &notices {
