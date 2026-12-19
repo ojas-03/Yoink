@@ -4029,6 +4029,81 @@ mod tests {
         );
     }
 
+    /// A session notification on the controller (§1.14, I1): `Locked`
+    /// while `Remote` ends the leg fail-open — capture back to
+    /// `Observe`, the cursor shown at `home` — and the `Leave` it sends
+    /// releases the target's held input and drops its badge.
+    #[test]
+    fn headless_session_event_ends_control_fail_open() {
+        use yoink_platform::SessionEvent;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        a.input().session_events.push_event(SessionEvent::Locked);
+
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Observe)
+        );
+        assert_eq!(
+            a.input().cursor.calls().last(),
+            Some(&CursorCall::ShownAt(PxPoint { x: 1900, y: 100 }))
+        );
+        assert!(!b.input().badge.is_visible());
+        assert!(b.input().injector.releases() > 0);
+    }
+
+    /// Started inside a remote (RDP) session (§1.14 edge case): the
+    /// snapshot says so, the user is told once, the hooks are never
+    /// installed and nothing is ever injected — a crossing into it is
+    /// refused because it advertises no INPUT capability.
+    #[test]
+    fn remote_session_at_startup_keeps_input_off() {
+        use yoink_testkit::FakeSessionEvents;
+
+        let a = Device::spawn_with_input("rdp-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        a.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        a.wait(|s| s.room == RoomState::Hosting);
+        let rdp = FakeInput {
+            session_events: FakeSessionEvents::new(true),
+            ..FakeInput::new()
+        };
+        let b = Device::spawn_parts(
+            TestDir::new("rdp-b"),
+            Arc::new(FakeClock::new(NOW)),
+            Some(Arc::new(FakeDisplays::new(vec![monitor(
+                "b1", 1920, 0, 3840, 1080,
+            )]))),
+            Some(rdp),
+        );
+        let started = b.wait(|s| s.remote_session);
+        assert!(started.notices.contains(&Notice::RemoteSessionUnsupported));
+        assert_eq!(b.input().capture.starts(), 0);
+        assert!(b.input().capture.modes().is_empty());
+        assert!(!a.snap().remote_session);
+
+        linked_room(&a, &b);
+        a.send(Command::SimulateCrossing {
+            target: b.id(),
+            entry: PxPoint { x: 2000, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+        let refused = a.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::ControlRefused { .. }))
+        });
+        assert_eq!(refused.control, ControlState::Local);
+        assert_eq!(b.snap().control, ControlState::Local);
+        assert!(b.input().injector.injected().is_empty());
+        assert_eq!(b.input().capture.starts(), 0);
+    }
+
     /// A link that dies mid-session needs no `Leave`: `ControlDown`
     /// (and the dead channel's `InputDown`) drive `on_link_down` and
     /// both ends land on `Local` fail-open (§1.12).

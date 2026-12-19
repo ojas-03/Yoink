@@ -5,11 +5,9 @@
 //! screen edge (needed for the held-button overshoot trigger and for
 //! `Remote` motion).
 //!
-//! The window is deliberately generic message-only plumbing: T8's
-//! `sys_events` will register `WTSRegisterSessionNotification` and
-//! handle `WM_WTSSESSION_CHANGE`/`WM_POWERBROADCAST` on this same window
-//! and pump rather than running a third thread (§1.14). To add them,
-//! extend [`input_wnd_proc`]'s message dispatch.
+//! Session and power notifications do not ride this window: it exists
+//! only while capture runs and, being message-only, never receives
+//! broadcasts (see `sys_events`).
 //!
 //! Callback discipline matches the hooks: `catch_unwind` around the
 //! wndproc (I5), atomics and a `Copy` ring push only (I4).
@@ -220,8 +218,7 @@ unsafe extern "system" fn input_wnd_proc(
             handle_input(lparam);
             return LRESULT(0);
         }
-        // SAFETY: default processing for everything not consumed —
-        // T8's sys_events extends this dispatch on the same window.
+        // SAFETY: default processing for everything not consumed.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }))
     .unwrap_or(LRESULT(0))

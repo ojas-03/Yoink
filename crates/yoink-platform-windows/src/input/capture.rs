@@ -6,7 +6,7 @@
 //! * `yoink-input` — both LL hooks, the message pump, the liveness
 //!   probes and the stall watch (`hooks.rs`).
 //! * `yoink-input-raw` — the message-only `RIDEV_INPUTSINK` window
-//!   (`raw.rs`); T8's `sys_events` reuses this window and pump.
+//!   (`raw.rs`).
 //! * `yoink-input-drain` — pops the three SPSC rings and `try_send`s
 //!   into the sink, and emits [`CaptureEvent::WatchdogTripped`] on the
 //!   rising edge of the fail-open flag. Polling the rings is cheap;
