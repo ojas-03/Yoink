@@ -255,6 +255,13 @@ struct Engine {
     next_attempt: u64,
     /// Member: the redialer to the host.
     host_link: Option<HostLink>,
+    /// Acting host: the higher-ranked devices the current probe targets
+    /// (ADR 0009 §1.8), so a probe's dialed connection is adopted.
+    probe_peers: BTreeSet<DeviceId>,
+    /// Acting host: the next [`Clock::now_ms`] at which probes may go
+    /// out — [`RANK_PROBE_INTERVAL_MS`](crate::room::RANK_PROBE_INTERVAL_MS)
+    /// apart.
+    next_probe_ms: u64,
     /// The QUIC endpoint; `None` without an identity or if binding failed.
     endpoint: Option<Arc<TransportEndpoint>>,
     /// The bound port.
@@ -302,6 +309,10 @@ struct Engine {
     /// sessions' real writers open. See `Command::JamControlQueue`.
     #[cfg(test)]
     jammed: Vec<JammedQueue>,
+    /// Test builds: peers this device refuses links to. See
+    /// `Command::SimulateBlock`.
+    #[cfg(test)]
+    blocked: BTreeSet<DeviceId>,
 }
 
 use net::NetEvent;
@@ -430,6 +441,8 @@ impl Engine {
             pending_pairing: None,
             next_attempt: 0,
             host_link: None,
+            probe_peers: BTreeSet::new(),
+            next_probe_ms: 0,
             endpoint: None,
             listen_port: None,
             accept_task: None,
@@ -451,6 +464,8 @@ impl Engine {
             tamper: None,
             #[cfg(test)]
             jammed: Vec::new(),
+            #[cfg(test)]
+            blocked: BTreeSet::new(),
         };
         // One notice per kind of startup problem is enough.
         for notice in notices {
@@ -579,6 +594,8 @@ impl Engine {
             Command::JamControlQueue { to } => self.jam_control_queue(to),
             #[cfg(test)]
             Command::SetCapabilities(caps) => self.local_caps = caps,
+            #[cfg(test)]
+            Command::SimulateBlock { peer, blocked } => self.simulate_block(peer, blocked),
         }
     }
 
@@ -815,6 +832,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::JamControlQueue { .. } => "JamControlQueue",
         #[cfg(test)]
         Command::SetCapabilities(_) => "SetCapabilities",
+        #[cfg(test)]
+        Command::SimulateBlock { .. } => "SimulateBlock",
     }
 }
 
@@ -1786,6 +1805,73 @@ mod tests {
         assert!(rejoined.roster[0].is_host);
         assert!(!drain(&second.events).iter().any(is_join_requested));
         first.wait(|s| s.roster.iter().all(|m| m.online));
+    }
+
+    /// The original host only blipped: it keeps hosting while the
+    /// partitioned member walks and promotes over it. When the links
+    /// heal, the acting host's next §1.8 probe reaches the original,
+    /// its probe `JoinRequest` is approved, and it steps back down into
+    /// the original host — the room converges without anyone being
+    /// asked.
+    #[test]
+    fn headless_blipped_original_host_absorbs_acting_host() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        // Cut the pair both ways: the member's host link drops and its
+        // redialer cannot get back, so the member walks and promotes.
+        let (host_id, member_id) = (host.id(), member.id());
+        host.send(Command::SimulateBlock {
+            peer: member_id,
+            blocked: true,
+        });
+        member.send(Command::SimulateBlock {
+            peer: host_id,
+            blocked: true,
+        });
+        member.wait(|s| s.room == RoomState::Reconnecting);
+        member.clock.advance(Duration::from_secs(3));
+        member.wait(|s| s.room == RoomState::Hosting);
+        host.wait(|s| {
+            s.room == RoomState::Hosting
+                && s.roster
+                    .iter()
+                    .any(|m| m.device_id == member_id && !m.online)
+        });
+
+        // The partition heals. The acting host's probe beat dials the
+        // original host, is let back in as a member and hands over to
+        // nobody (the original was already hosting).
+        host.send(Command::SimulateBlock {
+            peer: member_id,
+            blocked: false,
+        });
+        member.send(Command::SimulateBlock {
+            peer: host_id,
+            blocked: false,
+        });
+        member.clock.advance(Duration::from_millis(
+            crate::room::RANK_PROBE_INTERVAL_MS + 1_000,
+        ));
+        let joined = member.wait(|s| s.room == RoomState::Joined);
+        assert!(
+            joined
+                .roster
+                .iter()
+                .any(|m| m.is_host && m.device_id == host_id)
+        );
+        assert!(
+            joined
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostReclaimed { .. }))
+        );
+        assert!(member.snap().pending_joins.is_empty());
+        assert!(host.snap().pending_joins.is_empty());
+        assert!(!drain(&host.events).iter().any(is_join_requested));
+        assert!(!drain(&member.events).iter().any(is_join_requested));
+        host.wait(|s| s.roster.iter().all(|m| m.online));
     }
 
     /// A two-device room promotes its only member: it hosts alone and
