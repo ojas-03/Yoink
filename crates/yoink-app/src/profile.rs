@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::anyhow;
-use yoink_core::{AppPaths, EngineConfig, SecretStore};
+use yoink_core::{AppPaths, EngineConfig, InputDevices, SecretStore};
 use yoink_platform_windows::WinDisplays;
 
 /// The environment variable that selects a developer profile.
@@ -91,13 +91,15 @@ impl Launch {
     }
 
     /// The engine configuration for this launch, with the real display
-    /// enumeration wired in for layout sync.
+    /// enumeration (layout sync) and input stack (input sharing) wired
+    /// in.
     pub fn engine_config(&self, secrets: Arc<dyn SecretStore>) -> anyhow::Result<EngineConfig> {
         let Some(name) = &self.dev_profile else {
             let paths = AppPaths::detect()
                 .ok_or_else(|| anyhow!("cannot find the user's AppData folders"))?;
             let mut config = EngineConfig::production(paths, secrets);
             config.displays = Some(Arc::new(WinDisplays::new()));
+            config.input = input_stack(&config.paths);
             return Ok(config);
         };
         let local = std::env::var_os("LOCALAPPDATA")
@@ -111,8 +113,19 @@ impl Launch {
         // Two profiles on one PC cannot share the default port.
         config.bind_addr.set_port(0);
         config.displays = Some(Arc::new(WinDisplays::new()));
+        config.input = input_stack(&config.paths);
         Ok(config)
     }
+}
+
+/// The Win32 input stack, or `None` — input sharing off, everything
+/// else working — when it cannot start safely.
+fn input_stack(paths: &AppPaths) -> Option<InputDevices> {
+    yoink_platform_windows::input_devices(paths.local_data_dir.clone())
+        .inspect_err(|e| {
+            tracing::warn!(error = %e, "input sharing is off: session notifications could not start");
+        })
+        .ok()
 }
 
 /// `raw` if it is a usable profile name: 1 to 32 ASCII letters, digits,
@@ -156,6 +169,8 @@ mod tests {
                 .engine_config(Arc::new(yoink_platform_windows::DpapiSecretStore))
                 .unwrap();
             assert_eq!(config.bind_addr.port(), 0);
+            // Input sharing is wired in: the real stack starts here.
+            assert!(config.input.is_some());
             assert!(
                 config.paths.config_toml().starts_with(
                     PathBuf::from(std::env::var_os("LOCALAPPDATA").unwrap())
