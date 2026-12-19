@@ -3,7 +3,7 @@
 //! switch and the two hotkeys), and the paired devices with what each
 //! may do.
 
-use yoink_core::{Command, DevicePermissions, Hotkey, Settings, Snapshot};
+use yoink_core::{Command, DevicePermissions, Hotkey, MapPlacement, Settings, Snapshot};
 use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId};
 
 use crate::display_name;
@@ -183,6 +183,9 @@ pub struct SettingsViewModel {
     /// The global switch (I9): paired devices may control this PC only
     /// while on, whatever their own permission says.
     pub allow_control: bool,
+    /// Where the topology mini-map sits while a peer controls this PC
+    /// (phase-3b §P3b-B).
+    pub minimap_placement: MapPlacement,
     /// The take-back-control hotkey as `ctrl+alt+shift+h`.
     pub panic_hotkey: String,
     /// The lock-cursor hotkey as `ctrl+alt+l`.
@@ -230,6 +233,7 @@ impl SettingsViewModel {
             sharing_paused: s.settings.sharing_paused,
             close_to_tray: s.settings.close_to_tray,
             allow_control: s.settings.allow_control,
+            minimap_placement: s.settings.minimap_placement,
             panic_hotkey: s.settings.panic_hotkey.to_string(),
             lock_cursor_hotkey: s.settings.lock_cursor_hotkey.to_string(),
             remote_session: s.remote_session,
@@ -250,6 +254,7 @@ mod tests {
         let mut s = snapshot();
         let vm = SettingsViewModel::from_snapshot(&s);
         assert!(vm.allow_control);
+        assert_eq!(vm.minimap_placement, MapPlacement::TopCentre);
         assert_eq!(vm.panic_hotkey, "ctrl+alt+shift+h");
         assert_eq!(vm.lock_cursor_hotkey, "ctrl+alt+l");
         assert!(!vm.remote_session);

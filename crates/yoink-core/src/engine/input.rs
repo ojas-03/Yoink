@@ -25,7 +25,8 @@ use crate::contract::Notice;
 use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase, ProbeSummary};
 use crate::edge::EdgeInputs;
 use crate::layout::LayoutMachine;
-use crate::layout_wire::proto_device;
+use crate::layout_wire::{layout_device, proto_device};
+use crate::minimap::MinimapScene;
 use crate::persistence::{DevicePermissions, PersistedSettings};
 
 /// Ordered messages queued while a peer's `input_out` channel is still
@@ -33,6 +34,29 @@ use crate::persistence::{DevicePermissions, PersistedSettings};
 /// `Leave`). Past this they drop — an `Enter` lost means the attempt's
 /// deadline cleans up anyway.
 const INPUT_PENDING_MAX: usize = 8;
+
+/// How often the mini-map's cursor dot may move: about 30 updates a
+/// second (phase-3b §P3b-B). Motion datagrams arrive far faster, and
+/// every `set_cursor` crosses to the overlay's window thread.
+const MINIMAP_CURSOR_MS: u64 = 33;
+
+/// The state behind the topology mini-map while it is up (phase-3b
+/// §P3b-B): `Some` exactly while the control machine is `ControlledBy`
+/// — the badge's lifetime. The scene is rebuilt once per layout change;
+/// the projection it carries maps the injected cursor position into the
+/// map's `0..1` space.
+pub(super) struct Minimap {
+    /// The scene the overlay was last given plus its px→scene
+    /// projection.
+    map: MinimapScene,
+    /// When the last `set_cursor` went out; `None` until the first one,
+    /// which always passes the throttle.
+    last_cursor_ms: Option<u64>,
+    /// A point the throttle held back; flushed on the next control tick
+    /// so the dot lands where the cursor rested, not where it last made
+    /// the window.
+    pending_cursor: Option<(f32, f32)>,
+}
 
 /// The owned halves of [`ControlInputs`] — `online` and `names` live
 /// inside the room machine and `per_device` is stored hex-keyed, so a
@@ -262,6 +286,24 @@ impl Engine {
     pub(super) fn on_control_tick(&mut self) {
         let now = self.clock.now_ms();
         self.drive_control_ctx(|machine, ctx| machine.tick(now, ctx));
+        // Tail-flush the mini-map dot: without it the last motion of a
+        // burst stays throttled and the resting position never draws.
+        let point = self.minimap.as_mut().and_then(|minimap| {
+            (minimap.pending_cursor.is_some()
+                && minimap
+                    .last_cursor_ms
+                    .is_none_or(|last| now.saturating_sub(last) >= MINIMAP_CURSOR_MS))
+            .then(|| minimap.pending_cursor.take())
+            .flatten()
+        });
+        if let Some((x, y)) = point {
+            if let Some(input) = &mut self.input {
+                input.overlay.set_cursor(x, y);
+            }
+            if let Some(minimap) = &mut self.minimap {
+                minimap.last_cursor_ms = Some(now);
+            }
+        }
     }
 
     /// A capture event from the input thread: input events feed the
@@ -556,6 +598,13 @@ impl Engine {
                         },
                         None => false,
                     };
+                    // P3b-B: the map's dot follows the injected cursor —
+                    // a move's target or the position a button lands at.
+                    if let InputEvent::MouseMove { x, y } | InputEvent::MouseButton { x, y, .. } =
+                        event
+                    {
+                        self.minimap_cursor(PxPoint { x, y });
+                    }
                     if blocked {
                         pending.extend(
                             self.control
@@ -601,8 +650,114 @@ impl Engine {
                 }
             }
         }
+        self.sync_minimap();
         self.reap_input_channels();
         self.dirty = true;
+    }
+
+    /// Keeps the topology mini-map aligned with the control phase
+    /// (phase-3b §P3b-B): shown exactly while `ControlledBy` — the same
+    /// lifetime the badge's `Badge` actions give it — so every end path
+    /// (panic, lock, link loss, return) takes it down with the session.
+    /// Best-effort like the badge: a missing overlay window just means
+    /// no map.
+    pub(super) fn sync_minimap(&mut self) {
+        let controlled = matches!(
+            self.control.as_ref().map(ControlMachine::phase),
+            Some(ControlPhase::ControlledBy { .. })
+        );
+        match (self.minimap.is_some(), controlled) {
+            // Session granted: build the scene for the current layout
+            // and put the map up under the badge.
+            (false, true) => {
+                if let Some(map) = self.build_minimap_scene() {
+                    if let Some(input) = &mut self.input {
+                        input.overlay.set_placement(self.settings.minimap_placement);
+                        input.overlay.set_scene(map.scene.clone());
+                        input.overlay.show();
+                    }
+                    self.minimap = Some(Minimap {
+                        map,
+                        last_cursor_ms: None,
+                        pending_cursor: None,
+                    });
+                }
+            }
+            // Any end path: the map comes down with the session.
+            (true, false) => {
+                if let Some(input) = &mut self.input {
+                    input.overlay.hide();
+                }
+                self.minimap = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Rebuilds the shown mini-map's scene after the layout or a
+    /// display map changed under it (a `LayoutSync` or a display report
+    /// moved device boxes, monitors or links). Called from
+    /// `apply_layout`, the only path either changes on.
+    pub(super) fn rebuild_minimap(&mut self) {
+        if self.minimap.is_none() {
+            return;
+        }
+        match self.build_minimap_scene() {
+            Some(map) => {
+                if let Some(input) = &mut self.input {
+                    input.overlay.set_scene(map.scene.clone());
+                }
+                if let Some(minimap) = &mut self.minimap {
+                    minimap.map = map;
+                }
+            }
+            // Nothing drawable left — every device fell out of the
+            // layout. The map comes down until geometry returns.
+            None => {
+                if let Some(input) = &mut self.input {
+                    input.overlay.hide();
+                }
+                self.minimap = None;
+            }
+        }
+    }
+
+    /// The mini-map's scene for the current layout and display map, or
+    /// `None` when there is nothing to draw. This device is the held
+    /// one: the map is only ever up while it is `ControlledBy`.
+    fn build_minimap_scene(&self) -> Option<MinimapScene> {
+        let self_id = self.identity.as_ref()?.device_id();
+        MinimapScene::build(
+            self.layout.layout(),
+            self.layout.displays(),
+            &layout_device(self_id),
+        )
+    }
+
+    /// Pushes the injected cursor position to the mini-map's dot,
+    /// throttled to [`MINIMAP_CURSOR_MS`] (phase-3b §P3b-B). A point the
+    /// window held back is kept and flushed on the next control tick,
+    /// so the dot never stalls one suppressed update behind the resting
+    /// cursor.
+    fn minimap_cursor(&mut self, at: PxPoint) {
+        let now = self.clock.now_ms();
+        let Some(minimap) = &mut self.minimap else {
+            return;
+        };
+        let Some((x, y)) = minimap.map.cursor_at(at) else {
+            return;
+        };
+        if minimap
+            .last_cursor_ms
+            .is_none_or(|last| now.saturating_sub(last) >= MINIMAP_CURSOR_MS)
+        {
+            minimap.last_cursor_ms = Some(now);
+            if let Some(input) = &mut self.input {
+                input.overlay.set_cursor(x, y);
+            }
+        } else {
+            minimap.pending_cursor = Some((x, y));
+        }
     }
 
     /// Queues `msg` on the peer's input channel (best-effort ordered

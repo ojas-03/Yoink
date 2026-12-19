@@ -12,6 +12,7 @@ pub mod edge;
 mod engine;
 pub mod layout;
 pub mod layout_wire;
+pub mod minimap;
 pub mod persistence;
 pub mod room;
 pub mod succession;
@@ -24,7 +25,7 @@ pub use contract::{
 
 /// The platform types needed to start the engine, re-exported so the
 /// binary needs no direct `yoink-platform` dependency.
-pub use yoink_platform::{AppPaths, Displays, Hotkey, InputDevices, SecretStore};
+pub use yoink_platform::{AppPaths, Displays, Hotkey, InputDevices, MapPlacement, SecretStore};
 
 pub use control::{
     ControlAction, ControlInputs, ControlMachine, ControlPhase, ENTER_DEADLINE_MS, PROBE_SAMPLES,

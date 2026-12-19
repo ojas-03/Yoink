@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use yoink_core::{ControlState, DeviceInfo, Hotkey, RoomState, Settings, Snapshot};
+use yoink_core::{ControlState, DeviceInfo, Hotkey, MapPlacement, RoomState, Settings, Snapshot};
 use yoink_proto::{CertFingerprint, DeviceId};
 
 /// A device id whose bytes are all `n`.
@@ -49,6 +49,7 @@ pub(crate) fn snapshot() -> Snapshot {
             allow_control: true,
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+            minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
         },
     }

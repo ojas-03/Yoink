@@ -1890,6 +1890,9 @@ impl Engine {
         // The layout just moved: legs re-validate their link direction
         // (I9 check 3) and `vpos` re-anchors (§1.9).
         self.drive_control_ctx(|machine, ctx| machine.on_layout(ctx));
+        // A `LayoutSync` or display report may also have moved the
+        // room's geometry: rebuild a shown mini-map's scene (P3b-B).
+        self.rebuild_minimap();
         self.dirty = true;
     }
 

@@ -291,6 +291,9 @@ struct Engine {
     /// The local cursor's last reported position, kept so local
     /// button-ups on a `Remote` return go where the cursor is.
     cursor_pos: yoink_layout::PxPoint,
+    /// The topology mini-map's state while it is up (phase-3b §P3b-B);
+    /// `Some` exactly while the control machine is `ControlledBy`.
+    minimap: Option<input::Minimap>,
     /// The §1.10 edge trigger fed by raw capture deltas; its crossings
     /// drive the control machine.
     edge: crate::edge::EdgeTrigger,
@@ -533,6 +536,7 @@ impl Engine {
             control,
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
+            minimap: None,
             edge: crate::edge::EdgeTrigger::new(),
             last_crossing: None,
             cross_cooldown: None,
@@ -710,6 +714,14 @@ impl Engine {
                 panic_hotkey: self.settings.panic_hotkey,
                 lock_cursor_hotkey: hotkey,
             }),
+            Command::SetMinimapPlacement(placement) => {
+                self.update_settings(|s| s.minimap_placement = placement);
+                // The overlay keeps it for the next show; while the map
+                // is up it repositions at once (P3b-B).
+                if let Some(input) = &mut self.input {
+                    input.overlay.set_placement(placement);
+                }
+            }
             // A runtime toggle: §1.10 suppresses edge crossings while
             // the cursor is locked.
             Command::SetCursorLocked(locked) => {
@@ -805,6 +817,9 @@ impl Engine {
             Ok((identity, _moved)) => {
                 self.links = LinkRegistry::new(identity.device_id());
                 self.control = Some(crate::control::ControlMachine::new(identity.device_id()));
+                // The fresh machine is `Local` again: drop the mini-map
+                // without waiting for the next drive to notice.
+                self.sync_minimap();
                 self.identity = Some(identity);
                 self.identity_corrupted = false;
                 self.dirty = true;
@@ -916,6 +931,7 @@ impl Engine {
             allow_control: self.settings.allow_control,
             panic_hotkey: self.settings.panic_hotkey,
             lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
+            minimap_placement: self.settings.minimap_placement,
             per_device,
         };
         // Phase-3 §1.14: capture and injection are unavailable in a
@@ -993,6 +1009,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetAllowControl(_) => "SetAllowControl",
         Command::SetPanicHotkey(_) => "SetPanicHotkey",
         Command::SetLockCursorHotkey(_) => "SetLockCursorHotkey",
+        Command::SetMinimapPlacement(_) => "SetMinimapPlacement",
         Command::SetCursorLocked(_) => "SetCursorLocked",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         Command::ReplaceLayout { .. } => "ReplaceLayout",
@@ -4277,6 +4294,165 @@ mod tests {
         );
         assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
+    }
+
+    /// P3b-B: the mini-map rides the badge's lifetime — the grant puts
+    /// the room's scene up at the persisted placement with this device
+    /// held, and the homeward crossing drops it with the badge.
+    #[test]
+    fn minimap_shown_while_controlled_hidden_on_return() {
+        use yoink_platform::{CaptureEvent, InputEvent, MapPlacement};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        // The grant's scene landed: both devices' boxes, this device
+        // held, shown at the persisted top-centre placement.
+        wait_for(|| b.input().overlay.is_visible().then_some(()));
+        assert!(b.input().badge.is_visible());
+        let scenes = b.input().overlay.scenes();
+        assert_eq!(scenes.len(), 1);
+        let scene = &scenes[0];
+        assert_eq!(scene.devices.len(), 2);
+        let held: Vec<_> = scene.devices.iter().filter(|d| d.held).collect();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].device, layout_device(b.id()));
+        assert_eq!(scene.links.len(), 1);
+        assert_eq!(b.input().overlay.placements(), [MapPlacement::TopCentre]);
+
+        // Home: inward to re-arm, then back over b1's left edge. The
+        // session ends on both sides and the map drops with the badge.
+        let push = |event| a.input().capture.push_event(CaptureEvent::Input(event));
+        push(InputEvent::MouseDelta { dx: 30, dy: 0 });
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2030, y: 100 })
+                .then_some(())
+        });
+        push(InputEvent::MouseDelta { dx: -200, dy: 0 });
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        assert!(!b.input().overlay.is_visible());
+        assert!(!b.input().badge.is_visible());
+    }
+
+    /// P3b-B: an injected `MouseMove` moves the map's dot — mapped into
+    /// the scene's `0..1` space inside this device's own box — but the
+    /// updates are throttled: two moves inside one window send once.
+    #[test]
+    fn minimap_follows_injected_motion_throttled() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        wait_for(|| b.input().overlay.is_visible().then_some(()));
+
+        let push = |dx| {
+            a.input()
+                .capture
+                .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx, dy: 0 }));
+        };
+        push(5);
+        push(5);
+        // Both injections landed, inside one throttle window: one dot
+        // update, inside this device's own box.
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2010, y: 100 })
+                .then_some(())
+        });
+        let cursors = b.input().overlay.cursors();
+        assert_eq!(cursors.len(), 1);
+        let (x, y) = cursors[0];
+        let scene = &b.input().overlay.scenes()[0];
+        let this = scene
+            .devices
+            .iter()
+            .find(|d| d.device == layout_device(b.id()))
+            .unwrap();
+        assert!(
+            x >= this.rect.x
+                && x <= this.rect.x + this.rect.w
+                && y >= this.rect.y
+                && y <= this.rect.y + this.rect.h,
+            "({x},{y}) not in {:?}",
+            this.rect
+        );
+
+        // Once the throttle window passes, the next move lands.
+        b.clock.advance(Duration::from_millis(100));
+        push(5);
+        wait_for(|| (b.input().overlay.cursors().len() == 2).then_some(()));
+    }
+
+    /// A point the throttle held back still lands: the control tick
+    /// flushes it so the resting cursor position is never lost
+    /// (phase-3b §P3b-B).
+    #[test]
+    fn minimap_cursor_tail_flushes_on_tick() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        wait_for(|| b.input().overlay.is_visible().then_some(()));
+
+        // Two moves inside one throttle window: the first goes out,
+        // the second is held as pending.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| (b.input().overlay.cursors().len() == 1).then_some(()));
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2010, y: 100 })
+                .then_some(())
+        });
+        assert_eq!(b.input().overlay.cursors().len(), 1);
+
+        // Past the throttle window, the next control tick flushes the
+        // pending point (the tick is the real 250 ms session ping).
+        b.clock.advance(Duration::from_millis(100));
+        wait_for(|| (b.input().overlay.cursors().len() == 2).then_some(()));
+    }
+
+    /// P3b-B: a `ReplaceLayout` under a live session rebuilds the shown
+    /// scene — the moved device box reaches the overlay.
+    #[test]
+    fn minimap_scene_rebuilds_on_layout_change() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        wait_for(|| (b.input().overlay.scenes().len() == 1).then_some(()));
+        let before = b.input().overlay.scenes()[0].clone();
+
+        // Move a's node; the revision bumps, the link stays put.
+        let converged = a.snap();
+        let mut moved = converged.layout.clone();
+        moved.positions.get_mut(&layout_device(a.id())).unwrap().x += 2000.0;
+        a.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+        b.wait(|s| s.layout.revision > converged.layout.revision);
+        wait_for(|| (b.input().overlay.scenes().len() == 2).then_some(()));
+        let after = &b.input().overlay.scenes()[1];
+        assert_ne!(*after, before);
+        // Still every device, still this device held.
+        assert_eq!(after.devices.len(), 2);
+        assert!(
+            after
+                .devices
+                .iter()
+                .any(|d| d.device == layout_device(b.id()) && d.held)
+        );
     }
 
     /// §1.6: the grant hides the cursor under the shim and parks it; a
