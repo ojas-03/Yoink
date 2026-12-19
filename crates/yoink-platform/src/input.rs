@@ -691,6 +691,49 @@ pub enum MapPlacement {
     LeftMiddle,
 }
 
+/// A drawn guest cursor on the target's screen (phase-3b §P3b-C, ADR
+/// 0011): a coloured arrow plus the controller's device name at its last
+/// motion position in this device's screen pixels. `color` is a 0xRRGGBB
+/// value from [`guest_color`] so every surface uses the same assignment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GuestSprite {
+    /// The guest controller's device.
+    pub device: yoink_layout::DeviceId,
+    /// Display name drawn under the arrow.
+    pub name: String,
+    /// Arrow colour, 0xRRGGBB.
+    pub color: u32,
+    /// Last motion position x, screen px.
+    pub x: i32,
+    /// Last motion position y, screen px.
+    pub y: i32,
+}
+
+/// The fixed 8-colour palette for guest cursors (ADR 0011), 0xRRGGBB:
+/// saturated hues that stay readable over both dark and light desktops.
+pub const GUEST_PALETTE: [u32; 8] = [
+    0xFF5F57, // red
+    0xFEBC2E, // amber
+    0x28C840, // green
+    0x00C2FF, // cyan
+    0x2F7BFF, // blue
+    0xAF52DE, // purple
+    0xFF6EC7, // pink
+    0xFF9F0A, // orange
+];
+
+/// The stable palette colour for a device id (ADR 0011): same id, same
+/// colour on every target and every run. FNV-1a over the id bytes —
+/// cheap, deterministic, no entropy requirement.
+pub fn guest_color(device: &yoink_layout::DeviceId) -> u32 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for b in device.0 {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x00000100000001B3);
+    }
+    GUEST_PALETTE[(hash % GUEST_PALETTE.len() as u64) as usize]
+}
+
 /// The topology mini-map shown while this device is `ControlledBy`
 /// (phase-3b §P3b-B): a small overlay drawing the room layout and a dot
 /// for the injected cursor. Same rules as [`SessionBadge`]: a utility
@@ -714,6 +757,13 @@ pub trait TopologyOverlay: Send {
 
     /// Where on screen the map sits; may change while it is shown.
     fn set_placement(&mut self, placement: MapPlacement);
+
+    /// Replaces the whole set of drawn guest cursors (phase-3b §P3b-C):
+    /// one sprite per guest session, at its last motion position in
+    /// screen pixels. Called at motion rate — implementations must keep
+    /// it cheap (move the window, don't repaint). An empty list clears
+    /// every sprite. Default is a no-op so simpler overlays compile.
+    fn set_guests(&mut self, _guests: Vec<GuestSprite>) {}
 }
 
 /// Whether the foreground app occupies the screen exclusively (phase-3

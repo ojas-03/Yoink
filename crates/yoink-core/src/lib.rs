@@ -19,8 +19,8 @@ pub mod succession;
 
 pub use contract::{
     Command, ControlState, CoreHandle, DEFAULT_PORT, DeviceInfo, EngineConfig, Event,
-    EventReceiver, MAX_NOTICES, Notice, RecvEventError, RoomState, RoomTarget, Settings, Snapshot,
-    TryRecvEventError,
+    EventReceiver, FloorState, MAX_NOTICES, Notice, RecvEventError, RoomState, RoomTarget,
+    Settings, Snapshot, TryRecvEventError,
 };
 
 /// The platform types needed to start the engine, re-exported so the
