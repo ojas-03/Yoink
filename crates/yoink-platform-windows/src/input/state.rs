@@ -230,6 +230,15 @@ impl SharedState {
         }
     }
 
+    /// Clears the held-modifier set and the hotkey latch: see
+    /// `InputCapture::forget_held`.
+    pub fn forget_held(&self) {
+        for held in &self.mod_held {
+            held.store(false, Ordering::Relaxed);
+        }
+        self.hotkey_latch.store(0, Ordering::SeqCst);
+    }
+
     /// The held-modifier bitmask [`hotkey::classify`] matches against.
     /// A group's bit is set while *any* of its vks is held (see
     /// [`hotkey::modifier_index`] for the slot ranges).

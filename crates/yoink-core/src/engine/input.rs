@@ -21,6 +21,7 @@ use yoink_proto::{Capabilities, DeviceId, InputMessage, MotionDatagram};
 
 use super::Engine;
 use super::net;
+use crate::contract::Notice;
 use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase, ProbeSummary};
 use crate::edge::EdgeInputs;
 use crate::layout::LayoutMachine;
@@ -91,6 +92,10 @@ fn attempt_session(phase: ControlPhase, target: DeviceId) -> Option<u32> {
         _ => None,
     }
 }
+
+/// How long a target that refused or was busy is left alone before an
+/// outward push asks it again.
+const CROSS_COOLDOWN_MS: u64 = 1_500;
 
 impl Engine {
     /// The `CaptureConfig` the current settings ask for (§1.2, §1.10).
@@ -165,6 +170,11 @@ impl Engine {
     /// The owned pieces of [`ControlInputs`].
     fn control_owned(&self) -> ControlOwned {
         let mut owned = ControlOwned::default();
+        // Paired devices first, so a notice about one that already left
+        // the room still names it; the roster's names win.
+        for peer in &self.view.trusted_peers {
+            owned.names.insert(peer.device_id, peer.name.clone());
+        }
         if let Some(room) = &self.room {
             for member in room.roster() {
                 owned.names.insert(member.device_id, member.name.clone());
@@ -307,10 +317,20 @@ impl Engine {
             _ => self.cursor_pos,
         };
         let sessions = &self.sessions;
-        let lacks_input = |peer: DeviceId| {
-            sessions
-                .get(&peer)
-                .is_some_and(|s| !s.capabilities.contains(Capabilities::INPUT))
+        let room = self.room.as_ref();
+        let now = self.clock.now_ms();
+        let cooldown = self.cross_cooldown;
+        let cannot_enter = |peer: DeviceId| {
+            let member = room.is_some_and(|room| {
+                room.roster()
+                    .iter()
+                    .any(|m| m.device_id == peer && m.online)
+            });
+            !member
+                || cooldown.is_some_and(|(target, until)| target == peer && now < until)
+                || sessions
+                    .get(&peer)
+                    .is_some_and(|s| !s.capabilities.contains(Capabilities::INPUT))
         };
         let ctx = EdgeInputs {
             layout: self.layout.layout(),
@@ -320,12 +340,12 @@ impl Engine {
             cursor_locked: self.view.cursor_locked,
             sharing_paused: self.settings.sharing_paused,
             foreground: self.input.as_ref().map(|input| &*input.foreground),
-            lacks_input: &lacks_input,
+            cannot_enter: &cannot_enter,
         };
-        let now = self.clock.now_ms();
         let Some(crossing) = self.edge.on_move(&ctx, pos, delta, now) else {
             return;
         };
+        self.last_crossing = Some(proto_device(crossing.to));
         let at = self.cursor_pos;
         self.drive_control(|machine| {
             machine.on_crossing(proto_device(crossing.to), crossing.entry, at, now)
@@ -337,6 +357,9 @@ impl Engine {
     pub(super) fn on_session_event(&mut self, event: SessionEvent) {
         tracing::info!(?event, "session event; ending input sessions");
         self.drive_control(ControlMachine::on_session_event);
+        if let Some(input) = &self.input {
+            input.capture.forget_held();
+        }
     }
 
     /// An input channel ended or failed to open (T4b review: the
@@ -556,7 +579,19 @@ impl Engine {
                         }
                     }
                 }
-                ControlAction::EmitNotice(notice) => self.raise(notice),
+                ControlAction::EmitNotice(notice) => {
+                    // A refused or busy target is not asked again on every
+                    // outward delta (the alpha saw 13 refusals a second).
+                    if matches!(
+                        notice,
+                        Notice::ControlRefused { .. } | Notice::ControlBusy { .. }
+                    ) && let Some(target) = self.last_crossing
+                    {
+                        let until = self.clock.now_ms().saturating_add(CROSS_COOLDOWN_MS);
+                        self.cross_cooldown = Some((target, until));
+                    }
+                    self.raise(notice);
+                }
                 // I6: numbers and the short peer id only.
                 ControlAction::RttSample { peer, rtt_ms } => {
                     tracing::debug!(rtt_ms, peer = %peer.short_hex(), "pong");

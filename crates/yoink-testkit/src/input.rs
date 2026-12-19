@@ -43,6 +43,8 @@ struct CaptureState {
     starts: u32,
     /// `stop` calls.
     stops: u32,
+    /// `forget_held` calls.
+    forgets: u32,
     /// Makes `start` fail with this error instead of recording.
     start_error: Option<InputError>,
 }
@@ -56,6 +58,7 @@ impl Default for CaptureState {
             configs: Vec::new(),
             starts: 0,
             stops: 0,
+            forgets: 0,
             start_error: None,
         }
     }
@@ -125,6 +128,11 @@ impl FakeInputCapture {
         lock(&self.state).stops
     }
 
+    /// `forget_held` calls (lock, unlock, suspend, resume).
+    pub fn forgets(&self) -> u32 {
+        lock(&self.state).forgets
+    }
+
     /// The beats the heartbeat handles have written so far (I1).
     pub fn beats(&self) -> u64 {
         self.beats.load(Ordering::SeqCst)
@@ -191,6 +199,10 @@ impl InputCapture for FakeInputCapture {
         let mut state = lock(&self.state);
         state.stops += 1;
         state.sink = None;
+    }
+
+    fn forget_held(&self) {
+        lock(&self.state).forgets += 1;
     }
 }
 

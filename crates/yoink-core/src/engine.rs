@@ -277,6 +277,11 @@ struct Engine {
     /// The §1.10 edge trigger fed by raw capture deltas; its crossings
     /// drive the control machine.
     edge: crate::edge::EdgeTrigger,
+    /// The target of the last crossing the edge trigger fired.
+    last_crossing: Option<DeviceId>,
+    /// A target that just refused (or was busy) and when it may be asked
+    /// again.
+    cross_cooldown: Option<(DeviceId, u64)>,
     /// The sink `InputCapture::start` is given when capture starts
     /// (phase-3 §1.4); `forward_capture` already drains its receiver
     /// into [`NetEvent::LocalInput`]. `None` without input devices.
@@ -505,6 +510,8 @@ impl Engine {
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             edge: crate::edge::EdgeTrigger::new(),
+            last_crossing: None,
+            cross_cooldown: None,
             capture_sink: None,
             report_generation: 0,
             displays_failed: false,
@@ -786,6 +793,17 @@ impl Engine {
     fn raise(&mut self, notice: Notice) {
         tracing::info!(notice = notice_kind(&notice), "notice raised");
         let notices = &mut self.view.notices;
+        // A control refusal still on screen for the same device says it
+        // already; repeated attempts must not stack banners.
+        let control = matches!(
+            notice,
+            Notice::ControlRefused { .. }
+                | Notice::ControlBusy { .. }
+                | Notice::InputBlocked { .. }
+        );
+        if control && notices.contains(&notice) {
+            return;
+        }
         if notices.len() >= MAX_NOTICES {
             let excess = notices.len() + 1 - MAX_NOTICES;
             notices.drain(..excess);
@@ -4089,6 +4107,127 @@ mod tests {
         );
         assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
+    }
+
+    /// Alpha finding: Win+L's Win key-up happens on the secure desktop,
+    /// invisible to the hooks. The phantom Win must not ride the next
+    /// crossing's `held_mods` into the target, and the hooks' own held
+    /// set (the panic hotkey's exact match, I2) is reset too.
+    #[test]
+    fn win_released_on_the_lock_screen_does_not_reach_the_next_target() {
+        use yoink_platform::{CaptureEvent, InputEvent, SessionEvent};
+
+        let (a, b) = input_room();
+        let b_id = b.id();
+        let capture = &a.input().capture;
+        let win = InputEvent::Key {
+            scan_code: 0x5b,
+            vk: 0x5b,
+            extended: true,
+            down: true,
+        };
+        capture.push_event(CaptureEvent::Input(win));
+        // Same queue as the key: once the lock shows, the key landed.
+        capture.push_event(CaptureEvent::LockCursorToggled);
+        a.wait(|s| s.cursor_locked);
+        capture.push_event(CaptureEvent::LockCursorToggled);
+        a.wait(|s| !s.cursor_locked);
+        a.input().session_events.push_event(SessionEvent::Locked);
+        a.input().session_events.push_event(SessionEvent::Unlocked);
+        wait_for(|| (capture.forgets() >= 2).then_some(()));
+
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseMove {
+            x: 1919,
+            y: 540,
+        }));
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 4, dy: 0 }));
+        b.wait(|s| s.control == ControlState::ControlledBy(a.id()));
+        a.wait(|s| s.control == ControlState::Controlling(b_id));
+        assert!(
+            !b.input().injector.injected().iter().any(|e| matches!(
+                e,
+                InputEvent::Key {
+                    vk: 0x5b,
+                    down: true,
+                    ..
+                }
+            )),
+            "a phantom Win was injected on the target"
+        );
+    }
+
+    /// Alpha finding: a device that left the room keeps its layout nodes
+    /// and links; pushing at that edge must not try to enter it (the
+    /// alpha raised a refusal naming a raw device id on every push).
+    #[test]
+    fn edge_toward_a_device_that_left_does_not_cross() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        b.send(Command::LeaveRoom);
+        a.wait(|s| s.roster.iter().all(|m| m.device_id != b.id() || !m.online));
+        let capture = &a.input().capture;
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseMove {
+            x: 1919,
+            y: 540,
+        }));
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+            dx: 30,
+            dy: 0,
+        }));
+        // Barrier on the same queue: the push has been handled.
+        capture.push_event(CaptureEvent::LockCursorToggled);
+        let after = a.wait(|s| s.cursor_locked);
+        assert_eq!(after.control, ControlState::Local);
+        assert!(
+            !after
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::ControlRefused { .. })),
+            "{:?}",
+            after.notices
+        );
+        assert_eq!(capture.modes(), [CaptureMode::Observe]);
+    }
+
+    /// Alpha finding: a refusing target was re-asked on every outward
+    /// delta, stacking a banner per push. One refusal, one banner; the
+    /// cooldown keeps further pushes from asking again.
+    #[test]
+    fn refused_crossing_raises_one_banner_and_cools_down() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        b.send(Command::SetAllowControl(false));
+        b.wait(|s| !s.settings.allow_control);
+        let capture = &a.input().capture;
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseMove {
+            x: 1919,
+            y: 540,
+        }));
+        capture.push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 4, dy: 0 }));
+        a.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::ControlRefused { .. }))
+        });
+        for _ in 0..10 {
+            // Inward then outward again: the trigger re-arms each time.
+            capture.push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: -1,
+                dy: 0,
+            }));
+            capture.push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 4, dy: 0 }));
+        }
+        capture.push_event(CaptureEvent::LockCursorToggled);
+        let after = a.wait(|s| s.cursor_locked);
+        let refusals = after
+            .notices
+            .iter()
+            .filter(|n| matches!(n, Notice::ControlRefused { .. }))
+            .count();
+        assert_eq!(refusals, 1, "{:?}", after.notices);
+        assert_eq!(after.control, ControlState::Local);
     }
 
     /// Started inside a remote (RDP) session (§1.14 edge case): the

@@ -431,6 +431,7 @@ impl ControlMachine {
                     self.phase = ControlPhase::Local;
                     let mut actions = vec![Self::send(live, InputMessage::Leave { session })];
                     actions.extend(self.restore_actions(entry));
+                    actions.push(self.close_probe(live, session, 0));
                     actions
                 } else if target == live {
                     // A second link pointing at the live target: never
@@ -902,7 +903,13 @@ impl ControlMachine {
     /// A session or power event landed (§1.14: lock, suspend, remote
     /// switch): every session ends, fail open.
     pub fn on_session_event(&mut self) -> Vec<ControlAction> {
-        self.end_all()
+        let actions = self.end_all();
+        // Keys released on the secure desktop never reach capture: the
+        // Win of Win+L would otherwise ride the next `Enter.held_mods`
+        // and stay pressed on the target.
+        self.pressed = HeldState::default();
+        self.local_pressed = HeldState::default();
+        actions
     }
 
     /// Periodic tick: `Enter` deadlines and the `SESSION_LEASE_MS`
@@ -1357,9 +1364,6 @@ impl ControlMachine {
         actions
     }
 
-    /// Ends the `ControlledBy` leg: the injector's `release_all` runs and
-    /// the badge comes down (§1.7). `send_leave` is false when the
-    /// controller already ended it.
     /// I9 check 3 and the in-use-link check (ADR 0010): whether a
     /// non-broken link from an online room member — this device counts —
     /// leads into `to`. A hop A→B→C arrives over B's link, so the link
@@ -1373,6 +1377,9 @@ impl ControlMachine {
             .any(|from| from != to && link_admits(ctx.layout, ctx.displays, &from, &to))
     }
 
+    /// Ends the `ControlledBy` leg: the injector's `release_all` runs and
+    /// the badge comes down (§1.7). `send_leave` is false when the
+    /// controller already ended it.
     fn end_controlled(&mut self, send_leave: bool) -> Vec<ControlAction> {
         let ControlPhase::ControlledBy {
             controller,
@@ -3622,6 +3629,42 @@ mod tests {
         assert_eq!(m.phase(), ControlPhase::Local);
         // Nothing to end while Local.
         assert!(m.on_consent_revoked(None).is_empty());
+    }
+
+    #[test]
+    fn session_event_forgets_keys_released_on_the_secure_desktop() {
+        let env = Env::new();
+        let mut m = machine();
+        // Win goes down; Win+L hides its release on the secure desktop.
+        m.on_local_input(key(0x5b, true), &env.inputs());
+        m.on_session_event();
+        let actions = m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        let (_, _, _, held_mods) = enter_sent(&actions);
+        assert_eq!(held_mods, 0);
+    }
+
+    #[test]
+    fn homeward_crossing_reports_the_session_summary() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_crossing(
+            device(1),
+            PxPoint { x: 998, y: 400 },
+            PxPoint { x: 0, y: 0 },
+            10,
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SessionEnded { .. }))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
     }
 
     // --- Forwarding while Remote, ping/pong ---------------------------
