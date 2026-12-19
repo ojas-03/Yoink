@@ -1,0 +1,3455 @@
+//! The control-session state machine (phase-3 plan §1.7): the pure core
+//! of input sharing. Local crossings open `Enter` requests, the target's
+//! answer drives the `Local | Entering | Remote | ControlledBy` phase,
+//! raw deltas accumulate into a target-space virtual cursor (`vpos`), and
+//! every failure path fails open — back to local input with held keys and
+//! buttons released.
+//!
+//! Like [`LayoutMachine`](crate::LayoutMachine) it is pure and
+//! deterministic: no I/O, no clock, no async. Every method takes what it
+//! needs — `now_ms`, the event and a [`ControlInputs`] snapshot of room
+//! context — and returns [`ControlAction`]s for the engine to carry out.
+//!
+//! Swallowing starts only on `Granted` (§1.7): for the whole
+//! link-up → input-up → answer path the capture stays `Observe`, so a
+//! refused Enter or a dead member dial never freezes input. At most one
+//! `Enter` is outstanding at a time — `Entering` (first session from
+//! `Local`) and `Remote.pending` (a hop in flight) share the
+//! [`ENTER_DEADLINE_MS`] budget and the answer machinery.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use yoink_layout::{
+    DeviceId as LayoutDeviceId, Direction, DisplayMap, EdgeRef, Layout, Monitor, MonitorId, PxPoint,
+};
+use yoink_platform::{CaptureMode, HeldKey, HeldState, InputEvent, MouseButton};
+use yoink_proto::{
+    BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2, DeviceId, EnterAnswer,
+    FaultKind, InputMessage, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT, MOD_RCTRL,
+    MOD_RSHIFT, MOD_RWIN, MotionDatagram, Refusal,
+};
+
+use crate::contract::{ControlState, Notice};
+use crate::layout_wire::layout_device;
+use crate::persistence::DevicePermissions;
+
+/// How long an `Enter` may stay unanswered before the attempt fails back
+/// to `Local` (§1.13): bounds the full link-up → input-up → answer path,
+/// all under `Observe`.
+pub const ENTER_DEADLINE_MS: u64 = 2_000;
+
+/// Silence after which a live session ends, fail open (§1.7). Well inside
+/// QUIC's idle timeout; the input writer's pings keep a healthy session
+/// far from this bound.
+pub const SESSION_LEASE_MS: u64 = 3_000;
+
+/// The writer's ping cadence while a session lives (§1.7). The machine
+/// never sends pings itself — the constant lives here for the writer.
+pub const SESSION_PING_MS: u64 = 250;
+
+/// Where this device's input currently goes (§1.7). Deliberate extension
+/// of spec 3.8's `Local | Remote` pair: `Entering` and `Remote.pending`
+/// model the one `Enter` allowed in flight at a time.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ControlPhase {
+    /// Input is local; no session exists or is opening.
+    Local,
+    /// A crossing fired and an `Enter` waits for the target's answer.
+    /// Capture is `Observe` for the whole wait.
+    Entering {
+        /// The device being asked.
+        target: DeviceId,
+        /// The session id this `Enter` opens.
+        session: u32,
+        /// The entry point in target space; `vpos` anchors here on
+        /// `Granted` — pre-grant deltas are never folded in.
+        entry: PxPoint,
+        /// When the attempt gives up and returns to `Local`.
+        deadline_ms: u64,
+    },
+    /// This device controls `target`'s input (capture `Swallow`, cursor
+    /// hidden, deltas accumulate into `vpos`).
+    Remote {
+        /// The device under control.
+        target: DeviceId,
+        /// The live session id.
+        session: u32,
+        /// A hop to another target with its `Enter` in flight; deltas
+        /// keep flowing to `target` until it is granted.
+        pending: Option<PendingEnter>,
+    },
+    /// `controller` controls this device's input (the badge is shown and
+    /// forwarded input is injected here).
+    ControlledBy {
+        /// The controlling device.
+        controller: DeviceId,
+        /// The live session id.
+        session: u32,
+    },
+}
+
+/// A `Remote`-to-`Remote` hop with its `Enter` still unanswered (§1.7).
+/// Shares `Entering`'s deadline budget; a refusal or timeout cancels the
+/// hop and `Remote` stays on the live target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PendingEnter {
+    /// The device the hop asked.
+    pub target: DeviceId,
+    /// The session id the hop's `Enter` opens.
+    pub session: u32,
+    /// The entry point in the hop target's space.
+    pub entry: PxPoint,
+    /// When the hop gives up and the pending state clears.
+    pub deadline_ms: u64,
+}
+
+/// Something the engine must do on behalf of the control machine.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ControlAction {
+    /// Switch the capture mode: `Observe` everywhere but `Remote`, which
+    /// swallows (§1.7 — swallow starts only on `Granted`).
+    SetCapture(CaptureMode),
+    /// Hide the local cursor under the shim (entering `Remote`).
+    HideCursor,
+    /// Destroy the shim and place the local cursor: the mapped re-entry
+    /// on a homeward crossing, else the point the first crossing fired
+    /// at (§1.6 `show_at`).
+    ShowCursorAt(PxPoint),
+    /// Make sure a direct link to `target` exists (§1.13). A stub until
+    /// T7 — the engine no-ops it while the canonical link suffices.
+    EnsurePeerLink(DeviceId),
+    /// Open the input channel to `target` (§1.1). The writer queues the
+    /// `Enter` that follows until the stream is up.
+    OpenInput(DeviceId),
+    /// Send one ordered input message to a peer.
+    SendInputMsg {
+        /// The receiver.
+        to: DeviceId,
+        /// The message.
+        msg: InputMessage,
+    },
+    /// The newest `vpos` for the live `Remote` target. The writer keeps
+    /// only the latest (latest-wins through its watch slot, §1.7) and
+    /// stamps the session and sequence number itself.
+    SendMotion(PxPoint),
+    /// Inject one forwarded input event on this device (the
+    /// `ControlledBy` side). `InputError::Blocked` from the injector is
+    /// reported back through [`ControlMachine::on_inject_blocked`].
+    Inject(InputEvent),
+    /// Inject local key-ups and button-ups for the mirrored held set
+    /// (§1.11): everything the local OS still believes is down when a
+    /// `Remote` session returns.
+    InjectLocal(HeldState),
+    /// Run the injector's `release_all` — every key and button this
+    /// device injected for a `ControlledBy` session (I3).
+    ReleaseAll,
+    /// Show or hide the "controlled by" badge: `Some(controller name)`
+    /// to show, `None` to hide (§1.15).
+    Badge(Option<String>),
+    /// Tell the user something.
+    EmitNotice(Notice),
+}
+
+/// The room context a [`ControlMachine`] method needs at call time — the
+/// I9 inputs of §1.8 plus the layout and display map. The engine builds
+/// one per call; every reference points at live room state.
+pub struct ControlInputs<'a> {
+    /// The room layout, for link-direction and broken-link checks (I9
+    /// check 3 and `on_layout`).
+    pub layout: &'a Layout,
+    /// The monitors every device last reported.
+    pub displays: &'a DisplayMap,
+    /// Device ids of online roster members (I9 check 2).
+    pub online: &'a BTreeSet<DeviceId>,
+    /// Per-peer permissions (I9 check 4); absent entries get
+    /// [`DevicePermissions::default`].
+    pub per_device: &'a BTreeMap<DeviceId, DevicePermissions>,
+    /// Display names for notices and the badge; a missing entry falls
+    /// back to the id's short hex.
+    pub names: &'a BTreeMap<DeviceId, String>,
+    /// `Settings::allow_control` — the global master switch (I9).
+    pub allow_control: bool,
+    /// `Settings::sharing_paused` — inbound `Enter` is refused `Paused`
+    /// and toggling it mid-session ends the live session (§1.7).
+    pub sharing_paused: bool,
+    /// `Snapshot::remote_session` — running under RDP (I9 check 6).
+    pub remote_session: bool,
+}
+
+impl ControlInputs<'_> {
+    /// The name to show for `peer` in notices and on the badge.
+    fn peer_name(&self, peer: &DeviceId) -> String {
+        self.names
+            .get(peer)
+            .cloned()
+            .unwrap_or_else(|| peer.short_hex())
+    }
+}
+
+/// The control-session machine. Pure: every input is a method call and
+/// every output a [`ControlAction`]. Session ids are allocated by the
+/// controller side (`u32`, incremented per attempt) and tag every
+/// message, so a late `Pong` or datagram from a dead session is dropped
+/// (I8).
+pub struct ControlMachine {
+    /// This device.
+    self_id: DeviceId,
+    /// The phase.
+    phase: ControlPhase,
+    /// Next session id to allocate on the controller side.
+    next_session: u32,
+    /// The virtual cursor in the live `Remote` target's space (§1.9).
+    vpos: PxPoint,
+    /// The target monitor currently containing `vpos` — the id whose
+    /// disappearance ends the session on a display change (§1.9).
+    vmonitor: Option<MonitorId>,
+    /// Last time an input message arrived on the live leg (§1.7 lease).
+    last_rx_ms: u64,
+    /// Newest motion datagram sequence seen on the `ControlledBy` leg;
+    /// older datagrams are stale and dropped (I8).
+    motion_in_seq: Option<u32>,
+    /// Keys and buttons the local capture reports as physically held —
+    /// the truth behind `Enter.held_mods`, updated on every local event
+    /// in every capture mode (§1.11).
+    pressed: HeldState,
+    /// Keys and buttons the local OS still believes are held — mirrored
+    /// only while capture is `Observe`, released by `InjectLocal` on the
+    /// way back to `Local` (§1.11).
+    local_pressed: HeldState,
+    /// The local cursor position when the first crossing fired — the
+    /// exit point for ends that carry no mapped re-entry.
+    home: PxPoint,
+}
+
+impl ControlMachine {
+    /// A fresh machine in `Local`, session ids starting at 1.
+    pub fn new(self_id: DeviceId) -> Self {
+        Self {
+            self_id,
+            phase: ControlPhase::Local,
+            next_session: 1,
+            vpos: PxPoint::default(),
+            vmonitor: None,
+            last_rx_ms: 0,
+            motion_in_seq: None,
+            pressed: HeldState::default(),
+            local_pressed: HeldState::default(),
+            home: PxPoint::default(),
+        }
+    }
+
+    /// The current phase.
+    pub fn phase(&self) -> ControlPhase {
+        self.phase
+    }
+
+    /// The phase mapped to the snapshot's [`ControlState`].
+    pub fn control_state(&self) -> ControlState {
+        match self.phase {
+            ControlPhase::Local => ControlState::Local,
+            ControlPhase::Entering { target, .. } => ControlState::Entering(target),
+            ControlPhase::Remote { target, .. } => ControlState::Controlling(target),
+            ControlPhase::ControlledBy { controller, .. } => ControlState::ControlledBy(controller),
+        }
+    }
+
+    /// The virtual cursor in the live `Remote` target's space.
+    /// Meaningless in every other phase.
+    pub fn vpos(&self) -> PxPoint {
+        self.vpos
+    }
+
+    /// A resolved edge crossing (§1.10's trigger output): `target` is the
+    /// device entered and `entry` the landing point in its space. `at` is
+    /// the local cursor position at fire time — remembered as the exit
+    /// point for ends that carry no mapped re-entry. A crossing to
+    /// `self_id` while `Remote` is the homeward path back to `Local`; a
+    /// crossing to the current target is a no-op, and a second crossing
+    /// while one `Enter` is outstanding is ignored (§1.7).
+    pub fn on_crossing(
+        &mut self,
+        target: DeviceId,
+        entry: PxPoint,
+        at: PxPoint,
+        now_ms: u64,
+    ) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::Local => {
+                if target == self.self_id {
+                    return Vec::new();
+                }
+                self.home = at;
+                let session = self.alloc_session();
+                self.phase = ControlPhase::Entering {
+                    target,
+                    session,
+                    entry,
+                    deadline_ms: now_ms.saturating_add(ENTER_DEADLINE_MS),
+                };
+                self.open_enter(target, session, entry)
+            }
+            ControlPhase::Remote {
+                target: live,
+                session,
+                pending: None,
+            } => {
+                if target == self.self_id {
+                    // Homeward crossing: leave the target and restore the
+                    // cursor at the mapped re-entry point.
+                    self.vmonitor = None;
+                    self.phase = ControlPhase::Local;
+                    let mut actions = vec![Self::send(live, InputMessage::Leave { session })];
+                    actions.extend(self.restore_actions(entry));
+                    actions
+                } else if target == live {
+                    // A second link pointing at the live target: never
+                    // re-`Enter` it (§1.7).
+                    Vec::new()
+                } else {
+                    let hop = self.alloc_session();
+                    let pending = PendingEnter {
+                        target,
+                        session: hop,
+                        entry,
+                        deadline_ms: now_ms.saturating_add(ENTER_DEADLINE_MS),
+                    };
+                    self.phase = ControlPhase::Remote {
+                        target: live,
+                        session,
+                        pending: Some(pending),
+                    };
+                    self.open_enter(target, hop, entry)
+                }
+            }
+            // Entering, ControlledBy, or a hop already in flight: at most
+            // one `Enter` is outstanding at a time.
+            _ => Vec::new(),
+        }
+    }
+
+    /// An ordered input message arrived from `from` (§1.1). Session tags
+    /// are checked everywhere: a message naming a session or peer that is
+    /// not the live leg is dropped untouched (I8).
+    pub fn on_input(
+        &mut self,
+        from: DeviceId,
+        msg: &InputMessage,
+        now_ms: u64,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        match *msg {
+            InputMessage::Enter {
+                session, held_mods, ..
+            } => self.answer_enter(from, session, held_mods, now_ms, ctx),
+            InputMessage::EnterAnswer { session, answer } => {
+                self.on_answer(from, session, answer, now_ms, ctx)
+            }
+            InputMessage::Leave { session } => self.on_leave(from, session, ctx),
+            InputMessage::Ping {
+                session,
+                seq,
+                sent_ms,
+            } => {
+                if self.live_session(from) == Some(session) {
+                    self.last_rx_ms = now_ms;
+                    vec![Self::send(
+                        from,
+                        InputMessage::Pong {
+                            session,
+                            seq,
+                            sent_ms,
+                        },
+                    )]
+                } else {
+                    Vec::new()
+                }
+            }
+            InputMessage::Pong { session, .. } => {
+                if self.live_session(from) == Some(session) {
+                    self.last_rx_ms = now_ms;
+                }
+                Vec::new()
+            }
+            InputMessage::Fault { session, kind } => self.on_fault(from, session, kind, ctx),
+            InputMessage::Key {
+                session,
+                scan_code,
+                vk,
+                extended,
+                down,
+            } => {
+                if !self.controlled_by(from, session) {
+                    return Vec::new();
+                }
+                self.last_rx_ms = now_ms;
+                vec![ControlAction::Inject(InputEvent::Key {
+                    scan_code,
+                    vk,
+                    extended,
+                    down,
+                })]
+            }
+            InputMessage::Button {
+                session,
+                button,
+                down,
+                x,
+                y,
+            } => {
+                if !self.controlled_by(from, session) {
+                    return Vec::new();
+                }
+                let Some(button) = button_from_code(button) else {
+                    return Vec::new();
+                };
+                self.last_rx_ms = now_ms;
+                vec![ControlAction::Inject(InputEvent::MouseButton {
+                    button,
+                    down,
+                    x,
+                    y,
+                })]
+            }
+            InputMessage::Wheel { session, dx, dy } => {
+                if !self.controlled_by(from, session) {
+                    return Vec::new();
+                }
+                self.last_rx_ms = now_ms;
+                vec![ControlAction::Inject(InputEvent::Wheel { dx, dy })]
+            }
+            // The `Hello` exchange is the channel acceptor's business.
+            InputMessage::Hello(_) | InputMessage::HelloReject { .. } => Vec::new(),
+        }
+    }
+
+    /// A motion datagram arrived from `from` (§1.1). Only the live
+    /// `ControlledBy` leg accepts them: wrong session or a sequence that
+    /// is not newer than the last one seen is a stale drop (I8).
+    pub fn on_motion(
+        &mut self,
+        from: DeviceId,
+        motion: MotionDatagram,
+        now_ms: u64,
+    ) -> Vec<ControlAction> {
+        if !self.controlled_by(from, motion.session) {
+            return Vec::new();
+        }
+        if self.motion_in_seq.is_some_and(|last| motion.seq <= last) {
+            return Vec::new();
+        }
+        self.motion_in_seq = Some(motion.seq);
+        self.last_rx_ms = now_ms;
+        vec![ControlAction::Inject(InputEvent::MouseMove {
+            x: motion.x,
+            y: motion.y,
+        })]
+    }
+
+    /// A local capture event (§1.11): keys and buttons mirror into
+    /// `pressed` always and into `local_pressed` while capture is
+    /// `Observe`. While `Remote`, keys, buttons and wheel are forwarded
+    /// to the live target and raw deltas accumulate into `vpos`, clamped
+    /// to the target's monitor union (§1.9). Deltas while `Entering` are
+    /// never folded — `vpos` anchors at `entry` on `Granted`.
+    pub fn on_local_input(
+        &mut self,
+        event: InputEvent,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        match event {
+            InputEvent::Key {
+                scan_code,
+                vk,
+                extended,
+                down,
+            } => {
+                let key = HeldKey {
+                    scan_code,
+                    vk,
+                    extended,
+                };
+                if down {
+                    self.pressed.keys.insert(key);
+                } else {
+                    self.pressed.keys.remove(&key);
+                }
+                match self.phase {
+                    ControlPhase::Remote {
+                        target, session, ..
+                    } => vec![Self::send(
+                        target,
+                        InputMessage::Key {
+                            session,
+                            scan_code,
+                            vk,
+                            extended,
+                            down,
+                        },
+                    )],
+                    _ => {
+                        if down {
+                            self.local_pressed.keys.insert(key);
+                        } else {
+                            self.local_pressed.keys.remove(&key);
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            InputEvent::MouseButton { button, down, .. } => {
+                if down {
+                    self.pressed.buttons.insert(button);
+                } else {
+                    self.pressed.buttons.remove(&button);
+                }
+                match self.phase {
+                    ControlPhase::Remote {
+                        target, session, ..
+                    } => vec![Self::send(
+                        target,
+                        InputMessage::Button {
+                            session,
+                            button: button_code(button),
+                            down,
+                            x: self.vpos.x,
+                            y: self.vpos.y,
+                        },
+                    )],
+                    _ => {
+                        if down {
+                            self.local_pressed.buttons.insert(button);
+                        } else {
+                            self.local_pressed.buttons.remove(&button);
+                        }
+                        Vec::new()
+                    }
+                }
+            }
+            InputEvent::Wheel { dx, dy } => match self.phase {
+                ControlPhase::Remote {
+                    target, session, ..
+                } => vec![Self::send(target, InputMessage::Wheel { session, dx, dy })],
+                _ => Vec::new(),
+            },
+            InputEvent::MouseDelta { dx, dy } => match self.phase {
+                ControlPhase::Remote { target, .. } => {
+                    let moved = PxPoint {
+                        x: self.vpos.x.saturating_add(dx),
+                        y: self.vpos.y.saturating_add(dy),
+                    };
+                    self.anchor_vpos(target, moved, ctx);
+                    vec![ControlAction::SendMotion(self.vpos)]
+                }
+                _ => Vec::new(),
+            },
+            // Absolute positions are the edge trigger's input, not the
+            // machine's; `vpos` is driven by raw deltas only.
+            InputEvent::MouseMove { .. } => Vec::new(),
+        }
+    }
+
+    /// The link to `peer` dropped (`InputDown`/`ControlDown`, §1.12).
+    /// Per-peer and fail open: a dead `Remote` target ends the session
+    /// with the restore path — a pending hop survives it as `Entering`;
+    /// a dead pending target cancels only the hop; a dead controller ends
+    /// `ControlledBy` with `release_all`.
+    pub fn on_link_down(&mut self, peer: DeviceId, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::Entering { target, .. } if target == peer => {
+                self.phase = ControlPhase::Local;
+                vec![ControlAction::EmitNotice(Notice::ControlRefused {
+                    peer_name: ctx.peer_name(&peer),
+                })]
+            }
+            ControlPhase::Remote {
+                target, pending, ..
+            } => {
+                if target == peer {
+                    // The dead target's release path runs; a pending hop
+                    // continues (§1.7).
+                    return self.drop_remote_leg(self.home, false);
+                }
+                if let Some(p) = pending
+                    && p.target == peer
+                {
+                    self.clear_pending();
+                    // No Leave: the link is dead, like the live leg's
+                    // `send_leave = false` above — an orderly Leave is
+                    // only sent when a path might still carry it.
+                    return vec![ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&p.target),
+                    })];
+                }
+                Vec::new()
+            }
+            ControlPhase::ControlledBy { controller, .. } if controller == peer => {
+                self.end_controlled(false)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// The layout was replaced (`LayoutSync` adopted or a host edit).
+    /// A layout that drops the in-use link ends the session leg that
+    /// used it (§1.12, the phase-2 deferred edge case); a dropped hop
+    /// link cancels only the pending `Enter`.
+    pub fn on_layout(&mut self, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
+        let me = layout_device(self.self_id);
+        match self.phase {
+            ControlPhase::Entering {
+                target, session, ..
+            } if !link_admits(ctx.layout, ctx.displays, &me, &layout_device(target)) => {
+                self.phase = ControlPhase::Local;
+                vec![
+                    Self::send(target, InputMessage::Leave { session }),
+                    ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&target),
+                    }),
+                ]
+            }
+            ControlPhase::Remote {
+                target, pending, ..
+            } => {
+                if !link_admits(ctx.layout, ctx.displays, &me, &layout_device(target)) {
+                    let mut actions = self.drop_remote_leg(self.home, true);
+                    // The hop survives as `Entering` only while its own
+                    // link still admits it.
+                    if let ControlPhase::Entering {
+                        target: hop,
+                        session: hop_session,
+                        ..
+                    } = self.phase
+                        && !link_admits(ctx.layout, ctx.displays, &me, &layout_device(hop))
+                    {
+                        self.phase = ControlPhase::Local;
+                        actions.push(Self::send(
+                            hop,
+                            InputMessage::Leave {
+                                session: hop_session,
+                            },
+                        ));
+                        actions.push(ControlAction::EmitNotice(Notice::ControlRefused {
+                            peer_name: ctx.peer_name(&hop),
+                        }));
+                    }
+                    return actions;
+                }
+                if let Some(p) = pending
+                    && !link_admits(ctx.layout, ctx.displays, &me, &layout_device(p.target))
+                {
+                    self.clear_pending();
+                    return vec![
+                        Self::send(p.target, InputMessage::Leave { session: p.session }),
+                        ControlAction::EmitNotice(Notice::ControlRefused {
+                            peer_name: ctx.peer_name(&p.target),
+                        }),
+                    ];
+                }
+                Vec::new()
+            }
+            ControlPhase::ControlledBy { controller, .. }
+                if !link_admits(ctx.layout, ctx.displays, &layout_device(controller), &me) =>
+            {
+                self.end_controlled(true)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// A device reported new monitors (§1.9): while `Remote` on that
+    /// device, `vpos` re-clamps to its new monitor union; if the monitor
+    /// that held `vpos` is gone the session ends, fail open. Other
+    /// devices' reports and the `ControlledBy` side are unaffected — the
+    /// controller owns `vpos`. An `Entering` attempt is not re-validated
+    /// here: a `Granted` anchors `vpos` against the new map anyway, and
+    /// the deadline bounds the stale-map window.
+    pub fn on_displays(&mut self, device: DeviceId, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
+        let ControlPhase::Remote { target, .. } = self.phase else {
+            return Vec::new();
+        };
+        if target != device {
+            return Vec::new();
+        }
+        let monitors = monitors_of(ctx.displays, &layout_device(target));
+        // Still inside some monitor: keep going, refreshing the anchor.
+        if let Some(m) = monitors.iter().find(|m| m.rect.contains(self.vpos)) {
+            self.vmonitor = Some(m.id.clone());
+            return Vec::new();
+        }
+        // `vpos` fell outside every monitor. If its monitor is gone the
+        // session ends; if the monitor only shrank, re-clamp (§1.9).
+        let anchor_gone = self
+            .vmonitor
+            .as_ref()
+            .is_some_and(|id| !monitors.iter().any(|m| m.id == *id));
+        if !anchor_gone && let Some(clamped) = clamp_to_union(monitors, self.vpos) {
+            self.vpos = clamped;
+            self.vmonitor = monitors
+                .iter()
+                .find(|m| m.rect.contains(clamped))
+                .map(|m| m.id.clone());
+            return vec![ControlAction::SendMotion(clamped)];
+        }
+        self.drop_remote_leg(self.home, true)
+    }
+
+    /// `sharing_paused` toggled (§1.7): turning it on ends the live
+    /// session in both directions, fail open. Turning it off does not
+    /// restart anything — a fresh crossing is needed.
+    pub fn on_sharing_paused(&mut self, paused: bool) -> Vec<ControlAction> {
+        if paused { self.end_all() } else { Vec::new() }
+    }
+
+    /// The injector returned `InputError::Blocked` (§1.5): on the
+    /// `ControlledBy` side the session ends locally and the controller is
+    /// told with `Fault{InjectionBlocked}` (§1.7).
+    pub fn on_inject_blocked(&mut self) -> Vec<ControlAction> {
+        let ControlPhase::ControlledBy {
+            controller,
+            session,
+        } = self.phase
+        else {
+            return Vec::new();
+        };
+        self.phase = ControlPhase::Local;
+        self.motion_in_seq = None;
+        vec![
+            Self::send(
+                controller,
+                InputMessage::Fault {
+                    session,
+                    kind: FaultKind::InjectionBlocked,
+                },
+            ),
+            ControlAction::ReleaseAll,
+            ControlAction::Badge(None),
+        ]
+    }
+
+    /// The panic hotkey matched (I2): the hook already restored local
+    /// input; the machine ends every session leg and notifies the peers.
+    pub fn on_panic(&mut self) -> Vec<ControlAction> {
+        self.end_all()
+    }
+
+    /// The room's host changed or the room left (§1.12): every session
+    /// ends — release on both sides, badge off, input restored.
+    pub fn on_host_changed(&mut self) -> Vec<ControlAction> {
+        self.end_all()
+    }
+
+    /// A session or power event landed (§1.14: lock, suspend, remote
+    /// switch): every session ends, fail open.
+    pub fn on_session_event(&mut self) -> Vec<ControlAction> {
+        self.end_all()
+    }
+
+    /// Periodic tick: `Enter` deadlines and the `SESSION_LEASE_MS`
+    /// silence bound (§1.7). A dead `Remote` leg runs the release path
+    /// and a pending hop continues as `Entering`; a dead pending or
+    /// entering attempt just cancels with a notice — never swallowed.
+    pub fn tick(&mut self, now_ms: u64, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::Entering {
+                target,
+                session,
+                deadline_ms,
+                ..
+            } if now_ms >= deadline_ms => {
+                self.phase = ControlPhase::Local;
+                vec![
+                    Self::send(target, InputMessage::Leave { session }),
+                    ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&target),
+                    }),
+                ]
+            }
+            ControlPhase::Remote { pending, .. } => {
+                if now_ms.saturating_sub(self.last_rx_ms) >= SESSION_LEASE_MS {
+                    // The live leg went silent; a pending hop continues.
+                    return self.drop_remote_leg(self.home, true);
+                }
+                if let Some(p) = pending
+                    && now_ms >= p.deadline_ms
+                {
+                    self.clear_pending();
+                    return vec![
+                        Self::send(p.target, InputMessage::Leave { session: p.session }),
+                        ControlAction::EmitNotice(Notice::ControlRefused {
+                            peer_name: ctx.peer_name(&p.target),
+                        }),
+                    ];
+                }
+                Vec::new()
+            }
+            ControlPhase::ControlledBy { .. }
+                if now_ms.saturating_sub(self.last_rx_ms) >= SESSION_LEASE_MS =>
+            {
+                self.end_controlled(true)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Everything the machine holds is dropped: phase, cursor state and
+    /// both held-set mirrors. For leaving the room entirely.
+    pub fn reset(&mut self) {
+        *self = Self::new(self.self_id);
+    }
+
+    /// Allocates the next controller-side session id.
+    fn alloc_session(&mut self) -> u32 {
+        let session = self.next_session;
+        self.next_session = self.next_session.wrapping_add(1);
+        session
+    }
+
+    /// A `SendInputMsg` action to `to`.
+    fn send(to: DeviceId, msg: InputMessage) -> ControlAction {
+        ControlAction::SendInputMsg { to, msg }
+    }
+
+    /// The actions that open an `Enter` attempt on `target`: the link
+    /// (T7 stub), the input channel, then the `Enter` itself carrying the
+    /// live forwarded modifier set (§1.11).
+    fn open_enter(&self, target: DeviceId, session: u32, entry: PxPoint) -> Vec<ControlAction> {
+        vec![
+            ControlAction::EnsurePeerLink(target),
+            ControlAction::OpenInput(target),
+            Self::send(
+                target,
+                InputMessage::Enter {
+                    session,
+                    x: entry.x,
+                    y: entry.y,
+                    held_mods: self.held_mods(),
+                },
+            ),
+        ]
+    }
+
+    /// The `MOD_*` bits of the modifiers in `pressed` — the live
+    /// forwarded set (§1.11).
+    fn held_mods(&self) -> u8 {
+        self.pressed
+            .keys
+            .iter()
+            .filter_map(mod_bit)
+            .fold(0, |bits, bit| bits | bit)
+    }
+
+    /// The session id of the live leg with `peer`: a `Remote` target or a
+    /// `ControlledBy` controller. Pending and entering attempts are not
+    /// live — a `Ping`/`Pong` for them is dropped.
+    fn live_session(&self, peer: DeviceId) -> Option<u32> {
+        match self.phase {
+            ControlPhase::Remote {
+                target, session, ..
+            } if target == peer => Some(session),
+            ControlPhase::ControlledBy {
+                controller,
+                session,
+            } if controller == peer => Some(session),
+            _ => None,
+        }
+    }
+
+    /// Whether `peer`/`session` name the live `ControlledBy` leg.
+    fn controlled_by(&self, peer: DeviceId, session: u32) -> bool {
+        matches!(
+            self.phase,
+            ControlPhase::ControlledBy {
+                controller,
+                session: s
+            } if controller == peer && s == session
+        )
+    }
+
+    /// I9 consent, the exact order of §1.8, then `ControlledBy` + badge
+    /// on grant. Refusals answer with the matching `EnterAnswer`. On a
+    /// grant the `Enter`'s `held_mods` become injected modifier
+    /// key-downs (spec 3.8): their downs reached the controller's OS
+    /// before swallowing began, so the first forwarded key would
+    /// otherwise arrive stripped (Ctrl held across a crossing must not
+    /// turn Ctrl+C into `c`). The injector's held set then covers them
+    /// on `ReleaseAll`; `x`/`y` stay unused — the first motion datagram
+    /// positions the cursor.
+    fn answer_enter(
+        &mut self,
+        from: DeviceId,
+        session: u32,
+        held_mods: u8,
+        now_ms: u64,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        let answer = if !matches!(self.phase, ControlPhase::Local) {
+            // (1) already controlling or controlled — Busy.
+            Some(EnterAnswer::Busy)
+        } else if !ctx.online.contains(&from) {
+            // (2) not an online roster member.
+            Some(EnterAnswer::Refused(Refusal::NotPermitted))
+        } else if !link_admits(
+            ctx.layout,
+            ctx.displays,
+            &layout_device(from),
+            &layout_device(self.self_id),
+        ) {
+            // (3) no non-broken link admits `from → me`.
+            Some(EnterAnswer::Refused(Refusal::NoLink))
+        } else if !ctx.allow_control
+            || !ctx
+                .per_device
+                .get(&from)
+                .map_or(DevicePermissions::default().allow_control, |p| {
+                    p.allow_control
+                })
+        {
+            // (4) the global master or the per-device toggle is off.
+            Some(EnterAnswer::Refused(Refusal::NotPermitted))
+        } else if ctx.sharing_paused {
+            // (5) sharing paused.
+            Some(EnterAnswer::Refused(Refusal::Paused))
+        } else if ctx.remote_session {
+            // (6) running under RDP.
+            Some(EnterAnswer::Refused(Refusal::RemoteSession))
+        } else {
+            None
+        };
+        match answer {
+            Some(answer) => vec![Self::send(
+                from,
+                InputMessage::EnterAnswer { session, answer },
+            )],
+            None => {
+                self.phase = ControlPhase::ControlledBy {
+                    controller: from,
+                    session,
+                };
+                self.last_rx_ms = now_ms;
+                self.motion_in_seq = None;
+                let mut actions = vec![
+                    Self::send(
+                        from,
+                        InputMessage::EnterAnswer {
+                            session,
+                            answer: EnterAnswer::Granted,
+                        },
+                    ),
+                    ControlAction::Badge(Some(ctx.peer_name(&from))),
+                ];
+                for bit in [
+                    MOD_LSHIFT, MOD_RSHIFT, MOD_LCTRL, MOD_RCTRL, MOD_LALT, MOD_RALT, MOD_LWIN,
+                    MOD_RWIN,
+                ] {
+                    if held_mods & bit != 0
+                        && let Some(key) = held_key_for_mod(bit)
+                    {
+                        actions.push(ControlAction::Inject(InputEvent::Key {
+                            scan_code: key.scan_code,
+                            vk: key.vk,
+                            extended: key.extended,
+                            down: true,
+                        }));
+                    }
+                }
+                actions
+            }
+        }
+    }
+
+    /// An `EnterAnswer` on the controller side: grants anchor `vpos` at
+    /// the frozen `entry` and start swallowing; refusals and busy land
+    /// back on `Observe` with a notice (§1.7). A hop grant leaves the old
+    /// target first, then switches.
+    fn on_answer(
+        &mut self,
+        from: DeviceId,
+        session: u32,
+        answer: EnterAnswer,
+        now_ms: u64,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::Entering {
+                target,
+                session: s,
+                entry,
+                ..
+            } if target == from && s == session => match answer {
+                EnterAnswer::Granted => {
+                    self.phase = ControlPhase::Remote {
+                        target,
+                        session: s,
+                        pending: None,
+                    };
+                    self.anchor_vpos(target, entry, ctx);
+                    self.last_rx_ms = now_ms;
+                    vec![
+                        ControlAction::SetCapture(CaptureMode::Swallow),
+                        ControlAction::HideCursor,
+                    ]
+                }
+                EnterAnswer::Busy => {
+                    self.phase = ControlPhase::Local;
+                    vec![ControlAction::EmitNotice(Notice::ControlBusy {
+                        peer_name: ctx.peer_name(&from),
+                    })]
+                }
+                EnterAnswer::Refused(_) => {
+                    self.phase = ControlPhase::Local;
+                    vec![ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&from),
+                    })]
+                }
+            },
+            ControlPhase::Remote {
+                target,
+                session: s,
+                pending: Some(p),
+            } if p.target == from && p.session == session => match answer {
+                EnterAnswer::Granted => {
+                    // Leave the old target first, then switch (§1.7).
+                    self.phase = ControlPhase::Remote {
+                        target: p.target,
+                        session: p.session,
+                        pending: None,
+                    };
+                    self.anchor_vpos(p.target, p.entry, ctx);
+                    self.last_rx_ms = now_ms;
+                    vec![
+                        Self::send(target, InputMessage::Leave { session: s }),
+                        // Reset the writer's motion slot to the new
+                        // target's space so no stale position flushes.
+                        ControlAction::SendMotion(p.entry),
+                    ]
+                }
+                EnterAnswer::Busy => {
+                    self.clear_pending();
+                    vec![ControlAction::EmitNotice(Notice::ControlBusy {
+                        peer_name: ctx.peer_name(&from),
+                    })]
+                }
+                EnterAnswer::Refused(_) => {
+                    self.clear_pending();
+                    vec![ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&from),
+                    })]
+                }
+            },
+            _ => Vec::new(),
+        }
+    }
+
+    /// A `Leave` ended whichever leg it names: the controller ending our
+    /// `ControlledBy`, the target ending our `Remote` (its own paused /
+    /// fault path — a pending hop still continues), or a peer backing out
+    /// of an unanswered `Enter`.
+    fn on_leave(
+        &mut self,
+        from: DeviceId,
+        session: u32,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::Remote {
+                target,
+                session: s,
+                pending,
+            } => {
+                if target == from && s == session {
+                    return self.drop_remote_leg(self.home, false);
+                }
+                if let Some(p) = pending
+                    && p.target == from
+                    && p.session == session
+                {
+                    self.clear_pending();
+                    return vec![ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&from),
+                    })];
+                }
+                Vec::new()
+            }
+            ControlPhase::Entering {
+                target, session: s, ..
+            } if target == from && s == session => {
+                self.phase = ControlPhase::Local;
+                vec![ControlAction::EmitNotice(Notice::ControlRefused {
+                    peer_name: ctx.peer_name(&from),
+                })]
+            }
+            ControlPhase::ControlledBy {
+                controller,
+                session: s,
+            } if controller == from && s == session => self.end_controlled(false),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A `Fault` from a peer: `InjectionBlocked` (the only kind today)
+    /// on the live `Remote` leg ends the session with
+    /// `Notice::InputBlocked` (§1.7). A fault on an unanswered `Enter`
+    /// cancels that attempt.
+    fn on_fault(
+        &mut self,
+        from: DeviceId,
+        session: u32,
+        kind: FaultKind,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        match kind {
+            FaultKind::InjectionBlocked => {}
+        }
+        match self.phase {
+            ControlPhase::Remote {
+                target,
+                session: s,
+                pending,
+            } => {
+                if target == from && s == session {
+                    let mut actions = vec![ControlAction::EmitNotice(Notice::InputBlocked {
+                        peer_name: ctx.peer_name(&from),
+                    })];
+                    actions.extend(self.drop_remote_leg(self.home, false));
+                    return actions;
+                }
+                if let Some(p) = pending
+                    && p.target == from
+                    && p.session == session
+                {
+                    self.clear_pending();
+                    return vec![ControlAction::EmitNotice(Notice::InputBlocked {
+                        peer_name: ctx.peer_name(&from),
+                    })];
+                }
+                Vec::new()
+            }
+            ControlPhase::Entering {
+                target, session: s, ..
+            } if target == from && s == session => {
+                self.phase = ControlPhase::Local;
+                vec![ControlAction::EmitNotice(Notice::InputBlocked {
+                    peer_name: ctx.peer_name(&from),
+                })]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// Ends the live `Remote` leg but keeps a pending hop alive as
+    /// `Entering` (§1.7: a dead `t` mid-pending runs the release path
+    /// while the `Enter(u)` still flies — a `Granted(u)` then yields
+    /// `Remote{u}`). `send_leave` is false when the peer is already gone.
+    fn drop_remote_leg(&mut self, exit: PxPoint, send_leave: bool) -> Vec<ControlAction> {
+        let ControlPhase::Remote {
+            target,
+            session,
+            pending,
+        } = self.phase
+        else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        if send_leave {
+            actions.push(Self::send(target, InputMessage::Leave { session }));
+        }
+        actions.extend(self.restore_actions(exit));
+        self.vmonitor = None;
+        self.phase = match pending {
+            Some(p) => ControlPhase::Entering {
+                target: p.target,
+                session: p.session,
+                entry: p.entry,
+                deadline_ms: p.deadline_ms,
+            },
+            None => ControlPhase::Local,
+        };
+        actions
+    }
+
+    /// Ends the whole `Remote` phase — a pending hop is cancelled too.
+    /// Used by the homeward crossing and `end_all` paths.
+    fn end_remote(&mut self, exit: PxPoint, send_leave: bool) -> Vec<ControlAction> {
+        let ControlPhase::Remote {
+            target,
+            session,
+            pending,
+        } = self.phase
+        else {
+            return Vec::new();
+        };
+        let mut actions = Vec::new();
+        if send_leave {
+            actions.push(Self::send(target, InputMessage::Leave { session }));
+            if let Some(p) = pending {
+                actions.push(Self::send(
+                    p.target,
+                    InputMessage::Leave { session: p.session },
+                ));
+            }
+        }
+        actions.extend(self.restore_actions(exit));
+        self.vmonitor = None;
+        self.phase = ControlPhase::Local;
+        actions
+    }
+
+    /// Ends the `ControlledBy` leg: the injector's `release_all` runs and
+    /// the badge comes down (§1.7). `send_leave` is false when the
+    /// controller already ended it.
+    fn end_controlled(&mut self, send_leave: bool) -> Vec<ControlAction> {
+        let ControlPhase::ControlledBy {
+            controller,
+            session,
+        } = self.phase
+        else {
+            return Vec::new();
+        };
+        self.phase = ControlPhase::Local;
+        self.motion_in_seq = None;
+        let mut actions = Vec::new();
+        if send_leave {
+            actions.push(Self::send(controller, InputMessage::Leave { session }));
+        }
+        actions.push(ControlAction::ReleaseAll);
+        actions.push(ControlAction::Badge(None));
+        actions
+    }
+
+    /// Ends every leg, notifying both sides where a session exists
+    /// (§1.7 orderly end): `Leave` out, capture restored, cursor back at
+    /// the exit point, mirrored held keys and buttons released, badge
+    /// off.
+    fn end_all(&mut self) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::Local => Vec::new(),
+            ControlPhase::Entering {
+                target, session, ..
+            } => {
+                self.phase = ControlPhase::Local;
+                vec![Self::send(target, InputMessage::Leave { session })]
+            }
+            ControlPhase::Remote { .. } => self.end_remote(self.home, true),
+            ControlPhase::ControlledBy { .. } => self.end_controlled(true),
+        }
+    }
+
+    /// The restore actions for returning to `Local` from `Remote`:
+    /// capture back to `Observe`, cursor at `exit`, and the mirrored
+    /// local held set released (§1.11).
+    fn restore_actions(&mut self, exit: PxPoint) -> Vec<ControlAction> {
+        let mut actions = vec![
+            ControlAction::SetCapture(CaptureMode::Observe),
+            ControlAction::ShowCursorAt(exit),
+        ];
+        let held = std::mem::take(&mut self.local_pressed);
+        if !held.keys.is_empty() || !held.buttons.is_empty() {
+            actions.push(ControlAction::InjectLocal(held));
+        }
+        actions
+    }
+
+    /// Anchors `vpos` at `point`, clamped to `target`'s monitor union,
+    /// and re-anchors the containing monitor (§1.9).
+    fn anchor_vpos(&mut self, target: DeviceId, point: PxPoint, ctx: &ControlInputs<'_>) {
+        let monitors = monitors_of(ctx.displays, &layout_device(target));
+        self.vpos = clamp_to_union(monitors, point).unwrap_or(point);
+        self.vmonitor = monitors
+            .iter()
+            .find(|m| m.rect.contains(self.vpos))
+            .map(|m| m.id.clone());
+    }
+
+    /// Drops a `Remote`'s pending hop without touching the live leg.
+    fn clear_pending(&mut self) {
+        if let ControlPhase::Remote { pending, .. } = &mut self.phase {
+            *pending = None;
+        }
+    }
+}
+
+/// The monitors `device` last reported, or none.
+fn monitors_of<'a>(displays: &'a DisplayMap, device: &LayoutDeviceId) -> &'a [Monitor] {
+    displays.get(device).unwrap_or(&[])
+}
+
+/// Whether a non-broken link in `layout` admits `from → to` — the edge
+/// trigger's own predicate (§1.8 check 3, §1.12's in-use-link check).
+/// `AToB` links admit only `a → b`; `Both` admit either direction. A link
+/// is non-broken when both ends name a device and monitor present in
+/// `displays` (the same missing-end check `validate` makes).
+fn link_admits(
+    layout: &Layout,
+    displays: &DisplayMap,
+    from: &LayoutDeviceId,
+    to: &LayoutDeviceId,
+) -> bool {
+    let end_ok = |end: &EdgeRef| {
+        displays
+            .get(&end.device)
+            .is_some_and(|monitors| monitors.iter().any(|m| m.id == end.monitor))
+    };
+    layout.links.iter().any(|link| {
+        let (src, dst) = match link.direction {
+            Direction::AToB | Direction::Both if link.a.device == *from && link.b.device == *to => {
+                (&link.a, &link.b)
+            }
+            Direction::Both if link.b.device == *from && link.a.device == *to => (&link.b, &link.a),
+            _ => return false,
+        };
+        end_ok(src) && end_ok(dst)
+    })
+}
+
+/// Clamps `point` into the union of `monitors`: the point unchanged when
+/// some monitor contains it, else the closest point on the closest
+/// monitor (§1.9). `None` when there is no usable monitor at all.
+fn clamp_to_union(monitors: &[Monitor], point: PxPoint) -> Option<PxPoint> {
+    if monitors
+        .iter()
+        .any(|m| m.rect.is_valid() && m.rect.contains(point))
+    {
+        return Some(point);
+    }
+    monitors
+        .iter()
+        .filter(|m| m.rect.is_valid())
+        .map(|m| {
+            let clamped = PxPoint {
+                x: point.x.clamp(m.rect.left, m.rect.right),
+                y: point.y.clamp(m.rect.top, m.rect.bottom),
+            };
+            // i128: the i32 range squared overflows i64.
+            let dx = i128::from(clamped.x) - i128::from(point.x);
+            let dy = i128::from(clamped.y) - i128::from(point.y);
+            (dx * dx + dy * dy, clamped)
+        })
+        .min_by_key(|(distance, _)| *distance)
+        .map(|(_, clamped)| clamped)
+}
+
+/// The canonical held key a `MOD_*` bit injects (spec 3.8): vk-only —
+/// the injector resolves the rest (§1.5's vk fallback). The inverse of
+/// [`mod_bit`]'s vk arm.
+fn held_key_for_mod(bit: u8) -> Option<HeldKey> {
+    let vk = match bit {
+        MOD_LSHIFT => 0xA0,
+        MOD_RSHIFT => 0xA1,
+        MOD_LCTRL => 0xA2,
+        MOD_RCTRL => 0xA3,
+        MOD_LALT => 0xA4,
+        MOD_RALT => 0xA5,
+        MOD_LWIN => 0x5B,
+        MOD_RWIN => 0x5C,
+        _ => return None,
+    };
+    Some(HeldKey {
+        scan_code: 0,
+        vk,
+        extended: false,
+    })
+}
+
+/// The `MOD_*` bit a held key maps to, matched on `vk` first and on the
+/// scan code for keys reported without a vk (spec 3.8's eight-bit set).
+fn mod_bit(key: &HeldKey) -> Option<u8> {
+    match key.vk {
+        0xA0 => Some(MOD_LSHIFT),
+        0xA1 => Some(MOD_RSHIFT),
+        0xA2 => Some(MOD_LCTRL),
+        0xA3 => Some(MOD_RCTRL),
+        0xA4 => Some(MOD_LALT),
+        0xA5 => Some(MOD_RALT),
+        0x5B => Some(MOD_LWIN),
+        0x5C => Some(MOD_RWIN),
+        _ => match (key.scan_code, key.extended) {
+            (0x2A, false) => Some(MOD_LSHIFT),
+            (0x36, false) => Some(MOD_RSHIFT),
+            (0x1D, false) => Some(MOD_LCTRL),
+            (0x1D, true) => Some(MOD_RCTRL),
+            (0x38, false) => Some(MOD_LALT),
+            (0x38, true) => Some(MOD_RALT),
+            (0x5B, true) => Some(MOD_LWIN),
+            (0x5C, true) => Some(MOD_RWIN),
+            _ => None,
+        },
+    }
+}
+
+/// A [`MouseButton`]'s wire code (`BUTTON_*` order, §1.1).
+fn button_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Left => BUTTON_LEFT,
+        MouseButton::Right => BUTTON_RIGHT,
+        MouseButton::Middle => BUTTON_MIDDLE,
+        MouseButton::X1 => BUTTON_X1,
+        MouseButton::X2 => BUTTON_X2,
+    }
+}
+
+/// The [`MouseButton`] a wire `button` code names; unknown codes are a
+/// drop, not a crash.
+fn button_from_code(code: u8) -> Option<MouseButton> {
+    match code {
+        BUTTON_LEFT => Some(MouseButton::Left),
+        BUTTON_RIGHT => Some(MouseButton::Right),
+        BUTTON_MIDDLE => Some(MouseButton::Middle),
+        BUTTON_X1 => Some(MouseButton::X1),
+        BUTTON_X2 => Some(MouseButton::X2),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use yoink_layout::{Link, LinkId, Side, Span};
+
+    /// A device id filled with one byte value.
+    fn device(n: u8) -> DeviceId {
+        DeviceId([n; 32])
+    }
+
+    /// The same id in `yoink_layout` form.
+    fn ldevice(n: u8) -> LayoutDeviceId {
+        layout_device(device(n))
+    }
+
+    /// A monitor with a made-up stable id.
+    fn monitor(id: &str, left: i32, top: i32, right: i32, bottom: i32) -> Monitor {
+        Monitor {
+            id: MonitorId(id.to_string()),
+            rect: yoink_layout::PxRect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            scale_percent: 100,
+            primary: false,
+        }
+    }
+
+    /// A full-span link between `a_dev`'s `a_side` and `b_dev`'s `b_side`,
+    /// both on monitor "m1".
+    fn link(id: u64, a_dev: u8, a_side: Side, b_dev: u8, b_side: Side) -> Link {
+        let end = |dev: u8, side: Side| EdgeRef {
+            device: ldevice(dev),
+            monitor: MonitorId("m1".to_string()),
+            side,
+            span: Span::FULL,
+        };
+        Link {
+            id: LinkId(id),
+            a: end(a_dev, a_side),
+            b: end(b_dev, b_side),
+            direction: Direction::Both,
+        }
+    }
+
+    /// The room context tests run against, owned so `inputs()` can lend it.
+    struct Env {
+        layout: Layout,
+        displays: DisplayMap,
+        online: BTreeSet<DeviceId>,
+        per_device: BTreeMap<DeviceId, DevicePermissions>,
+        names: BTreeMap<DeviceId, String>,
+        allow_control: bool,
+        sharing_paused: bool,
+        remote_session: bool,
+    }
+
+    impl Env {
+        /// Device 1 (self) linked both ways to 2 on the right edge and to
+        /// 3 on the left edge; each has one 1000x800 monitor "m1".
+        fn new() -> Self {
+            let mut displays = DisplayMap::new();
+            displays.set(ldevice(1), vec![monitor("m1", 0, 0, 1000, 800)]);
+            displays.set(ldevice(2), vec![monitor("m1", 2000, 0, 3000, 800)]);
+            displays.set(ldevice(3), vec![monitor("m1", 4000, 0, 5000, 800)]);
+            let layout = Layout {
+                revision: 1,
+                links: vec![
+                    link(1, 1, Side::Right, 2, Side::Left),
+                    link(2, 1, Side::Left, 3, Side::Right),
+                ],
+                positions: BTreeMap::new(),
+            };
+            let online = BTreeSet::from([device(2), device(3)]);
+            let names = BTreeMap::from([
+                (device(2), "beta".to_string()),
+                (device(3), "gamma".to_string()),
+            ]);
+            Self {
+                layout,
+                displays,
+                online,
+                per_device: BTreeMap::new(),
+                names,
+                allow_control: true,
+                sharing_paused: false,
+                remote_session: false,
+            }
+        }
+
+        fn inputs(&self) -> ControlInputs<'_> {
+            ControlInputs {
+                layout: &self.layout,
+                displays: &self.displays,
+                online: &self.online,
+                per_device: &self.per_device,
+                names: &self.names,
+                allow_control: self.allow_control,
+                sharing_paused: self.sharing_paused,
+                remote_session: self.remote_session,
+            }
+        }
+    }
+
+    fn machine() -> ControlMachine {
+        ControlMachine::new(device(1))
+    }
+
+    /// The `(session, x, y, held_mods)` of the `Enter` in `actions`.
+    fn enter_sent(actions: &[ControlAction]) -> (u32, i32, i32, u8) {
+        for action in actions {
+            if let ControlAction::SendInputMsg {
+                msg:
+                    InputMessage::Enter {
+                        session,
+                        x,
+                        y,
+                        held_mods,
+                    },
+                ..
+            } = action
+            {
+                return (*session, *x, *y, *held_mods);
+            }
+        }
+        panic!("no Enter sent in {actions:?}");
+    }
+
+    /// Where a `Leave` was sent, if any.
+    fn leave_to(actions: &[ControlAction]) -> Option<DeviceId> {
+        actions.iter().find_map(|a| match a {
+            ControlAction::SendInputMsg {
+                to,
+                msg: InputMessage::Leave { .. },
+            } => Some(*to),
+            _ => None,
+        })
+    }
+
+    /// Drives `m` to `Remote{device(t)}` through a crossing and a grant.
+    /// Returns the live session id.
+    fn enter_remote(m: &mut ControlMachine, env: &Env, t: u8, entry: PxPoint, now: u64) -> u32 {
+        let actions = m.on_crossing(device(t), entry, PxPoint { x: 999, y: 400 }, now);
+        let (session, ..) = enter_sent(&actions);
+        m.on_input(
+            device(t),
+            &InputMessage::EnterAnswer {
+                session,
+                answer: EnterAnswer::Granted,
+            },
+            now,
+            &env.inputs(),
+        );
+        session
+    }
+
+    /// Drives `m` to `ControlledBy{device(c)}` through an inbound `Enter`.
+    fn enter_controlled(
+        m: &mut ControlMachine,
+        env: &Env,
+        c: u8,
+        session: u32,
+        now: u64,
+    ) -> Vec<ControlAction> {
+        m.on_input(
+            device(c),
+            &InputMessage::Enter {
+                session,
+                x: 10,
+                y: 10,
+                held_mods: 0,
+            },
+            now,
+            &env.inputs(),
+        )
+    }
+
+    fn key(vk: u16, down: bool) -> InputEvent {
+        InputEvent::Key {
+            scan_code: 0x1e,
+            vk,
+            extended: false,
+            down,
+        }
+    }
+
+    // --- Entry: crossings, answers, deadline -------------------------
+
+    #[test]
+    fn local_crossing_sends_enter_stays_observe() {
+        let mut m = machine();
+        let actions = m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            100,
+        );
+        let (session, x, y, mods) = enter_sent(&actions);
+        assert_eq!((x, y, mods), (2002, 400, 0));
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Entering {
+                target,
+                session: s,
+                deadline_ms: 2100,
+                ..
+            } if target == device(2) && s == session
+        ));
+        // Link + channel + Enter, and nothing swallows.
+        assert!(matches!(
+            actions[0],
+            ControlAction::EnsurePeerLink(t) if t == device(2)
+        ));
+        assert!(matches!(
+            actions[1],
+            ControlAction::OpenInput(t) if t == device(2)
+        ));
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Swallow)))
+        );
+        assert_eq!(m.control_state(), ControlState::Entering(device(2)));
+    }
+
+    #[test]
+    fn granted_swallows_hides_and_enters_remote() {
+        let env = Env::new();
+        let mut m = machine();
+        let entry = PxPoint { x: 2002, y: 400 };
+        m.on_crossing(device(2), entry, PxPoint { x: 999, y: 400 }, 0);
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::EnterAnswer {
+                session: 1,
+                answer: EnterAnswer::Granted,
+            },
+            50,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![
+                ControlAction::SetCapture(CaptureMode::Swallow),
+                ControlAction::HideCursor,
+            ]
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                session: 1,
+                pending: None
+            } if target == device(2)
+        ));
+        // vpos anchored at the entry point.
+        assert_eq!(m.vpos(), entry);
+        assert_eq!(m.control_state(), ControlState::Controlling(device(2)));
+    }
+
+    #[test]
+    fn busy_stays_local_at_edge() {
+        let env = Env::new();
+        let mut m = machine();
+        m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::EnterAnswer {
+                session: 1,
+                answer: EnterAnswer::Busy,
+            },
+            10,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::EmitNotice(Notice::ControlBusy {
+                peer_name: "beta".to_string()
+            })]
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert_eq!(m.control_state(), ControlState::Local);
+
+        // Inbound `Enter` while this machine is busy is refused Busy.
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 100);
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::Enter {
+                session: 77,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            120,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(3),
+                msg: InputMessage::EnterAnswer {
+                    session: 77,
+                    answer: EnterAnswer::Busy
+                }
+            }]
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote { session, .. } if session == s
+        ));
+    }
+
+    #[test]
+    fn refused_no_link() {
+        let env = Env::new();
+        let mut m = machine();
+        // Outbound: the target's Refused lands us back at Local, cursor
+        // still at the edge.
+        m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::EnterAnswer {
+                session: 1,
+                answer: EnterAnswer::Refused(Refusal::NoLink),
+            },
+            10,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::EmitNotice(Notice::ControlRefused {
+                peer_name: "beta".to_string()
+            })]
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+
+        // Inbound: an online member with no link into us gets NoLink.
+        let mut no_link = Env::new();
+        no_link.layout.links.retain(|l| l.id != LinkId(2));
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::Enter {
+                session: 9,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &no_link.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(3),
+                msg: InputMessage::EnterAnswer {
+                    session: 9,
+                    answer: EnterAnswer::Refused(Refusal::NoLink)
+                }
+            }]
+        );
+        // A one-way link pointing the other way never admits either.
+        let mut one_way = Env::new();
+        one_way.layout.links[1].direction = Direction::AToB;
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::Enter {
+                session: 9,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &one_way.inputs(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Refused(Refusal::NoLink),
+                    ..
+                },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn refused_not_member() {
+        let env = Env::new();
+        let mut m = machine();
+        // Device 9 is not on the online roster.
+        let actions = m.on_input(
+            device(9),
+            &InputMessage::Enter {
+                session: 3,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(9),
+                msg: InputMessage::EnterAnswer {
+                    session: 3,
+                    answer: EnterAnswer::Refused(Refusal::NotPermitted)
+                }
+            }]
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // An offline roster member is refused the same way.
+        let mut offline = Env::new();
+        offline.online.remove(&device(2));
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 4,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &offline.inputs(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Refused(Refusal::NotPermitted),
+                    ..
+                },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn refused_allow_control_off() {
+        let mut env = Env::new();
+        let mut m = machine();
+        let enter = |session| InputMessage::Enter {
+            session,
+            x: 0,
+            y: 0,
+            held_mods: 0,
+        };
+        // Global master off.
+        env.allow_control = false;
+        let actions = m.on_input(device(2), &enter(3), 0, &env.inputs());
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Refused(Refusal::NotPermitted),
+                    ..
+                },
+                ..
+            }]
+        ));
+        // Per-device off while the master is on.
+        env.allow_control = true;
+        env.per_device.insert(
+            device(2),
+            DevicePermissions {
+                allow_control: false,
+                ..DevicePermissions::default()
+            },
+        );
+        let actions = m.on_input(device(2), &enter(4), 0, &env.inputs());
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Refused(Refusal::NotPermitted),
+                    ..
+                },
+                ..
+            }]
+        ));
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn refused_paused() {
+        let mut env = Env::new();
+        env.sharing_paused = true;
+        let mut m = machine();
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 3,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::EnterAnswer {
+                    session: 3,
+                    answer: EnterAnswer::Refused(Refusal::Paused)
+                }
+            }]
+        );
+    }
+
+    #[test]
+    fn refused_remote_session() {
+        let mut env = Env::new();
+        env.remote_session = true;
+        let mut m = machine();
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 3,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::EnterAnswer {
+                    session: 3,
+                    answer: EnterAnswer::Refused(Refusal::RemoteSession)
+                }
+            }]
+        );
+    }
+
+    #[test]
+    fn held_mods_injected_on_grant() {
+        let env = Env::new();
+        let mut m = machine();
+        // The controller crossed holding Ctrl+Shift: those downs never
+        // arrive as Key messages, so the grant seeds them locally (spec
+        // 3.8) or the first forwarded key would be stripped.
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 7,
+                x: 10,
+                y: 10,
+                held_mods: MOD_LCTRL | MOD_RSHIFT,
+            },
+            0,
+            &env.inputs(),
+        );
+        let inject_down = |vk| {
+            ControlAction::Inject(InputEvent::Key {
+                scan_code: 0,
+                vk,
+                extended: false,
+                down: true,
+            })
+        };
+        assert_eq!(
+            actions,
+            vec![
+                ControlAction::SendInputMsg {
+                    to: device(2),
+                    msg: InputMessage::EnterAnswer {
+                        session: 7,
+                        answer: EnterAnswer::Granted
+                    }
+                },
+                ControlAction::Badge(Some("beta".to_string())),
+                inject_down(0xA1), // RShift
+                inject_down(0xA2), // LCtrl — MOD bit order
+            ]
+        );
+    }
+
+    #[test]
+    fn i9_checks_run_in_order() {
+        // Precedence: an Enter failing two checks must answer the
+        // earlier refusal — the order is §1.8, pinned here so a
+        // refactor cannot silently skip a gate.
+        let mut m = machine();
+
+        // (1) Busy before (2) roster: a non-member Entering while we
+        // are already ControlledBy still hears Busy.
+        let env = Env::new();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_input(
+            device(9),
+            &InputMessage::Enter {
+                session: 8,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            10,
+            &env.inputs(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Busy,
+                    ..
+                },
+                ..
+            }]
+        ));
+
+        // (2) roster before (5) paused: a non-member while sharing is
+        // paused hears NotPermitted, not Paused.
+        let mut env = Env::new();
+        env.sharing_paused = true;
+        let mut m = machine();
+        let actions = m.on_input(
+            device(9),
+            &InputMessage::Enter {
+                session: 3,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &env.inputs(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Refused(Refusal::NotPermitted),
+                    ..
+                },
+                ..
+            }]
+        ));
+
+        // (3) link before (4) allow_control: an online member with no
+        // admitting link hears NoLink even with the master toggle off.
+        let mut env = Env::new();
+        env.online.insert(device(4));
+        env.allow_control = false;
+        let mut m = machine();
+        let actions = m.on_input(
+            device(4),
+            &InputMessage::Enter {
+                session: 3,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &env.inputs(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Refused(Refusal::NoLink),
+                    ..
+                },
+                ..
+            }]
+        ));
+
+        // (5) paused before (6) remote session: both true → Paused.
+        let mut env = Env::new();
+        env.sharing_paused = true;
+        env.remote_session = true;
+        let mut m = machine();
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 3,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            0,
+            &env.inputs(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    answer: EnterAnswer::Refused(Refusal::Paused),
+                    ..
+                },
+                ..
+            }]
+        ));
+    }
+
+    #[test]
+    fn link_down_during_entering_cancels_the_attempt() {
+        let env = Env::new();
+        let mut m = machine();
+        m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        assert!(matches!(m.phase(), ControlPhase::Entering { .. }));
+        let actions = m.on_link_down(device(2), &env.inputs());
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::EmitNotice(_)))
+        );
+        // The capture was never swallowed: no restore actions needed.
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(_)))
+        );
+    }
+
+    #[test]
+    fn late_granted_for_cleared_pending_is_dropped() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // Start a hop to 3, then let its deadline expire — a Granted
+        // arriving late for that dead session must not resurrect it.
+        let actions = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 500, y: 100 },
+            10,
+        );
+        let (hop_session, ..) = enter_sent(&actions);
+        m.tick(10 + ENTER_DEADLINE_MS + 1, &env.inputs());
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::EnterAnswer {
+                session: hop_session,
+                answer: EnterAnswer::Granted,
+            },
+            10 + ENTER_DEADLINE_MS + 2,
+            &env.inputs(),
+        );
+        assert_eq!(actions, Vec::new());
+        // Still Remote on the original target, hop gone.
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                pending: None,
+                ..
+            } if target == device(2)
+        ));
+    }
+
+    #[test]
+    fn inbound_enter_granted_controlled_by_and_badge() {
+        let env = Env::new();
+        let mut m = machine();
+        let actions = enter_controlled(&mut m, &env, 2, 55, 100);
+        assert_eq!(
+            actions,
+            vec![
+                ControlAction::SendInputMsg {
+                    to: device(2),
+                    msg: InputMessage::EnterAnswer {
+                        session: 55,
+                        answer: EnterAnswer::Granted
+                    }
+                },
+                ControlAction::Badge(Some("beta".to_string())),
+            ]
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::ControlledBy {
+                controller,
+                session: 55
+            } if controller == device(2)
+        ));
+        assert_eq!(m.control_state(), ControlState::ControlledBy(device(2)));
+        // Forwarded input injects; the controller's Leave ends it.
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Key {
+                session: 55,
+                scan_code: 30,
+                vk: 0x41,
+                extended: false,
+                down: true,
+            },
+            110,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::Inject(InputEvent::Key {
+                scan_code: 30,
+                vk: 0x41,
+                extended: false,
+                down: true
+            })]
+        );
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Leave { session: 55 },
+            120,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::ReleaseAll, ControlAction::Badge(None)]
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn enter_deadline_returns_local_never_swallowed() {
+        let env = Env::new();
+        let mut m = machine();
+        let mut all = m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        // Still waiting just before the deadline.
+        assert!(m.tick(ENTER_DEADLINE_MS - 1, &env.inputs()).is_empty());
+        all.extend(m.tick(ENTER_DEADLINE_MS, &env.inputs()));
+        // The attempt is cancelled with a notice — and nothing ever
+        // swallowed input along the way.
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(matches!(
+            all.last(),
+            Some(ControlAction::EmitNotice(Notice::ControlRefused { .. }))
+        ));
+        assert_eq!(leave_to(&all), Some(device(2)));
+        assert!(
+            !all.iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Swallow)))
+        );
+        // A grant arriving after the deadline is dropped.
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::EnterAnswer {
+                    session: 1,
+                    answer: EnterAnswer::Granted
+                },
+                ENTER_DEADLINE_MS + 10,
+                &env.inputs()
+            )
+            .is_empty()
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    // --- Remote: motion, keys, hops, return --------------------------
+
+    #[test]
+    fn remote_to_remote_second_device() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            50,
+        );
+        let (hop, x, y, _) = enter_sent(&actions);
+        assert_eq!((x, y), (4002, 100));
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                session,
+                pending: Some(PendingEnter {
+                    target: u,
+                    session: hop_s,
+                    deadline_ms,
+                    ..
+                })
+            } if target == device(2) && session == s && u == device(3)
+                && hop_s == hop && deadline_ms == 50 + ENTER_DEADLINE_MS
+        ));
+        // The hop Enter went out; no Leave yet, capture stays Swallow.
+        assert_eq!(leave_to(&actions), None);
+        assert!(
+            !actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(_)))
+        );
+    }
+
+    #[test]
+    fn remote_back_to_local_releases_and_restores() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let reentry = PxPoint { x: 990, y: 400 };
+        let actions = m.on_crossing(device(1), reentry, PxPoint { x: 999, y: 400 }, 50);
+        assert_eq!(
+            actions[0],
+            ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::Leave { session: s }
+            }
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ShowCursorAt(p) if *p == reentry))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn panic_returns_local_and_notifies_target() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_panic();
+        // Leave first, then restore at the crossing's fire point.
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert!(actions.iter().any(
+            |a| matches!(a, ControlAction::ShowCursorAt(p) if *p == PxPoint { x: 999, y: 400 })
+        ));
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn link_down_fail_open() {
+        let env = Env::new();
+        // Remote side.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_link_down(device(2), &env.inputs());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ShowCursorAt(_)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // ControlledBy side.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 7, 0);
+        let actions = m.on_link_down(device(2), &env.inputs());
+        assert_eq!(
+            actions,
+            vec![ControlAction::ReleaseAll, ControlAction::Badge(None)]
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // An unrelated peer's link going down touches nothing.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        assert!(m.on_link_down(device(3), &env.inputs()).is_empty());
+        assert!(matches!(m.phase(), ControlPhase::Remote { .. }));
+    }
+
+    #[test]
+    fn lease_expiry_releases_target() {
+        let env = Env::new();
+        // ControlledBy leg: silence ends it with release_all + badge off.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 100);
+        assert!(m.tick(100 + SESSION_LEASE_MS - 1, &env.inputs()).is_empty());
+        let actions = m.tick(100 + SESSION_LEASE_MS, &env.inputs());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ReleaseAll))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::Badge(None)))
+        );
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert_eq!(m.phase(), ControlPhase::Local);
+
+        // Activity refreshes the lease: an inbound key at +2000 pushes
+        // the deadline to +5000.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        m.on_input(
+            device(2),
+            &InputMessage::Key {
+                session: 55,
+                scan_code: 30,
+                vk: 0x41,
+                extended: false,
+                down: true,
+            },
+            2000,
+            &env.inputs(),
+        );
+        assert!(m.tick(4999, &env.inputs()).is_empty());
+        assert!(!m.tick(5000, &env.inputs()).is_empty());
+        assert_eq!(m.phase(), ControlPhase::Local);
+
+        // Remote leg: silence ends it with the restore path.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.tick(SESSION_LEASE_MS, &env.inputs());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn motion_coalesces_latest_position() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // Each delta yields the newest vpos; the writer keeps latest-wins.
+        let a1 = m.on_local_input(InputEvent::MouseDelta { dx: 5, dy: 5 }, &env.inputs());
+        let a2 = m.on_local_input(InputEvent::MouseDelta { dx: 10, dy: -3 }, &env.inputs());
+        assert_eq!(
+            a1,
+            vec![ControlAction::SendMotion(PxPoint { x: 2007, y: 405 })]
+        );
+        assert_eq!(
+            a2,
+            vec![ControlAction::SendMotion(PxPoint { x: 2017, y: 402 })]
+        );
+        assert_eq!(m.vpos(), PxPoint { x: 2017, y: 402 });
+        // Deltas clamp to the target's monitor union.
+        let a3 = m.on_local_input(InputEvent::MouseDelta { dx: 5000, dy: 0 }, &env.inputs());
+        assert_eq!(
+            a3,
+            vec![ControlAction::SendMotion(PxPoint { x: 3000, y: 402 })]
+        );
+        assert_eq!(m.vpos(), PxPoint { x: 3000, y: 402 });
+    }
+
+    #[test]
+    fn entering_deltas_do_not_move_vpos_pending_deltas_flow_to_t() {
+        let env = Env::new();
+        let mut m = machine();
+        // While Entering, deltas never fold into vpos.
+        m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        assert!(
+            m.on_local_input(InputEvent::MouseDelta { dx: 50, dy: 50 }, &env.inputs())
+                .is_empty()
+        );
+        assert_eq!(m.vpos(), PxPoint { x: 0, y: 0 });
+        // Granted anchors at entry, not the drifted point.
+        m.on_input(
+            device(2),
+            &InputMessage::EnterAnswer {
+                session: 1,
+                answer: EnterAnswer::Granted,
+            },
+            20,
+            &env.inputs(),
+        );
+        assert_eq!(m.vpos(), PxPoint { x: 2002, y: 400 });
+        // While a hop is pending, deltas still flow to the live target.
+        m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            30,
+        );
+        let actions = m.on_local_input(InputEvent::MouseDelta { dx: 3, dy: 4 }, &env.inputs());
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendMotion(PxPoint { x: 2005, y: 404 })]
+        );
+        assert_eq!(m.vpos(), PxPoint { x: 2005, y: 404 });
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                pending: Some(_),
+                ..
+            } if target == device(2)
+        ));
+    }
+
+    #[test]
+    fn re_enter_current_target_is_noop() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // A second link pointing at the live target never re-Enters.
+        assert!(
+            m.on_crossing(
+                device(2),
+                PxPoint { x: 2002, y: 100 },
+                PxPoint { x: 0, y: 400 },
+                10,
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                pending: None,
+                ..
+            } if target == device(2)
+        ));
+    }
+
+    #[test]
+    fn second_crossing_while_enter_pending_ignored() {
+        let env = Env::new();
+        let mut m = machine();
+        // While Entering.
+        m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        assert!(
+            m.on_crossing(
+                device(3),
+                PxPoint { x: 4002, y: 100 },
+                PxPoint { x: 0, y: 400 },
+                5,
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Entering { target, .. } if target == device(2)
+        ));
+        // While a hop is pending.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 10);
+        m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            20,
+        );
+        assert!(
+            m.on_crossing(
+                device(3),
+                PxPoint { x: 4002, y: 200 },
+                PxPoint { x: 0, y: 400 },
+                25,
+            )
+            .is_empty()
+        );
+        // And a homeward crossing is equally ignored while pending.
+        assert!(
+            m.on_crossing(
+                device(1),
+                PxPoint { x: 990, y: 400 },
+                PxPoint { x: 999, y: 400 },
+                26,
+            )
+            .is_empty()
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                pending: Some(_),
+                ..
+            }
+        ));
+    }
+
+    // --- Hop ordering -------------------------------------------------
+
+    #[test]
+    fn pending_hop_granted_leaves_old_then_switches() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let entered = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        let (hop, ..) = enter_sent(&entered);
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::EnterAnswer {
+                session: hop,
+                answer: EnterAnswer::Granted,
+            },
+            30,
+            &env.inputs(),
+        );
+        // Leave(t) is the very first action; then the phase switches.
+        assert_eq!(
+            actions[0],
+            ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::Leave { session: s }
+            }
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                session,
+                pending: None
+            } if target == device(3) && session == hop
+        ));
+        // vpos re-anchored to the hop entry in device 3's space.
+        assert_eq!(m.vpos(), PxPoint { x: 4002, y: 100 });
+        assert_eq!(m.control_state(), ControlState::Controlling(device(3)));
+    }
+
+    #[test]
+    fn hop_leave_ordering_releases_old_target_after_grant() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let entered = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        // Before the grant the old target is never told to leave.
+        assert_eq!(leave_to(&entered), None);
+        let (hop, ..) = enter_sent(&entered);
+        let granted = m.on_input(
+            device(3),
+            &InputMessage::EnterAnswer {
+                session: hop,
+                answer: EnterAnswer::Granted,
+            },
+            20,
+            &env.inputs(),
+        );
+        assert_eq!(leave_to(&granted), Some(device(2)));
+        assert!(granted.iter().any(|a| matches!(
+            a,
+            ControlAction::SendInputMsg {
+                to,
+                msg: InputMessage::Leave { session }
+            } if *to == device(2) && *session == s
+        )));
+    }
+
+    #[test]
+    fn pending_hop_refused_or_deadline_keeps_remote_t() {
+        let env = Env::new();
+        // Refused.
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let entered = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        let (hop, ..) = enter_sent(&entered);
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::EnterAnswer {
+                session: hop,
+                answer: EnterAnswer::Refused(Refusal::Paused),
+            },
+            20,
+            &env.inputs(),
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::EmitNotice(Notice::ControlRefused { .. })))
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                session,
+                pending: None
+            } if target == device(2) && session == s
+        ));
+        // vpos stayed in device 2's space.
+        assert_eq!(m.vpos(), PxPoint { x: 2002, y: 400 });
+
+        // Deadline: same outcome — pending cleared, Remote(t) fully live.
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        let actions = m.tick(10 + ENTER_DEADLINE_MS, &env.inputs());
+        assert_eq!(leave_to(&actions), Some(device(3)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::EmitNotice(Notice::ControlRefused { .. })))
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                session,
+                pending: None
+            } if target == device(2) && session == s
+        ));
+    }
+
+    #[test]
+    fn link_loss_on_pending_target_cancels_hop() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        let actions = m.on_link_down(device(3), &env.inputs());
+        // Only the hop is cancelled; Remote(t) is untouched.
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::EmitNotice(Notice::ControlRefused { .. })))
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                session,
+                pending: None
+            } if target == device(2) && session == s
+        ));
+    }
+
+    #[test]
+    fn link_loss_on_live_target_mid_pending_completes_hop() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let entered = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        let (hop, ..) = enter_sent(&entered);
+        // The live target's link drops: its release path runs but the
+        // pending Enter continues as Entering.
+        let actions = m.on_link_down(device(2), &env.inputs());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Entering {
+                target,
+                session,
+                ..
+            } if target == device(3) && session == hop
+        ));
+        // A Granted(u) still yields Remote{u}, swallowing again.
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::EnterAnswer {
+                session: hop,
+                answer: EnterAnswer::Granted,
+            },
+            50,
+            &env.inputs(),
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Swallow)))
+        );
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::Remote {
+                target,
+                session,
+                pending: None
+            } if target == device(3) && session == hop
+        ));
+    }
+
+    // --- Session tagging, lease, staleness ---------------------------
+
+    #[test]
+    fn wrong_session_id_dropped() {
+        let env = Env::new();
+        // Controller side.
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let wrong = [
+            InputMessage::Leave { session: s + 1 },
+            InputMessage::Fault {
+                session: s + 1,
+                kind: FaultKind::InjectionBlocked,
+            },
+            InputMessage::Pong {
+                session: s + 1,
+                seq: 0,
+                sent_ms: 0,
+            },
+        ];
+        for msg in &wrong {
+            assert!(
+                m.on_input(device(2), msg, 100, &env.inputs()).is_empty(),
+                "{msg:?}"
+            );
+        }
+        assert!(matches!(m.phase(), ControlPhase::Remote { .. }));
+        // ControlledBy side: wrong-session input never injects.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::Key {
+                    session: 56,
+                    scan_code: 30,
+                    vk: 0x41,
+                    extended: false,
+                    down: true,
+                },
+                10,
+                &env.inputs()
+            )
+            .is_empty()
+        );
+        // Right session, wrong peer: also dropped.
+        assert!(
+            m.on_input(
+                device(3),
+                &InputMessage::Key {
+                    session: 55,
+                    scan_code: 30,
+                    vk: 0x41,
+                    extended: false,
+                    down: true,
+                },
+                10,
+                &env.inputs()
+            )
+            .is_empty()
+        );
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::Leave { session: 56 },
+                10,
+                &env.inputs()
+            )
+            .is_empty()
+        );
+        assert!(matches!(m.phase(), ControlPhase::ControlledBy { .. }));
+    }
+
+    #[test]
+    fn late_pong_from_dead_session_does_not_refresh_successor() {
+        let env = Env::new();
+        let mut m = machine();
+        let s1 = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // Session 1 ends; session 2 to the same target begins at t=200.
+        m.on_panic();
+        let actions = m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            200,
+        );
+        let (s2, ..) = enter_sent(&actions);
+        assert_ne!(s1, s2);
+        m.on_input(
+            device(2),
+            &InputMessage::EnterAnswer {
+                session: s2,
+                answer: EnterAnswer::Granted,
+            },
+            200,
+            &env.inputs(),
+        );
+        // A Pong stamped with the dead session refreshes nothing.
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::Pong {
+                    session: s1,
+                    seq: 9,
+                    sent_ms: 0
+                },
+                250,
+                &env.inputs()
+            )
+            .is_empty()
+        );
+        // Session 2's lease still expires at 200 + lease; the late pong
+        // cannot push it out.
+        assert!(m.tick(200 + SESSION_LEASE_MS - 1, &env.inputs()).is_empty());
+        assert!(!m.tick(200 + SESSION_LEASE_MS, &env.inputs()).is_empty());
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn stale_motion_seq_dropped() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let motion = |seq| MotionDatagram::new(55, seq, 10, 20);
+        // First datagram lands.
+        let actions = m.on_motion(device(2), motion(5), 10);
+        assert_eq!(
+            actions,
+            vec![ControlAction::Inject(InputEvent::MouseMove {
+                x: 10,
+                y: 20
+            })]
+        );
+        // Same or older seq is stale.
+        assert!(m.on_motion(device(2), motion(5), 11).is_empty());
+        assert!(m.on_motion(device(2), motion(4), 12).is_empty());
+        // Wrong session and wrong peer never inject.
+        assert!(
+            m.on_motion(device(2), MotionDatagram::new(56, 99, 0, 0), 13)
+                .is_empty()
+        );
+        assert!(m.on_motion(device(3), motion(99), 14).is_empty());
+        // A newer one lands.
+        assert!(!m.on_motion(device(2), motion(6), 15).is_empty());
+    }
+
+    #[test]
+    fn fault_blocked_ends_session_with_notice() {
+        let env = Env::new();
+        // Controller side: the target's Fault ends the Remote leg and
+        // raises InputBlocked.
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Fault {
+                session: s,
+                kind: FaultKind::InjectionBlocked,
+            },
+            50,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions[0],
+            ControlAction::EmitNotice(Notice::InputBlocked {
+                peer_name: "beta".to_string()
+            })
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+
+        // Target side: a Blocked inject ends ControlledBy and reports
+        // the fault upstream.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_inject_blocked();
+        assert_eq!(
+            actions,
+            vec![
+                ControlAction::SendInputMsg {
+                    to: device(2),
+                    msg: InputMessage::Fault {
+                        session: 55,
+                        kind: FaultKind::InjectionBlocked
+                    }
+                },
+                ControlAction::ReleaseAll,
+                ControlAction::Badge(None),
+            ]
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn host_change_events_end_sessions() {
+        let env = Env::new();
+        // Remote side.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_host_changed();
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // ControlledBy side.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_host_changed();
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ReleaseAll))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::Badge(None)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // An Entering attempt is cancelled too.
+        let mut m = machine();
+        m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        let actions = m.on_host_changed();
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // Session events (lock, suspend, remote switch) end the same way.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        assert!(!m.on_session_event().is_empty());
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn layout_edit_removing_active_link_ends_session() {
+        let mut env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // Drop the self→2 link: the session ends with restore + Leave.
+        env.layout.links.retain(|l| l.id != LinkId(1));
+        let actions = m.on_layout(&env.inputs());
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // ControlledBy side: dropping the controller's link into us ends it.
+        let mut env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        env.layout.links.retain(|l| l.id != LinkId(1));
+        let actions = m.on_layout(&env.inputs());
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ReleaseAll))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // A layout keeping the link changes nothing.
+        let env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        assert!(m.on_layout(&env.inputs()).is_empty());
+        assert!(matches!(m.phase(), ControlPhase::Remote { .. }));
+    }
+
+    #[test]
+    fn target_display_change_clamps_or_ends() {
+        let mut env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // Move vpos near the monitor's right edge.
+        m.on_local_input(InputEvent::MouseDelta { dx: 990, dy: 0 }, &env.inputs());
+        assert_eq!(m.vpos(), PxPoint { x: 2992, y: 400 });
+        // The monitor shrinks but keeps its id: vpos re-clamps inside.
+        env.displays
+            .set(ldevice(2), vec![monitor("m1", 2000, 0, 2500, 800)]);
+        let actions = m.on_displays(device(2), &env.inputs());
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendMotion(PxPoint { x: 2500, y: 400 })]
+        );
+        assert_eq!(m.vpos(), PxPoint { x: 2500, y: 400 });
+        assert!(matches!(m.phase(), ControlPhase::Remote { .. }));
+        // The monitor holding vpos vanishes entirely: fail open.
+        env.displays
+            .set(ldevice(2), vec![monitor("m2", 5000, 0, 6000, 800)]);
+        let actions = m.on_displays(device(2), &env.inputs());
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ShowCursorAt(_)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // All monitors gone ends it too.
+        let mut env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        env.displays.set(ldevice(2), vec![]);
+        assert!(!m.on_displays(device(2), &env.inputs()).is_empty());
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // A display change on a different device is ignored.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        assert!(m.on_displays(device(3), &env.inputs()).is_empty());
+    }
+
+    // --- Held-key/button handover (§1.11) -----------------------------
+
+    #[test]
+    fn local_pressed_keyups_injected_on_return() {
+        let env = Env::new();
+        let mut m = machine();
+        // 'a' goes down while Observe and never comes up before crossing.
+        m.on_local_input(key(0x41, true), &env.inputs());
+        // 'b' went down and back up while Observe — the OS saw both.
+        m.on_local_input(key(0x42, true), &env.inputs());
+        m.on_local_input(key(0x42, false), &env.inputs());
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_panic();
+        let held = actions
+            .iter()
+            .find_map(|a| match a {
+                ControlAction::InjectLocal(held) => Some(held),
+                _ => None,
+            })
+            .expect("held keys must be released on return");
+        assert_eq!(
+            held.keys,
+            BTreeSet::from([HeldKey {
+                scan_code: 0x1e,
+                vk: 0x41,
+                extended: false
+            }])
+        );
+        assert!(held.buttons.is_empty());
+        // Once injected, the mirror is clear: another end releases nothing.
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        assert!(
+            !m.on_panic()
+                .iter()
+                .any(|a| matches!(a, ControlAction::InjectLocal(_)))
+        );
+    }
+
+    #[test]
+    fn local_pressed_button_ups_injected_on_return() {
+        let env = Env::new();
+        let mut m = machine();
+        // A button held across the crossing and released while Remote
+        // must not stay phantom-held locally (§1.11).
+        m.on_local_input(
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                down: true,
+                x: 999,
+                y: 400,
+            },
+            &env.inputs(),
+        );
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // Released while swallowed: the up is forwarded, never seen by
+        // the local OS.
+        let forwarded = m.on_local_input(
+            InputEvent::MouseButton {
+                button: MouseButton::Left,
+                down: false,
+                x: 0,
+                y: 0,
+            },
+            &env.inputs(),
+        );
+        assert!(matches!(
+            forwarded.as_slice(),
+            [ControlAction::SendInputMsg {
+                msg: InputMessage::Button { down: false, .. },
+                ..
+            }]
+        ));
+        let actions = m.on_panic();
+        let held = actions
+            .iter()
+            .find_map(|a| match a {
+                ControlAction::InjectLocal(held) => Some(held),
+                _ => None,
+            })
+            .expect("the held button must be released on return");
+        assert_eq!(held.buttons, BTreeSet::from([MouseButton::Left]));
+    }
+
+    #[test]
+    fn modifiers_handed_over_on_enter() {
+        let env = Env::new();
+        let mut m = machine();
+        // LShift (vk 0xA0) and LCtrl (vk 0xA2) held at crossing time.
+        m.on_local_input(key(0xa0, true), &env.inputs());
+        m.on_local_input(key(0xa2, true), &env.inputs());
+        m.on_local_input(key(0x41, true), &env.inputs()); // 'a': not a modifier
+        let actions = m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            0,
+        );
+        let (_, _, _, mods) = enter_sent(&actions);
+        assert_eq!(mods, MOD_LSHIFT | MOD_LCTRL);
+        // While Remote the forwarded set is the live truth: release
+        // LCtrl, press LAlt (vk 0xA4), then hop — the hop's Enter carries
+        // the live set.
+        m.on_input(
+            device(2),
+            &InputMessage::EnterAnswer {
+                session: 1,
+                answer: EnterAnswer::Granted,
+            },
+            10,
+            &env.inputs(),
+        );
+        m.on_local_input(key(0xa2, false), &env.inputs());
+        m.on_local_input(key(0xa4, true), &env.inputs());
+        let actions = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            20,
+        );
+        let (_, _, _, mods) = enter_sent(&actions);
+        assert_eq!(mods, MOD_LSHIFT | MOD_LALT);
+    }
+
+    // --- Pausing (fail open, both directions) -------------------------
+
+    #[test]
+    fn sharing_paused_mid_session_ends_remote_fail_open() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_sharing_paused(true);
+        assert_eq!(
+            actions[0],
+            ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::Leave { session: s }
+            }
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ShowCursorAt(_)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // Unpausing does not restart; pausing while Local is a no-op.
+        assert!(m.on_sharing_paused(false).is_empty());
+        assert!(m.on_sharing_paused(true).is_empty());
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn sharing_paused_mid_session_ends_controlled_fail_open() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_sharing_paused(true);
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ReleaseAll))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::Badge(None)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    // --- Forwarding while Remote, ping/pong ---------------------------
+
+    #[test]
+    fn remote_keys_buttons_wheel_forward_with_session() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // A key forwards with the live session tag.
+        let actions = m.on_local_input(key(0x41, true), &env.inputs());
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::Key {
+                    session: s,
+                    scan_code: 0x1e,
+                    vk: 0x41,
+                    extended: false,
+                    down: true
+                }
+            }]
+        );
+        // A button forwards at the current vpos.
+        let actions = m.on_local_input(
+            InputEvent::MouseButton {
+                button: MouseButton::X1,
+                down: true,
+                x: 0,
+                y: 0,
+            },
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::Button {
+                    session: s,
+                    button: BUTTON_X1,
+                    down: true,
+                    x: 2002,
+                    y: 400
+                }
+            }]
+        );
+        // Wheel forwards too.
+        let actions = m.on_local_input(InputEvent::Wheel { dx: 0, dy: -120 }, &env.inputs());
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::Wheel {
+                    session: s,
+                    dx: 0,
+                    dy: -120
+                }
+            }]
+        );
+        // Absolute MouseMove events are the trigger's, not the machine's.
+        assert!(
+            m.on_local_input(InputEvent::MouseMove { x: 5, y: 5 }, &env.inputs())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn ping_answers_pong_and_activity_refreshes_lease() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        // A Ping on the live session is answered with an echoed Pong.
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Ping {
+                session: s,
+                seq: 7,
+                sent_ms: 1234,
+            },
+            100,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(2),
+                msg: InputMessage::Pong {
+                    session: s,
+                    seq: 7,
+                    sent_ms: 1234
+                }
+            }]
+        );
+        // A Ping on a dead session is dropped.
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::Ping {
+                    session: s + 1,
+                    seq: 0,
+                    sent_ms: 0
+                },
+                100,
+                &env.inputs()
+            )
+            .is_empty()
+        );
+        // A Pong on the live session refreshes the lease.
+        m.on_input(
+            device(2),
+            &InputMessage::Pong {
+                session: s,
+                seq: 7,
+                sent_ms: 1234,
+            },
+            SESSION_LEASE_MS - 100,
+            &env.inputs(),
+        );
+        assert!(m.tick(2 * SESSION_LEASE_MS - 200, &env.inputs()).is_empty());
+        assert!(matches!(m.phase(), ControlPhase::Remote { .. }));
+    }
+}
