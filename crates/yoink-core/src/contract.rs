@@ -290,6 +290,18 @@ pub enum Command {
     /// every later connection, so a test can stand in for an older build.
     #[cfg(test)]
     SetCapabilities(yoink_proto::Capabilities),
+    /// Test builds only: while `blocked`, every link to `peer` is
+    /// refused and the current one dropped, as a one-way network
+    /// partition for host-migration tests. Unblocking lets the
+    /// redialers and rank probes reconnect; each side blocks
+    /// independently, so one blocked direction already kills the link.
+    #[cfg(test)]
+    SimulateBlock {
+        /// The peer to block or unblock.
+        peer: DeviceId,
+        /// Whether traffic to it is refused.
+        blocked: bool,
+    },
 }
 
 /// Where this device is in the room lifecycle (spec 3.3).

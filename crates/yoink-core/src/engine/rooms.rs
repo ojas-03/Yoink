@@ -549,16 +549,36 @@ impl Engine {
 
     /// Handles one event from a network task.
     pub(super) fn on_net(&mut self, event: NetEvent) {
+        // Test builds: a peer `Command::SimulateBlock` has cut off may
+        // not stand a link up again until it is unblocked.
+        #[cfg(test)]
+        {
+            let conn = match &event {
+                NetEvent::Incoming(conn) | NetEvent::Outgoing(conn) => Some(conn),
+                _ => None,
+            };
+            if let Some(conn) = conn
+                && self.peer_blocked(&conn.peer_device_id)
+            {
+                conn.close(ERR_NORMAL, b"blocked");
+                return;
+            }
+        }
         match event {
             NetEvent::Incoming(conn) => match conn.alpn {
                 Alpn::Pair => self.accept_pairing(conn),
                 Alpn::Yoink => self.adopt_link(conn, Direction::Incoming),
             },
             NetEvent::Outgoing(conn) => {
+                // Adopted when the host-link redialer asked for it, or
+                // when this engine's latest rank-probe beat dialed the
+                // peer (ADR 0009 §1.8); anything else is stale work from
+                // a dead task.
                 let wanted = self
                     .host_link
                     .as_ref()
-                    .is_some_and(|link| link.host == conn.peer_device_id);
+                    .is_some_and(|link| link.host == conn.peer_device_id)
+                    || self.probe_peers.contains(&conn.peer_device_id);
                 if wanted {
                     self.adopt_link(conn, Direction::Outgoing);
                 } else {
@@ -1107,6 +1127,7 @@ impl Engine {
                 self.apply(actions);
             }
         }
+        self.probe_higher_ranked();
         if self.current_code() != self.view.host_pairing_code {
             self.dirty = true;
         }
@@ -1206,6 +1227,9 @@ impl Engine {
         if state != RoomState::Hosting {
             self.gate = None;
             self.advertiser = None;
+            // Left Hosting: an in-flight probe dial that lands late
+            // must not be adopted into a link we no longer want.
+            self.probe_peers.clear();
         }
         // Our monitors are reported once per stint: on becoming the host
         // they feed back through the machine (which relays them to the
@@ -1667,6 +1691,62 @@ impl Engine {
             self.tamper = None;
         }
         msg
+    }
+
+    /// The acting host's §1.8 probe beat: while hosting, every
+    /// [`RANK_PROBE_INTERVAL_MS`](crate::room::RANK_PROBE_INTERVAL_MS),
+    /// dial each device the roster says outranks this one — the
+    /// original host first — so the probe `JoinRequest` can go out on
+    /// the link's `ControlUp`. Targets change as `HostIs` hints and
+    /// roster syncs arrive, so `probe_peers` is refreshed on every beat
+    /// rather than only when a dial lands.
+    fn probe_higher_ranked(&mut self) {
+        if self.room_state() != RoomState::Hosting {
+            return;
+        }
+        let now = self.clock.now_ms();
+        if self.next_probe_ms > now {
+            return;
+        }
+        self.next_probe_ms = now + crate::room::RANK_PROBE_INTERVAL_MS;
+        self.probe_peers.clear();
+        let (Some(endpoint), Some(room)) = (self.endpoint.clone(), self.room.as_ref()) else {
+            return;
+        };
+        for target in room.probe_targets() {
+            #[cfg(test)]
+            if self.peer_blocked(&target.device) {
+                continue;
+            }
+            self.probe_peers.insert(target.device);
+            tokio::spawn(net::probe_dial(
+                Arc::clone(&endpoint),
+                target.addrs,
+                target.cert_fp,
+                self.net_tx.clone(),
+            ));
+        }
+    }
+
+    /// Test builds: whether `Command::SimulateBlock` has cut `peer` off.
+    #[cfg(test)]
+    fn peer_blocked(&self, peer: &DeviceId) -> bool {
+        self.blocked.contains(peer)
+    }
+
+    /// Test builds: while blocking, drops the peer's standing link; new
+    /// ones are refused in `on_net` until `Command::SimulateBlock`
+    /// unblocks it again.
+    #[cfg(test)]
+    pub(super) fn simulate_block(&mut self, peer: DeviceId, blocked: bool) {
+        if blocked {
+            self.blocked.insert(peer);
+            if let Some(conn) = self.links.get(&peer) {
+                conn.close(ERR_NORMAL, b"blocked");
+            }
+        } else {
+            self.blocked.remove(&peer);
+        }
     }
 
     /// Test builds: closes every control connection abruptly.

@@ -76,6 +76,11 @@ pub const CANDIDATE_WINDOW_MS: u64 = 8_000;
 /// that a hint counts as "not hosting" for its sender.
 pub const MAX_HOST_IS_HOPS: usize = 4;
 
+/// An acting host probes each device that outranks it at this interval
+/// (ADR 0009 §1.8): two co-hosts of one room merge within about a probe
+/// interval, the higher rank winning.
+pub const RANK_PROBE_INTERVAL_MS: u64 = 5_000;
+
 /// One device in the roster, as the UI shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MemberInfo {
@@ -216,6 +221,20 @@ struct Walk {
     graceful: Option<DeviceId>,
 }
 
+/// A device an acting host probes to learn whether a higher-ranked
+/// device hosts the same room (ADR 0009 §1.8). The engine dials it once
+/// per [`RANK_PROBE_INTERVAL_MS`] until the merge resolves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeTarget {
+    /// The device.
+    pub device: DeviceId,
+    /// The certificate it must prove — from the roster or the
+    /// succession record, never from a message.
+    pub cert_fp: CertFingerprint,
+    /// Where it was last reachable.
+    pub addrs: Vec<SocketAddr>,
+}
+
 /// The room lifecycle of this device, for both the host and member roles.
 pub struct RoomMachine {
     /// This device, with a sanitised name.
@@ -275,6 +294,9 @@ pub struct RoomMachine {
     /// The last original host named by a succession record, kept for
     /// display across the gap until the host's new record arrives.
     last_original_host: Option<DeviceId>,
+    /// Acting host: devices a probe answer redirected to via `HostIs`
+    /// (ADR 0009 §1.8); folded into [`RoomMachine::probe_targets`].
+    probe_hints: BTreeSet<DeviceId>,
 }
 
 /// At most `max` addresses, without duplicates, in order.
@@ -349,6 +371,7 @@ impl RoomMachine {
             succession: None,
             inherited_remembered: Vec::new(),
             last_original_host: None,
+            probe_hints: BTreeSet::new(),
         }
     }
 
@@ -409,6 +432,118 @@ impl RoomMachine {
     /// (ADR 0009 §1.2). `None` without a record or a live candidate.
     pub fn next_host(&self) -> Option<DeviceId> {
         next_host(self.succession.as_ref()?, &self.roster, &BTreeSet::new())
+    }
+
+    /// Acting host: the devices that outrank it and are not online
+    /// members of its room, in rank order — each gets one probe dial
+    /// every [`RANK_PROBE_INTERVAL_MS`] (ADR 0009 §1.8). The original
+    /// host leads, then the candidates sitting ahead of this device in
+    /// the roster. Empty while not hosting, for the original host
+    /// (rank 0 never probes) and without a succession record.
+    pub fn probe_targets(&self) -> Vec<ProbeTarget> {
+        if self.state != RoomState::Hosting {
+            return Vec::new();
+        }
+        let Some(record) = &self.succession else {
+            return Vec::new();
+        };
+        if record.original_host.id == self.me.id {
+            return Vec::new();
+        }
+        let mut targets: Vec<ProbeTarget> = Vec::new();
+        let push = |targets: &mut Vec<ProbeTarget>, target: ProbeTarget| {
+            if !targets.iter().any(|t| t.device == target.device) {
+                targets.push(target);
+            }
+        };
+        // The original host outranks everyone, wherever — or whether —
+        // it still sits in the roster. Skip it while it is an online
+        // member: by then it already joined, or the hand-back is due.
+        let original = record.original_host.id;
+        let seen_addrs = self.peer_addrs.get(&original).into_iter().flatten();
+        match self.roster.iter().find(|m| m.device_id == original) {
+            Some(member) if member.online => {}
+            Some(member) => push(
+                &mut targets,
+                ProbeTarget {
+                    device: original,
+                    cert_fp: member.cert_fp,
+                    addrs: cap_addrs(
+                        member
+                            .addrs
+                            .iter()
+                            .chain(seen_addrs)
+                            .chain(&record.original_host_addrs),
+                        MAX_MEMBER_ADDRS,
+                    ),
+                },
+            ),
+            None => push(
+                &mut targets,
+                ProbeTarget {
+                    device: original,
+                    cert_fp: record.original_host.cert_fp,
+                    addrs: cap_addrs(
+                        record.original_host_addrs.iter().chain(seen_addrs),
+                        MAX_MEMBER_ADDRS,
+                    ),
+                },
+            ),
+        }
+        // Then every candidate ahead of this device in the roster.
+        let my_index = self.member_index(self.me.id);
+        for member in self.roster.iter().take(my_index.unwrap_or(0)) {
+            if member.online || member.is_host || member.device_id == original {
+                continue;
+            }
+            if !record.candidates.contains(&member.device_id) {
+                continue;
+            }
+            let seen = self.peer_addrs.get(&member.device_id);
+            push(
+                &mut targets,
+                ProbeTarget {
+                    device: member.device_id,
+                    cert_fp: member.cert_fp,
+                    addrs: cap_addrs(
+                        member.addrs.iter().chain(seen.into_iter().flatten()),
+                        MAX_MEMBER_ADDRS,
+                    ),
+                },
+            );
+        }
+        // The probe set is bounded by what the roster still knows: a
+        // candidate evicted after [`MEMBER_UNREACHABLE_EVICT_MS`] leaves
+        // it (its certificate is unpinnable anyway), so two hosts split
+        // for longer than the eviction window can stay partitioned —
+        // the intended bound in §1.8, not "every device that ever
+        // outranked this one".
+        // `HostIs` redirects collected while probing (§1.8): the named
+        // device outranked this one when the hint arrived; it is probed
+        // next like any other higher rank.
+        for &hint in &self.probe_hints {
+            if self.roster.iter().any(|m| m.device_id == hint && m.online) {
+                continue;
+            }
+            // A hint is validated once more at probe time: a device
+            // that has since stopped outranking this one (evicted and
+            // re-admitted at the roster tail) is not a merge target —
+            // stepping down into it would merge the wrong way.
+            if !self.outranks_me(hint) {
+                continue;
+            }
+            if let Some((cert_fp, addrs)) = self.known_device(hint) {
+                push(
+                    &mut targets,
+                    ProbeTarget {
+                        device: hint,
+                        cert_fp,
+                        addrs,
+                    },
+                );
+            }
+        }
+        targets
     }
 
     /// Host: the devices that may join without a prompt, each with the
@@ -512,7 +647,24 @@ impl RoomMachine {
                 .insert(peer, cap_addrs(&addrs, MAX_MEMBER_ADDRS));
         }
         match self.state {
-            RoomState::Hosting if peer != self.me.id => Vec::new(),
+            RoomState::Hosting if peer != self.me.id => {
+                // A probe link came up: ask the target to take this
+                // device in (ADR 0009 §1.8). If it hosts the room the
+                // `Approved` steps this host down into it; any other
+                // answer — denial, `HostIs`, silence — is ignored and
+                // the next probe interval tries again.
+                if self.is_probe_target(peer) {
+                    vec![RoomAction::SendControl {
+                        to: peer,
+                        msg: ControlMessage::JoinRequest {
+                            room_id: self.room_id,
+                            device: self.me.clone(),
+                        },
+                    }]
+                } else {
+                    Vec::new()
+                }
+            }
             RoomState::Joining | RoomState::Reconnecting if self.host == Some(peer) => {
                 self.host_addrs = cap_addrs(&addrs, MAX_MEMBER_ADDRS);
                 self.host_link_up = true;
@@ -963,11 +1115,39 @@ impl RoomMachine {
     }
 
     /// Handles a message while hosting. Only `JoinRequest` and `LeaveRoom`
-    /// may be sent to a host.
+    /// may be sent to a host; a probe answer is the exception (ADR 0009
+    /// §1.8): `Approved` from a higher-ranked target steps this host
+    /// down into it, `HostIs` redirects the probe, and a refusal is
+    /// ignored until the next interval.
     fn host_message(&mut self, from: DeviceId, msg: ControlMessage) -> Vec<RoomAction> {
         match msg {
             ControlMessage::JoinRequest { room_id, device } => {
                 self.host_join_request(from, room_id, device)
+            }
+            ControlMessage::JoinDecision(JoinDecision::Approved { room_id, .. }) => {
+                // A probe answer from a higher-ranked device hosting
+                // this room: step down into it.
+                if room_id == self.room_id && self.is_probe_target(from) {
+                    self.step_down(from)
+                } else {
+                    Vec::new()
+                }
+            }
+            ControlMessage::HostIs { room_id, host } => {
+                // The probe target does not host but knows who does;
+                // probe that device next if it outranks this one (the
+                // certificate and addrs come from the roster or the
+                // record, never the message — §1.4).
+                if room_id == self.room_id
+                    && host != self.me.id
+                    && host != from
+                    && self.is_probe_target(from)
+                    && self.outranks_me(host)
+                    && self.known_device(host).is_some()
+                {
+                    self.probe_hints.insert(host);
+                }
+                Vec::new()
             }
             ControlMessage::LeaveRoom => {
                 if from == self.me.id {
@@ -1021,13 +1201,28 @@ impl RoomMachine {
         if room_id != self.room_id && room_id != ANY_ROOM {
             return deny(from, WireErrorCode::JoinDenied);
         }
+        // The original host coming back (ADR 0009 §1.9): the id and the
+        // proven certificate must match the succession record's, and it
+        // must speak migration — the hand-back is a `HostHandover`,
+        // which a 1.1 device cannot decode. It is admitted without a
+        // prompt and the room is handed straight back.
+        let reclaims = self.succession.as_ref().is_some_and(|r| {
+            r.original_host.id == from && r.original_host.cert_fp == device.cert_fp
+        }) && self
+            .peer_caps
+            .get(&from)
+            .is_some_and(|c| c.contains(Capabilities::MIGRATION));
         if let Some(index) = self.member_index(from) {
             if self.roster[index].cert_fp != device.cert_fp {
                 return deny(from, WireErrorCode::DuplicateDevice);
             }
-            return self.host_rejoin(index);
+            let mut actions = self.host_rejoin(index);
+            if reclaims {
+                actions.extend(self.step_down(from));
+            }
+            return actions;
         }
-        if self.pending.iter().any(|p| p.device_id == from) {
+        if self.pending.iter().any(|p| p.device_id == from) && !reclaims {
             return Vec::new();
         }
         if self.roster.len() >= MAX_ROOM_DEVICES || self.pending.len() >= MAX_ROOM_DEVICES {
@@ -1038,8 +1233,15 @@ impl RoomMachine {
         // store's list plus, while hosting, the set the previous host
         // handed on (ADR 0009 §1.10). The certificate must be the
         // remembered one.
-        if self.remembered_admits(from, device.cert_fp) {
-            return self.admit(from, device.cert_fp, name, false);
+        if reclaims || self.remembered_admits(from, device.cert_fp) {
+            // A prompt already sitting for the reclaimer is moot once
+            // it is admitted; `answer_join` would only report it gone.
+            self.pending.retain(|p| p.device_id != from);
+            let mut actions = self.admit(from, device.cert_fp, name, false);
+            if reclaims {
+                actions.extend(self.step_down(from));
+            }
+            return actions;
         }
         self.pending.push(PendingJoin {
             device_id: from,
@@ -1569,6 +1771,31 @@ impl RoomMachine {
         })
     }
 
+    /// Whether `device` outranks this device in its own succession
+    /// record (ADR 0009 §1.2): the original host always does; any other
+    /// device only if it is a candidate sitting ahead of this device in
+    /// the roster.
+    fn outranks_me(&self, device: DeviceId) -> bool {
+        let Some(record) = &self.succession else {
+            return false;
+        };
+        if device == record.original_host.id {
+            return device != self.me.id;
+        }
+        let (Some(me), Some(them)) = (self.member_index(self.me.id), self.member_index(device))
+        else {
+            return false;
+        };
+        them < me && record.candidates.contains(&device)
+    }
+
+    /// Whether `peer` is a device this hosting device may probe right
+    /// now (ADR 0009 §1.8): it outranks this device and is not an online
+    /// member of the room.
+    fn is_probe_target(&self, peer: DeviceId) -> bool {
+        self.probe_targets().iter().any(|t| t.device == peer)
+    }
+
     /// Member: this device is next in line and takes over the room (ADR
     /// 0009 §1.7). The lost host is removed from the roster, every other
     /// member is marked offline with [`MEMBER_UNREACHABLE_EVICT_MS`] to
@@ -1580,13 +1807,30 @@ impl RoomMachine {
         let now = self.clock.now_ms();
         let record = self.succession.clone();
         let origin = self.walk.as_ref().map(|w| w.origin);
+        // A reclaim promotion (ADR 0009 §1.9): the walk's origin is the
+        // acting host that just handed the room back — it stepped down
+        // and rejoins at once, so it stays in the roster as an offline
+        // member. On the crash and plain-leave paths the origin is gone
+        // for good and comes out of the roster as before.
+        let reclaim = record
+            .as_ref()
+            .is_some_and(|r| r.original_host.id == self.me.id);
         if let Some(origin) = origin {
-            if let Some(index) = self.member_index(origin) {
-                self.roster.remove(index);
-                disambiguate(&mut self.roster);
+            if reclaim {
+                // It spoke migration to send the handover; make sure the
+                // new record reaches it on rejoin even though the link
+                // that carried its `Hello` may be gone.
+                self.peer_caps
+                    .entry(origin)
+                    .or_insert(Capabilities::MIGRATION);
+            } else {
+                if let Some(index) = self.member_index(origin) {
+                    self.roster.remove(index);
+                    disambiguate(&mut self.roster);
+                }
+                self.peer_addrs.remove(&origin);
+                self.peer_caps.remove(&origin);
             }
-            self.peer_addrs.remove(&origin);
-            self.peer_caps.remove(&origin);
         }
         if let Some(record) = &record {
             // The candidates spoke migration with the old host; the
@@ -1640,6 +1884,115 @@ impl RoomMachine {
             Notice::NowHosting
         }));
         actions.push(RoomAction::Promoted);
+        actions
+    }
+
+    /// Host: the room moves to the higher-ranked `successor` — the
+    /// reverse of [`RoomMachine::promote_self`] (ADR 0009 §1.8 merge,
+    /// §1.9 hand-back). Every online migration member learns where the
+    /// room went (`HostHandover`), including the successor when it is a
+    /// member here; members that cannot decode one are closed out as on
+    /// a normal leave. Pending joins are denied and advertising stops.
+    /// Then this device joins the successor as a member: the link to it
+    /// usually already exists — a probe link or the reclaim join — and
+    /// the member path rejoins on it.
+    fn step_down(&mut self, successor: DeviceId) -> Vec<RoomAction> {
+        if self.state != RoomState::Hosting || successor == self.me.id {
+            return Vec::new();
+        }
+        let Some((cert_fp, addrs)) = self.known_device(successor) else {
+            return Vec::new();
+        };
+        let reclaim = self
+            .succession
+            .as_ref()
+            .is_some_and(|r| r.original_host.id == successor);
+        let name = self
+            .roster
+            .iter()
+            .find(|m| m.device_id == successor)
+            .map(|m| m.name.clone())
+            .or_else(|| {
+                self.succession
+                    .as_ref()
+                    .filter(|r| r.original_host.id == successor)
+                    .map(|r| r.original_host.name.clone())
+            })
+            .unwrap_or_default();
+        let mut actions = Vec::new();
+        for member in self.roster.iter().filter(|m| !m.is_host && m.online) {
+            let to = member.device_id;
+            let migration = self
+                .peer_caps
+                .get(&to)
+                .is_some_and(|c| c.contains(Capabilities::MIGRATION));
+            if to == successor {
+                // The successor needs no retarget — it already hosts —
+                // only the hand-over that promotes it, which a 1.1
+                // successor cannot use anyway. Its link stays: it is
+                // this device's new host link.
+                if migration {
+                    actions.push(RoomAction::SendControl {
+                        to,
+                        msg: ControlMessage::HostHandover {
+                            successor,
+                            revision: self.revision,
+                        },
+                    });
+                }
+                continue;
+            }
+            actions.push(RoomAction::SendControl {
+                to,
+                msg: if migration {
+                    ControlMessage::HostHandover {
+                        successor,
+                        revision: self.revision,
+                    }
+                } else {
+                    ControlMessage::RoomClosed
+                },
+            });
+            actions.push(RoomAction::DisconnectPeer { peer: to });
+        }
+        for request in std::mem::take(&mut self.pending) {
+            actions.extend(deny(request.device_id, WireErrorCode::RoomClosedByHost));
+        }
+        actions.push(RoomAction::StopAdvertising);
+        // The inherited remembered set exists only while hosting (§1.10).
+        self.inherited_remembered.clear();
+        self.probe_hints.clear();
+        self.offline_since.clear();
+        self.state = RoomState::Reconnecting;
+        self.host = None;
+        self.host_addrs = Vec::new();
+        self.host_link_up = false;
+        // Seed the walk so a successor that dies before its second
+        // `Approved` is walked past, not waited out for 30 s: `origin`
+        // names the promised host so `member_approved` does not repeat
+        // the banner `step_down` just emitted, `graceful` makes a
+        // dropped link a retry-until-window rather than an instant miss.
+        self.walk = Some(Walk {
+            origin: successor,
+            tried: BTreeSet::from([successor]),
+            hops: 0,
+            deadline_ms: self.clock.now_ms() + CANDIDATE_WINDOW_MS,
+            graceful: Some(successor),
+        });
+        self.expected_room = self.room_id;
+        self.since_ms = self.clock.now_ms();
+        // Re-pin for the member role now, not only when the successor's
+        // `Approved` lands: the inherited certs stop being valid the
+        // moment this device stops hosting.
+        actions.push(self.allow_fingerprints());
+        // The step-down answers "who hosts now" for this device's user,
+        // as the members' own banner does for them.
+        actions.push(RoomAction::EmitNotice(if reclaim {
+            Notice::HostReclaimed { host_name: name }
+        } else {
+            Notice::HostChanged { host_name: name }
+        }));
+        actions.extend(self.retarget(successor, cert_fp, addrs));
         actions
     }
 
@@ -3753,5 +4106,342 @@ mod tests {
                 .collect::<Vec<_>>(),
             expected
         );
+    }
+
+    // ----- merge: rank probes and hand-back (host migration, HM-T4; ADR 0009 §1.8, §1.9) -----
+
+    /// The devices `on` would probe, in order.
+    fn probes(h: &Harness, on: DeviceId) -> Vec<DeviceId> {
+        h.m(on).probe_targets().iter().map(|t| t.device).collect()
+    }
+
+    /// The room split so `b` and `c` each host their own half: the
+    /// host is unreachable and the members could not reach each other.
+    /// Returns (h, a, b, c) with all three in `Hosting`.
+    fn two_hosts() -> (Harness, DeviceId, DeviceId, DeviceId) {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        h.net.drop_link(b, c);
+        h.partition(host);
+        h.partition(c);
+        // b promotes at the end of the grace; c's walk tries b first
+        // and needs a whole candidate window to give up on it.
+        h.advance(SUCCESSION_GRACE_MS);
+        h.advance(CANDIDATE_WINDOW_MS);
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert_eq!(h.state(c), RoomState::Hosting);
+        (h, host, b, c)
+    }
+
+    /// A `JoinRequest` to `room_id` claiming `device`.
+    fn join_request_for(device: WireDeviceInfo, room_id: RoomId) -> ControlMessage {
+        ControlMessage::JoinRequest { room_id, device }
+    }
+
+    #[test]
+    fn original_host_join_triggers_immediate_handover_back() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(host), RoomState::Idle);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert_eq!(h.state(c), RoomState::Joined);
+        let prompts_before = h.obs(b).prompts.len();
+
+        // The original host joins the acting host's room again.
+        h.try_call(host, |m| m.begin_join(Some(room_id), b))
+            .unwrap();
+        assert!(h.connect(host, b));
+
+        // It was admitted with no prompt and handed the room at once:
+        // an `Approved` followed by a `HostHandover` naming it.
+        assert_eq!(h.obs(b).prompts.len(), prompts_before);
+        let sent = h.sent(b, host);
+        assert!(sent.iter().any(|m| matches!(
+            m,
+            ControlMessage::JoinDecision(JoinDecision::Approved { .. })
+        )));
+        assert!(sent.iter().any(|m| matches!(
+            m,
+            ControlMessage::HostHandover { successor, .. } if *successor == host
+        )));
+
+        // The original host took over; the acting host stepped down
+        // and is a member again without ever needing approval.
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert!(h.obs(host).notices.contains(&Notice::HostingAgain));
+        assert_eq!(h.state(b), RoomState::Joined);
+        assert!(h.member(b, host).is_host);
+        assert!(!h.member(b, b).is_host);
+        // The other member was told where the room went and followed.
+        assert!(h.sent(b, c).iter().any(|m| matches!(
+            m,
+            ControlMessage::HostHandover { successor, .. } if *successor == host
+        )));
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, host).is_host);
+        // One room, one host, one roster.
+        for on in [host, b, c] {
+            assert_eq!(h.ids(on), vec![b, c, host]);
+        }
+    }
+
+    #[test]
+    fn original_host_id_with_wrong_cert_not_recognised() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let b = ms[0];
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        let room_id = h.m(b).room_id().unwrap();
+
+        // A knock naming the original host's id but claiming another
+        // certificate is a stranger's, not a reclaim: it waits on a
+        // prompt like any unknown device and nothing is handed over.
+        let impostor = join_request_for(
+            WireDeviceInfo {
+                id: host,
+                cert_fp: fp(0xee),
+                name: "Host".into(),
+            },
+            room_id,
+        );
+        let actions = h.mm(b).on_control_message(host, impostor);
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            RoomAction::EmitJoinRequested { device_id, .. } if *device_id == host
+        )));
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert!(h.m(b).pending_joins().iter().any(|p| p.device_id == host));
+        assert!(
+            !h.sent(b, host)
+                .iter()
+                .any(|m| matches!(m, ControlMessage::HostHandover { .. }))
+        );
+    }
+
+    #[test]
+    fn lower_rank_host_steps_down_into_higher_rank_on_probe() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let b = ms[0];
+        // A blip drops b's host link; b takes over while the original
+        // host keeps hosting on its own side.
+        h.cut(b, host);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert_eq!(h.state(host), RoomState::Hosting);
+        // Only the original host outranks b.
+        assert_eq!(probes(&h, b), vec![host]);
+
+        // The link is back: the probe finds the higher-ranked host and
+        // b joins it as a member — no approval needed, it was on the
+        // roster all along.
+        h.net.restore_link(b, host);
+        assert!(h.connect(b, host));
+        assert_eq!(h.state(b), RoomState::Joined);
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert!(h.member(b, host).is_host);
+        assert_eq!(h.ids(host), vec![host, b]);
+        assert_eq!(h.ids(b), vec![host, b]);
+        assert!(
+            h.obs(b)
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostReclaimed { .. }))
+        );
+    }
+
+    #[test]
+    fn higher_rank_host_never_probes() {
+        let (h, host, b, c) = two_hosts();
+        // The original host has rank 0 and never probes; b outranks c,
+        // so b probes only the original host and c probes both.
+        assert!(probes(&h, host).is_empty());
+        assert_eq!(probes(&h, b), vec![host]);
+        assert_eq!(probes(&h, c), vec![host, b]);
+        // Nobody probes a device ranked below it.
+        assert!(!probes(&h, b).contains(&c));
+    }
+
+    #[test]
+    fn probe_to_idle_or_other_room_ignored() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let b = ms[0];
+        h.cut(b, host);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert_eq!(probes(&h, b), vec![host]);
+
+        // The probe target is back but idle (it left for good): it
+        // answers "room closed" and b carries on hosting.
+        h.kill(host);
+        h.add_with_caps(1, "Host", MIGRATING);
+        h.net.restore_link(b, host);
+        assert!(h.connect(b, host));
+        assert_eq!(
+            h.sent(host, b).last(),
+            Some(&denied(WireErrorCode::RoomClosedByHost))
+        );
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert_eq!(h.state(host), RoomState::Idle);
+
+        // Or it hosts a different room: the join refusal is ignored
+        // the same way; b waits for the next probe interval.
+        h.try_call(host, |m| m.create_room("Other", PORT)).unwrap();
+        let other = h.m(host).room_id().unwrap();
+        assert_ne!(other, h.m(b).room_id().unwrap());
+        assert!(h.connect(b, host));
+        assert_eq!(
+            h.sent(b, host).last(),
+            Some(&ControlMessage::JoinRequest {
+                room_id: h.m(b).room_id().unwrap(),
+                device: dev(2, "PC-2"),
+            })
+        );
+        assert_eq!(
+            h.sent(host, b).last(),
+            Some(&denied(WireErrorCode::JoinDenied))
+        );
+        assert_eq!(h.state(b), RoomState::Hosting);
+    }
+
+    #[test]
+    fn partial_partition_two_hosts_merge_after_heal() {
+        let (mut h, host, b, c) = two_hosts();
+        // c's side heals; the original host is still unreachable, so c
+        // merges into b, the highest-ranked host it can reach.
+        h.net.heal_partition(c);
+        h.net.restore_link(b, c);
+        assert!(!h.connect(c, host));
+        assert!(h.connect(c, b));
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, b).is_host);
+        assert_eq!(h.ids(b), vec![b, c]);
+
+        // The original host's side heals too; b's probe finds it and b
+        // steps down into it, taking the merged room along.
+        h.net.heal_partition(host);
+        assert!(h.connect(b, host));
+        assert_eq!(h.state(b), RoomState::Joined);
+        assert_eq!(h.state(host), RoomState::Hosting);
+        // c followed the hand-over to the original host.
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, host).is_host);
+        for on in [host, b, c] {
+            assert_eq!(h.ids(on), vec![host, b, c]);
+            assert!(h.member(on, host).is_host);
+        }
+    }
+
+    #[test]
+    fn stale_roster_dual_promotion_converges() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        // Divergence: b saw c go offline while c's last roster still
+        // had everyone online.
+        h.cut(c, host);
+        h.net.drop_link(b, c);
+        h.partition(host);
+        h.partition(c);
+        h.advance(SUCCESSION_GRACE_MS);
+        h.advance(CANDIDATE_WINDOW_MS);
+        // Both promoted from their own last roster.
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert_eq!(h.state(c), RoomState::Hosting);
+
+        // After the heal the lower-ranked host steps into the higher,
+        // and the higher into the original host: exactly one remains.
+        h.net.restore_link(b, c);
+        h.net.restore_link(c, host);
+        h.net.heal_partition(c);
+        h.net.heal_partition(host);
+        assert!(h.connect(c, b));
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, b).is_host);
+        assert!(h.connect(b, host));
+        assert_eq!(h.state(b), RoomState::Joined);
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, host).is_host);
+        for on in [host, b, c] {
+            assert_eq!(h.ids(on), vec![host, b, c]);
+        }
+    }
+
+    #[test]
+    fn rank_consistent_across_diverged_rosters() {
+        let (h, host, b, c) = two_hosts();
+        // The diverged rosters still agree on relative rank: the
+        // original host outranks everyone, b outranks c — each probes
+        // exactly the set that beats it.
+        assert!(probes(&h, host).is_empty());
+        assert_eq!(probes(&h, b), vec![host]);
+        assert_eq!(probes(&h, c), vec![host, b]);
+        // The order is rank order, and targets carry the certificate
+        // and addresses the room knows — never anything a message
+        // claimed.
+        let targets = h.m(c).probe_targets();
+        assert_eq!(targets[0].device, host);
+        assert_eq!(targets[0].cert_fp, fp(1));
+        assert!(!targets[0].addrs.is_empty());
+        assert_eq!(targets[1].device, b);
+        assert_eq!(targets[1].cert_fp, fp(2));
+    }
+
+    #[test]
+    fn reclaim_racing_second_successor_converges_to_original_host() {
+        let (mut h, host, b, c) = two_hosts();
+        let room_id = h.m(b).room_id().unwrap();
+        // The original host comes back — restarted, so it rejoins as a
+        // member — and reaches b first: it reclaims at once. c still
+        // hosts its own half, and its probe of the original host lands
+        // it under a too.
+        h.kill(host);
+        h.add_with_caps(1, "Host", MIGRATING);
+        h.net.heal_partition(c);
+        h.net.restore_link(b, c);
+        h.try_call(host, |m| m.begin_join(Some(room_id), b))
+            .unwrap();
+        assert!(h.connect(host, b));
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert_eq!(h.state(b), RoomState::Joined);
+        assert!(h.connect(c, host));
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, host).is_host);
+        for on in [host, b, c] {
+            assert_eq!(h.ids(on), vec![b, c, host]);
+            assert!(h.member(on, host).is_host);
+        }
+    }
+
+    #[test]
+    fn acting_host_dying_mid_reclaim_members_pick_original_host() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        // c's link to b is dead before the reclaim reaches it: the
+        // hand-over and the roster naming the original host never
+        // arrive.
+        h.net.drop_link(b, c);
+        h.try_call(host, |m| m.begin_join(Some(room_id), b))
+            .unwrap();
+        assert!(h.connect(host, b));
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert_eq!(h.state(b), RoomState::Joined);
+
+        // b dies mid-reclaim: c falls back to the crash path. Its walk
+        // can only promote it, and its probe then finds the original
+        // host — the room still converges to a (ADR 0009 §1.9).
+        h.kill(b);
+        assert_eq!(h.state(c), RoomState::Reconnecting);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(c), RoomState::Hosting);
+        assert!(h.connect(c, host));
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, host).is_host);
+        assert_eq!(h.state(host), RoomState::Hosting);
     }
 }

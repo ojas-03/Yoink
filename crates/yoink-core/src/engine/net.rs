@@ -342,6 +342,30 @@ pub(super) async fn forward_redialed(
     }
 }
 
+/// One rank-probe dial for an acting host (ADR 0009 §1.8): connects to
+/// a higher-ranked device once and hands the connection over as an
+/// [`NetEvent::Outgoing`], adopted because it is a probe target. A
+/// failure just means "not there"; the next probe interval tries again.
+pub(super) async fn probe_dial(
+    endpoint: Arc<TransportEndpoint>,
+    addrs: Vec<SocketAddr>,
+    expected_fp: CertFingerprint,
+    net: mpsc::Sender<NetEvent>,
+) {
+    match dial_candidates_parallel(
+        &endpoint,
+        &addrs,
+        Alpn::Yoink,
+        Some(expected_fp),
+        PAIR_DIAL_TIMEOUT,
+    )
+    .await
+    {
+        Ok(conn) => report(&net, NetEvent::Outgoing(conn)).await,
+        Err(e) => tracing::debug!(error = %e, "rank probe dial failed"),
+    }
+}
+
 /// One control session: opens or accepts the control channel, then
 /// forwards every message until the connection ends. Messages for the
 /// peer arrive on `outbox` and are written by a separate task, because a
