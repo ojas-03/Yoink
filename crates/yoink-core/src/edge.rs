@@ -29,6 +29,12 @@ pub const DRAG_PUSH_MS: u64 = 400;
 /// (§1.17), so flinging the cursor into a corner never leaves the device.
 pub const CORNER_DEAD_PX: i64 = 4;
 
+/// Travel, in pixels, away from where a crossing landed before the edge
+/// it came through can be crossed back. The cursor lands 2 px inside
+/// that edge, so without this a wobble while clicking (common on a
+/// touchpad) sent it straight home (alpha finding).
+pub const REARM_PX: i32 = 20;
+
 /// What one trigger call consults: the layout, the phase and every
 /// §1.10 suppression input. The engine builds one per raw delta.
 pub struct EdgeInputs<'a> {
@@ -103,6 +109,18 @@ pub struct EdgeTrigger {
     held: u8,
     /// The push at the current edge, if any.
     push: Option<Push>,
+    /// Where the last crossing landed, until the pointer has travelled
+    /// [`REARM_PX`] from it on that device.
+    arrival: Option<Arrival>,
+}
+
+/// The landing of the last crossing: its link stays shut from `device`
+/// until the pointer moves [`REARM_PX`] away from `entry`.
+#[derive(Debug, Clone, Copy)]
+struct Arrival {
+    device: DeviceId,
+    link: LinkId,
+    entry: PxPoint,
 }
 
 impl EdgeTrigger {
@@ -130,6 +148,7 @@ impl EdgeTrigger {
     /// changed). Held buttons keep tracking the capture.
     pub fn reset(&mut self) {
         self.push = None;
+        self.arrival = None;
     }
 
     /// A raw delta moved the pointer, now at `pos` in the source device's
@@ -145,6 +164,15 @@ impl EdgeTrigger {
             self.push = None;
             return None;
         };
+        if let Some(arrival) = self.arrival
+            && arrival.device == from
+            && (pos.x - arrival.entry.x)
+                .abs()
+                .max((pos.y - arrival.entry.y).abs())
+                >= REARM_PX
+        {
+            self.arrival = None;
+        }
         let hit = resolve_crossing(ctx.layout, ctx.displays, &layout_device(from), pos, delta)
             .and_then(|crossing| {
                 let side = outside_corners(ctx, from, crossing.link, pos)?;
@@ -162,7 +190,11 @@ impl EdgeTrigger {
             return None;
         };
         let to = proto_device(crossing.to);
-        let blocked = (to != ctx.self_id && (ctx.cannot_enter)(to))
+        let back_too_soon = self
+            .arrival
+            .is_some_and(|a| a.device == from && a.link == crossing.link);
+        let blocked = back_too_soon
+            || (to != ctx.self_id && (ctx.cannot_enter)(to))
             // A local fullscreen app pins only the local cursor; it must
             // never keep a `Remote` pointer from coming home.
             || (from == ctx.self_id && ctx.foreground.is_some_and(|f| f.exclusive_fullscreen()));
@@ -192,6 +224,13 @@ impl EdgeTrigger {
         push.sum += outward(side, delta);
         push.fired = self.held == 0 || push.sum >= DRAG_PUSH_PX;
         self.push = Some(push);
+        if push.fired {
+            self.arrival = Some(Arrival {
+                device: to,
+                link: crossing.link,
+                entry: crossing.entry,
+            });
+        }
         push.fired.then_some(crossing)
     }
 }
@@ -590,6 +629,35 @@ mod tests {
 
     /// One `Enter` outstanding at a time and none while controlled
     /// (§1.7): every other phase suppresses.
+    #[test]
+    fn just_crossed_edge_needs_travel_before_crossing_back() {
+        let mut env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        // Into PEER over link 1: the cursor lands 2 px inside p1's left
+        // edge.
+        let into = env.push(&mut trigger, (1919, 540), (4, 0), 0).unwrap();
+        assert_eq!(into.entry, PxPoint { x: 2, y: 360 });
+        env.phase = remote(PEER);
+        // A wobble back left at the landing does not go home.
+        assert_eq!(env.push(&mut trigger, (0, 360), (-3, 0), 10), None);
+        assert_eq!(env.push(&mut trigger, (1, 361), (-1, 1), 20), None);
+        // Travelling REARM_PX inward re-opens it; pushing left then goes home.
+        assert_eq!(env.push(&mut trigger, (22, 360), (21, 0), 30), None);
+        let home = env.push(&mut trigger, (0, 360), (-4, 0), 40).unwrap();
+        assert_eq!(home.to, layout_device(ME));
+        // Home again: the same link back into PEER waits for travel too.
+        env.phase = ControlPhase::Local;
+        assert_eq!(env.push(&mut trigger, (1917, 540), (3, 0), 50), None);
+        assert_eq!(env.push(&mut trigger, (1890, 540), (-27, 0), 60), None);
+        assert!(env.push(&mut trigger, (1919, 540), (4, 0), 70).is_some());
+        // Another link is never held back by an arrival.
+        let mut trigger = EdgeTrigger::new();
+        env.phase = ControlPhase::Local;
+        env.push(&mut trigger, (1919, 540), (4, 0), 0).unwrap();
+        env.phase = remote(PEER);
+        assert!(env.push(&mut trigger, (1279, 360), (4, 0), 10).is_some());
+    }
+
     #[test]
     fn busy_phases_suppress() {
         let mut env = Env::new();

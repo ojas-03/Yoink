@@ -34,7 +34,7 @@ use windows::core::{PCWSTR, w};
 
 use yoink_platform::{CaptureEvent, InputEvent};
 
-use super::state::RAW_MOTION_RING;
+use super::state::{INJECT_MAGIC, PROBE_KEY_MAGIC, PROBE_MAGIC, RAW_MOTION_RING};
 
 /// HID usage page for the generic desktop controls.
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
@@ -255,13 +255,11 @@ fn handle_input(lparam: LPARAM) {
     if raw.header.dwType != RIM_TYPEMOUSE.0 {
         return;
     }
-    // A null device handle marks SendInput-synthesised input (our own
-    // probes and the target side's injected moves) — not physical motion.
-    if raw.header.hDevice.0.is_null() {
-        return;
-    }
     // SAFETY: `dwType` says the union holds the mouse member.
     let m = unsafe { raw.data.mouse };
+    if is_own_injection(raw.header.hDevice.0.is_null(), m.ulExtraInformation) {
+        return;
+    }
     if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
         // Absolute-positioning raw devices (some digitizers, RDP —
         // unsupported anyway) carry a position, not a delta.
@@ -274,4 +272,35 @@ fn handle_input(lparam: LPARAM) {
         dx: m.lLastX,
         dy: m.lLastY,
     }));
+}
+
+/// Whether a raw mouse report is one of Yoink's own `SendInput` events
+/// (probes, or a target's injected input). Synthesised input arrives
+/// with a null device handle — but so does every precision touchpad,
+/// whose reports the kernel filters and strips of the handle. Dropping
+/// on the handle alone lost all touchpad motion, so a laptop could never
+/// push across an edge (alpha finding). Yoink's own events are told
+/// apart by their extra-info tag; other injectors count as real input,
+/// as the spec asks (only Yoink's events are skipped).
+fn is_own_injection(null_device: bool, extra: u32) -> bool {
+    null_device && [INJECT_MAGIC, PROBE_MAGIC, PROBE_KEY_MAGIC].contains(&(extra as usize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touchpad_motion_counts_and_own_injections_do_not() {
+        // A precision touchpad: null handle, no tag.
+        assert!(!is_own_injection(true, 0));
+        // A physical mouse: real handle.
+        assert!(!is_own_injection(false, 0));
+        // Another injector (e.g. a macro tool) is real input.
+        assert!(!is_own_injection(true, 0x1234));
+        // Yoink's own injections and probes are skipped.
+        assert!(is_own_injection(true, INJECT_MAGIC as u32));
+        assert!(is_own_injection(true, PROBE_MAGIC as u32));
+        assert!(is_own_injection(true, PROBE_KEY_MAGIC as u32));
+    }
 }
