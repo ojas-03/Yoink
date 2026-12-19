@@ -373,6 +373,7 @@ impl YoinkView {
             toolbar = toolbar.child(
                 Button::new("suggest-links", "Suggest links")
                     .variant(ButtonVariant::Secondary)
+                    .disabled(!view.suggest_available)
                     .on_press(cx.listener(|this, _: &(), _, cx| {
                         let outputs = this.editor.apply_suggested_links();
                         this.apply_editor_outputs(outputs, cx);
@@ -744,12 +745,29 @@ fn paint_topology(
         }
     }
 
-    // --- edge handles on the selected device / during a link drag ----
+    // --- edge handles on every device --------------------------------
+    // The drag origin is ringed so the link reads start -> end; drop
+    // targets stay accent while incompatible edges dim. With no drag
+    // in flight the selected device's handles are full-strength and
+    // the rest faint — a standing "grab an edge" affordance.
+    let link_drag = view.preview.is_some();
+    let selected_device = match view.selection {
+        Some(Selection::Device(d)) => Some(d),
+        _ => None,
+    };
     for handle in &view.handles {
-        let c = if handle.compatible {
+        let c = if handle.source {
+            color(theme::FOCUS_RING)
+        } else if link_drag {
+            if handle.compatible {
+                color(theme::ACCENT)
+            } else {
+                color(theme::BORDER).alpha(0.4)
+            }
+        } else if selected_device == Some(handle.device) {
             color(theme::ACCENT)
         } else {
-            color(theme::BORDER).alpha(0.4)
+            color(theme::ACCENT).alpha(0.35)
         };
         window.paint_quad(fill(rect(handle.strip), c).corner_radii(px(2.0)));
     }
@@ -758,18 +776,13 @@ fn paint_topology(
     if let Some(preview) = &view.preview {
         let a = to_px(preview.from, pan, zoom, ox, oy);
         let b = to_px(preview.to, pan, zoom, ox, oy);
-        stroke_line(
-            window,
-            a,
-            b,
-            px(2.0),
-            color(if preview.valid {
-                theme::FOCUS_RING
-            } else {
-                theme::TEXT_MUTED
-            })
-            .alpha(0.8),
-            true,
-        );
+        let c = if preview.valid {
+            theme::FOCUS_RING
+        } else {
+            theme::TEXT_MUTED
+        };
+        stroke_line(window, a, b, px(2.0), color(c).alpha(0.8), true);
+        // Arrowhead at the pointer end: the link reads start -> end.
+        arrow_head(window, a, b, c);
     }
 }
