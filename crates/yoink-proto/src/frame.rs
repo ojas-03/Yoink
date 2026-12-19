@@ -123,15 +123,16 @@ mod tests {
 
     use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
-    use proptest::collection::vec;
+    use proptest::collection::{btree_map, btree_set, vec};
     use proptest::prelude::*;
 
     use super::*;
     use crate::layout_wire::tests::{wire_layout, wire_monitor};
     use crate::{
         Capabilities, CertFingerprint, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, Hello,
-        JoinDecision, MAX_MEMBER_ADDRS, MAX_MONITORS_PER_DEVICE, MAX_NAME_CHARS, MAX_ROOM_DEVICES,
-        PairOutcome, ProtocolVersion, RoomId, WireDeviceInfo, WireErrorCode, WireMember,
+        JoinDecision, MAX_INHERITED_REMEMBERED, MAX_MEMBER_ADDRS, MAX_MONITORS_PER_DEVICE,
+        MAX_NAME_CHARS, MAX_ROOM_DEVICES, MAX_SUCCESSION_CANDIDATES, PairOutcome, ProtocolVersion,
+        RoomId, WireDeviceInfo, WireErrorCode, WireMember, WireRememberedDevice, WireSuccession,
         sanitize_name_or_default,
     };
 
@@ -326,6 +327,39 @@ mod tests {
         ]
     }
 
+    /// A succession record within the limits: distinct candidates and
+    /// distinct remembered ids.
+    fn succession() -> impl Strategy<Value = WireSuccession> {
+        (
+            any::<u64>(),
+            device_info(),
+            vec(addr(), 0..=MAX_MEMBER_ADDRS),
+            btree_set(any::<[u8; 32]>(), 0..=MAX_SUCCESSION_CANDIDATES),
+            btree_map(
+                any::<[u8; 32]>(),
+                any::<[u8; 32]>(),
+                0..=MAX_INHERITED_REMEMBERED,
+            ),
+        )
+            .prop_map(
+                |(revision, original_host, original_host_addrs, candidates, remembered)| {
+                    WireSuccession {
+                        revision,
+                        original_host,
+                        original_host_addrs,
+                        candidates: candidates.into_iter().map(DeviceId).collect(),
+                        remembered: remembered
+                            .into_iter()
+                            .map(|(id, fp)| WireRememberedDevice {
+                                id: DeviceId(id),
+                                cert_fp: CertFingerprint(fp),
+                            })
+                            .collect(),
+                    }
+                },
+            )
+    }
+
     fn control_message() -> impl Strategy<Value = ControlMessage> {
         use ControlMessage::*;
         prop_oneof![
@@ -366,6 +400,15 @@ mod tests {
                 }),
             (any::<u64>(), wire_layout())
                 .prop_map(|(revision, layout)| LayoutSync { revision, layout }),
+            succession().prop_map(RoomSuccession),
+            (any::<[u8; 32]>(), any::<u64>()).prop_map(|(successor, revision)| HostHandover {
+                successor: DeviceId(successor),
+                revision,
+            }),
+            (room_id(), any::<[u8; 32]>()).prop_map(|(room_id, host)| HostIs {
+                room_id,
+                host: DeviceId(host),
+            }),
         ]
     }
 
@@ -539,7 +582,7 @@ mod tests {
             Err(CodecError::Decode)
         );
         // One past the last variant.
-        assert_eq!(decode_control_payload(&[13]), Err(CodecError::Decode));
+        assert_eq!(decode_control_payload(&[16]), Err(CodecError::Decode));
         assert_eq!(decode_pair_payload(&[5]), Err(CodecError::Decode));
         // Unknown nested variants: an error code and a pairing outcome.
         assert_eq!(

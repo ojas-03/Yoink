@@ -35,9 +35,10 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// The first protocol version, 1.1: minor 1 adds layout sync
-    /// (phase 2); minor differences stay compatible.
-    pub const V1: Self = Self { major: 1, minor: 1 };
+    /// The first protocol version, 1.2: minor 1 adds layout sync
+    /// (phase 2), minor 2 host migration; minor differences stay
+    /// compatible.
+    pub const V1: Self = Self { major: 1, minor: 2 };
 }
 
 /// A bit set of optional protocol features a device supports (spec 3.6).
@@ -48,6 +49,11 @@ pub struct Capabilities(pub u64);
 impl Capabilities {
     /// The device speaks layout sync (phase 2).
     pub const LAYOUT: Capabilities = Capabilities(0b1);
+
+    /// The device speaks host migration (minor 2): it may be sent the
+    /// `RoomSuccession`, `HostHandover` and `HostIs` messages, and only
+    /// then.
+    pub const MIGRATION: Capabilities = Capabilities(0b10);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -425,8 +431,6 @@ mod tests {
         const COMMON: Capabilities = Capabilities(0b0011).intersection(Capabilities(0b0110));
         const { assert!(COMMON.contains(Capabilities(0b0010))) };
         assert_eq!(COMMON, Capabilities(0b0010));
-
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 1 });
     }
 
     proptest! {

@@ -12,6 +12,7 @@ pub mod layout;
 pub mod layout_wire;
 pub mod persistence;
 pub mod room;
+pub mod succession;
 
 pub use contract::{
     Command, CoreHandle, DEFAULT_PORT, DeviceInfo, EngineConfig, Event, EventReceiver, MAX_NOTICES,
@@ -43,6 +44,7 @@ pub use room::{
     ANY_ROOM, JOIN_APPROVAL_TIMEOUT_MS, MEMBER_UNREACHABLE_EVICT_MS, MemberInfo, PendingJoin,
     RECONNECT_GIVE_UP_MS, RoomAction, RoomAdvert, RoomMachine,
 };
+pub use succession::{Succession, next_host, rank_order};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-core";

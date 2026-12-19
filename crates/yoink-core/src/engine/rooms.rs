@@ -26,8 +26,8 @@ use yoink_net::pairing::{HostPairingGate, PairingCode, PairingError};
 use yoink_net::trust::TrustedPeer;
 use yoink_platform::DisplaysError;
 use yoink_proto::{
-    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion,
-    RoomId, WireDeviceInfo, WireMember, check_layout,
+    CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion, RoomId,
+    WireDeviceInfo, WireMember, check_layout,
 };
 
 use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
@@ -204,11 +204,11 @@ impl Engine {
     }
 
     /// Our `Hello` for every channel.
-    fn local_hello(&self) -> Option<Hello> {
+    pub(super) fn local_hello(&self) -> Option<Hello> {
         let identity = self.identity.as_ref()?;
         Some(Hello {
             version: ProtocolVersion::V1,
-            capabilities: Capabilities::LAYOUT,
+            capabilities: self.local_caps,
             device: WireDeviceInfo {
                 id: identity.device_id(),
                 cert_fp: identity.cert_fingerprint(),
@@ -595,11 +595,12 @@ impl Engine {
                 peer,
                 stable_id,
                 addrs,
+                capabilities,
             } => {
                 if self.is_current(&peer, stable_id)
                     && let Some(room) = &mut self.room
                 {
-                    let actions = room.on_control_connected(peer, addrs);
+                    let actions = room.on_control_connected(peer, addrs, capabilities);
                     self.apply(actions);
                 }
             }
@@ -618,6 +619,26 @@ impl Engine {
                     );
                     if let Some(conn) = self.links.get(&peer) {
                         conn.close(ERR_PROTOCOL, b"certificate mismatch");
+                    }
+                    return;
+                }
+                // Test builds: a device standing in for a 1.1 build (see
+                // `Command::SetCapabilities`) cannot decode the host
+                // migration messages. A real one fails the decode and its
+                // control session ends, so this one closes the link.
+                #[cfg(test)]
+                if !self
+                    .local_caps
+                    .contains(yoink_proto::Capabilities::MIGRATION)
+                    && matches!(
+                        msg,
+                        ControlMessage::RoomSuccession(_)
+                            | ControlMessage::HostHandover { .. }
+                            | ControlMessage::HostIs { .. }
+                    )
+                {
+                    if let Some(conn) = self.links.get(&peer) {
+                        conn.close(ERR_PROTOCOL, b"undecodable message");
                     }
                     return;
                 }
@@ -687,6 +708,8 @@ impl Engine {
     ///   here: they come from the host, which is the trust anchor for the
     ///   room (it verified each one against that member's connection
     ///   before admitting it).
+    /// - `RoomSuccession`: if the sender names itself as the original
+    ///   host, with the certificate of its connection.
     fn certificates_match_link(&self, peer: DeviceId, msg: &ControlMessage) -> bool {
         let Some(link_fp) = self.link_fp(&peer) else {
             return false;
@@ -715,6 +738,9 @@ impl Engine {
             }
             ControlMessage::JoinDecision(JoinDecision::Approved { members, .. })
             | ControlMessage::RosterSync { members, .. } => roster_ok(members),
+            ControlMessage::RoomSuccession(record) => {
+                record.original_host.id != peer || record.original_host.cert_fp == link_fp
+            }
             _ => true,
         }
     }
