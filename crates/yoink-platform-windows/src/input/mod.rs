@@ -18,12 +18,17 @@
 //! [`foreground`] answers the edge trigger's exclusive-fullscreen
 //! question (§1.10) through `SHQueryUserNotificationState`.
 //!
+//! Cursor presentation (phase-3 P3-T6, §1.6) is [`cursor`]:
+//! [`WinCursorPresenter`] hides the cursor under a shim window on its
+//! own thread while `Remote`.
+//!
 //! Pure, separately testable pieces: [`state`] (the shared atomics the
 //! callbacks read), [`ringbuf`] (the two SPSC rings by drop policy),
 //! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
 //! [`probe`] (per-hook miss counting).
 
 mod capture;
+mod cursor;
 mod foreground;
 mod hooks;
 mod hotkey;
@@ -36,5 +41,6 @@ mod state;
 mod watchdog;
 
 pub use capture::{WinInputCapture, WinInputHeartbeat};
+pub use cursor::WinCursorPresenter;
 pub use foreground::WinForegroundState;
 pub use inject::WinInputInjector;
