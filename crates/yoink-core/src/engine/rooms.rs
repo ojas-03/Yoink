@@ -10,6 +10,7 @@
 //! [`Redialer`] to the host while joining or in a room; it is paused
 //! while the host's canonical link is incoming and dropped on leaving.
 
+use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -206,6 +207,10 @@ impl Engine {
     /// `Command::LeaveRoom` and wait for a snapshot in `RoomState::Idle`
     /// before dropping the last `CoreHandle`.
     pub(super) async fn shutdown(&mut self) {
+        // I3/I10: a live control leg ends before the endpoint stops —
+        // held injected keys are released and the `Leave` can still
+        // flush during `wait_idle`.
+        self.end_control_sessions();
         self.advertiser = None;
         self.browser = None;
         if let Some(task) = self.displays_task.take() {
@@ -216,6 +221,13 @@ impl Engine {
         if let Some(endpoint) = endpoint {
             let _ = timeout(SHUTDOWN_FLUSH, endpoint.wait_idle()).await;
         }
+        // Ends the forward task instead of parking it on a dead queue.
+        if let Some(sink) = self.capture_sink.take() {
+            sink.close();
+        }
+        // I10: no swallow mode, hidden cursor or badge outlives the
+        // engine.
+        self.stop_capture();
     }
 
     /// Our `Hello` for every channel.
@@ -695,6 +707,21 @@ impl Engine {
                 if let Some(session) = self.sessions.get_mut(&peer) {
                     session.capabilities = capabilities;
                 }
+                // Phase-3 §1.1: an INPUT-capable peer may open an input
+                // channel on this connection at any time; the acceptor
+                // (started now that the control stream is consumed) and
+                // the datagram reader live for the connection's life.
+                if capabilities.contains(Capabilities::INPUT)
+                    && let Some(conn) = self.links.get(&peer).cloned()
+                    && let Some(hello) = self.local_hello()
+                {
+                    tokio::spawn(net::input_acceptor(
+                        conn.clone(),
+                        hello,
+                        self.net_tx.clone(),
+                    ));
+                    tokio::spawn(net::motion_reader(conn, self.net_tx.clone()));
+                }
                 if let Some(room) = &mut self.room {
                     if self
                         .host_link
@@ -772,6 +799,76 @@ impl Engine {
                 }
             }
             NetEvent::ControlDown(conn) => self.on_control_down(&conn),
+            NetEvent::InputUp {
+                peer,
+                stable_id,
+                input,
+            } => {
+                if !(self.is_current(&peer, stable_id)
+                    && self
+                        .sessions
+                        .get(&peer)
+                        .is_some_and(|s| s.stable_id == stable_id))
+                {
+                    // A channel on a stale connection: its writer and
+                    // flusher die with the dropped handles.
+                    return;
+                }
+                self.on_input_up(peer, input);
+            }
+            NetEvent::Input {
+                peer,
+                stable_id,
+                channel_id,
+                msg,
+            } => {
+                if !self.is_current(&peer, stable_id) {
+                    return;
+                }
+                // A channel's session tag is learned from its first
+                // tagged message (the acceptor side doesn't know it at
+                // `InputUp`); `send_input` and `on_input_down` route by
+                // it.
+                if let Some(tag) = net::msg_session(&msg)
+                    && let Some(session) = self.sessions.get_mut(&peer)
+                {
+                    if session
+                        .input_in
+                        .as_ref()
+                        .is_some_and(|i| i.channel_id == channel_id)
+                    {
+                        session.in_session = Some(tag);
+                    }
+                    if session
+                        .input_out
+                        .as_ref()
+                        .is_some_and(|i| i.channel_id == channel_id)
+                    {
+                        session.out_session = Some(tag);
+                    }
+                }
+                let now = self.clock.now_ms();
+                self.drive_control_ctx(|machine, ctx| machine.on_input(peer, &msg, now, ctx));
+            }
+            NetEvent::InputDown {
+                conn,
+                channel_id,
+                opened,
+                session,
+            } => self.on_input_down(&conn, channel_id, opened, session),
+            NetEvent::Motion {
+                peer,
+                stable_id,
+                datagram,
+            } => {
+                if !self.is_current(&peer, stable_id) {
+                    return;
+                }
+                let now = self.clock.now_ms();
+                self.drive_control(|machine| machine.on_motion(peer, datagram, now));
+            }
+            NetEvent::LocalInput(event) => self.on_capture_event(event),
+            NetEvent::SystemEvent(event) => self.on_session_event(event),
             NetEvent::LocalDisplays(result) => self.on_local_displays(result),
             NetEvent::DiscoveryChanged => self.refresh_discovered(),
         }
@@ -908,6 +1005,12 @@ impl Engine {
                         stable_id,
                         writer,
                         capabilities: Capabilities::default(),
+                        input_in: None,
+                        input_out: None,
+                        input_pending: VecDeque::new(),
+                        in_session: None,
+                        out_session: None,
+                        motion_seq: 0,
                     },
                 );
                 tokio::spawn(net::control_session(
@@ -935,6 +1038,9 @@ impl Engine {
     /// "joined" on a link the host considers gone. A joiner still waiting
     /// or a pending request just carries on over the new link.
     fn on_link_replaced(&mut self, peer: DeviceId) {
+        // The replaced conn's `InputDown`s are filtered by `stable_id`,
+        // so the leg it carried is ended here rather than by the lease.
+        self.drive_control_ctx(|machine, ctx| machine.on_link_down(peer, ctx));
         let is_host = self
             .host_link
             .as_ref()
@@ -1027,6 +1133,9 @@ impl Engine {
             let actions = room.on_peer_disconnected(peer);
             self.apply(actions);
         }
+        // A dead canonical link takes its input channel with it; the
+        // machine ends the leg fail-open (§1.12).
+        self.drive_control_ctx(|machine, ctx| machine.on_link_down(peer, ctx));
         // The host forgets a disconnected member's report watermark so a
         // returning member's restarted generation counter is not
         // silenced; its monitors and links stay in the map (spec 1.6).
@@ -1034,6 +1143,32 @@ impl Engine {
         if self.room_state() == RoomState::Hosting {
             self.layout.on_member_offline(layout_device(peer));
             self.catchup_sent.remove(&peer);
+        }
+    }
+
+    /// An `InputUp` for `peer`'s session: the channel lands in
+    /// `input_in` or `input_out` by who opened it, and our channel's
+    /// pending `Enter`/`Leave` drain into its writer.
+    fn on_input_up(&mut self, peer: DeviceId, input: net::InputSession) {
+        let Some(session) = self.sessions.get_mut(&peer) else {
+            return;
+        };
+        if input.opened {
+            // A second `InputUp` for a re-opened attempt replaces the
+            // dead one — the machine sees no channel churn either way.
+            let replaced = session.input_out.replace(input);
+            debug_assert!(replaced.is_none() || session.out_session.is_some());
+            let Some(input) = &session.input_out else {
+                return;
+            };
+            while let Some(msg) = session.input_pending.pop_front() {
+                if input.writer.try_send(msg).is_err() {
+                    session.input_pending.clear();
+                    break;
+                }
+            }
+        } else {
+            session.input_in = Some(input);
         }
     }
 
@@ -1298,12 +1433,19 @@ impl Engine {
                         self.raise(Notice::StorageUnavailable);
                     }
                 }
-                RoomAction::Promoted => self.on_promoted(),
+                RoomAction::Promoted => {
+                    // A host change ends every input session (§1.12).
+                    self.end_control_sessions();
+                    self.on_promoted();
+                }
                 RoomAction::RetargetHost {
                     host,
                     cert_fp,
                     addrs,
-                } => self.retarget_host_link(host, cert_fp, addrs),
+                } => {
+                    self.end_control_sessions();
+                    self.retarget_host_link(host, cert_fp, addrs);
+                }
             }
         }
         self.after_room_change();
@@ -1362,6 +1504,14 @@ impl Engine {
         if state != RoomState::Joining && !self.join_pins.is_empty() {
             self.join_pins.clear();
             self.recompute_pins();
+        }
+        // Not in a room means no legs at all: peers are unreachable and
+        // the machine forgets the session ids it allocated (§1.12).
+        if !matches!(state, RoomState::Hosting | RoomState::Joined) {
+            self.end_control_sessions();
+            if let Some(control) = &mut self.control {
+                control.reset();
+            }
         }
         if state == RoomState::Idle {
             if !self.session_fps.is_empty() {
@@ -1531,6 +1681,9 @@ impl Engine {
             monitors,
         );
         self.apply_layout(actions, generation);
+        // §1.9: `vpos` re-clamps to the new monitor union; if the
+        // monitor that held it is gone the session ends.
+        self.drive_control_ctx(|machine, ctx| machine.on_displays(device, ctx));
     }
 
     /// A `LayoutSync` arrived: a full layout replacement from the host.
@@ -1598,6 +1751,9 @@ impl Engine {
                 }
             }
         }
+        // The layout just moved: legs re-validate their link direction
+        // (I9 check 3) and `vpos` re-anchors (§1.9).
+        self.drive_control_ctx(|machine, ctx| machine.on_layout(ctx));
         self.dirty = true;
     }
 

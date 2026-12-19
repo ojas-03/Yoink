@@ -302,6 +302,30 @@ pub enum Command {
         /// Whether traffic to it is refused.
         blocked: bool,
     },
+    /// Test builds only: feeds an edge crossing into the control
+    /// machine — what the §1.10 trigger produces once the edge
+    /// detector is wired to capture. `target` is the device entered
+    /// (`self` walks a `Remote` session back home), `entry` the
+    /// landing point in its space, `at` the local cursor position at
+    /// fire time.
+    #[cfg(any(test, feature = "test-hooks"))]
+    SimulateCrossing {
+        /// The device the cursor crossed into.
+        target: DeviceId,
+        /// The landing point in the target's space.
+        entry: yoink_layout::PxPoint,
+        /// The local cursor position when the crossing fired.
+        at: yoink_layout::PxPoint,
+    },
+    /// Test builds only: drops this device's input-channel handles to
+    /// `peer` (both directions) while the canonical link stays up —
+    /// the channel's writers finish their streams, so both sides see
+    /// `InputDown` as a channel dying mid-session would produce.
+    #[cfg(any(test, feature = "test-hooks"))]
+    DropInputChannels {
+        /// The peer whose channels end.
+        peer: DeviceId,
+    },
 }
 
 /// Where this device is in the room lifecycle (spec 3.3).

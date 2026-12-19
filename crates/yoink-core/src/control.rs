@@ -352,6 +352,10 @@ impl ControlMachine {
             } => {
                 if self.live_session(from) == Some(session) {
                     self.last_rx_ms = now_ms;
+                    // The Pong copies the Ping's session tag (and `seq`/
+                    // `sent_ms`) verbatim: the controller drops any Pong
+                    // whose tag is not its live leg (I8), so an echo
+                    // under another tag would never refresh its lease.
                     vec![Self::send(
                         from,
                         InputMessage::Pong {
@@ -698,6 +702,21 @@ impl ControlMachine {
     /// restart anything — a fresh crossing is needed.
     pub fn on_sharing_paused(&mut self, paused: bool) -> Vec<ControlAction> {
         if paused { self.end_all() } else { Vec::new() }
+    }
+
+    /// Consent changed (I9): control is accepted only while the target
+    /// allows it, so turning "allow control" off — globally (`None`) or
+    /// for one controller — ends a live `ControlledBy` leg it no longer
+    /// covers, fail open, with an orderly `Leave`.
+    pub fn on_consent_revoked(&mut self, peer: Option<DeviceId>) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::ControlledBy { controller, .. }
+                if peer.is_none_or(|p| p == controller) =>
+            {
+                self.end_controlled(true)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The injector returned `InputError::Blocked` (§1.5): on the
@@ -3330,6 +3349,40 @@ mod tests {
                 .any(|a| matches!(a, ControlAction::Badge(None)))
         );
         assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn consent_revoked_mid_session_ends_controlled_fail_open() {
+        let env = Env::new();
+        // Global switch off ends the leg with an orderly Leave.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_consent_revoked(None);
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::ReleaseAll))
+        );
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::Badge(None)))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // A per-device revoke for another device leaves the leg alone;
+        // one for the controller ends it.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        assert!(m.on_consent_revoked(Some(device(3))).is_empty());
+        assert!(matches!(m.phase(), ControlPhase::ControlledBy { .. }));
+        assert_eq!(
+            leave_to(&m.on_consent_revoked(Some(device(2)))),
+            Some(device(2))
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        // Nothing to end while Local.
+        assert!(m.on_consent_revoked(None).is_empty());
     }
 
     // --- Forwarding while Remote, ping/pong ---------------------------

@@ -12,23 +12,28 @@
 //! [`LinkRegistry::remove_if_current`](yoink_net::LinkRegistry::remove_if_current)).
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
+use tokio::time::MissedTickBehavior;
 use yoink_net::Alpn;
 use yoink_net::connector::Direction;
 use yoink_net::endpoint::{
-    ControlSender, ERR_NORMAL, ERR_PROTOCOL, PeerConnection, PinSet, TransportEndpoint,
-    TransportError,
+    ControlSender, ERR_NORMAL, ERR_PROTOCOL, InputReceiver, InputSender, PeerConnection, PinSet,
+    TransportEndpoint, TransportError,
 };
 use yoink_net::liveness::dial_candidates_parallel;
 use yoink_net::pairing::{
     HostPairingGate, PairingCode, PairingError, run_host_pairing, run_joiner_pairing,
 };
-use yoink_platform::{Displays, DisplaysError};
+use yoink_platform::{
+    CaptureEvent, Clock, Displays, DisplaysError, InputEvent, InputHeartbeat, SessionEvent,
+};
 use yoink_proto::{
-    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, RoomId, WireErrorCode,
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, InputMessage, MotionDatagram,
+    RoomId, WireErrorCode, decode_motion, encode_motion,
 };
 
 /// Pairing connections the host serves at once; more are closed at once.
@@ -63,6 +68,62 @@ const PAIR_DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 /// a QUIC connection discards unsent stream data). A peer that does not
 /// close cannot hold the connection longer.
 const CLOSE_LINGER: Duration = Duration::from_secs(2);
+
+/// Ordered input messages waiting for one session's writer. Input is
+/// high-rate but small; a peer that stops reading has its writer fail
+/// and the session ends, rather than queueing without bound.
+pub(super) const INPUT_QUEUE: usize = 64;
+
+/// The capture sink the input thread try-sends into (phase-3 §1.4).
+/// Hook bursts can outrun the engine for a moment; past this the
+/// callback trips its watchdog instead of blocking (I4) or growing.
+pub(super) const CAPTURE_QUEUE: usize = 256;
+
+/// The session liveness probe cadence (phase-3 §1.7): the controller's
+/// input writer sends a session-tagged `Ping` this often while the
+/// session lives; the peer answers `Pong`, so a dead session goes
+/// silent well inside `SESSION_LEASE_MS`.
+const SESSION_PING: Duration = Duration::from_millis(250);
+
+/// The engine's heartbeat cadence to the hook (I1, phase-3 §1.2):
+/// ~10 Hz, well inside the 2 s window the watchdog allows `Swallow` to
+/// go without a beat.
+const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
+
+/// The fastest the motion flusher sends cursor positions on the
+/// datagram lane (phase-3 §1.7): the machine's updates collect in a
+/// `watch` slot and the newest wins — at most one datagram per tick.
+const MOTION_FLUSH: Duration = Duration::from_millis(1);
+
+/// The engine's handle on one peer's input channel (phase-3 §1.1):
+/// the write halves of the channel's two queues. The ordered stream
+/// takes [`InputMessage`]s; the datagram lane takes the newest cursor
+/// position. Dropping this ends the session: the writer's queue drains,
+/// its stream finishes, and the motion flusher stops with its sender.
+pub(super) struct InputSession {
+    /// The channel's unique id — the same one [`NetEvent::InputDown`]
+    /// reports, so a `down` only tears down the channel it belongs to:
+    /// two channels can share a conn (ours and the peer's cross-attempt,
+    /// or a re-opened one) and `stable_id` alone cannot tell them apart.
+    pub(super) channel_id: u64,
+    /// `true` when this side opened the channel (`input_opener`), so
+    /// the engine can keep ours and the peer's apart.
+    pub(super) opened: bool,
+    /// Ordered input messages for the session's writer task.
+    pub(super) writer: mpsc::Sender<InputMessage>,
+    /// The latest cursor position for the motion flusher; the machine
+    /// replaces it (latest-wins) and the flusher sends at `MOTION_FLUSH`.
+    pub(super) motion: watch::Sender<MotionDatagram>,
+}
+
+/// Ids for input channels, handed out at open time — see
+/// [`InputSession::channel_id`].
+static NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The next input-channel id.
+fn next_channel_id() -> u64 {
+    NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// What a network task reports to the engine.
 pub(super) enum NetEvent {
@@ -125,6 +186,70 @@ pub(super) enum NetEvent {
     },
     /// A control connection ended (or never got its channel up).
     ControlDown(PeerConnection),
+    /// An input channel finished its `Hello` exchange. Unlike
+    /// `ControlUp` it carries the channel's handles: there is no other
+    /// way to reach the session's writer and motion slot.
+    InputUp {
+        /// The peer.
+        peer: DeviceId,
+        /// The connection's [`PeerConnection::stable_id`].
+        stable_id: usize,
+        /// The write halves of the new channel's queues.
+        input: InputSession,
+    },
+    /// An input message arrived on a peer's input channel.
+    Input {
+        /// The sender.
+        peer: DeviceId,
+        /// The connection's [`PeerConnection::stable_id`].
+        stable_id: usize,
+        /// The channel it arrived on — a conn can carry ours and the
+        /// peer's at once (a cross-attempt), and only the channel ids
+        /// tell them apart.
+        channel_id: u64,
+        /// The message, already decoded and bounded; `msg`'s `session`
+        /// field tells the machine which session it belongs to.
+        msg: InputMessage,
+    },
+    /// An input channel ended (or failed to open). The connection is
+    /// carried for the same reason `ControlDown` carries it — the
+    /// `stable_id` must not be reused before every event naming it was
+    /// handled — and stays open: an input stream ending does not end
+    /// the canonical link.
+    InputDown {
+        /// The connection the channel ran on.
+        conn: PeerConnection,
+        /// The channel's id: two channels may share one conn (ours and
+        /// the peer's, or one re-opened after the first) and only the
+        /// matching one is torn down.
+        channel_id: u64,
+        /// `true` for a channel this side opened (`input_opener`),
+        /// including one that never came up: with `channel_id` it tells
+        /// the engine whether the dead channel carried our outbound leg
+        /// or the peer's inbound one.
+        opened: bool,
+        /// The last session seen on the channel, `None` when the stream
+        /// ended before any session-tagged message arrived.
+        session: Option<u32>,
+    },
+    /// A cursor-position datagram arrived on a peer's connection.
+    /// Datagrams ride the connection, not the input stream; staleness
+    /// is decided from `datagram.session`/`datagram.seq` downstream.
+    Motion {
+        /// The sender.
+        peer: DeviceId,
+        /// The connection's [`PeerConnection::stable_id`].
+        stable_id: usize,
+        /// The decoded, tag-checked datagram.
+        datagram: MotionDatagram,
+    },
+    /// A captured local input or control event from the input thread
+    /// (phase-3 §1.4): keys, buttons and control events always arrive;
+    /// motion was already coalesced latest-wins on the way here.
+    LocalInput(CaptureEvent),
+    /// A lock/unlock, suspend/resume or console/remote session change
+    /// (phase-3 §1.14): every one ends input sessions fail-open.
+    SystemEvent(SessionEvent),
     /// A local monitor enumeration finished: once at startup, then after
     /// each debounced change notification from the platform watcher.
     LocalDisplays(Result<Vec<yoink_layout::Monitor>, DisplaysError>),
@@ -462,4 +587,417 @@ async fn control_writer(
         let _ = tokio::time::timeout(CLOSE_LINGER, conn.closed()).await;
     }
     conn.close(ERR_NORMAL, b"bye");
+}
+
+/// Pumps the input thread's [`CaptureEvent`]s into
+/// [`NetEvent::LocalInput`] (phase-3 §1.4), the way [`watch_displays`]
+/// pumps display enumerations. Keys, buttons and control events are
+/// non-droppable and always forwarded; motion is droppable — a burst
+/// that outruns the engine is coalesced so hook-rate traffic cannot
+/// fill [`NET_QUEUE`]. Of a pending batch the newest `MouseMove` wins
+/// and `MouseDelta`s are summed into the newest one: dropping a delta
+/// would silently lose cursor travel.
+pub(super) async fn forward_capture(
+    events: async_channel::Receiver<CaptureEvent>,
+    net: mpsc::Sender<NetEvent>,
+) {
+    while let Ok(first) = events.recv().await {
+        let mut batch = vec![first];
+        while let Ok(event) = events.try_recv() {
+            batch.push(event);
+        }
+        // The batch's newest MouseMove and the summed deltas at the last
+        // delta's position; other events pass through untouched.
+        let mut newest_move = None;
+        let mut last_delta = None;
+        let (mut dx, mut dy) = (0i32, 0i32);
+        for (i, event) in batch.iter().enumerate() {
+            match *event {
+                CaptureEvent::Input(InputEvent::MouseMove { .. }) => newest_move = Some(i),
+                CaptureEvent::Input(InputEvent::MouseDelta {
+                    dx: ddx, dy: ddy, ..
+                }) => {
+                    last_delta = Some(i);
+                    dx = dx.saturating_add(ddx);
+                    dy = dy.saturating_add(ddy);
+                }
+                _ => {}
+            }
+        }
+        for (i, event) in batch.into_iter().enumerate() {
+            let event = match event {
+                CaptureEvent::Input(InputEvent::MouseMove { .. }) => {
+                    if Some(i) == newest_move {
+                        event
+                    } else {
+                        continue;
+                    }
+                }
+                CaptureEvent::Input(InputEvent::MouseDelta { .. }) => {
+                    if Some(i) == last_delta {
+                        CaptureEvent::Input(InputEvent::MouseDelta { dx, dy })
+                    } else {
+                        continue;
+                    }
+                }
+                event => event,
+            };
+            if net.send(NetEvent::LocalInput(event)).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// The engine's liveness beat to the hook while capture runs (I1,
+/// phase-3 §1.2): one `beat` every [`HEARTBEAT_INTERVAL`] — ~10 Hz —
+/// so a healthy engine's `Swallow` never looks stale to the watchdog.
+/// Runs until aborted at shutdown.
+pub(super) async fn heartbeat(heartbeat: Arc<dyn InputHeartbeat>) {
+    let mut tick = tokio::time::interval(HEARTBEAT_INTERVAL);
+    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        heartbeat.beat();
+    }
+}
+
+/// Reports session/power notifications as [`NetEvent::SystemEvent`]
+/// (phase-3 §1.14): every one ends input sessions fail-open, so none
+/// is coalesced or dropped. Ends when the platform's sender goes away.
+pub(super) async fn forward_session_events(
+    events: async_channel::Receiver<SessionEvent>,
+    net: mpsc::Sender<NetEvent>,
+) {
+    while let Ok(event) = events.recv().await {
+        if net.send(NetEvent::SystemEvent(event)).await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Controller side of an input session (phase-3 §1.7): opens the input
+/// channel on `conn` — a second bidirectional stream on the canonical
+/// connection — then runs it like [`control_session`]. `session` is the
+/// machine's per-channel u32, tagged on the writer's `Ping`s and on the
+/// `InputDown` if the channel dies before traffic. A failure reports
+/// `InputDown` without an `InputUp` first.
+///
+/// Spawned for the control machine's `OpenInput` action.
+pub(super) async fn input_opener(
+    conn: PeerConnection,
+    hello: Hello,
+    session: u32,
+    clock: Arc<dyn Clock>,
+    net: mpsc::Sender<NetEvent>,
+) {
+    let opened = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, conn.open_input(&hello)).await;
+    match opened {
+        Ok(Ok((tx, rx, _peer_hello))) => {
+            input_channel(
+                conn,
+                tx,
+                rx,
+                true,
+                Some((session, clock)),
+                Some(session),
+                net,
+            )
+            .await;
+        }
+        Ok(Err(e)) => {
+            if matches!(e, TransportError::MissingCapability(_)) {
+                // The peer's `Hello` lacked INPUT although its control
+                // `Hello` advertised it — a peer/build mismatch worth
+                // surfacing; the conn stays up (channel-scoped refusal).
+                tracing::warn!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input channel refused: peer is missing the INPUT capability");
+            } else {
+                tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input channel refused");
+            }
+            report(
+                &net,
+                NetEvent::InputDown {
+                    conn,
+                    channel_id: next_channel_id(),
+                    opened: true,
+                    session: Some(session),
+                },
+            )
+            .await;
+        }
+        Err(_) => {
+            tracing::debug!(peer = %conn.peer_fp.prefix_hex(), "input channel open timed out");
+            report(
+                &net,
+                NetEvent::InputDown {
+                    conn,
+                    channel_id: next_channel_id(),
+                    opened: true,
+                    session: Some(session),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+/// Target side of [`input_opener`]: accepts input channels on `conn`
+/// until the connection ends — one channel per peer `Enter` request,
+/// sequential (a session is one channel; a new one means the old ended).
+/// Spawned once a peer's `ControlUp` reports `Capabilities::INPUT`, so
+/// the canonical connection's control stream is already consumed and no
+/// `accept_bi` can cross-wire it. An accept that fails — a bad stream,
+/// a refused `Hello` — is skipped; a dead connection ends the loop.
+pub(super) async fn input_acceptor(
+    conn: PeerConnection,
+    hello: Hello,
+    net: mpsc::Sender<NetEvent>,
+) {
+    loop {
+        match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, conn.accept_input(&hello)).await {
+            Ok(Ok((tx, rx, _peer_hello))) => {
+                input_channel(conn.clone(), tx, rx, false, None, None, net.clone()).await;
+            }
+            // A malformed channel attempt does not kill the acceptor;
+            // the connection dying does. But a failure before any
+            // stream was accepted — wrong ALPN, missing local capability
+            // — is permanent: retrying would only spin, starving the
+            // runtime, so it ends the task.
+            Ok(Err(e)) => {
+                if conn.close_reason().is_some() {
+                    return;
+                }
+                match e {
+                    // Our own `Hello` lacks INPUT: no channel can ever
+                    // be accepted, so the task ends rather than spin.
+                    TransportError::MissingCapability(_)
+                        if !hello.capabilities.contains(Capabilities::INPUT) =>
+                    {
+                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input accepting impossible: INPUT not advertised locally");
+                        return;
+                    }
+                    // The peer's channel `Hello` lacked INPUT: a
+                    // channel-scoped refusal (the conn stays up) that
+                    // signals a peer/build mismatch, so it is warned.
+                    TransportError::MissingCapability(_) => {
+                        tracing::warn!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input channel refused: peer is missing the INPUT capability");
+                    }
+                    TransportError::WrongAlpn { .. } => {
+                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input accepting impossible");
+                        return;
+                    }
+                    e => {
+                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input channel refused");
+                    }
+                }
+            }
+            Err(_) => {
+                if conn.close_reason().is_some() {
+                    return;
+                }
+                tracing::debug!(peer = %conn.peer_fp.prefix_hex(), "input channel accept timed out");
+            }
+        }
+    }
+}
+
+/// Reports every cursor-position datagram on `conn` as
+/// [`NetEvent::Motion`], tagged with the connection's `stable_id`
+/// (phase-3 §1.1: datagrams belong to the connection, not the input
+/// stream — one reader per connection regardless of sessions).
+/// Payloads that fail `decode_motion` — including tags reserved for
+/// later phases — are skipped; the connection ending stops the task.
+pub(super) async fn motion_reader(conn: PeerConnection, net: mpsc::Sender<NetEvent>) {
+    let peer = conn.peer_device_id;
+    let stable_id = conn.stable_id();
+    loop {
+        match conn.read_datagram().await {
+            Ok(payload) => match decode_motion(&payload) {
+                Ok(datagram) => {
+                    report(
+                        &net,
+                        NetEvent::Motion {
+                            peer,
+                            stable_id,
+                            datagram,
+                        },
+                    )
+                    .await;
+                }
+                Err(_) => {
+                    tracing::trace!(peer = %conn.peer_fp.prefix_hex(), "datagram dropped: not motion");
+                }
+            },
+            Err(_) => return,
+        }
+    }
+}
+
+/// Runs one open input channel until its stream ends: reports
+/// [`NetEvent::InputUp`] with the channel's handles, spawns the writer
+/// and motion flusher, then forwards every message as
+/// [`NetEvent::Input`]. The end — clean or not — reports
+/// [`NetEvent::InputDown`] exactly once (fail open). `opened` is `true`
+/// on the controller's channel (`input_opener`) and `false` on the
+/// acceptor's; `ping` is the controller side's `(session, clock)` for
+/// the writer's liveness probes; `session_seen` seeds the session id
+/// `InputDown` carries (the acceptor learns it from the first tagged
+/// message instead).
+async fn input_channel(
+    conn: PeerConnection,
+    tx: InputSender,
+    mut rx: InputReceiver,
+    opened: bool,
+    ping: Option<(u32, Arc<dyn Clock>)>,
+    session_seen: Option<u32>,
+    net: mpsc::Sender<NetEvent>,
+) {
+    let peer = conn.peer_device_id;
+    let stable_id = conn.stable_id();
+    let channel_id = next_channel_id();
+    let (writer, outbox) = mpsc::channel(INPUT_QUEUE);
+    // The watch's initial value is a sentinel: the flusher only sends
+    // after `changed`, so it never reaches the wire.
+    let (motion, motion_rx) = watch::channel(MotionDatagram::new(0, 0, 0, 0));
+    tokio::spawn(input_writer(tx, outbox, conn.clone(), ping));
+    tokio::spawn(motion_flusher(conn.clone(), motion_rx));
+    report(
+        &net,
+        NetEvent::InputUp {
+            peer,
+            stable_id,
+            input: InputSession {
+                channel_id,
+                opened,
+                writer,
+                motion,
+            },
+        },
+    )
+    .await;
+    let mut session = session_seen;
+    loop {
+        match rx.recv().await {
+            Ok(Some(msg)) => {
+                session = msg_session(&msg).or(session);
+                report(
+                    &net,
+                    NetEvent::Input {
+                        peer,
+                        stable_id,
+                        channel_id,
+                        msg,
+                    },
+                )
+                .await;
+            }
+            Ok(None) => break,
+            Err(e) => {
+                tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input channel ended");
+                break;
+            }
+        }
+    }
+    report(
+        &net,
+        NetEvent::InputDown {
+            conn,
+            channel_id,
+            opened,
+            session,
+        },
+    )
+    .await;
+}
+
+/// The session id a message is tagged with; the `Hello` handshake
+/// remnants carry none (they only occur inside `open_input`/
+/// `accept_input` before the channel starts).
+pub(super) fn msg_session(msg: &InputMessage) -> Option<u32> {
+    match *msg {
+        InputMessage::Enter { session, .. }
+        | InputMessage::EnterAnswer { session, .. }
+        | InputMessage::Leave { session }
+        | InputMessage::Key { session, .. }
+        | InputMessage::Button { session, .. }
+        | InputMessage::Wheel { session, .. }
+        | InputMessage::Ping { session, .. }
+        | InputMessage::Pong { session, .. }
+        | InputMessage::Fault { session, .. } => Some(session),
+        InputMessage::Hello(_) | InputMessage::HelloReject { .. } => None,
+    }
+}
+
+/// Writes queued input messages to the peer. While `ping` is set — the
+/// controller side — a `Ping` tagged with that session goes out every
+/// [`SESSION_PING`] (phase-3 §1.7 liveness). When the engine drops the
+/// queue, what was queued is still written and the stream is finished:
+/// the input channel ends but the connection stays up, so there is no
+/// `conn.close` here (unlike [`control_writer`]).
+async fn input_writer(
+    mut tx: InputSender,
+    mut outbox: mpsc::Receiver<InputMessage>,
+    conn: PeerConnection,
+    ping: Option<(u32, Arc<dyn Clock>)>,
+) {
+    let mut ticker = ping.map(|(session, clock)| {
+        // First probe after a full interval: queued messages (Enter
+        // first) go out undisturbed.
+        let mut ticker =
+            tokio::time::interval_at(tokio::time::Instant::now() + SESSION_PING, SESSION_PING);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        (ticker, session, clock)
+    });
+    let mut seq = 0u32;
+    loop {
+        let msg = match &mut ticker {
+            Some((ticker, session, clock)) => tokio::select! {
+                msg = outbox.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                _ = ticker.tick() => {
+                    seq = seq.wrapping_add(1);
+                    InputMessage::Ping {
+                        session: *session,
+                        seq,
+                        sent_ms: clock.now_ms(),
+                    }
+                }
+            },
+            None => match outbox.recv().await {
+                Some(msg) => msg,
+                None => break,
+            },
+        };
+        if let Err(e) = tx.send(&msg).await {
+            tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input send failed");
+            return;
+        }
+    }
+    let _ = tx.finish();
+}
+
+/// Sends the newest queued cursor position as a motion datagram, paced
+/// to at most one per [`MOTION_FLUSH`] tick (phase-3 §1.7): the `watch`
+/// slot coalesces the machine's updates latest-wins — between a change
+/// and the paced send a newer position replaces what goes out. Ends
+/// when the session's handle drops the slot or the connection dies.
+async fn motion_flusher(conn: PeerConnection, mut motion: watch::Receiver<MotionDatagram>) {
+    let mut pace = tokio::time::interval(MOTION_FLUSH);
+    pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    loop {
+        if motion.changed().await.is_err() {
+            return;
+        }
+        // The first tick is immediate; afterwards it paces the burst.
+        let _ = pace.tick().await;
+        let latest = *motion.borrow_and_update();
+        let Ok(payload) = encode_motion(&latest) else {
+            continue;
+        };
+        if conn.send_datagram(&payload).is_err() {
+            return;
+        }
+    }
 }

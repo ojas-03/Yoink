@@ -11,6 +11,7 @@
 //! tasks report back only through one channel of [`net::NetEvent`]s; the
 //! run loop selects over commands, network events and a one-second tick.
 
+mod input;
 mod net;
 mod rooms;
 
@@ -30,7 +31,8 @@ use yoink_net::pairing::HostPairingGate;
 use yoink_net::trust::TrustStore;
 use yoink_platform::{AppPaths, Clock, InputDevices};
 use yoink_proto::{
-    Capabilities, CertFingerprint, ControlMessage, DeviceId, MAX_NAME_CHARS, RoomId, sanitize_name,
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, InputMessage, MAX_NAME_CHARS, RoomId,
+    sanitize_name,
 };
 
 use crate::contract::{
@@ -127,6 +129,30 @@ struct Session {
     /// The capabilities both sides negotiated in their `Hello`s, once
     /// the session's `ControlUp` reported them.
     capabilities: Capabilities,
+    /// The input channel the peer opened on this conn (`input_acceptor`'s,
+    /// `InputUp` with `opened: false`): it carries the peer's `Enter`,
+    /// `Ping`s and forwarded input, and our answers ride it back. Both
+    /// this and `input_out` may exist at once — only while both sides
+    /// tried to cross at the same moment — so each is keyed by channel
+    /// id (T4b review).
+    input_in: Option<net::InputSession>,
+    /// The input channel we opened on this conn (`input_opener`'s): our
+    /// `Enter`, input and motion datagrams ride it. Dropping it ends
+    /// the channel's tasks.
+    input_out: Option<net::InputSession>,
+    /// Ordered messages for `input_out` queued while its channel is
+    /// still opening — in practice just the `Enter` that follows
+    /// `OpenInput`; flushed at `InputUp`.
+    input_pending: std::collections::VecDeque<InputMessage>,
+    /// The session tag the peer's channel carries, learned from its
+    /// tagged messages (`None` until the first arrives).
+    in_session: Option<u32>,
+    /// The session tag our opened channel carries, set when the
+    /// machine's `OpenInput` spawned `input_opener`.
+    out_session: Option<u32>,
+    /// The `SendMotion` sequence number stamped on `input_out`'s next
+    /// datagram.
+    motion_seq: u32,
 }
 
 /// A join waiting for pairing with the host to finish.
@@ -227,10 +253,26 @@ struct Engine {
     /// The display-change watcher task; `None` without a `Displays`.
     displays_task: Option<JoinHandle<()>>,
     /// The platform input stack (phase-3 §1.15); `None` means this
-    /// device never installs hooks and shares no input. Capture and
-    /// injection start when the control machine lands (T4b); until then
-    /// only `remote_session` is consulted, in [`Engine::refresh_view`].
+    /// device never installs hooks and shares no input. Capture is
+    /// started at [`Engine::load`] (a remote session skips it, §1.14)
+    /// and the control machine's actions drive it.
     input: Option<InputDevices>,
+    /// The control-session machine (phase-3 §1.6): pure and
+    /// deterministic like the layout machine — the engine feeds it
+    /// crossings, wire events, capture events and ticks, and executes
+    /// its [`crate::control::ControlAction`]s. `None` without an
+    /// identity.
+    control: Option<crate::control::ControlMachine>,
+    /// The task writing `InputHeartbeat` beats while capture runs
+    /// (I1, §1.2); `None` until capture starts or without input devices.
+    heartbeat_task: Option<JoinHandle<()>>,
+    /// The local cursor's last reported position, kept so local
+    /// button-ups on a `Remote` return go where the cursor is.
+    cursor_pos: yoink_layout::PxPoint,
+    /// The sink `InputCapture::start` is given when capture starts
+    /// (phase-3 §1.4); `forward_capture` already drains its receiver
+    /// into [`NetEvent::LocalInput`]. `None` without input devices.
+    capture_sink: Option<yoink_platform::CaptureSink>,
     /// The generation stamped on the next display report this device
     /// originates. Per-device and only increasing, so a stale report is
     /// ignored; it survives rooms so a rejoin after the host forgot the
@@ -416,6 +458,19 @@ impl Engine {
         let local_id = identity
             .as_ref()
             .map_or(NO_DEVICE_ID, DeviceIdentity::device_id);
+        // The INPUT flag is advertised only with an input stack to back
+        // it — a peer reading it may open an input channel (phase-3
+        // §1.1) — and never in a remote session (§1.14).
+        let local_caps = match &input {
+            Some(devices) if !devices.session_events.remote_session() => {
+                Capabilities(LOCAL_CAPABILITIES.0 | Capabilities::INPUT.0)
+            }
+            _ => LOCAL_CAPABILITIES,
+        };
+        // The control machine rides the same identity (§1.2).
+        let control = identity
+            .as_ref()
+            .map(|i| crate::control::ControlMachine::new(i.device_id()));
         let mut engine = Self {
             paths,
             discovery: Arc::new(Mutex::new(DiscoveryTable::new(Arc::clone(&clock)))),
@@ -435,6 +490,10 @@ impl Engine {
             local_monitors: None,
             displays_task: None,
             input,
+            control,
+            heartbeat_task: None,
+            cursor_pos: yoink_layout::PxPoint::default(),
+            capture_sink: None,
             report_generation: 0,
             displays_failed: false,
             layout_reported: false,
@@ -463,7 +522,7 @@ impl Engine {
             events,
             outbox: Vec::new(),
             dirty: true,
-            local_caps: LOCAL_CAPABILITIES,
+            local_caps,
             #[cfg(any(test, feature = "test-hooks"))]
             tamper: None,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -489,6 +548,19 @@ impl Engine {
                 engine.net_tx.clone(),
             )));
         }
+        if let Some(input) = &engine.input {
+            // The capture sink exists before capture does:
+            // `start_capture` gives it to `InputCapture::start` and this
+            // task just waits for events to coalesce and forward.
+            let (sink, events) = async_channel::bounded(net::CAPTURE_QUEUE);
+            engine.capture_sink = Some(sink);
+            tokio::spawn(net::forward_capture(events, engine.net_tx.clone()));
+            tokio::spawn(net::forward_session_events(
+                input.session_events.events(),
+                engine.net_tx.clone(),
+            ));
+        }
+        engine.start_capture();
         engine
     }
 
@@ -501,6 +573,11 @@ impl Engine {
         };
         let mut tick = tokio::time::interval(TICK_INTERVAL);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // The control machine's Enter deadline and session lease need a
+        // finer beat than the room timers (phase-3 §1.7).
+        let mut control_tick =
+            tokio::time::interval(Duration::from_millis(crate::control::SESSION_PING_MS));
+        control_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
@@ -510,6 +587,7 @@ impl Engine {
                 // The engine holds a sender, so this never ends.
                 Some(event) = net_rx.recv() => self.on_net(event),
                 _ = tick.tick() => self.on_tick(),
+                _ = control_tick.tick() => self.on_control_tick(),
             }
             self.publish_if_dirty();
         }
@@ -552,23 +630,38 @@ impl Engine {
                     self.raise(Notice::StorageUnavailable);
                     return;
                 }
+                let allow = perms.allow_control;
                 self.update_settings(|s| {
                     s.per_device.insert(key, perms);
                 });
+                if !allow {
+                    self.drive_control(|machine| machine.on_consent_revoked(Some(device)));
+                }
             }
             Command::RemoveTrustedDevice { device } => self.remove_trusted_device(&device),
             Command::SetCloseToTray(on) => self.update_settings(|s| s.close_to_tray = on),
             Command::SetSharingPaused(paused) => {
                 self.update_settings(|s| s.sharing_paused = paused);
+                // Pausing ends every live session leg (phase-3 §1.7).
+                self.drive_control(|machine| machine.on_sharing_paused(paused));
             }
-            Command::SetAllowControl(on) => self.update_settings(|s| s.allow_control = on),
-            // T4b applies the new combo to the live capture as well; the
+            Command::SetAllowControl(on) => {
+                self.update_settings(|s| s.allow_control = on);
+                // I9: consent is checked while a session runs, not only
+                // at `Enter`.
+                if !on {
+                    self.drive_control(|machine| machine.on_consent_revoked(None));
+                }
+            }
+            // The new combo applies to the live capture as well; the
             // setting is what `CaptureConfig` is built from.
             Command::SetPanicHotkey(hotkey) => {
                 self.update_settings(|s| s.panic_hotkey = hotkey);
+                self.reconfigure_capture();
             }
             Command::SetLockCursorHotkey(hotkey) => {
                 self.update_settings(|s| s.lock_cursor_hotkey = hotkey);
+                self.reconfigure_capture();
             }
             // A runtime toggle: §1.10 suppresses edge crossings while
             // the cursor is locked.
@@ -603,6 +696,12 @@ impl Engine {
             Command::SetCapabilities(caps) => self.local_caps = caps,
             #[cfg(any(test, feature = "test-hooks"))]
             Command::SimulateBlock { peer, blocked } => self.simulate_block(peer, blocked),
+            #[cfg(any(test, feature = "test-hooks"))]
+            Command::SimulateCrossing { target, entry, at } => {
+                self.simulate_crossing(target, entry, at);
+            }
+            #[cfg(any(test, feature = "test-hooks"))]
+            Command::DropInputChannels { peer } => self.drop_input_channels(peer),
         }
     }
 
@@ -654,6 +753,7 @@ impl Engine {
         match self.identity_store.confirm_reset_corrupted() {
             Ok((identity, _moved)) => {
                 self.links = LinkRegistry::new(identity.device_id());
+                self.control = Some(crate::control::ControlMachine::new(identity.device_id()));
                 self.identity = Some(identity);
                 self.identity_corrupted = false;
                 self.dirty = true;
@@ -762,9 +862,12 @@ impl Engine {
             .input
             .as_ref()
             .is_some_and(|i| i.session_events.remote_session());
-        // The control session machine lands in T4b; until then the
-        // snapshot always reports local control.
-        self.view.control = ControlState::Local;
+        // The control machine maps its phase to the contract's
+        // `ControlState` (`Local` without an identity).
+        self.view.control = self.control.as_ref().map_or(
+            ControlState::Local,
+            crate::control::ControlMachine::control_state,
+        );
         self.view.room = self.room_state();
         match &self.room {
             Some(room) => {
@@ -841,6 +944,10 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetCapabilities(_) => "SetCapabilities",
         #[cfg(any(test, feature = "test-hooks"))]
         Command::SimulateBlock { .. } => "SimulateBlock",
+        #[cfg(any(test, feature = "test-hooks"))]
+        Command::SimulateCrossing { .. } => "SimulateCrossing",
+        #[cfg(any(test, feature = "test-hooks"))]
+        Command::DropInputChannels { .. } => "DropInputChannels",
     }
 }
 
@@ -899,7 +1006,7 @@ mod tests {
     use yoink_proto::{
         Capabilities, CertFingerprint, ControlMessage, DeviceId, RoomId, WireDeviceInfo,
     };
-    use yoink_testkit::{FakeClock, FakeDisplays, MemSecretStore};
+    use yoink_testkit::{FakeClock, FakeDisplays, FakeInput, MemSecretStore};
 
     use crate::contract::{
         Command, CoreHandle, EngineConfig, Event, EventReceiver, MAX_NOTICES, Notice, RoomState,
@@ -1418,12 +1525,18 @@ mod tests {
         events: EventReceiver,
         clock: Arc<FakeClock>,
         displays: Option<Arc<FakeDisplays>>,
+        input: Option<FakeInput>,
         _dir: TestDir,
     }
 
     impl Device {
         fn spawn(label: &str) -> Self {
-            Self::spawn_parts(TestDir::new(label), Arc::new(FakeClock::new(NOW)), None)
+            Self::spawn_parts(
+                TestDir::new(label),
+                Arc::new(FakeClock::new(NOW)),
+                None,
+                None,
+            )
         }
 
         /// A device advertising `caps` instead of this build's set, as an
@@ -1441,6 +1554,18 @@ mod tests {
                 TestDir::new(label),
                 Arc::new(FakeClock::new(NOW)),
                 Some(Arc::new(FakeDisplays::new(monitors))),
+                None,
+            )
+        }
+
+        /// A device with the full fake input stack reporting `monitors`;
+        /// the kept [`FakeInput`] spies and scripts the engine's copy.
+        fn spawn_with_input(label: &str, monitors: Vec<yoink_layout::Monitor>) -> Self {
+            Self::spawn_parts(
+                TestDir::new(label),
+                Arc::new(FakeClock::new(NOW)),
+                Some(Arc::new(FakeDisplays::new(monitors))),
+                Some(FakeInput::new()),
             )
         }
 
@@ -1448,10 +1573,12 @@ mod tests {
             dir: TestDir,
             clock: Arc<FakeClock>,
             displays: Option<Arc<FakeDisplays>>,
+            input: Option<FakeInput>,
         ) -> Self {
             let mut cfg = config(&dir.app_paths());
             cfg.clock = clock.clone();
             cfg.displays = displays.clone().map(|d| d as Arc<dyn Displays>);
+            cfg.input = input.clone().map(FakeInput::bundle);
             let core = CoreHandle::spawn_with(cfg);
             let events = core.events();
             Self {
@@ -1459,6 +1586,7 @@ mod tests {
                 events,
                 clock,
                 displays,
+                input,
                 _dir: dir,
             }
         }
@@ -1471,11 +1599,12 @@ mod tests {
                 events,
                 clock,
                 displays,
+                input,
                 _dir,
             } = self;
             drop(core);
             wait_closed(&events);
-            Self::spawn_parts(_dir, clock, displays)
+            Self::spawn_parts(_dir, clock, displays, input)
         }
 
         /// The display fake this device was spawned with.
@@ -1483,6 +1612,14 @@ mod tests {
             self.displays
                 .as_deref()
                 .expect("device was spawned without displays")
+        }
+
+        /// The input fake this device was spawned with — a spy clone of
+        /// the one bundled into `EngineConfig::input`.
+        fn input(&self) -> &FakeInput {
+            self.input
+                .as_ref()
+                .expect("device was spawned without an input stack")
         }
 
         fn snap(&self) -> Arc<Snapshot> {
@@ -2846,6 +2983,951 @@ mod tests {
             });
             assert_eq!(got, (shared, shared), "peer advertising {b_caps:?}");
         }
+    }
+
+    // ----- input channel plumbing (phase-3 §1.1, §1.7) -----
+
+    use yoink_proto::{EnterAnswer, InputMessage, MotionDatagram};
+
+    /// Makes `engine` advertise `Capabilities::INPUT`: until the control
+    /// machine lands (T4b), `LOCAL_CAPABILITIES` does not, and the
+    /// transport refuses to open or accept input channels without it.
+    fn with_input_caps(engine: &mut super::Engine) {
+        engine.local_caps = Capabilities(engine.local_caps.0 | Capabilities::INPUT.0);
+    }
+
+    /// Dials `b` from `a` over real loopback QUIC and brings up both
+    /// sides' input plumbing — `input_opener` on `a`'s connection,
+    /// `input_acceptor` and `motion_reader` on `b`'s, as the engine's
+    /// `ControlUp` wiring spawns them. Returns both sides' event
+    /// receivers and connections; each side's first event is `InputUp`.
+    /// `b_events` is `b`'s engine `net_rx`, drained here only for the
+    /// `Incoming` the accept loop reports.
+    async fn input_channel_pair(
+        a: &super::Engine,
+        b: &super::Engine,
+        session: u32,
+        b_events: &mut tokio::sync::mpsc::Receiver<super::NetEvent>,
+    ) -> (
+        tokio::sync::mpsc::Receiver<super::NetEvent>,
+        tokio::sync::mpsc::Receiver<super::NetEvent>,
+        yoink_net::endpoint::PeerConnection,
+        yoink_net::endpoint::PeerConnection,
+    ) {
+        use tokio::sync::mpsc;
+        use yoink_net::Alpn;
+
+        let b_fp = b.identity.as_ref().unwrap().cert_fingerprint();
+        let b_addr = SocketAddr::from(([127, 0, 0, 1], b.listen_port.unwrap()));
+        let conn = a
+            .endpoint
+            .clone()
+            .unwrap()
+            .dial(b_addr, Alpn::Yoink, Some(b_fp))
+            .await
+            .unwrap();
+        let incoming = loop {
+            match b_events.recv().await {
+                Some(super::NetEvent::Incoming(conn)) => break conn,
+                Some(_) => continue,
+                None => panic!("b's engine stopped"),
+            }
+        };
+        let (a_tx, a_rx) = mpsc::channel(16);
+        let (b_tx, b_rx) = mpsc::channel(16);
+        tokio::spawn(super::net::input_opener(
+            conn.clone(),
+            a.local_hello().unwrap(),
+            session,
+            Arc::clone(&a.clock),
+            a_tx,
+        ));
+        tokio::spawn(super::net::input_acceptor(
+            incoming.clone(),
+            b.local_hello().unwrap(),
+            b_tx.clone(),
+        ));
+        tokio::spawn(super::net::motion_reader(incoming.clone(), b_tx));
+        (a_rx, b_rx, conn, incoming)
+    }
+
+    /// The next [`NetEvent::InputUp`]'s peer, `stable_id` and handles;
+    /// other events (a `ControlUp` sharing the channel, say) are
+    /// skipped. The returned [`InputSession`] must be held: dropping
+    /// it ends the session.
+    async fn input_up(
+        rx: &mut tokio::sync::mpsc::Receiver<super::NetEvent>,
+    ) -> (DeviceId, usize, super::net::InputSession) {
+        loop {
+            match rx.recv().await {
+                Some(super::NetEvent::InputUp {
+                    peer,
+                    stable_id,
+                    input,
+                }) => return (peer, stable_id, input),
+                Some(_) => continue,
+                None => panic!("channel closed without InputUp"),
+            }
+        }
+    }
+
+    /// The next [`NetEvent::Input`]'s peer, `stable_id` and message;
+    /// other events are skipped.
+    async fn input_msg(
+        rx: &mut tokio::sync::mpsc::Receiver<super::NetEvent>,
+    ) -> (DeviceId, usize, InputMessage) {
+        loop {
+            match rx.recv().await {
+                Some(super::NetEvent::Input {
+                    peer,
+                    stable_id,
+                    msg,
+                    ..
+                }) => return (peer, stable_id, msg),
+                Some(_) => continue,
+                None => panic!("channel closed without Input"),
+            }
+        }
+    }
+
+    /// Skips non-matching events until a [`NetEvent::InputDown`]
+    /// arrives; returns the `stable_id` and session tag it carried.
+    async fn input_down(
+        rx: &mut tokio::sync::mpsc::Receiver<super::NetEvent>,
+    ) -> (usize, Option<u32>) {
+        loop {
+            match rx.recv().await {
+                Some(super::NetEvent::InputDown { conn, session, .. }) => {
+                    return (conn.stable_id(), session);
+                }
+                Some(_) => continue,
+                None => panic!("channel closed without InputDown"),
+            }
+        }
+    }
+
+    /// Skips non-matching events until a [`NetEvent::Motion`] arrives.
+    async fn motion_msg(
+        rx: &mut tokio::sync::mpsc::Receiver<super::NetEvent>,
+    ) -> (DeviceId, usize, MotionDatagram) {
+        loop {
+            match rx.recv().await {
+                Some(super::NetEvent::Motion {
+                    peer,
+                    stable_id,
+                    datagram,
+                }) => return (peer, stable_id, datagram),
+                Some(_) => continue,
+                None => panic!("channel ended before a Motion arrived"),
+            }
+        }
+    }
+
+    /// Both sides of a fresh input channel report `InputUp` naming the
+    /// peer and the connection's `stable_id` (phase-3 §1.7: the engine
+    /// matches them to the canonical link).
+    #[test]
+    fn input_up_carries_peer_and_stable_id() {
+        let (dir_a, dir_b) = (TestDir::new("inup-a"), TestDir::new("inup-b"));
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut a = local_engine(&dir_a);
+        let mut b = local_engine(&dir_b);
+        with_input_caps(&mut a);
+        with_input_caps(&mut b);
+        let mut b_events = b.net_rx.take().unwrap();
+        a.pins
+            .insert(b.identity.as_ref().unwrap().cert_fingerprint());
+        b.pins
+            .insert(a.identity.as_ref().unwrap().cert_fingerprint());
+        let a_id = a.identity.as_ref().unwrap().device_id();
+        let b_id = b.identity.as_ref().unwrap().device_id();
+
+        runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, async {
+                let (mut a_rx, mut b_rx, a_conn, b_conn) =
+                    input_channel_pair(&a, &b, 7, &mut b_events).await;
+                let (a_peer, a_stable, _a_input) = input_up(&mut a_rx).await;
+                let (b_peer, b_stable, _b_input) = input_up(&mut b_rx).await;
+                assert_eq!(a_peer, b_id);
+                assert_eq!(b_peer, a_id);
+                assert_eq!(a_stable, a_conn.stable_id());
+                assert_eq!(b_stable, b_conn.stable_id());
+            })
+            .await
+            .expect("no InputUp in time")
+        });
+    }
+
+    /// An `InputMessage` queued on one side's session handle arrives as
+    /// `NetEvent::Input` on the other, tagged with peer and `stable_id`,
+    /// in both directions.
+    #[test]
+    fn input_message_roundtrips_both_directions() {
+        let (dir_a, dir_b) = (TestDir::new("inmsg-a"), TestDir::new("inmsg-b"));
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut a = local_engine(&dir_a);
+        let mut b = local_engine(&dir_b);
+        with_input_caps(&mut a);
+        with_input_caps(&mut b);
+        let mut b_events = b.net_rx.take().unwrap();
+        a.pins
+            .insert(b.identity.as_ref().unwrap().cert_fingerprint());
+        b.pins
+            .insert(a.identity.as_ref().unwrap().cert_fingerprint());
+        let a_id = a.identity.as_ref().unwrap().device_id();
+        let b_id = b.identity.as_ref().unwrap().device_id();
+
+        runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, async {
+                let (mut a_rx, mut b_rx, _a_conn, b_conn) =
+                    input_channel_pair(&a, &b, 7, &mut b_events).await;
+                let (_, _, a_input) = input_up(&mut a_rx).await;
+                let (_, _, b_input) = input_up(&mut b_rx).await;
+
+                a_input
+                    .writer
+                    .try_send(InputMessage::Leave { session: 7 })
+                    .unwrap();
+                let (peer, stable_id, msg) = input_msg(&mut b_rx).await;
+                assert_eq!((peer, stable_id), (a_id, b_conn.stable_id()));
+                assert_eq!(msg, InputMessage::Leave { session: 7 });
+
+                b_input
+                    .writer
+                    .try_send(InputMessage::EnterAnswer {
+                        session: 7,
+                        answer: EnterAnswer::Granted,
+                    })
+                    .unwrap();
+                let (peer, _stable_id, msg) = input_msg(&mut a_rx).await;
+                assert_eq!(peer, b_id);
+                assert_eq!(
+                    msg,
+                    InputMessage::EnterAnswer {
+                        session: 7,
+                        answer: EnterAnswer::Granted
+                    }
+                );
+            })
+            .await
+            .expect("no Input in time")
+        });
+    }
+
+    /// The controller side's writer pings on the `SESSION_PING` cadence
+    /// (phase-3 §1.7), each tagged with the session's u32 and an
+    /// increasing `seq`; the acceptor's writer does not ping.
+    #[test]
+    fn input_pings_carry_the_session_tag() {
+        let (dir_a, dir_b) = (TestDir::new("inping-a"), TestDir::new("inping-b"));
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut a = local_engine(&dir_a);
+        let mut b = local_engine(&dir_b);
+        with_input_caps(&mut a);
+        with_input_caps(&mut b);
+        let mut b_events = b.net_rx.take().unwrap();
+        a.pins
+            .insert(b.identity.as_ref().unwrap().cert_fingerprint());
+        b.pins
+            .insert(a.identity.as_ref().unwrap().cert_fingerprint());
+
+        runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, async {
+                let (mut a_rx, mut b_rx, _a_conn, _b_conn) =
+                    input_channel_pair(&a, &b, 7, &mut b_events).await;
+                // The handles keep the session alive: dropping an
+                // `InputSession` ends it (the writer finishes the
+                // stream and the peer sees `InputDown`).
+                let (_peer, _sid, _a_input) = input_up(&mut a_rx).await;
+                let (_peer, _sid, _b_input) = input_up(&mut b_rx).await;
+
+                let mut seqs = Vec::new();
+                while seqs.len() < 2 {
+                    match b_rx.recv().await {
+                        Some(super::NetEvent::Input {
+                            msg: InputMessage::Ping { session, seq, .. },
+                            ..
+                        }) => {
+                            assert_eq!(session, 7);
+                            seqs.push(seq);
+                        }
+                        Some(_) => continue,
+                        None => panic!("channel ended before the pings"),
+                    }
+                }
+                assert!(seqs[0] < seqs[1], "ping seqs should increase: {seqs:?}");
+
+                // The acceptor side never pings: nothing arrives on a's
+                // channel within a full ping interval.
+                let quiet = tokio::time::timeout(Duration::from_millis(700), a_rx.recv()).await;
+                assert!(quiet.is_err(), "unexpected acceptor traffic");
+            })
+            .await
+            .expect("no Pings in time")
+        });
+    }
+
+    /// The control machine owns the `Ping`/`Pong` liveness exchange
+    /// (phase-3 §1.7): a `Ping` fed through `on_net` that names no live
+    /// session — b never granted an `Enter`, so session 7 is not the
+    /// live leg — is dropped untouched (I8): no `Pong` rides back.
+    #[test]
+    fn input_ping_for_a_dead_session_is_dropped() {
+        use yoink_net::Alpn;
+
+        let (dir_a, dir_b) = (TestDir::new("inpong-a"), TestDir::new("inpong-b"));
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut a = local_engine(&dir_a);
+        let mut b = local_engine(&dir_b);
+        with_input_caps(&mut a);
+        with_input_caps(&mut b);
+        let mut b_events = b.net_rx.take().unwrap();
+        a.pins
+            .insert(b.identity.as_ref().unwrap().cert_fingerprint());
+        b.pins
+            .insert(a.identity.as_ref().unwrap().cert_fingerprint());
+
+        runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, async {
+                // A real canonical link + control channel on both ends:
+                // the control stream is consumed before any input
+                // accept runs, so no accept_bi can cross-wire it.
+                let b_fp = b.identity.as_ref().unwrap().cert_fingerprint();
+                let b_addr = SocketAddr::from(([127, 0, 0, 1], b.listen_port.unwrap()));
+                let conn = a
+                    .endpoint
+                    .clone()
+                    .unwrap()
+                    .dial(b_addr, Alpn::Yoink, Some(b_fp))
+                    .await
+                    .unwrap();
+                let incoming = loop {
+                    match b_events.recv().await {
+                        Some(super::NetEvent::Incoming(conn)) => break conn,
+                        Some(_) => continue,
+                        None => panic!("b's engine stopped"),
+                    }
+                };
+                let (a_tx, mut a_rx) = tokio::sync::mpsc::channel(16);
+                let (b_tx, mut b_rx) = tokio::sync::mpsc::channel(16);
+                let (_a_writer, a_outbox) = tokio::sync::mpsc::channel(1);
+                use yoink_net::connector::Direction;
+                tokio::spawn(super::net::control_session(
+                    conn.clone(),
+                    Direction::Outgoing,
+                    a.local_hello().unwrap(),
+                    a_tx.clone(),
+                    a_outbox,
+                ));
+                // Adopting the link spawns b's control session, which
+                // accepts the stream a just opened.
+                b.on_net(super::NetEvent::Incoming(incoming.clone()));
+                tokio::spawn(super::net::input_opener(
+                    conn,
+                    a.local_hello().unwrap(),
+                    7,
+                    Arc::clone(&a.clock),
+                    a_tx,
+                ));
+                tokio::spawn(super::net::input_acceptor(
+                    incoming,
+                    b.local_hello().unwrap(),
+                    b_tx,
+                ));
+
+                // The opener's InputUp is only a signal here, but its
+                // handle must live — dropping it ends a's session
+                // before its writer can ping. The accepted handle is
+                // what b's engine stores.
+                let (_peer, _sid, _a_input) = input_up(&mut a_rx).await;
+                let (peer, stable_id, input) = input_up(&mut b_rx).await;
+                b.on_net(super::NetEvent::InputUp {
+                    peer,
+                    stable_id,
+                    input,
+                });
+
+                // A Ping arrives from the writer's cadence; feeding it
+                // through `on_net` must not echo: 7 is not the live leg.
+                let ping = loop {
+                    match b_rx.recv().await {
+                        Some(
+                            event @ super::NetEvent::Input {
+                                msg: InputMessage::Ping { .. },
+                                ..
+                            },
+                        ) => break event,
+                        Some(_) => continue,
+                        None => panic!("channel ended before a Ping"),
+                    }
+                };
+                b.on_net(ping);
+
+                // No `Pong` — a full ping interval stays quiet.
+                let quiet = tokio::time::timeout(Duration::from_millis(700), a_rx.recv()).await;
+                assert!(quiet.is_err(), "a dead session's Ping was echoed");
+            })
+            .await
+            .expect("no Ping in time")
+        });
+    }
+
+    /// A cursor position queued on the session's motion slot reaches
+    /// the peer's `motion_reader` as `NetEvent::Motion`; the `watch`
+    /// slot coalesces a burst to the newest position (phase-3 §1.7).
+    #[test]
+    fn motion_datagram_latest_wins_reaches_peer() {
+        let (dir_a, dir_b) = (TestDir::new("inmot-a"), TestDir::new("inmot-b"));
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut a = local_engine(&dir_a);
+        let mut b = local_engine(&dir_b);
+        with_input_caps(&mut a);
+        with_input_caps(&mut b);
+        let mut b_events = b.net_rx.take().unwrap();
+        a.pins
+            .insert(b.identity.as_ref().unwrap().cert_fingerprint());
+        b.pins
+            .insert(a.identity.as_ref().unwrap().cert_fingerprint());
+        let a_id = a.identity.as_ref().unwrap().device_id();
+
+        runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, async {
+                let (mut a_rx, mut b_rx, _a_conn, b_conn) =
+                    input_channel_pair(&a, &b, 7, &mut b_events).await;
+                let (_, _, a_input) = input_up(&mut a_rx).await;
+                let (_, _, _b_input) = input_up(&mut b_rx).await;
+
+                // A burst of five writes coalesces to the last one
+                // before the flusher's first paced send.
+                for seq in 1..=5 {
+                    a_input.motion.send_replace(MotionDatagram::new(
+                        7,
+                        seq,
+                        seq as i32 * 10,
+                        -(seq as i32),
+                    ));
+                }
+                let (peer, stable_id, datagram) = motion_msg(&mut b_rx).await;
+                assert_eq!((peer, stable_id), (a_id, b_conn.stable_id()));
+                assert_eq!(datagram.session, 7);
+                // Whatever the flush cut, the tail of the burst is the
+                // newest position and reaches the peer.
+                let mut last = datagram;
+                while let Ok(super::NetEvent::Motion { datagram, .. }) = b_rx.try_recv() {
+                    last = datagram;
+                }
+                assert_eq!(last.seq, 5);
+                assert_eq!((last.x, last.y), (50, -5));
+
+                // A single write then arrives on its own.
+                a_input
+                    .motion
+                    .send_replace(MotionDatagram::new(7, 6, 60, -6));
+                let (_, _, single) = motion_msg(&mut b_rx).await;
+                assert_eq!(single.seq, 6);
+                assert_eq!((single.x, single.y), (60, -6));
+            })
+            .await
+            .expect("no Motion in time")
+        });
+    }
+
+    /// Closing the connection reports `InputDown` exactly once on each
+    /// side — the acceptor's copy carries the last session the channel
+    /// saw (the writer's pings tagged it).
+    #[test]
+    fn input_down_fires_once_on_connection_close() {
+        let (dir_a, dir_b) = (TestDir::new("indown-a"), TestDir::new("indown-b"));
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut a = local_engine(&dir_a);
+        let mut b = local_engine(&dir_b);
+        with_input_caps(&mut a);
+        with_input_caps(&mut b);
+        let mut b_events = b.net_rx.take().unwrap();
+        a.pins
+            .insert(b.identity.as_ref().unwrap().cert_fingerprint());
+        b.pins
+            .insert(a.identity.as_ref().unwrap().cert_fingerprint());
+
+        runtime.block_on(async {
+            tokio::time::timeout(HANG_GUARD, async {
+                let (mut a_rx, mut b_rx, a_conn, b_conn) =
+                    input_channel_pair(&a, &b, 7, &mut b_events).await;
+                // Held so the session outlives the close below.
+                let (_peer, _sid, _a_input) = input_up(&mut a_rx).await;
+                let (_peer, _sid, _b_input) = input_up(&mut b_rx).await;
+
+                // Let a ping land so the acceptor learns the session tag.
+                loop {
+                    match b_rx.recv().await {
+                        Some(super::NetEvent::Input {
+                            msg: InputMessage::Ping { .. },
+                            ..
+                        }) => break,
+                        Some(_) => continue,
+                        None => panic!("channel ended before a Ping"),
+                    }
+                }
+                a_conn.close(yoink_net::endpoint::ERR_NORMAL, b"bye");
+
+                let (a_stable, a_session) = input_down(&mut a_rx).await;
+                let (b_stable, b_session) = input_down(&mut b_rx).await;
+                assert_eq!(a_stable, a_conn.stable_id());
+                assert_eq!(b_stable, b_conn.stable_id());
+                assert_eq!(a_session, Some(7));
+                assert_eq!(b_session, Some(7));
+
+                // Once means once: a quiet window delivers no second one.
+                let a_again = tokio::time::timeout(Duration::from_millis(300), a_rx.recv()).await;
+                let b_again = tokio::time::timeout(Duration::from_millis(300), b_rx.recv()).await;
+                let down_again = |e: &Result<_, tokio::time::error::Elapsed>| {
+                    matches!(e, Ok(Some(super::NetEvent::InputDown { .. })))
+                };
+                assert!(!down_again(&a_again) && !down_again(&b_again));
+            })
+            .await
+            .expect("no InputDown in time")
+        });
+    }
+
+    /// `forward_capture` drops stale motion but never drops a key or a
+    /// control event: a queued burst coalesces to the newest `MouseMove`
+    /// and the summed `MouseDelta`, in order (phase-3 §1.4).
+    #[test]
+    fn forward_capture_coalesces_motion_keeps_events() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        runtime.block_on(async {
+            let (sink, events) = async_channel::bounded::<CaptureEvent>(16);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(super::net::forward_capture(events, tx));
+
+            // try_send fills the queue before the task gets a turn on
+            // the single-threaded runtime, so the whole burst is one
+            // coalesced batch.
+            let key = |down: bool| {
+                CaptureEvent::Input(InputEvent::Key {
+                    scan_code: 30,
+                    vk: 0x41,
+                    extended: false,
+                    down,
+                })
+            };
+            for event in [
+                CaptureEvent::Input(InputEvent::MouseMove { x: 1, y: 1 }),
+                key(true),
+                CaptureEvent::Input(InputEvent::MouseMove { x: 2, y: 2 }),
+                CaptureEvent::Input(InputEvent::MouseDelta { dx: 3, dy: 4 }),
+                CaptureEvent::Input(InputEvent::MouseDelta { dx: 1, dy: 1 }),
+                CaptureEvent::PanicHotkey,
+                key(false),
+            ] {
+                sink.try_send(event).unwrap();
+            }
+            let mut got = Vec::new();
+            while got.len() < 5 {
+                match rx.recv().await {
+                    Some(super::NetEvent::LocalInput(event)) => got.push(event),
+                    _ => panic!("expected LocalInput"),
+                }
+            }
+            assert_eq!(
+                got,
+                vec![
+                    key(true),
+                    CaptureEvent::Input(InputEvent::MouseMove { x: 2, y: 2 }),
+                    CaptureEvent::Input(InputEvent::MouseDelta { dx: 4, dy: 5 }),
+                    CaptureEvent::PanicHotkey,
+                    key(false),
+                ]
+            );
+        });
+    }
+
+    /// `forward_session_events` forwards every notification unchanged:
+    /// each one ends input sessions fail-open (phase-3 §1.14).
+    #[test]
+    fn forward_session_events_passes_every_event() {
+        use yoink_platform::SessionEvent;
+
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        runtime.block_on(async {
+            let (tx_events, events) = async_channel::bounded::<SessionEvent>(4);
+            let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+            tokio::spawn(super::net::forward_session_events(events, tx));
+            for event in [SessionEvent::Locked, SessionEvent::Suspended] {
+                tx_events.try_send(event).unwrap();
+            }
+            for expected in [SessionEvent::Locked, SessionEvent::Suspended] {
+                match rx.recv().await {
+                    Some(super::NetEvent::SystemEvent(event)) => assert_eq!(event, expected),
+                    _ => panic!("expected SystemEvent"),
+                }
+            }
+        });
+    }
+
+    // ----- control session end to end (phase-3 §1.6–§1.9) -----
+
+    use crate::contract::ControlState;
+    use yoink_layout::PxPoint;
+    use yoink_platform::CaptureMode;
+    use yoink_testkit::CursorCall;
+
+    /// Polls `f` until it yields — for fake-platform state that engine
+    /// tasks write asynchronously (no event or snapshot mirrors it).
+    fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
+        for _ in 0..400 {
+            if let Some(v) = f() {
+                return v;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        panic!("the fake never observed the condition");
+    }
+
+    /// Two input-capable devices in a room — `a` hosts, `b` joined —
+    /// with a `Both` link `a1 ↔ b1` so `link_admits` passes on both
+    /// sides, and both display maps converged.
+    fn input_room() -> (Device, Device) {
+        let a = Device::spawn_with_input("ctl-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        a.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        a.wait(|s| s.room == RoomState::Hosting);
+        let b = Device::spawn_with_input("ctl-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+        linked_room(&a, &b);
+        (a, b)
+    }
+
+    /// Joins `b` into `a`'s room, waits for the display maps to carry
+    /// both monitors, then gives the room a `Both` link `a1 ↔ b1`.
+    fn linked_room(a: &Device, b: &Device) {
+        join_and_approve(a, b, false);
+        // The link needs both ends' monitors in both display maps.
+        a.wait(|s| reported_monitors(s, b.id()) == ["b1"]);
+        b.wait(|s| reported_monitors(s, a.id()) == ["a1"]);
+        let converged = a.snap();
+        let mut linked = converged.layout.clone();
+        linked.links.push(link(
+            1,
+            a.id(),
+            "a1",
+            yoink_layout::Side::Right,
+            b.id(),
+            "b1",
+            yoink_layout::Side::Left,
+        ));
+        a.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: linked,
+        });
+        a.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
+        b.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
+    }
+
+    /// `a` crosses into `b` and both machines settle: `a` controlling,
+    /// `b` controlled. The cursor's `at` at fire time is (1900, 100) —
+    /// `home` for a return that carries no mapped re-entry.
+    fn start_session(a: &Device, b: &Device) {
+        a.send(Command::SimulateCrossing {
+            target: b.id(),
+            entry: PxPoint { x: 2000, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+        a.wait(|s| s.control == ControlState::Controlling(b.id()));
+        b.wait(|s| s.control == ControlState::ControlledBy(a.id()));
+    }
+
+    /// §1.7 end to end: a crossing opens the input channel on the
+    /// canonical link, the target grants, capture swallows and the shim
+    /// hides the cursor, the badge shows, and a pushed delta rides the
+    /// motion lane to an injected `MouseMove` — the whole
+    /// `ControlAction` drain exercised against real loopback QUIC.
+    #[test]
+    fn crossing_starts_control_session_and_motion_flows() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        let (a_id, b_id) = (a.id(), b.id());
+        // The hooks were installed at load and already observe.
+        assert_eq!(a.input().capture.modes(), [CaptureMode::Observe]);
+
+        start_session(&a, &b);
+
+        // The grant's actions landed: capture swallows, the cursor is
+        // under the shim, and the target's badge names the controller.
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Swallow)
+        );
+        assert!(a.input().cursor.calls().contains(&CursorCall::Hidden));
+        assert!(b.input().badge.is_visible());
+        assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
+        assert_eq!(a.snap().control, ControlState::Controlling(b_id));
+
+        // A pushed delta becomes a motion datagram the target injects
+        // at the anchored position.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
+                .then_some(())
+        });
+    }
+
+    /// The target advertises no INPUT capability (no input stack), so
+    /// it runs no acceptor: the controller's `OpenInput` ends the
+    /// attempt at once — `Local` with `ControlRefused` — instead of
+    /// hanging for `CHANNEL_OPEN_TIMEOUT`, and the canonical link it
+    /// would have ridden is untouched (phase-3 §1.1, §1.7).
+    #[test]
+    fn input_refused_without_capability_keeps_the_link() {
+        let a = Device::spawn_with_input("ref-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        a.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        a.wait(|s| s.room == RoomState::Hosting);
+        // b has no input stack: its `Hello` never advertises INPUT. The
+        // link is laid so `link_admits` can't end the attempt first —
+        // the refusal must come from the channel open itself.
+        let b = Device::spawn_with_displays("ref-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+        linked_room(&a, &b);
+        let b_id = b.id();
+
+        a.send(Command::SimulateCrossing {
+            target: b_id,
+            entry: PxPoint { x: 2000, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+
+        let refused = a.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::ControlRefused { .. }))
+        });
+        // The attempt ended on `Local`; the link — and the room — is
+        // untouched: b is still online.
+        assert_eq!(refused.control, ControlState::Local);
+        assert!(
+            refused
+                .roster
+                .iter()
+                .any(|m| m.device_id == b_id && m.online)
+        );
+        assert_eq!(a.input().capture.modes(), [CaptureMode::Observe]);
+    }
+
+    /// The target refuses over a live input channel (I9 check 4: its
+    /// `allow_control` is off): the `EnterAnswer::Refused` rides back,
+    /// the controller lands on `Local` with `ControlRefused`, never
+    /// swallowed, and the canonical link stays up.
+    #[test]
+    fn peer_refusal_over_the_channel_keeps_the_link() {
+        let (a, b) = input_room();
+        let b_id = b.id();
+        b.send(Command::SetAllowControl(false));
+        b.wait(|s| !s.settings.allow_control);
+
+        a.send(Command::SimulateCrossing {
+            target: b_id,
+            entry: PxPoint { x: 2000, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+
+        let refused = a.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::ControlRefused { .. }))
+        });
+        assert_eq!(refused.control, ControlState::Local);
+        assert!(
+            refused
+                .roster
+                .iter()
+                .any(|m| m.device_id == b_id && m.online)
+        );
+        assert_eq!(a.input().capture.modes(), [CaptureMode::Observe]);
+        assert_eq!(b.snap().control, ControlState::Local);
+        assert!(!b.input().badge.is_visible());
+    }
+
+    /// The panic hotkey mid-session (I2): both ends land on `Local` —
+    /// capture restores, the cursor comes back at the recorded `home`,
+    /// the badge drops and the target's held input is released.
+    #[test]
+    fn panic_hotkey_ends_the_session_on_both_sides() {
+        use yoink_platform::CaptureEvent;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        a.input().capture.push_event(CaptureEvent::PanicHotkey);
+
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        // `end_all`'s restore ran on the controller; `end_controlled`
+        // released and dropped the badge on the target.
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Observe)
+        );
+        assert!(
+            a.input()
+                .cursor
+                .calls()
+                .contains(&CursorCall::ShownAt(PxPoint { x: 1900, y: 100 }))
+        );
+        assert!(!b.input().badge.is_visible());
+        assert!(b.input().injector.releases() > 0);
+    }
+
+    /// A session notification on the target (§1.14) ends its
+    /// `ControlledBy` leg and sends `Leave` on the channel the
+    /// controller opened — the controller's `on_leave` runs the same
+    /// restore path.
+    #[test]
+    fn session_event_on_the_target_ends_the_session() {
+        use yoink_platform::SessionEvent;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        b.input().session_events.push_event(SessionEvent::Locked);
+
+        b.wait(|s| s.control == ControlState::Local);
+        a.wait(|s| s.control == ControlState::Local);
+        assert!(!b.input().badge.is_visible());
+        assert!(b.input().injector.releases() > 0);
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Observe)
+        );
+    }
+
+    /// A link that dies mid-session needs no `Leave`: `ControlDown`
+    /// (and the dead channel's `InputDown`) drive `on_link_down` and
+    /// both ends land on `Local` fail-open (§1.12).
+    #[test]
+    fn link_loss_mid_session_ends_both_legs() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        a.send(Command::SimulateLinkLoss);
+
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Observe)
+        );
+        assert!(!b.input().badge.is_visible());
+        assert!(b.input().injector.releases() > 0);
+    }
+
+    /// The input channel dies mid-session while the canonical link
+    /// lives (T4b review: `InputDown` reaches the machine): the
+    /// controller's handles drop, both sides see `InputDown` for the
+    /// channel that carried the leg, and both land on `Local`
+    /// fail-open — the room and the link are untouched.
+    #[test]
+    fn input_channel_down_mid_session_returns_both_to_local() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        let (a_id, b_id) = (a.id(), b.id());
+
+        a.send(Command::DropInputChannels { peer: b_id });
+
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Observe)
+        );
+        assert!(!b.input().badge.is_visible());
+        assert!(b.input().injector.releases() > 0);
+        // Only the channel ended: both still see each other online.
+        let online =
+            |s: &Snapshot, peer: DeviceId| s.roster.iter().any(|m| m.device_id == peer && m.online);
+        assert!(online(&a.snap(), b_id) && online(&b.snap(), a_id));
+        assert_eq!(a.snap().room, RoomState::Hosting);
+        assert_eq!(b.snap().room, RoomState::Joined);
+    }
+
+    /// Per-channel identity (T4b review): an `InputDown` naming a
+    /// channel that a newer one already replaced — same conn, same
+    /// direction — leaves the newer handle in place; only the matching
+    /// id tears its handle down.
+    #[test]
+    fn stale_input_down_leaves_the_newer_channel_alone() {
+        let dir = TestDir::new("stale-indown");
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut engine = local_engine(&dir);
+        let peer = trusted(9).device_id;
+        let stable_id = 42;
+        let channel = |channel_id: u64, opened: bool| {
+            let (writer, _outbox) = tokio::sync::mpsc::channel(1);
+            let (motion, _rx) = tokio::sync::watch::channel(MotionDatagram::new(0, 0, 0, 0));
+            super::net::InputSession {
+                channel_id,
+                opened,
+                writer,
+                motion,
+            }
+        };
+        let (writer, _outbox) = tokio::sync::mpsc::channel(1);
+        engine.sessions.insert(
+            peer,
+            super::Session {
+                stable_id,
+                writer,
+                capabilities: Capabilities::default(),
+                input_in: Some(channel(20, false)),
+                input_out: Some(channel(11, true)),
+                input_pending: std::collections::VecDeque::new(),
+                in_session: Some(3),
+                out_session: Some(4),
+                motion_seq: 0,
+            },
+        );
+        let ids = |engine: &super::Engine| {
+            let s = &engine.sessions[&peer];
+            (
+                s.input_out.as_ref().map(|i| i.channel_id),
+                s.input_in.as_ref().map(|i| i.channel_id),
+            )
+        };
+
+        // Channel 10 was ours before 11 replaced it: stale.
+        engine.input_channel_down(peer, stable_id, 10, true, Some(4));
+        assert_eq!(ids(&engine), (Some(11), Some(20)));
+        // The same id on the other conn (a replaced link): ignored.
+        engine.input_channel_down(peer, stable_id + 1, 11, true, Some(4));
+        assert_eq!(ids(&engine), (Some(11), Some(20)));
+        // An id matching the other direction's handle only: ignored.
+        engine.input_channel_down(peer, stable_id, 20, true, Some(3));
+        assert_eq!(ids(&engine), (Some(11), Some(20)));
+        // The live ids end exactly their own handles.
+        engine.input_channel_down(peer, stable_id, 11, true, Some(4));
+        assert_eq!(ids(&engine), (None, Some(20)));
+        assert_eq!(engine.sessions[&peer].out_session, None);
+        engine.input_channel_down(peer, stable_id, 20, false, Some(3));
+        assert_eq!(ids(&engine), (None, None));
+        assert_eq!(engine.sessions[&peer].in_session, None);
     }
 
     // ----- graceful handover (host migration, HM-T3; ADR 0009 §1.11) -----
