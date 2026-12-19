@@ -1455,15 +1455,15 @@ mod tests {
             code: Some(host.code()),
         });
         let joiner_id = joiner.id();
-        let (asked, events) =
-            host.wait_collect(|s| s.pending_joins.iter().any(|p| p.device_id == joiner_id));
-        assert!(
-            events.iter().any(|e| matches!(
-                e,
-                Event::JoinRequested { device_id, .. } if *device_id == joiner_id
-            )),
-            "{events:?}"
-        );
+        // Wait on the event, not the snapshot: the engine swaps the
+        // snapshot before it sends the batch's events, so a snapshot
+        // wait can return before `JoinRequested` is queued. Once the
+        // event is here the snapshot already holds the request.
+        while !matches!(
+            next_event(&host.events),
+            Event::JoinRequested { device_id, .. } if device_id == joiner_id
+        ) {}
+        let asked = host.snap();
         let request = asked
             .pending_joins
             .iter()
