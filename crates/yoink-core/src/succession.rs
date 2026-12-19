@@ -15,9 +15,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 
 use yoink_proto::{
-    Capabilities, DEFAULT_DEVICE_NAME, DeviceId, MAX_INHERITED_REMEMBERED, MAX_MEMBER_ADDRS,
-    MAX_SUCCESSION_CANDIDATES, WireDeviceInfo, WireRememberedDevice, WireSuccession,
-    sanitize_name_or_default,
+    Capabilities, CertFingerprint, DEFAULT_DEVICE_NAME, DeviceId, MAX_INHERITED_REMEMBERED,
+    MAX_MEMBER_ADDRS, MAX_SUCCESSION_CANDIDATES, WireDeviceInfo, WireRememberedDevice,
+    WireSuccession, sanitize_name_or_default,
 };
 
 use crate::room::{MemberInfo, cap_addrs};
@@ -66,6 +66,29 @@ pub fn rank_order(
     );
     order.truncate(MAX_SUCCESSION_CANDIDATES);
     order
+}
+
+/// The remembered set a host hands to its successor in `RoomSuccession`
+/// (ADR 0009 §1.10): `inherited` entries first — the original host's own
+/// list leads, sorted by id — then `local` additions in id order, capped
+/// at [`MAX_INHERITED_REMEMBERED`]. Deterministic: every host derives the
+/// same list from the same record and remembered set, and a set grown
+/// past the cap keeps the original host's entries.
+pub fn cap_remembered(
+    inherited: &[WireRememberedDevice],
+    local: &BTreeMap<DeviceId, CertFingerprint>,
+) -> Vec<WireRememberedDevice> {
+    let mut out: Vec<WireRememberedDevice> = inherited.to_vec();
+    for (id, cert_fp) in local {
+        if !out.iter().any(|r| r.id == *id) {
+            out.push(WireRememberedDevice {
+                id: *id,
+                cert_fp: *cert_fp,
+            });
+        }
+    }
+    out.truncate(MAX_INHERITED_REMEMBERED);
+    out
 }
 
 /// The first candidate of `record` that is online in `roster` and not in

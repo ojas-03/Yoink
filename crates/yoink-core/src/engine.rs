@@ -148,6 +148,9 @@ struct PendingPairing {
 struct HostLink {
     /// The host.
     host: DeviceId,
+    /// The certificate the redialer pins for it; a retarget naming a
+    /// different fingerprint must respawn, not refresh.
+    cert_fp: CertFingerprint,
     /// Keeps the connection; dropping it stops redialing.
     redialer: RedialerHandle,
     /// Passes the redialer's connections on to the engine.
@@ -814,7 +817,9 @@ mod tests {
     use yoink_net::pairing::PairingCode;
     use yoink_net::trust::{TrustStore, TrustedPeer};
     use yoink_platform::{AppPaths, Displays};
-    use yoink_proto::{Capabilities, CertFingerprint, DeviceId, RoomId};
+    use yoink_proto::{
+        Capabilities, CertFingerprint, ControlMessage, DeviceId, RoomId, WireDeviceInfo,
+    };
     use yoink_testkit::{FakeClock, FakeDisplays, MemSecretStore};
 
     use crate::contract::{
@@ -823,6 +828,7 @@ mod tests {
     };
     use crate::layout_wire::layout_device;
     use crate::persistence::{DevicePermissions, PersistedSettings, load_settings, save_settings};
+    use crate::room::ANY_ROOM;
 
     /// The wall-clock time every test clock starts at.
     const NOW: u64 = 1_700_000_000;
@@ -2692,5 +2698,163 @@ mod tests {
             });
             assert_eq!(got, (shared, shared), "peer advertising {b_caps:?}");
         }
+    }
+
+    // ----- graceful handover (host migration, HM-T3; ADR 0009 §1.11) -----
+
+    /// The host leaves and the first migration member hosts at once —
+    /// well inside the 2 s the members get to find it (§1.11).
+    #[test]
+    fn headless_host_leave_hands_over_within_two_seconds() {
+        let host = host();
+        let first = Device::spawn("first");
+        let second = Device::spawn("second");
+        join_and_approve(&host, &first, false);
+        join_and_approve(&host, &second, false);
+        // The reclaim marker sits in the host's saved rooms.
+        assert!(
+            host.snap()
+                .saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id())
+        );
+
+        host.send(Command::LeaveRoom);
+        host.wait(|s| s.room == RoomState::Idle);
+        let now_hosting = first.wait(|s| s.room == RoomState::Hosting);
+        assert!(now_hosting.notices.contains(&Notice::NowHosting));
+        let moved = second.wait(|s| {
+            s.room == RoomState::Joined
+                && s.roster
+                    .iter()
+                    .any(|m| m.is_host && m.device_id == first.id())
+        });
+        assert!(
+            moved
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostChanged { .. }))
+        );
+        // Nobody was asked to approve anything and the marker survived
+        // the leave for the original host's reclaim.
+        assert!(first.snap().pending_joins.is_empty());
+        assert!(second.snap().pending_joins.is_empty());
+        assert!(
+            host.snap()
+                .saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id())
+        );
+    }
+
+    /// `CloseRoom` keeps today's behaviour: every member is closed out
+    /// and goes Idle, nobody falls over, and the marker is gone.
+    #[test]
+    fn headless_close_room_returns_everyone_to_idle() {
+        let host = host();
+        let first = Device::spawn("first");
+        let second = Device::spawn("second");
+        join_and_approve(&host, &first, false);
+        join_and_approve(&host, &second, false);
+
+        host.send(Command::CloseRoom);
+        host.wait(|s| s.room == RoomState::Idle);
+        for member in [&first, &second] {
+            let closed = member.wait(|s| s.room == RoomState::Idle);
+            assert!(closed.notices.contains(&Notice::RoomClosedByHost));
+            assert!(closed.roster.is_empty());
+            // Nobody promoted: the room is closed, not handed over.
+            assert!(!closed.notices.contains(&Notice::NowHosting));
+        }
+        assert!(
+            !host
+                .snap()
+                .saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id())
+        );
+    }
+
+    /// A device the original host remembered is admitted by the
+    /// successor without a prompt (ADR 0009 §1.10).
+    #[test]
+    fn headless_inherited_remembered_device_admitted_without_prompt() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+        let remembered = Device::spawn("remembered");
+        join_and_approve(&host, &remembered, true);
+        remembered.send(Command::LeaveRoom);
+        remembered.wait(|s| s.room == RoomState::Idle);
+
+        host.send(Command::LeaveRoom);
+        member.wait(|s| s.room == RoomState::Hosting);
+        host.wait(|s| s.room == RoomState::Idle);
+
+        // The successor inherits the remembered set; the remembered
+        // device pairs with it once and is let in without asking.
+        drain(&member.events);
+        remembered.send(Command::JoinRoom {
+            target: member.address(),
+            code: Some(member.code()),
+        });
+        remembered.wait(|s| s.room == RoomState::Joined);
+        member.wait(|s| s.roster.len() == 2);
+        assert!(member.snap().pending_joins.is_empty());
+        assert!(!drain(&member.events).iter().any(is_join_requested));
+    }
+
+    /// The host stepped down — handed the room over — while a joiner
+    /// was still pairing: the joiner must not end up trusted or pinned.
+    #[test]
+    fn headless_pairing_finishing_after_step_down_not_trusted() {
+        let dir = TestDir::new("paired-after-step-down");
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut engine = local_engine(&dir);
+        engine.create_room("Desk");
+        let room_id = hosted_room(&engine);
+        // A migration member is admitted straight into the machine so
+        // the leave is a real handover, not an empty-room close.
+        let member = trusted(8);
+        let peer = member.device_id;
+        {
+            let room = engine.room.as_mut().unwrap();
+            let _ = room.on_control_connected(
+                peer,
+                vec!["10.0.0.8:1".parse().unwrap()],
+                Capabilities::MIGRATION,
+            );
+            let _ = room.on_control_message(
+                peer,
+                ControlMessage::JoinRequest {
+                    room_id: ANY_ROOM,
+                    device: WireDeviceInfo {
+                        id: peer,
+                        cert_fp: member.cert_fp,
+                        name: member.name.clone(),
+                    },
+                },
+            );
+            let _ = room.answer_join(peer, true, false).unwrap();
+        }
+        assert_eq!(engine.room.as_ref().unwrap().roster().len(), 2);
+        // A joiner's pairing is still in flight when the host steps down.
+        engine.pairings_in_flight += 1;
+        engine.leave_room();
+        assert_eq!(engine.room_state(), RoomState::Idle);
+        // The pairing task pinned the joiner before reporting `Paired`;
+        // finishing now must not trust it (§1.7 H2).
+        let joiner = trusted(7);
+        engine.pins.insert(joiner.cert_fp);
+        engine.on_net(super::NetEvent::Paired {
+            room_id,
+            device_id: joiner.device_id,
+            cert_fp: joiner.cert_fp,
+            name: joiner.name.clone(),
+        });
+        assert!(!is_trusted(&engine, &joiner));
+        assert!(!engine.pins.contains(&joiner.cert_fp));
+        assert_eq!(engine.pairings_in_flight, 0);
     }
 }

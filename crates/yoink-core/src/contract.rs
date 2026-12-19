@@ -154,13 +154,15 @@ pub enum Command {
         /// Let it rejoin later without asking.
         remember: bool,
     },
-    /// Leave the current room (closing it when hosting).
+    /// Leave the current room. A member just drops off; a host hands the
+    /// room over to the next-ranked migration member — or closes it when
+    /// nobody can take over.
     LeaveRoom,
-    /// End the hosted room for everyone (host only, ADR 0009 §1.11):
-    /// every member is told the room closed and pending joins are
-    /// denied, so members go `Idle` instead of walking the succession
-    /// candidates, and the room is not reclaimed afterwards. Ignored
-    /// unless this device is hosting.
+    /// Host only: close the room for everyone (ADR 0009 §1.11 — the
+    /// pre-migration `LeaveRoom` behaviour). Every member is told the
+    /// room ended and returns to `Idle` without falling over, and the
+    /// reclaim marker is dropped — unlike `LeaveRoom`, no restart
+    /// reclaims it. Ignored outside `RoomState::Hosting`.
     CloseRoom,
     /// Remove a member from the hosted room.
     RemoveMember {
