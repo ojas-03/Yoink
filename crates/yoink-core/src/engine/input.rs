@@ -147,6 +147,21 @@ impl Engine {
         }
     }
 
+    /// Saves and applies a hotkey pair, refusing one that would leave
+    /// the panic hotkey unreachable (I2). The UI checks too, but the
+    /// command is the boundary every caller crosses.
+    pub(super) fn set_hotkeys(&mut self, hotkeys: CaptureConfig) {
+        if !hotkeys.is_usable() {
+            tracing::warn!("hotkey change refused: the chord cannot work as a global hotkey");
+            return;
+        }
+        self.update_settings(|s| {
+            s.panic_hotkey = hotkeys.panic_hotkey;
+            s.lock_cursor_hotkey = hotkeys.lock_cursor_hotkey;
+        });
+        self.reconfigure_capture();
+    }
+
     /// The owned pieces of [`ControlInputs`].
     fn control_owned(&self) -> ControlOwned {
         let mut owned = ControlOwned::default();

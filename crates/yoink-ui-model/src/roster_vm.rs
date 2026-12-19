@@ -1,9 +1,10 @@
 //! The room screen (spec 3.7): the room's status, the host's pairing
-//! code, the members, and notices in plain English.
+//! code, the members, who has the mouse and keyboard (phase-3 §1.15),
+//! and notices in plain English.
 
 use std::fmt;
 
-use yoink_core::{Notice, RoomState, Snapshot};
+use yoink_core::{ControlState, MemberInfo, Notice, RoomState, Snapshot};
 use yoink_proto::{DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, MAX_ROOM_DEVICES};
 
 use crate::display_name;
@@ -39,6 +40,16 @@ pub struct NoticeBanner {
     pub text: String,
     /// How prominently to show it.
     pub severity: Severity,
+}
+
+/// One chip beside the room's status: who has the mouse and keyboard,
+/// or that the cursor is locked here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ControlChip {
+    /// E.g. `"Controlled by Laptop"`.
+    pub text: String,
+    /// Highlight it: input is crossing between PCs right now.
+    pub accent: bool,
 }
 
 /// One device in the room.
@@ -91,6 +102,15 @@ pub struct RoomScreenViewModel {
     /// Show a "Close room for everyone" action: only this room's host
     /// may end the room for all members (ADR 0009 §1.11).
     pub can_close_room: bool,
+    /// Control-state chips, see [`control_chips`]. Empty while input is
+    /// local and the cursor is free.
+    pub control_chips: Vec<ControlChip>,
+    /// The hotkey that undoes the current state, in a sentence; `None`
+    /// when there is nothing to undo.
+    pub control_hint: Option<String>,
+    /// The cursor is locked to this PC (the "Keep the cursor on this PC"
+    /// switch).
+    pub cursor_locked: bool,
 }
 
 impl fmt::Debug for RoomScreenViewModel {
@@ -108,6 +128,9 @@ impl fmt::Debug for RoomScreenViewModel {
             .field("can_leave", &self.can_leave)
             .field("leave_hint", &self.leave_hint)
             .field("can_close_room", &self.can_close_room)
+            .field("control_chips", &self.control_chips)
+            .field("control_hint", &self.control_hint)
+            .field("cursor_locked", &self.cursor_locked)
             .finish()
     }
 }
@@ -120,11 +143,7 @@ impl RoomScreenViewModel {
             .roster
             .iter()
             .map(|member| {
-                let name = display_name(&member.name, DEFAULT_DEVICE_NAME);
-                let display_name = match &member.display_disambiguator {
-                    Some(short_id) => format!("{name} (#{short_id})"),
-                    None => name,
-                };
+                let display_name = member_display_name(member);
                 let is_self = member.device_id == s.this_device.id;
                 // `online` describes the host's link to a device, so it
                 // says nothing about the host's own row.
@@ -177,7 +196,67 @@ impl RoomScreenViewModel {
             can_leave: s.room != RoomState::Idle,
             leave_hint,
             can_close_room: viewer_hosts,
+            control_chips: control_chips(s),
+            control_hint: control_hint(s),
+            cursor_locked: s.cursor_locked,
         }
+    }
+}
+
+/// A member's name, followed by `" (#<short id>)"` when another member
+/// has the same name.
+fn member_display_name(member: &MemberInfo) -> String {
+    let name = display_name(&member.name, DEFAULT_DEVICE_NAME);
+    match &member.display_disambiguator {
+        Some(short_id) => format!("{name} (#{short_id})"),
+        None => name,
+    }
+}
+
+/// The roster name of `device`, as the member list shows it. A device
+/// missing from the roster gets the default device name.
+fn roster_name(s: &Snapshot, device: DeviceId) -> String {
+    s.roster
+        .iter()
+        .find(|m| m.device_id == device)
+        .map_or_else(|| DEFAULT_DEVICE_NAME.to_owned(), member_display_name)
+}
+
+/// The control-state chips: `"Connecting to <name>…"` while an enter
+/// waits for its answer, `"Controlling <name>"`, `"Controlled by
+/// <name>"`, then `"Cursor locked"` when the cursor is pinned here.
+pub fn control_chips(s: &Snapshot) -> Vec<ControlChip> {
+    let control = match s.control {
+        ControlState::Local => None,
+        ControlState::Entering(d) => Some(format!("Connecting to {}…", roster_name(s, d))),
+        ControlState::Controlling(d) => Some(format!("Controlling {}", roster_name(s, d))),
+        ControlState::ControlledBy(d) => Some(format!("Controlled by {}", roster_name(s, d))),
+    };
+    let control = control.map(|text| ControlChip { text, accent: true });
+    let locked = s.cursor_locked.then(|| ControlChip {
+        text: "Cursor locked".to_owned(),
+        accent: false,
+    });
+    control.into_iter().chain(locked).collect()
+}
+
+/// How to undo the current state: the take-back hotkey during a
+/// session, else the lock-cursor hotkey while locked.
+fn control_hint(s: &Snapshot) -> Option<String> {
+    let panic = s.settings.panic_hotkey;
+    match s.control {
+        ControlState::ControlledBy(_) => Some(format!(
+            "Press {panic} to take this PC's mouse and keyboard back."
+        )),
+        ControlState::Controlling(_) => Some(format!(
+            "Press {panic} to bring the mouse and keyboard back to this PC."
+        )),
+        ControlState::Local | ControlState::Entering(_) => s.cursor_locked.then(|| {
+            format!(
+                "The cursor stays on this PC. Press {} to unlock it.",
+                s.settings.lock_cursor_hotkey
+            )
+        }),
     }
 }
 
@@ -299,19 +378,19 @@ pub fn render_notice_text(notice: &Notice) -> String {
             display_name(host_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::ControlRefused { peer_name } => format!(
-            "{} didn't let you take control. Check that it allows control.",
+            "{} refused control. On that PC, check that Settings allows control and sharing isn't paused.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::ControlBusy { peer_name } => format!(
-            "{} is already controlling or controlled by another PC. Try again later.",
+            "{} is already controlling, or being controlled by, another PC. Try again when that ends.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::InputBlocked { peer_name } => format!(
-            "Windows blocked the input you sent to {}, so control ended. It may be showing a secure screen or an admin prompt.",
+            "{} blocked the mouse and keyboard, so control came back here. Answer any lock screen or admin prompt on that PC, then try again.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::RemoteSessionUnsupported => {
-            "Yoink can't capture or inject input while this PC is used through Remote Desktop. Use Yoink at the PC itself.".to_owned()
+            "Mouse and keyboard sharing is off because this PC is used through Remote Desktop. Sign in at the PC itself to use it.".to_owned()
         }
     }
 }
@@ -580,6 +659,146 @@ mod tests {
         let idle = RoomScreenViewModel::from_snapshot(&snapshot());
         assert!(!idle.can_leave);
         assert!(idle.members.is_empty());
+    }
+
+    #[test]
+    fn control_chip_states_render() {
+        let mut s = snapshot();
+        s.room = RoomState::Joined;
+        let mut twin = member(5, "Laptop", false, true);
+        twin.display_disambiguator = Some(device(5).short_hex());
+        s.roster = vec![
+            member(2, "Office PC", true, true),
+            member(1, "Desk PC", false, true),
+            twin,
+        ];
+        let render = |s: &Snapshot| {
+            let vm = RoomScreenViewModel::from_snapshot(s);
+            let chips: Vec<(String, bool)> = vm
+                .control_chips
+                .into_iter()
+                .map(|c| (c.text, c.accent))
+                .collect();
+            (chips, vm.control_hint)
+        };
+        let chip = |text: &str, accent| (text.to_owned(), accent);
+
+        // Local and unlocked: nothing to show.
+        assert_eq!(render(&s), (vec![], None));
+
+        s.control = ControlState::Entering(device(2));
+        assert_eq!(
+            render(&s),
+            (vec![chip("Connecting to Office PC…", true)], None)
+        );
+
+        s.control = ControlState::Controlling(device(2));
+        assert_eq!(
+            render(&s),
+            (
+                vec![chip("Controlling Office PC", true)],
+                Some(
+                    "Press ctrl+alt+shift+h to bring the mouse and keyboard back to this PC."
+                        .to_owned()
+                )
+            )
+        );
+
+        // Names match the member list, disambiguator included.
+        s.control = ControlState::ControlledBy(device(5));
+        assert_eq!(
+            render(&s),
+            (
+                vec![chip("Controlled by Laptop (#05050505)", true)],
+                Some(
+                    "Press ctrl+alt+shift+h to take this PC's mouse and keyboard back.".to_owned()
+                )
+            )
+        );
+
+        // A device the roster cannot name falls back to the default.
+        s.control = ControlState::ControlledBy(device(9));
+        assert_eq!(render(&s).0, vec![chip("Controlled by Yoink device", true)]);
+
+        // Locked while local: the lock chip and how to unlock.
+        s.control = ControlState::Local;
+        s.cursor_locked = true;
+        assert_eq!(
+            render(&s),
+            (
+                vec![chip("Cursor locked", false)],
+                Some("The cursor stays on this PC. Press ctrl+alt+l to unlock it.".to_owned())
+            )
+        );
+        assert!(RoomScreenViewModel::from_snapshot(&s).cursor_locked);
+
+        // Both: the session chip first, and its hint wins.
+        s.control = ControlState::Controlling(device(2));
+        let (chips, hint) = render(&s);
+        assert_eq!(
+            chips,
+            vec![
+                chip("Controlling Office PC", true),
+                chip("Cursor locked", false)
+            ]
+        );
+        assert!(hint.unwrap().contains("ctrl+alt+shift+h"));
+
+        // The hint follows the configured hotkeys.
+        s.settings.panic_hotkey = yoink_core::Hotkey::parse("ctrl+f12").unwrap();
+        assert!(render(&s).1.unwrap().starts_with("Press ctrl+f12 "));
+    }
+
+    #[test]
+    fn input_notices_render() {
+        let name = |n: &str| n.to_owned();
+        let cases = [
+            (
+                Notice::ControlRefused {
+                    peer_name: name("Office PC"),
+                },
+                "Office PC refused control. On that PC, check that Settings allows control and sharing isn't paused.",
+                Severity::Info,
+            ),
+            (
+                Notice::ControlBusy {
+                    peer_name: name("Workshop"),
+                },
+                "Workshop is already controlling, or being controlled by, another PC. Try again when that ends.",
+                Severity::Info,
+            ),
+            (
+                Notice::InputBlocked {
+                    peer_name: name("Laptop"),
+                },
+                "Laptop blocked the mouse and keyboard, so control came back here. Answer any lock screen or admin prompt on that PC, then try again.",
+                Severity::Warning,
+            ),
+            (
+                Notice::RemoteSessionUnsupported,
+                "Mouse and keyboard sharing is off because this PC is used through Remote Desktop. Sign in at the PC itself to use it.",
+                Severity::Warning,
+            ),
+        ];
+        for (notice, text, severity) in cases {
+            assert_eq!(render_notice_text(&notice), text);
+            assert_eq!(notice_severity(&notice), severity, "{notice:?}");
+        }
+
+        // Peer names are cleaned and capped like every other notice,
+        // and a full-length name still fits the banner limit.
+        let long = render_notice_text(&Notice::InputBlocked {
+            peer_name: format!("{}\u{202E}", "x".repeat(300)),
+        });
+        assert!(long.starts_with(&format!("{} blocked", "x".repeat(MAX_NAME_CHARS))));
+        assert!(!long.contains('\u{202E}'));
+        assert!(long.chars().count() < 200, "{long}");
+        assert_eq!(
+            render_notice_text(&Notice::ControlBusy {
+                peer_name: String::new()
+            }),
+            "Yoink device is already controlling, or being controlled by, another PC. Try again when that ends."
+        );
     }
 
     #[test]

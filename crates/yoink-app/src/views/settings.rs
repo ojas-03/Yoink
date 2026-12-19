@@ -1,11 +1,12 @@
-//! The settings page: device name, sharing pause, tray behaviour, and the
+//! The settings page: device name, sharing pause, tray behaviour, mouse
+//! and keyboard control (the global switch and the two hotkeys), and the
 //! paired devices with what each may do.
 
 use gpui::{AnyElement, Context, Div, IntoElement, div, prelude::*};
 use yoink_core::{Command, Snapshot};
-use yoink_ui_model::{SettingsViewModel, TrustedDeviceRow};
+use yoink_ui_model::{HotkeyField, SettingsViewModel, TrustedDeviceRow};
 
-use super::{card, field, muted, page_column, row_text};
+use super::{card, error_text, field, muted, page_column, row_text};
 use crate::app::YoinkView;
 use crate::ui::theme::{self, color, space};
 use crate::ui::{Button, ButtonVariant, Toggle};
@@ -67,6 +68,31 @@ impl YoinkView {
                 ))
             });
 
+        let input = card("Mouse and keyboard")
+            .child(div().flex().child(
+                Toggle::new(
+                    "allow-control",
+                    "Let paired devices control this PC",
+                    vm.allow_control,
+                )
+                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                    this.core.send(Command::SetAllowControl(*on));
+                    cx.notify();
+                })),
+            ))
+            .child(muted(
+                "When off, no device can take over this PC's mouse and keyboard, even one allowed under Paired devices.",
+            ))
+            .when(vm.remote_session, |card| {
+                card.child(muted(
+                    "This PC is used through Remote Desktop, so mouse and keyboard sharing is off.",
+                ))
+            })
+            .children(HotkeyField::ALL.map(|f| self.hotkey_field(f, cx)))
+            .child(muted(
+                "Type a combination such as ctrl+alt+shift+h, using ctrl, alt, shift or win plus one key.",
+            ));
+
         let mut devices = card("Paired devices");
         if vm.trusted_devices.is_empty() {
             devices = devices.child(muted(
@@ -81,8 +107,33 @@ impl YoinkView {
             .child(div().text_2xl().child("Settings"))
             .child(name)
             .child(sharing)
+            .child(input)
             .child(devices)
             .into_any_element()
+    }
+
+    /// One hotkey: its text field, a Save button, what it does and why
+    /// the last text was refused.
+    fn hotkey_field(&mut self, hotkey: HotkeyField, cx: &mut Context<Self>) -> Div {
+        let error = self.hotkey_error(hotkey).clone();
+        div()
+            .flex()
+            .flex_col()
+            .gap(space(theme::SPACE_1))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(space(theme::SPACE_2))
+                    .child(field(hotkey.label(), self.hotkey_input(hotkey).clone()).w(space(360.0)))
+                    .child(
+                        Button::new(("save-hotkey", hotkey as usize), "Save").on_press(
+                            cx.listener(move |this, _: &(), _, cx| this.save_hotkey(hotkey, cx)),
+                        ),
+                    ),
+            )
+            .child(muted(hotkey.hint()))
+            .when_some(error, |col, error| col.child(error_text(error)))
     }
 
     /// One paired device: its permissions and a Forget button.
