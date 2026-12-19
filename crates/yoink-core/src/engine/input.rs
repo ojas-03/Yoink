@@ -421,18 +421,30 @@ impl Engine {
                         input.capture.set_mode(mode);
                     }
                 }
+                // Parked away from edges and hot corners while hidden:
+                // the machine tracks `vpos`, not the hardware cursor. The
+                // park's `SetCursorPos` reaches the hook as a non-injected
+                // move, which is harmless — while `Remote` only raw deltas
+                // forward motion (`SetCursorPos` produces none) and the
+                // trigger reads `vpos`.
                 ControlAction::HideCursor => {
                     if let Some(input) = &mut self.input
-                        && let Err(e) = input.cursor.hide()
+                        && let Err(e) = input.cursor.hide().and_then(|()| input.cursor.park())
                     {
                         tracing::warn!(error = %e, "the cursor could not be hidden");
                     }
                 }
                 ControlAction::ShowCursorAt(at) => {
-                    if let Some(input) = &mut self.input
-                        && let Err(e) = input.cursor.show_at(at)
-                    {
-                        tracing::warn!(error = %e, "the cursor could not be restored");
+                    if let Some(input) = &mut self.input {
+                        match input.cursor.show_at(at) {
+                            // The cursor is at `at` now: the `InjectLocal`
+                            // that follows must release buttons there, not
+                            // drag it back to where it was parked or pinned.
+                            Ok(()) => self.cursor_pos = at,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "the cursor could not be restored");
+                            }
+                        }
                     }
                 }
                 // T7 dials member↔member links; until then the
@@ -594,8 +606,9 @@ impl Engine {
 
     /// The local half of a `Remote` return (§1.11): a key-up for every
     /// key the local OS still thinks is down, and a button-up at the
-    /// cursor's last reported position. Best-effort like remote
-    /// `Inject`.
+    /// cursor's position — the exit point `ShowCursorAt` just set, as
+    /// an injected button carries an absolute move. Best-effort like
+    /// remote `Inject`.
     fn inject_local(&mut self, held: HeldState) {
         let Some(input) = &mut self.input else {
             return;

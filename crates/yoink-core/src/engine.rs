@@ -3882,6 +3882,130 @@ mod tests {
         assert!(b.input().injector.releases() > 0);
     }
 
+    /// §1.6: the grant hides the cursor under the shim and parks it; a
+    /// homeward crossing brings it back at the mapped exit point — in
+    /// that order, with nothing left hidden.
+    #[test]
+    fn headless_return_restores_cursor_at_exit_point() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        let exit = PxPoint { x: 1910, y: 500 };
+
+        a.send(Command::SimulateCrossing {
+            target: a.id(),
+            entry: exit,
+            at: PxPoint { x: 2000, y: 500 },
+        });
+
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        assert_eq!(
+            a.input().cursor.calls(),
+            [
+                CursorCall::Hidden,
+                CursorCall::Parked,
+                CursorCall::ShownAt(exit)
+            ]
+        );
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Observe)
+        );
+    }
+
+    /// §1.11 end to end: a key and a button held across the crossing
+    /// and released while `Remote` reach the target, so the local OS
+    /// never saw their ups — the return injects both locally, the
+    /// button at the exit point rather than dragging the restored
+    /// cursor back.
+    #[test]
+    fn headless_return_releases_keys_and_buttons_held_across_the_crossing() {
+        use yoink_platform::{CaptureEvent, InputEvent, MouseButton};
+
+        let (a, b) = input_room();
+        let key = |down| InputEvent::Key {
+            scan_code: 0x2a,
+            vk: 0xa0,
+            extended: false,
+            down,
+        };
+        let button = |down| InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down,
+            x: 1919,
+            y: 100,
+        };
+        let push = |event| a.input().capture.push_event(CaptureEvent::Input(event));
+        push(key(true));
+        push(button(true));
+        // The capture queue is FIFO: once the toggle behind the downs
+        // shows, the machine has mirrored both.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::LockCursorToggled);
+        a.wait(|s| s.cursor_locked);
+        a.send(Command::SetCursorLocked(false));
+        a.wait(|s| !s.cursor_locked);
+        start_session(&a, &b);
+
+        push(key(false));
+        push(button(false));
+        wait_for(|| {
+            let injected = b.input().injector.injected();
+            (injected.contains(&key(false))
+                && injected
+                    .iter()
+                    .any(|e| matches!(e, InputEvent::MouseButton { down: false, .. })))
+            .then_some(())
+        });
+        let exit = PxPoint { x: 1910, y: 500 };
+        a.send(Command::SimulateCrossing {
+            target: a.id(),
+            entry: exit,
+            at: PxPoint { x: 2000, y: 500 },
+        });
+
+        a.wait(|s| s.control == ControlState::Local);
+        assert_eq!(
+            a.input().injector.injected(),
+            [
+                key(false),
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    x: exit.x,
+                    y: exit.y,
+                },
+            ]
+        );
+    }
+
+    /// I10: an engine shut down mid-session leaves no hidden cursor —
+    /// shutdown ends the leg, which shows the cursor at `home` before
+    /// the input stack is dropped.
+    #[test]
+    fn headless_shutdown_mid_session_shows_the_cursor() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        let Device {
+            core,
+            events,
+            input,
+            ..
+        } = a;
+
+        drop(core);
+        wait_closed(&events);
+
+        let input = input.expect("spawned with input");
+        assert_eq!(
+            input.cursor.calls().last(),
+            Some(&CursorCall::ShownAt(PxPoint { x: 1900, y: 100 }))
+        );
+        assert_eq!(input.capture.modes().last(), Some(&CaptureMode::Observe));
+        drop(b);
+    }
+
     /// A session notification on the target (§1.14) ends its
     /// `ControlledBy` leg and sends `Leave` on the channel the
     /// controller opened — the controller's `on_leave` runs the same
