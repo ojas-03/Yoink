@@ -320,6 +320,8 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::HostReclaimed { .. }
         | Notice::ControlRefused { .. }
         | Notice::ControlBusy { .. }
+        | Notice::FloorChanged { .. }
+        | Notice::FloorRegained { .. }
         | Notice::LayoutSynced { .. } => Severity::Info,
     }
 }
@@ -411,6 +413,14 @@ pub fn render_notice_text(notice: &Notice) -> String {
         Notice::RemoteSessionUnsupported => {
             "Mouse and keyboard sharing is off because this PC is used through Remote Desktop. Sign in at the PC itself to use it.".to_owned()
         }
+        Notice::FloorChanged { holder_name } => format!(
+            "{} is using the PC you control, so your keyboard and mouse just move your cursor there for now. It comes back to you when they pause.",
+            display_name(holder_name, DEFAULT_DEVICE_NAME)
+        ),
+        Notice::FloorRegained { target_name } => format!(
+            "You are controlling {} again.",
+            display_name(target_name, DEFAULT_DEVICE_NAME)
+        ),
     }
 }
 
@@ -489,6 +499,12 @@ mod tests {
                 peer_name: "Office PC".to_owned(),
             },
             Notice::RemoteSessionUnsupported,
+            Notice::FloorChanged {
+                holder_name: "Office PC".to_owned(),
+            },
+            Notice::FloorRegained {
+                target_name: "Office PC".to_owned(),
+            },
             Notice::LayoutSynced {
                 confirmed: 1,
                 total: 2,
@@ -529,6 +545,8 @@ mod tests {
             Notice::ControlBusy { .. } => 27,
             Notice::InputBlocked { .. } => 28,
             Notice::RemoteSessionUnsupported => 29,
+            Notice::FloorChanged { .. } => 31,
+            Notice::FloorRegained { .. } => 32,
             Notice::LayoutSynced { .. } => 30,
         }
     }
@@ -573,7 +591,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 31);
+        assert_eq!(covered.len(), 33);
 
         let mut texts = HashSet::new();
         for notice in &notices {

@@ -435,6 +435,7 @@ mod tests {
             target,
             session: 1,
             pending: None,
+            floor: crate::control::RemoteFloor::Active,
         }
     }
 
@@ -682,6 +683,7 @@ mod tests {
                 target: PEER,
                 session: 1,
                 pending: Some(pending),
+                floor: crate::control::RemoteFloor::Active,
             },
         ] {
             env.phase = phase;

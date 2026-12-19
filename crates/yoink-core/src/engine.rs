@@ -37,8 +37,8 @@ use yoink_proto::{
 };
 
 use crate::contract::{
-    Command, ControlState, DeviceInfo, EngineConfig, Event, MAX_NOTICES, Notice, RoomState,
-    Settings, SharedSnapshot, Snapshot,
+    Command, ControlState, DeviceInfo, EngineConfig, Event, FloorState, MAX_NOTICES, Notice,
+    RoomState, Settings, SharedSnapshot, Snapshot,
 };
 use crate::layout::LayoutMachine;
 use crate::layout_wire::layout_device;
@@ -302,6 +302,12 @@ struct Engine {
     /// A target that just refused (or was busy) and when it may be asked
     /// again.
     cross_cooldown: Option<(DeviceId, u64)>,
+    /// When the last guest-sprite set went to the overlay (ADR 0011);
+    /// throttled like the minimap dot.
+    last_guests_ms: Option<u64>,
+    /// A guest-sprite set the throttle held back; flushed on the next
+    /// control tick so the resting positions draw.
+    pending_guests: Option<Vec<yoink_platform::GuestSprite>>,
     /// The watch behind the host's Sync button: which online members the
     /// last accepted `ReplaceLayout` was sent to, and who confirmed.
     pending_sync: Option<PendingSync>,
@@ -503,10 +509,12 @@ impl Engine {
             .map_or(NO_DEVICE_ID, DeviceIdentity::device_id);
         // The INPUT flag is advertised only with an input stack to back
         // it — a peer reading it may open an input channel (phase-3
-        // §1.1) — and never in a remote session (§1.14).
+        // §1.1) — and never in a remote session (§1.14). FLOOR rides
+        // with it: the floor rulings of ADR 0011 are part of this
+        // build's input protocol.
         let local_caps = match &input {
             Some(devices) if !devices.session_events.remote_session() => {
-                Capabilities(LOCAL_CAPABILITIES.0 | Capabilities::INPUT.0)
+                Capabilities(LOCAL_CAPABILITIES.0 | Capabilities::INPUT.0 | Capabilities::FLOOR.0)
             }
             _ => LOCAL_CAPABILITIES,
         };
@@ -540,6 +548,8 @@ impl Engine {
             edge: crate::edge::EdgeTrigger::new(),
             last_crossing: None,
             cross_cooldown: None,
+            last_guests_ms: None,
+            pending_guests: None,
             pending_sync: None,
             capture_sink: None,
             report_generation: 0,
@@ -686,7 +696,9 @@ impl Engine {
                     s.per_device.insert(key, perms);
                 });
                 if !allow {
-                    self.drive_control(|machine| machine.on_consent_revoked(Some(device)));
+                    self.drive_control_ctx(|machine, ctx| {
+                        machine.on_consent_revoked(Some(device), ctx)
+                    });
                 }
             }
             Command::RemoveTrustedDevice { device } => self.remove_trusted_device(&device),
@@ -701,7 +713,7 @@ impl Engine {
                 // I9: consent is checked while a session runs, not only
                 // at `Enter`.
                 if !on {
-                    self.drive_control(|machine| machine.on_consent_revoked(None));
+                    self.drive_control_ctx(|machine, ctx| machine.on_consent_revoked(None, ctx));
                 }
             }
             // The new combo applies to the live capture as well; the
@@ -946,6 +958,16 @@ impl Engine {
             ControlState::Local,
             crate::control::ControlMachine::control_state,
         );
+        // ADR 0011: the floor ruling the target sent our `Remote` leg.
+        self.view.floor = self
+            .control
+            .as_ref()
+            .and_then(crate::control::ControlMachine::remote_floor)
+            .map_or(FloorState::Holder, |f| match f {
+                crate::control::RemoteFloor::Active => FloorState::Holder,
+                crate::control::RemoteFloor::GuestLocal => FloorState::GuestLocal,
+                crate::control::RemoteFloor::GuestPeer(peer) => FloorState::GuestPeer(peer),
+            });
         self.view.room = self.room_state();
         match &self.room {
             Some(room) => {
@@ -1066,6 +1088,8 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::ControlBusy { .. } => "ControlBusy",
         Notice::InputBlocked { .. } => "InputBlocked",
         Notice::RemoteSessionUnsupported => "RemoteSessionUnsupported",
+        Notice::FloorChanged { .. } => "FloorChanged",
+        Notice::FloorRegained { .. } => "FloorRegained",
     }
 }
 
@@ -4085,6 +4109,166 @@ mod tests {
 
         // A pushed delta becomes a motion datagram the target injects
         // at the anchored position.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
+                .then_some(())
+        });
+    }
+
+    /// ADR 0011 end to end: a second controller joins the same target
+    /// as a guest — its `Enter` is granted under the leg cap, its
+    /// motion draws a labelled sprite instead of injecting, its keys
+    /// drop at the target, and its Leave frees only its own leg while
+    /// the floor holder keeps steering.
+    #[test]
+    fn two_controllers_share_one_target() {
+        use crate::contract::FloorState;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        let (a_id, b_id) = (a.id(), b.id());
+        start_session(&a, &b);
+        // `a` moves first and takes the floor from the long-idle local
+        // holder.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
+                .then_some(())
+        });
+
+        // `c` joins the room and crosses into `b`: the second leg is
+        // admitted as a guest and `c` hears `a` holds the floor.
+        let c = Device::spawn_with_input("ctl-c", vec![monitor("c1", 0, 0, 1000, 800)]);
+        join_and_approve(&a, &c, false);
+        // `b` must see `c` online — its I9 check 2 gates the `Enter` —
+        // and `c` needs both link ends' displays in its map or a late
+        // `LayoutSync` kills the `Entering` attempt on the in-use-link
+        // check. `a`'s link into `b` satisfies check 3 (ADR 0010).
+        b.wait(|s| s.roster.iter().any(|m| m.device_id == c.id() && m.online));
+        c.wait(|s| reported_monitors(s, a_id) == ["a1"]);
+        c.wait(|s| reported_monitors(s, b_id) == ["b1"]);
+        c.send(Command::SimulateCrossing {
+            target: b_id,
+            entry: PxPoint { x: 2500, y: 300 },
+            at: PxPoint { x: 500, y: 300 },
+        });
+        c.wait(|s| s.control == ControlState::Controlling(b_id));
+        c.wait(|s| s.floor == FloorState::GuestPeer(a_id));
+        // `b`'s snapshot still names the earliest leg.
+        assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
+
+        // `c`'s motion injects nothing: it lands as a labelled sprite
+        // at its position on `b`'s overlay.
+        let before = b.input().injector.injected().len();
+        c.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: 10,
+                dy: 0,
+            }));
+        wait_for(|| {
+            b.input()
+                .overlay
+                .guests()
+                .last()
+                .is_some_and(|set| {
+                    set.len() == 1
+                        && set[0].device == layout_device(c.id())
+                        && set[0].x == 2510
+                        && set[0].y == 300
+                        && !set[0].name.is_empty()
+                })
+                .then_some(())
+        });
+        // A guest's key never reaches the injector either.
+        c.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::Key {
+                scan_code: 30,
+                vk: 0x41,
+                extended: false,
+                down: true,
+            }));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(b.input().injector.injected().len(), before);
+
+        // The floor holder's input still lands meanwhile.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 1, dy: 0 }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2006, y: 100 })
+                .then_some(())
+        });
+
+        // `c` backs out: only its own leg and sprite end.
+        c.input().capture.push_event(CaptureEvent::PanicHotkey);
+        c.wait(|s| s.control == ControlState::Local);
+        wait_for(|| {
+            b.input()
+                .overlay
+                .guests()
+                .last()
+                .is_some_and(Vec::is_empty)
+                .then_some(())
+        });
+        assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 1, dy: 0 }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2007, y: 100 })
+                .then_some(())
+        });
+    }
+
+    /// ADR 0011 wire gate: a controller that never advertised
+    /// `Capabilities::FLOOR` cannot decode `Floor` rulings — one frame
+    /// would end its input channel at the decode. The target filters
+    /// rulings for such peers, so a pre-floor build keeps a plain
+    /// single-leg session.
+    #[test]
+    fn floor_rulings_skipped_for_peer_without_floor_support() {
+        use crate::engine::LOCAL_CAPABILITIES;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        // `a` advertises a pre-floor hello: every capability but FLOOR.
+        let a = Device::spawn_with_input("ctl-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        a.send(Command::SetCapabilities(Capabilities(
+            LOCAL_CAPABILITIES.0 | Capabilities::INPUT.0,
+        )));
+        a.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        a.wait(|s| s.room == RoomState::Hosting);
+        let b = Device::spawn_with_input("ctl-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+        linked_room(&a, &b);
+        start_session(&a, &b);
+
+        // An unfiltered `Floor` would have failed `a`'s decode and
+        // ended the leg; the session stays healthy and its motion
+        // still injects.
+        a.clock.advance(Duration::from_millis(300));
+        b.clock.advance(Duration::from_millis(300));
+        assert_eq!(a.snap().control, ControlState::Controlling(b.id()));
+        assert_eq!(b.snap().control, ControlState::ControlledBy(a.id()));
         a.input()
             .capture
             .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));

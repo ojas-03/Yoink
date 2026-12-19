@@ -52,6 +52,19 @@ pub const SESSION_PING_MS: u64 = 250;
 /// [`SESSION_PING_MS`], 8 KiB. Older samples fall out of the window.
 pub const PROBE_SAMPLES: usize = 1024;
 
+/// Most concurrent `ControlledBy` sessions on one target (ADR 0011):
+/// the room's controller cap. A fifth `Enter` gets `Busy`.
+pub const MAX_CONTROLLERS: usize = 4;
+
+/// Floor handoff after the holder goes idle this long (ADR 0011): the
+/// next guest to move then takes the floor.
+pub const HANDOFF_IDLE_MS: u64 = 3_000;
+
+/// A fresh floor holder keeps it at least this long (ADR 0011): two
+/// people cannot snatch it back and forth. Local physical input is the
+/// exception — it always preempts at once.
+pub const HANDOFF_HOLD_MS: u64 = 3_000;
+
 /// Where this device's input currently goes (§1.7). Deliberate extension
 /// of spec 3.8's `Local | Remote` pair: `Entering` and `Remote.pending`
 /// model the one `Enter` allowed in flight at a time.
@@ -73,7 +86,10 @@ pub enum ControlPhase {
         deadline_ms: u64,
     },
     /// This device controls `target`'s input (capture `Swallow`, cursor
-    /// hidden, deltas accumulate into `vpos`).
+    /// hidden, deltas accumulate into `vpos`). `floor` is the target's
+    /// floor ruling for our leg (ADR 0011): `Active` means our input is
+    /// injected; a guest's input is dropped there but its cursor sprite
+    /// still moves.
     Remote {
         /// The device under control.
         target: DeviceId,
@@ -82,15 +98,33 @@ pub enum ControlPhase {
         /// A hop to another target with its `Enter` in flight; deltas
         /// keep flowing to `target` until it is granted.
         pending: Option<PendingEnter>,
+        /// Whether this leg holds the target's floor (ADR 0011). The
+        /// target owns the ruling — `Active` until a `Floor` message
+        /// says otherwise.
+        floor: RemoteFloor,
     },
-    /// `controller` controls this device's input (the badge is shown and
-    /// forwarded input is injected here).
+    /// One or more controllers control this device's input (the badge is
+    /// shown and only the floor holder's input is injected). ADR 0011:
+    /// `controller`/`session` mirror the earliest-entered leg for
+    /// compatibility; the full set lives in `ControlMachine::controlled`.
     ControlledBy {
-        /// The controlling device.
+        /// The earliest-entered controlling device.
         controller: DeviceId,
-        /// The live session id.
+        /// That leg's live session id.
         session: u32,
     },
+}
+
+/// The floor ruling the target sends our `Remote` leg (ADR 0011): only
+/// `Active` injects; a guest is a drawn sprite there.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum RemoteFloor {
+    /// Our leg holds the floor — its input is injected.
+    Active,
+    /// We're a guest; the target's own local user holds the floor.
+    GuestLocal,
+    /// We're a guest; another controller's session holds the floor.
+    GuestPeer(DeviceId),
 }
 
 /// A `Remote`-to-`Remote` hop with its `Enter` still unanswered (§1.7).
@@ -151,6 +185,11 @@ pub enum ControlAction {
     /// Show or hide the "controlled by" badge: `Some(controller name)`
     /// to show, `None` to hide (§1.15).
     Badge(Option<String>),
+    /// Replace the drawn guest-cursor set on this device's screen
+    /// (ADR 0011): one sprite per guest leg at its last motion position,
+    /// empty to clear. Emitted at motion rate — the engine throttles the
+    /// overlay calls.
+    SyncGuests(Vec<yoink_platform::GuestSprite>),
     /// Tell the user something.
     EmitNotice(Notice),
     /// A `Pong` on the live `Remote` leg measured one round trip
@@ -307,6 +346,71 @@ impl ControlInputs<'_> {
     }
 }
 
+/// One inbound `ControlledBy` session (ADR 0011): everything a leg
+/// needs independent of the others — session tag, lease, motion
+/// staleness, activity for floor arbitration, and its last cursor
+/// position for the guest sprite.
+#[derive(Debug, Clone)]
+struct GuestLeg {
+    /// The session tag the controller allocated.
+    session: u32,
+    /// Last wire activity on this leg (§1.7 lease).
+    last_rx_ms: u64,
+    /// Newest motion sequence seen on this leg; older datagrams drop (I8).
+    motion_in_seq: Option<u32>,
+    /// Last *real* input activity (motion/keys/buttons/wheel — pings
+    /// don't count): the idle side of floor arbitration.
+    last_active_ms: u64,
+    /// Admission order on this device (1-based) — the earliest-entry
+    /// tiebreak for the phase mirror; a clock reading could tie.
+    entered_ord: u64,
+    /// `Enter.held_mods` captured at grant — seeded into injection when
+    /// the leg takes the floor, not before.
+    held_mods: u8,
+    /// Its last cursor position in our screen px (`Enter`'s point until
+    /// the first motion datagram): where the guest sprite draws.
+    pos: PxPoint,
+}
+
+/// Who may inject on this device while `ControlledBy` (ADR 0011): the
+/// local user, or one session — never both.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum FloorHolder {
+    /// The local physical user; they always preempt at once.
+    Local,
+    /// The floor-holding controller's device id.
+    Leg(DeviceId),
+}
+
+/// Floor-arbitration state on the `ControlledBy` side (ADR 0011).
+#[derive(Debug, Clone, Copy)]
+struct Floor {
+    /// The current holder.
+    holder: FloorHolder,
+    /// When the holder took it — [`HANDOFF_HOLD_MS`] enforcement.
+    /// `None` means "so long ago the hold is already satisfied" (a
+    /// fresh start, or a dead holder's floor reverting to Local).
+    since_ms: Option<u64>,
+    /// The last local physical input while `ControlledBy` — the
+    /// [`HANDOFF_IDLE_MS`] side of the `Local` holder. `None` means
+    /// "never": a fresh floor reads as long-idle so the first guest
+    /// motion takes it without a dead-man delay.
+    local_active_ms: Option<u64>,
+}
+
+impl Floor {
+    /// A fresh floor owned by the local user, immediately passable —
+    /// idle and hold both read as long-satisfied so the first guest
+    /// motion takes it without a dead-man delay.
+    fn fresh() -> Self {
+        Self {
+            holder: FloorHolder::Local,
+            since_ms: None,
+            local_active_ms: None,
+        }
+    }
+}
+
 /// The control-session machine. Pure: every input is a method call and
 /// every output a [`ControlAction`]. Session ids are allocated by the
 /// controller side (`u32`, incremented per attempt) and tag every
@@ -326,9 +430,14 @@ pub struct ControlMachine {
     vmonitor: Option<MonitorId>,
     /// Last time an input message arrived on the live leg (§1.7 lease).
     last_rx_ms: u64,
-    /// Newest motion datagram sequence seen on the `ControlledBy` leg;
-    /// older datagrams are stale and dropped (I8).
-    motion_in_seq: Option<u32>,
+    /// The inbound `ControlledBy` legs by controller device (ADR 0011);
+    /// empty outside `ControlledBy`. Up to [`MAX_CONTROLLERS`].
+    controlled: BTreeMap<DeviceId, GuestLeg>,
+    /// Floor arbitration while `ControlledBy` (ADR 0011).
+    floor: Floor,
+    /// Next leg-admission ordinal — the clock can tie, the entry order
+    /// cannot.
+    next_enter_ord: u64,
     /// Keys and buttons the local capture reports as physically held —
     /// the truth behind `Enter.held_mods`, updated on every local event
     /// in every capture mode (§1.11).
@@ -355,7 +464,9 @@ impl ControlMachine {
             vpos: PxPoint::default(),
             vmonitor: None,
             last_rx_ms: 0,
-            motion_in_seq: None,
+            controlled: BTreeMap::new(),
+            floor: Floor::fresh(),
+            next_enter_ord: 1,
             pressed: HeldState::default(),
             local_pressed: HeldState::default(),
             home: PxPoint::default(),
@@ -382,6 +493,51 @@ impl ControlMachine {
     /// Meaningless in every other phase.
     pub fn vpos(&self) -> PxPoint {
         self.vpos
+    }
+
+    /// The session tag of the leg the phase holds with `peer` —
+    /// `Entering`/`Remote` targets, a pending hop's target, or any live
+    /// `ControlledBy` controller (ADR 0011: every leg, not only the one
+    /// the phase mirror names). `None` when no leg names it.
+    pub fn leg_session(&self, peer: DeviceId) -> Option<u32> {
+        match self.phase {
+            ControlPhase::Entering {
+                target, session, ..
+            } if target == peer => Some(session),
+            ControlPhase::Remote {
+                target, session, ..
+            } if target == peer => Some(session),
+            ControlPhase::Remote {
+                pending: Some(p), ..
+            } if p.target == peer => Some(p.session),
+            ControlPhase::ControlledBy { .. } => self.controlled.get(&peer).map(|leg| leg.session),
+            _ => None,
+        }
+    }
+
+    /// The floor ruling for our `Remote` leg (ADR 0011), or `None`
+    /// outside `Remote` — the snapshot's floor surface.
+    pub fn remote_floor(&self) -> Option<RemoteFloor> {
+        match self.phase {
+            ControlPhase::Remote { floor, .. } => Some(floor),
+            _ => None,
+        }
+    }
+
+    /// The number of live `ControlledBy` legs (ADR 0011) — for the
+    /// snapshot and tests; 0 outside `ControlledBy`.
+    pub fn controlled_count(&self) -> usize {
+        self.controlled.len()
+    }
+
+    /// Who holds the floor while `ControlledBy` (ADR 0011): the local
+    /// user (`None`) or one session's device. `None`-equivalent outside
+    /// the phase — `Local` reads as the resting state.
+    pub fn floor_holder(&self) -> Option<DeviceId> {
+        match (self.phase, self.floor.holder) {
+            (ControlPhase::ControlledBy { .. }, FloorHolder::Leg(peer)) => Some(peer),
+            _ => None,
+        }
     }
 
     /// Round trips measured on the live `Remote` leg so far (P3-T10);
@@ -423,6 +579,7 @@ impl ControlMachine {
                 target: live,
                 session,
                 pending: None,
+                floor,
             } => {
                 if target == self.self_id {
                     // Homeward crossing: leave the target and restore the
@@ -449,6 +606,7 @@ impl ControlMachine {
                         target: live,
                         session,
                         pending: Some(pending),
+                        floor,
                     };
                     self.open_enter(target, hop, entry)
                 }
@@ -470,9 +628,7 @@ impl ControlMachine {
         ctx: &ControlInputs<'_>,
     ) -> Vec<ControlAction> {
         match *msg {
-            InputMessage::Enter {
-                session, held_mods, ..
-            } => self.answer_enter(from, session, held_mods, now_ms, ctx),
+            InputMessage::Enter { .. } => self.answer_enter(from, msg, now_ms, ctx),
             InputMessage::EnterAnswer { session, answer } => {
                 self.on_answer(from, session, answer, now_ms, ctx)
             }
@@ -483,7 +639,10 @@ impl ControlMachine {
                 sent_ms,
             } => {
                 if self.live_session(from) == Some(session) {
-                    self.last_rx_ms = now_ms;
+                    // Keepalives refresh the lease but never the
+                    // real-activity stamp a floor handoff reads (ADR
+                    // 0011): a pinging-but-silent controller is idle.
+                    self.refresh_lease(from, now_ms, false);
                     // The Pong copies the Ping's session tag (and `seq`/
                     // `sent_ms`) verbatim: the controller drops any Pong
                     // whose tag is not its live leg (I8), so an echo
@@ -510,7 +669,7 @@ impl ControlMachine {
                 }
                 // Any Pong on the live leg refreshes the lease, measured
                 // or not; only the controller's own pings are measured.
-                self.last_rx_ms = now_ms;
+                self.refresh_lease(from, now_ms, false);
                 if !matches!(self.phase, ControlPhase::Remote { .. }) {
                     return Vec::new();
                 }
@@ -528,10 +687,14 @@ impl ControlMachine {
                 extended,
                 down,
             } => {
-                if !self.controlled_by(from, session) {
+                // ADR 0011: only the floor holder's keys are injected; a
+                // guest's drop at the door so nothing can get stuck.
+                if !self.controlled_leg_active(from, session, now_ms, true) {
                     return Vec::new();
                 }
-                self.last_rx_ms = now_ms;
+                if self.floor.holder != FloorHolder::Leg(from) {
+                    return Vec::new();
+                }
                 vec![ControlAction::Inject(InputEvent::Key {
                     scan_code,
                     vk,
@@ -546,13 +709,15 @@ impl ControlMachine {
                 x,
                 y,
             } => {
-                if !self.controlled_by(from, session) {
+                if !self.controlled_leg_active(from, session, now_ms, true) {
                     return Vec::new();
                 }
                 let Some(button) = button_from_code(button) else {
                     return Vec::new();
                 };
-                self.last_rx_ms = now_ms;
+                if self.floor.holder != FloorHolder::Leg(from) {
+                    return Vec::new();
+                }
                 vec![ControlAction::Inject(InputEvent::MouseButton {
                     button,
                     down,
@@ -561,38 +726,121 @@ impl ControlMachine {
                 })]
             }
             InputMessage::Wheel { session, dx, dy } => {
-                if !self.controlled_by(from, session) {
+                if !self.controlled_leg_active(from, session, now_ms, true) {
+                    return Vec::new();
+                }
+                if self.floor.holder != FloorHolder::Leg(from) {
+                    return Vec::new();
+                }
+                vec![ControlAction::Inject(InputEvent::Wheel { dx, dy })]
+            }
+            // The target's floor ruling for our `Remote` leg (ADR 0011):
+            // `Active` keeps injecting on it; a guest's input is dropped
+            // there but its sprite still moves. A late ruling for a dead
+            // session tag drops untouched (I8).
+            InputMessage::Floor {
+                session,
+                active,
+                holder,
+            } => {
+                let ControlPhase::Remote {
+                    target,
+                    session: s,
+                    floor,
+                    ..
+                } = &mut self.phase
+                else {
+                    return Vec::new();
+                };
+                if *target != from || *s != session {
                     return Vec::new();
                 }
                 self.last_rx_ms = now_ms;
-                vec![ControlAction::Inject(InputEvent::Wheel { dx, dy })]
+                let next = if active || holder == Some(self.self_id) {
+                    RemoteFloor::Active
+                } else {
+                    match holder {
+                        None => RemoteFloor::GuestLocal,
+                        Some(peer) => RemoteFloor::GuestPeer(peer),
+                    }
+                };
+                if *floor == next {
+                    return Vec::new();
+                }
+                let was_active = *floor == RemoteFloor::Active;
+                *floor = next;
+                match (was_active, next) {
+                    (true, RemoteFloor::GuestLocal | RemoteFloor::GuestPeer(_)) => {
+                        vec![ControlAction::EmitNotice(Notice::FloorChanged {
+                            holder_name: match next {
+                                RemoteFloor::GuestLocal => ctx.peer_name(&from),
+                                RemoteFloor::GuestPeer(peer) => ctx.peer_name(&peer),
+                                RemoteFloor::Active => String::new(),
+                            },
+                        })]
+                    }
+                    // The handoff notice promised control "comes back
+                    // when they pause" — say so when it does.
+                    (false, RemoteFloor::Active) => {
+                        vec![ControlAction::EmitNotice(Notice::FloorRegained {
+                            target_name: ctx.peer_name(&from),
+                        })]
+                    }
+                    _ => Vec::new(),
+                }
             }
             // The `Hello` exchange is the channel acceptor's business.
             InputMessage::Hello(_) | InputMessage::HelloReject { .. } => Vec::new(),
         }
     }
 
-    /// A motion datagram arrived from `from` (§1.1). Only the live
+    /// A motion datagram arrived from `from` (§1.1). Only a live
     /// `ControlledBy` leg accepts them: wrong session or a sequence that
-    /// is not newer than the last one seen is a stale drop (I8).
+    /// is not newer than the last one seen is a stale drop (I8). Floor
+    /// rules (ADR 0013/0011): the holder's motion is injected; a guest's
+    /// motion moves its sprite and may take the floor — handoff when
+    /// the holder has been idle `HANDOFF_IDLE_MS` and the hold
+    /// `HANDOFF_HOLD_MS` has expired, earliest entry winning ties.
     pub fn on_motion(
         &mut self,
         from: DeviceId,
         motion: MotionDatagram,
         now_ms: u64,
+        ctx: &ControlInputs<'_>,
     ) -> Vec<ControlAction> {
-        if !self.controlled_by(from, motion.session) {
+        let Some(leg) = self.controlled.get_mut(&from) else {
+            return Vec::new();
+        };
+        if leg.session != motion.session {
             return Vec::new();
         }
-        if self.motion_in_seq.is_some_and(|last| motion.seq <= last) {
+        if leg.motion_in_seq.is_some_and(|last| motion.seq <= last) {
             return Vec::new();
         }
-        self.motion_in_seq = Some(motion.seq);
-        self.last_rx_ms = now_ms;
-        vec![ControlAction::Inject(InputEvent::MouseMove {
+        leg.motion_in_seq = Some(motion.seq);
+        leg.last_rx_ms = now_ms;
+        leg.last_active_ms = now_ms;
+        leg.pos = PxPoint {
             x: motion.x,
             y: motion.y,
-        })]
+        };
+        if self.floor.holder == FloorHolder::Leg(from) {
+            return vec![ControlAction::Inject(InputEvent::MouseMove {
+                x: motion.x,
+                y: motion.y,
+            })];
+        }
+        let mut actions = self.take_floor(FloorHolder::Leg(from), now_ms, ctx);
+        if actions.is_empty() {
+            // Still a guest: just move its sprite.
+            return vec![self.sync_guests(ctx)];
+        }
+        // Won the floor: this motion is the first injected position.
+        actions.push(ControlAction::Inject(InputEvent::MouseMove {
+            x: motion.x,
+            y: motion.y,
+        }));
+        actions
     }
 
     /// A local capture event (§1.11): keys and buttons mirror into
@@ -600,8 +848,35 @@ impl ControlMachine {
     /// `Observe`. While `Remote`, keys, buttons and wheel are forwarded
     /// to the live target and raw deltas accumulate into `vpos`, clamped
     /// to the target's monitor union (§1.9). Deltas while `Entering` are
-    /// never folded — `vpos` anchors at `entry` on `Granted`.
+    /// never folded — `vpos` anchors at `entry` on `Granted`. While
+    /// `ControlledBy`, any physical input takes the floor to `Local` at
+    /// once (ADR 0011 — the local user always wins) and the outgoing
+    /// holder's injected keys are released first.
     pub fn on_local_input(
+        &mut self,
+        event: InputEvent,
+        now_ms: u64,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        // ADR 0011: physical input on the target preempts the floor at
+        // once — no hold or idle gate — and holds it while in use.
+        let mut preempt = if matches!(self.phase, ControlPhase::ControlledBy { .. }) {
+            self.floor.local_active_ms = Some(now_ms);
+            if self.floor.holder != FloorHolder::Local {
+                self.set_floor(FloorHolder::Local, now_ms, ctx)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        preempt.extend(self.forward_local_input(event, ctx));
+        preempt
+    }
+
+    /// The phase-dispatch half of [`ControlMachine::on_local_input`]:
+    /// held-set mirrors plus `Remote` forwarding.
+    fn forward_local_input(
         &mut self,
         event: InputEvent,
         ctx: &ControlInputs<'_>,
@@ -732,8 +1007,8 @@ impl ControlMachine {
                 }
                 Vec::new()
             }
-            ControlPhase::ControlledBy { controller, .. } if controller == peer => {
-                self.end_controlled(false)
+            ControlPhase::ControlledBy { .. } if self.controlled.contains_key(&peer) => {
+                self.end_leg(peer, false, ctx)
             }
             _ => Vec::new(),
         }
@@ -797,7 +1072,9 @@ impl ControlMachine {
                 Vec::new()
             }
             ControlPhase::ControlledBy { .. } if !self.link_into(ctx, self.self_id) => {
-                self.end_controlled(true)
+                // The in-use-link check is target-level (ADR 0010): no
+                // member's link leads into us, so every leg is invalid.
+                self.end_all_legs(true, ctx)
             }
             _ => Vec::new(),
         }
@@ -849,43 +1126,53 @@ impl ControlMachine {
 
     /// Consent changed (I9): control is accepted only while the target
     /// allows it, so turning "allow control" off — globally (`None`) or
-    /// for one controller — ends a live `ControlledBy` leg it no longer
+    /// for one controller — ends every `ControlledBy` leg it no longer
     /// covers, fail open, with an orderly `Leave`.
-    pub fn on_consent_revoked(&mut self, peer: Option<DeviceId>) -> Vec<ControlAction> {
-        match self.phase {
-            ControlPhase::ControlledBy { controller, .. }
-                if peer.is_none_or(|p| p == controller) =>
-            {
-                self.end_controlled(true)
+    pub fn on_consent_revoked(
+        &mut self,
+        peer: Option<DeviceId>,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        match (self.phase, peer) {
+            (ControlPhase::ControlledBy { .. }, None) => self.end_all_legs(true, ctx),
+            (ControlPhase::ControlledBy { .. }, Some(p)) if self.controlled.contains_key(&p) => {
+                self.end_leg(p, true, ctx)
             }
             _ => Vec::new(),
         }
     }
 
-    /// The injector returned `InputError::Blocked` (§1.5): on the
-    /// `ControlledBy` side the session ends locally and the controller is
-    /// told with `Fault{InjectionBlocked}` (§1.7).
+    /// The injector returned `InputError::Blocked` (§1.5): a
+    /// device-level condition (secure desktop, UIPI), so on the
+    /// `ControlledBy` side EVERY leg ends — a session set is no good
+    /// where nothing can be injected. Each controller is told with
+    /// `Fault{InjectionBlocked}` (§1.7).
     pub fn on_inject_blocked(&mut self) -> Vec<ControlAction> {
-        let ControlPhase::ControlledBy {
-            controller,
-            session,
-        } = self.phase
-        else {
+        if !matches!(self.phase, ControlPhase::ControlledBy { .. }) {
             return Vec::new();
-        };
+        }
+        let mut actions: Vec<ControlAction> = self
+            .controlled
+            .iter()
+            .map(|(controller, leg)| {
+                Self::send(
+                    *controller,
+                    InputMessage::Fault {
+                        session: leg.session,
+                        kind: FaultKind::InjectionBlocked,
+                    },
+                )
+            })
+            .collect();
         self.phase = ControlPhase::Local;
-        self.motion_in_seq = None;
-        vec![
-            Self::send(
-                controller,
-                InputMessage::Fault {
-                    session,
-                    kind: FaultKind::InjectionBlocked,
-                },
-            ),
+        self.controlled.clear();
+        self.floor = Floor::fresh();
+        actions.extend([
             ControlAction::ReleaseAll,
             ControlAction::Badge(None),
-        ]
+            ControlAction::SyncGuests(Vec::new()),
+        ]);
+        actions
     }
 
     /// The panic hotkey matched (I2): the hook already restored local
@@ -950,10 +1237,20 @@ impl ControlMachine {
                 }
                 Vec::new()
             }
-            ControlPhase::ControlledBy { .. }
-                if now_ms.saturating_sub(self.last_rx_ms) >= SESSION_LEASE_MS =>
-            {
-                self.end_controlled(true)
+            ControlPhase::ControlledBy { .. } => {
+                // Per-leg lease (§1.7): a silent leg ends alone; the
+                // others keep their sessions.
+                let mut actions = Vec::new();
+                let dead: Vec<DeviceId> = self
+                    .controlled
+                    .iter()
+                    .filter(|(_, leg)| now_ms.saturating_sub(leg.last_rx_ms) >= SESSION_LEASE_MS)
+                    .map(|(peer, _)| *peer)
+                    .collect();
+                for peer in dead {
+                    actions.extend(self.end_leg(peer, true, ctx));
+                }
+                actions
             }
             _ => Vec::new(),
         }
@@ -1014,44 +1311,264 @@ impl ControlMachine {
             ControlPhase::Remote {
                 target, session, ..
             } if target == peer => Some(session),
-            ControlPhase::ControlledBy {
-                controller,
-                session,
-            } if controller == peer => Some(session),
+            ControlPhase::ControlledBy { .. } => self.controlled.get(&peer).map(|leg| leg.session),
             _ => None,
         }
     }
 
-    /// Whether `peer`/`session` name the live `ControlledBy` leg.
-    fn controlled_by(&self, peer: DeviceId, session: u32) -> bool {
-        matches!(
-            self.phase,
-            ControlPhase::ControlledBy {
-                controller,
-                session: s
-            } if controller == peer && s == session
-        )
+    /// Whether `peer`/`session` name a live `ControlledBy` leg; refreshes
+    /// the leg's lease (and its real-activity stamp when `count_input`)
+    /// on a hit — the shared tail of every inbound event arm.
+    fn controlled_leg_active(
+        &mut self,
+        peer: DeviceId,
+        session: u32,
+        now_ms: u64,
+        count_input: bool,
+    ) -> bool {
+        let Some(leg) = self.controlled.get_mut(&peer) else {
+            return false;
+        };
+        if leg.session != session {
+            return false;
+        }
+        leg.last_rx_ms = now_ms;
+        if count_input {
+            leg.last_active_ms = now_ms;
+        }
+        true
     }
 
-    /// I9 consent, the exact order of §1.8, then `ControlledBy` + badge
-    /// on grant. Refusals answer with the matching `EnterAnswer`. On a
-    /// grant the `Enter`'s `held_mods` become injected modifier
-    /// key-downs (spec 3.8): their downs reached the controller's OS
-    /// before swallowing began, so the first forwarded key would
-    /// otherwise arrive stripped (Ctrl held across a crossing must not
-    /// turn Ctrl+C into `c`). The injector's held set then covers them
-    /// on `ReleaseAll`; `x`/`y` stay unused — the first motion datagram
-    /// positions the cursor.
-    fn answer_enter(
+    /// Refreshes the live lease for `peer`'s side: the `Remote` leg's
+    /// shared `last_rx_ms` or a `ControlledBy` leg's own. `count_input`
+    /// marks real activity (motion/keys/buttons) — keepalives don't
+    /// keep the floor (ADR 0011).
+    fn refresh_lease(&mut self, peer: DeviceId, now_ms: u64, count_input: bool) {
+        match self.phase {
+            ControlPhase::Remote { target, .. } if target == peer => {
+                self.last_rx_ms = now_ms;
+            }
+            ControlPhase::ControlledBy { .. } => {
+                if let Some(leg) = self.controlled.get_mut(&peer) {
+                    leg.last_rx_ms = now_ms;
+                    if count_input {
+                        leg.last_active_ms = now_ms;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The device id of the earliest-entered leg — the one the phase
+    /// mirror, the snapshot and the badge name (ADR 0011).
+    fn first_leg(&self) -> DeviceId {
+        self.controlled
+            .iter()
+            .min_by_key(|(_, leg)| leg.entered_ord)
+            .map(|(peer, _)| *peer)
+            .unwrap_or(self.self_id)
+    }
+
+    /// The earliest-entered leg's session id (0 when no leg exists —
+    /// only used under `ControlledBy` where the map is non-empty).
+    fn first_leg_session(&self) -> u32 {
+        self.controlled
+            .iter()
+            .min_by_key(|(_, leg)| leg.entered_ord)
+            .map(|(_, leg)| leg.session)
+            .unwrap_or(0)
+    }
+
+    /// Whether the floor may move to `who` at `now_ms`, per ADR 0011:
+    /// the holder keeps it while it has been active inside
+    /// [`HANDOFF_IDLE_MS`], and any holder — idle or not — keeps it for
+    /// [`HANDOFF_HOLD_MS`] after taking it. Earliest entry wins the tie
+    /// when two guests are both eligible; the check runs per guest at
+    /// its own motion, so `who` takes it the moment the holder has gone
+    /// quiet and the hold has run out.
+    fn floor_passable(&self, who: FloorHolder, now_ms: u64) -> bool {
+        if self.floor.holder == who {
+            return true;
+        }
+        if self
+            .floor
+            .since_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) < HANDOFF_HOLD_MS)
+        {
+            return false;
+        }
+        match self.floor.holder {
+            FloorHolder::Local => {
+                // Local keeps the floor while it is typing/mousing;
+                // never-touched is long idle.
+                self.floor
+                    .local_active_ms
+                    .is_none_or(|t| now_ms.saturating_sub(t) >= HANDOFF_IDLE_MS)
+            }
+            FloorHolder::Leg(peer) => self
+                .controlled
+                .get(&peer)
+                .is_none_or(|leg| now_ms.saturating_sub(leg.last_active_ms) >= HANDOFF_IDLE_MS),
+        }
+    }
+
+    /// Tries to move the floor to `who` (ADR 0011): on a change the old
+    /// holder's injected held keys/buttons are released first, the new
+    /// holder's `held_mods` are seeded into injection, and the ruling
+    /// goes out to every session. Returns an empty vec when the floor
+    /// stays put.
+    fn take_floor(
         &mut self,
-        from: DeviceId,
-        session: u32,
-        held_mods: u8,
+        who: FloorHolder,
         now_ms: u64,
         ctx: &ControlInputs<'_>,
     ) -> Vec<ControlAction> {
-        let answer = if !matches!(self.phase, ControlPhase::Local) {
-            // (1) already controlling or controlled — Busy.
+        if !self.floor_passable(who, now_ms) {
+            return Vec::new();
+        }
+        self.set_floor(who, now_ms, ctx)
+    }
+
+    /// Moves the floor to `who` unconditionally — the change half of
+    /// [`ControlMachine::take_floor`], also used by the local
+    /// preemption that skips the arbitration gates (ADR 0011: the
+    /// local user always wins at once).
+    fn set_floor(
+        &mut self,
+        who: FloorHolder,
+        now_ms: u64,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        let mut actions = Vec::new();
+        if let FloorHolder::Leg(_) = self.floor.holder {
+            actions.push(ControlAction::ReleaseAll);
+        }
+        self.floor.holder = who;
+        self.floor.since_ms = Some(now_ms);
+        if let FloorHolder::Leg(peer) = who
+            && let Some(leg) = self.controlled.get(&peer)
+        {
+            // Spec 3.8: downs for modifiers already held on the
+            // controller when it takes the floor, so its next chord
+            // arrives intact.
+            let held_mods = leg.held_mods;
+            for bit in [
+                MOD_LSHIFT, MOD_RSHIFT, MOD_LCTRL, MOD_RCTRL, MOD_LALT, MOD_RALT, MOD_LWIN,
+                MOD_RWIN,
+            ] {
+                if held_mods & bit != 0
+                    && let Some(key) = held_key_for_mod(bit)
+                {
+                    actions.push(ControlAction::Inject(InputEvent::Key {
+                        scan_code: key.scan_code,
+                        vk: key.vk,
+                        extended: key.extended,
+                        down: true,
+                    }));
+                }
+            }
+        }
+        actions.extend(self.floor_msgs());
+        // The badge names whoever actually injects (ADR 0011).
+        actions.push(self.badge_action(ctx));
+        actions.push(self.sync_guests(ctx));
+        actions
+    }
+
+    /// A `Floor` ruling for every live session (ADR 0011): each leg
+    /// hears whether it is active and who holds the floor.
+    fn floor_msgs(&self) -> Vec<ControlAction> {
+        self.controlled
+            .iter()
+            .map(|(peer, leg)| {
+                Self::send(
+                    *peer,
+                    InputMessage::Floor {
+                        session: leg.session,
+                        active: self.floor.holder == FloorHolder::Leg(*peer),
+                        holder: match self.floor.holder {
+                            FloorHolder::Local => None,
+                            FloorHolder::Leg(p) => Some(p),
+                        },
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The guest-sprite set as one `SyncGuests` action: every guest leg
+    /// (non-holder) gets a labelled, colour-keyed sprite at its last
+    /// position; the floor holder and the local user draw nothing.
+    fn sync_guests(&self, ctx: &ControlInputs<'_>) -> ControlAction {
+        let guests = self
+            .controlled
+            .iter()
+            .filter(|(peer, _)| self.floor.holder != FloorHolder::Leg(**peer))
+            .map(|(peer, leg)| yoink_platform::GuestSprite {
+                device: layout_device(*peer),
+                name: ctx.peer_name(peer),
+                color: yoink_platform::guest_color(&layout_device(*peer)),
+                x: leg.pos.x,
+                y: leg.pos.y,
+            })
+            .collect();
+        ControlAction::SyncGuests(guests)
+    }
+
+    /// The badge text while `ControlledBy`: the floor holder's name
+    /// once one exists (the session actually injecting), else the
+    /// earliest leg's — and `Badge(None)` outside the phase.
+    fn badge_action(&self, ctx: &ControlInputs<'_>) -> ControlAction {
+        if !matches!(self.phase, ControlPhase::ControlledBy { .. }) || self.controlled.is_empty() {
+            return ControlAction::Badge(None);
+        }
+        let who = match self.floor.holder {
+            FloorHolder::Leg(peer) => peer,
+            FloorHolder::Local => self.first_leg(),
+        };
+        ControlAction::Badge(Some(ctx.peer_name(&who)))
+    }
+
+    /// I9 consent, the exact order of §1.8, then `ControlledBy` + badge
+    /// on grant. Refusals answer with the matching `EnterAnswer`. ADR
+    /// 0011: up to [`MAX_CONTROLLERS`] legs coexist — a second `Enter`
+    /// while already `ControlledBy` admits another leg instead of
+    /// `Busy`; `Busy` remains only while we're the controller
+    /// (`Remote`/`Entering`) or the room's controller cap is reached.
+    /// A re-`Enter` from a device that already has a leg replaces it.
+    /// The new leg starts as a guest: the `Enter`'s `held_mods` are kept
+    /// on the leg and seeded into injection when it takes the floor
+    /// (spec 3.8), never before — a guest must inject nothing. The
+    /// floor ruling is broadcast to every session after the join.
+    fn answer_enter(
+        &mut self,
+        from: DeviceId,
+        enter: &InputMessage,
+        now_ms: u64,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        let InputMessage::Enter {
+            session,
+            held_mods,
+            x,
+            y,
+        } = *enter
+        else {
+            return Vec::new();
+        };
+        let re_enter = self.controlled.contains_key(&from);
+        let answer = if matches!(
+            self.phase,
+            ControlPhase::Entering { .. } | ControlPhase::Remote { .. }
+        ) || (matches!(self.phase, ControlPhase::Local)
+            && !self.controlled.is_empty())
+        {
+            // (1) we are the controller ourselves — Busy. (A Local
+            // phase with leftover legs can't happen; belt and braces.)
+            Some(EnterAnswer::Busy)
+        } else if !re_enter && self.controlled.len() >= MAX_CONTROLLERS {
+            // (1b) the room's controller cap is reached (ADR 0011).
             Some(EnterAnswer::Busy)
         } else if !ctx.online.contains(&from) {
             // (2) not an online roster member.
@@ -1086,12 +1603,32 @@ impl ControlMachine {
                 InputMessage::EnterAnswer { session, answer },
             )],
             None => {
+                // The leg joins as a guest: it injects nothing until it
+                // takes the floor (ADR 0011). `held_mods` ride along for
+                // that moment, its sprite sits at the `Enter` point.
+                let entered_ord = self.next_enter_ord;
+                self.next_enter_ord = self.next_enter_ord.wrapping_add(1);
+                self.controlled.insert(
+                    from,
+                    GuestLeg {
+                        session,
+                        last_rx_ms: now_ms,
+                        motion_in_seq: None,
+                        last_active_ms: now_ms,
+                        entered_ord,
+                        held_mods,
+                        pos: PxPoint { x, y },
+                    },
+                );
+                // The phase mirrors the earliest-entered leg for the
+                // snapshot/badge; the map is the truth for every leg.
+                if self.controlled.len() == 1 {
+                    self.floor = Floor::fresh();
+                }
                 self.phase = ControlPhase::ControlledBy {
-                    controller: from,
-                    session,
+                    controller: self.first_leg(),
+                    session: self.first_leg_session(),
                 };
-                self.last_rx_ms = now_ms;
-                self.motion_in_seq = None;
                 let mut actions = vec![
                     Self::send(
                         from,
@@ -1100,21 +1637,35 @@ impl ControlMachine {
                             answer: EnterAnswer::Granted,
                         },
                     ),
-                    ControlAction::Badge(Some(ctx.peer_name(&from))),
+                    self.badge_action(ctx),
                 ];
-                for bit in [
-                    MOD_LSHIFT, MOD_RSHIFT, MOD_LCTRL, MOD_RCTRL, MOD_LALT, MOD_RALT, MOD_LWIN,
-                    MOD_RWIN,
-                ] {
-                    if held_mods & bit != 0
-                        && let Some(key) = held_key_for_mod(bit)
-                    {
-                        actions.push(ControlAction::Inject(InputEvent::Key {
-                            scan_code: key.scan_code,
-                            vk: key.vk,
-                            extended: key.extended,
-                            down: true,
-                        }));
+                // Rulings go out only once the floor settles — sending
+                // the pre-grant state first would flip the new leg
+                // guest-then-active and fire a spurious notice on the
+                // controller.
+                if self.floor.holder == FloorHolder::Leg(from) {
+                    // A re-entered leg that already held the floor: the
+                    // old session's injected set comes up and the new
+                    // `held_mods` are seeded — `set_floor` does both,
+                    // then re-sends the rulings itself.
+                    actions.extend(self.set_floor(FloorHolder::Leg(from), now_ms, ctx));
+                } else {
+                    // With no local user present the earliest-entered
+                    // leg is active (rule 3): a new leg may unseat only
+                    // the local holder, and only while the local user
+                    // is idle — displacing another leg still needs a
+                    // move (rule 2).
+                    if matches!(self.floor.holder, FloorHolder::Local) {
+                        actions.extend(self.take_floor(FloorHolder::Leg(from), now_ms, ctx));
+                    }
+                    // `take_floor` refuses while the local user is
+                    // active, and a held `Leg` floor never yields here:
+                    // either way the leg still needs its guest ruling
+                    // and sprite. `set_floor` already sent both when
+                    // the take succeeded.
+                    if self.floor.holder != FloorHolder::Leg(from) {
+                        actions.extend(self.floor_msgs());
+                        actions.push(self.sync_guests(ctx));
                     }
                 }
                 actions
@@ -1146,6 +1697,7 @@ impl ControlMachine {
                         target,
                         session: s,
                         pending: None,
+                        floor: RemoteFloor::Active,
                     };
                     self.probe = SessionProbe::new(enter_sent_ms(deadline_ms));
                     self.anchor_vpos(target, entry, ctx);
@@ -1172,6 +1724,7 @@ impl ControlMachine {
                 target,
                 session: s,
                 pending: Some(p),
+                ..
             } if p.target == from && p.session == session => match answer {
                 EnterAnswer::Granted => {
                     // Leave the old target first, then switch (§1.7).
@@ -1179,6 +1732,7 @@ impl ControlMachine {
                         target: p.target,
                         session: p.session,
                         pending: None,
+                        floor: RemoteFloor::Active,
                     };
                     self.anchor_vpos(p.target, p.entry, ctx);
                     self.last_rx_ms = now_ms;
@@ -1223,6 +1777,7 @@ impl ControlMachine {
                 target,
                 session: s,
                 pending,
+                ..
             } => {
                 if target == from && s == session {
                     return self.drop_remote_leg(self.home, false);
@@ -1246,10 +1801,14 @@ impl ControlMachine {
                     peer_name: ctx.peer_name(&from),
                 })]
             }
-            ControlPhase::ControlledBy {
-                controller,
-                session: s,
-            } if controller == from && s == session => self.end_controlled(false),
+            ControlPhase::ControlledBy { .. }
+                if self
+                    .controlled
+                    .get(&from)
+                    .is_some_and(|leg| leg.session == session) =>
+            {
+                self.end_leg(from, false, ctx)
+            }
             _ => Vec::new(),
         }
     }
@@ -1273,6 +1832,7 @@ impl ControlMachine {
                 target,
                 session: s,
                 pending,
+                ..
             } => {
                 if target == from && s == session {
                     let mut actions = vec![ControlAction::EmitNotice(Notice::InputBlocked {
@@ -1313,6 +1873,7 @@ impl ControlMachine {
             target,
             session,
             pending,
+            ..
         } = self.phase
         else {
             return Vec::new();
@@ -1343,6 +1904,7 @@ impl ControlMachine {
             target,
             session,
             pending,
+            ..
         } = self.phase
         else {
             return Vec::new();
@@ -1377,25 +1939,87 @@ impl ControlMachine {
             .any(|from| from != to && link_admits(ctx.layout, ctx.displays, &from, &to))
     }
 
-    /// Ends the `ControlledBy` leg: the injector's `release_all` runs and
-    /// the badge comes down (§1.7). `send_leave` is false when the
-    /// controller already ended it.
-    fn end_controlled(&mut self, send_leave: bool) -> Vec<ControlAction> {
-        let ControlPhase::ControlledBy {
-            controller,
-            session,
-        } = self.phase
-        else {
+    /// Ends one `ControlledBy` leg (ADR 0011): if it held the floor its
+    /// injected held set is released first and the floor reverts to the
+    /// local user, the other legs' ruling is rebroadcast, and the guest
+    /// sprites resync. With the last leg gone the phase returns to
+    /// `Local` and the badge comes down (§1.7). `send_leave` is false
+    /// when the controller already ended it.
+    fn end_leg(
+        &mut self,
+        peer: DeviceId,
+        send_leave: bool,
+        ctx: &ControlInputs<'_>,
+    ) -> Vec<ControlAction> {
+        // Remember the mirrored leg before it leaves: while the floor
+        // is local the badge names `first_leg`, so its departure has to
+        // re-name the badge even when it never held the floor.
+        let was_mirrored = self.first_leg() == peer;
+        let Some(leg) = self.controlled.remove(&peer) else {
             return Vec::new();
         };
-        self.phase = ControlPhase::Local;
-        self.motion_in_seq = None;
         let mut actions = Vec::new();
         if send_leave {
-            actions.push(Self::send(controller, InputMessage::Leave { session }));
+            actions.push(Self::send(
+                peer,
+                InputMessage::Leave {
+                    session: leg.session,
+                },
+            ));
         }
+        // The outgoing holder's injected keys/buttons come up before
+        // anything else happens with the floor (ADR 0011 order).
+        if self.controlled.is_empty() {
+            self.phase = ControlPhase::Local;
+            self.floor = Floor::fresh();
+            actions.push(ControlAction::ReleaseAll);
+            actions.push(ControlAction::Badge(None));
+        } else {
+            if self.floor.holder == FloorHolder::Leg(peer) {
+                actions.push(ControlAction::ReleaseAll);
+                // The floor reverts to the local user, keeping its own
+                // activity history — not the dead leg's.
+                let local_active = self.floor.local_active_ms;
+                self.floor = Floor::fresh();
+                self.floor.local_active_ms = local_active;
+                actions.extend(self.floor_msgs());
+                actions.push(self.badge_action(ctx));
+            } else if was_mirrored {
+                actions.push(self.badge_action(ctx));
+            }
+            self.phase = ControlPhase::ControlledBy {
+                controller: self.first_leg(),
+                session: self.first_leg_session(),
+            };
+        }
+        actions.push(self.sync_guests(ctx));
+        actions
+    }
+
+    /// Ends every `ControlledBy` leg at once (fail open / consent off /
+    /// sharing paused / last link gone): `Leave` to each controller, the
+    /// injected held set released once, sprites cleared, badge off.
+    fn end_all_legs(&mut self, send_leave: bool, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
+        if self.controlled.is_empty() {
+            return Vec::new();
+        }
+        let mut actions: Vec<ControlAction> = Vec::new();
+        if send_leave {
+            actions.extend(self.controlled.iter().map(|(peer, leg)| {
+                Self::send(
+                    *peer,
+                    InputMessage::Leave {
+                        session: leg.session,
+                    },
+                )
+            }));
+        }
+        self.controlled.clear();
+        self.phase = ControlPhase::Local;
+        self.floor = Floor::fresh();
         actions.push(ControlAction::ReleaseAll);
         actions.push(ControlAction::Badge(None));
+        actions.push(self.sync_guests(ctx));
         actions
     }
 
@@ -1413,8 +2037,34 @@ impl ControlMachine {
                 vec![Self::send(target, InputMessage::Leave { session })]
             }
             ControlPhase::Remote { .. } => self.end_remote(self.home, true),
-            ControlPhase::ControlledBy { .. } => self.end_controlled(true),
+            ControlPhase::ControlledBy { .. } => self.end_all_legs_noctx(true),
         }
+    }
+
+    /// [`ControlMachine::end_all_legs`] for the callers that carry no
+    /// context: every sprite is dropped so no names are resolved.
+    fn end_all_legs_noctx(&mut self, send_leave: bool) -> Vec<ControlAction> {
+        if self.controlled.is_empty() {
+            return Vec::new();
+        }
+        let mut actions: Vec<ControlAction> = Vec::new();
+        if send_leave {
+            actions.extend(self.controlled.iter().map(|(peer, leg)| {
+                Self::send(
+                    *peer,
+                    InputMessage::Leave {
+                        session: leg.session,
+                    },
+                )
+            }));
+        }
+        self.controlled.clear();
+        self.phase = ControlPhase::Local;
+        self.floor = Floor::fresh();
+        actions.push(ControlAction::ReleaseAll);
+        actions.push(ControlAction::Badge(None));
+        actions.push(ControlAction::SyncGuests(Vec::new()));
+        actions
     }
 
     /// The restore actions for returning to `Local` from `Remote`:
@@ -1856,7 +2506,8 @@ mod tests {
             ControlPhase::Remote {
                 target,
                 session: 1,
-                pending: None
+                pending: None,
+                ..
             } if target == device(2)
         ));
         // vpos anchored at the entry point.
@@ -2188,8 +2839,17 @@ mod tests {
         let env = Env::new();
         let mut m = machine();
         // The controller crossed holding Ctrl+Shift: those downs never
-        // arrive as Key messages, so the grant seeds them locally (spec
-        // 3.8) or the first forwarded key would be stripped.
+        // arrive as Key messages, so they ride `Enter.held_mods` and
+        // seed into injection the moment the leg takes the floor (spec
+        // 3.8) — with an idle local user that is the grant itself.
+        let inject_down = |vk| {
+            ControlAction::Inject(InputEvent::Key {
+                scan_code: 0,
+                vk,
+                extended: false,
+                down: true,
+            })
+        };
         let actions = m.on_input(
             device(2),
             &InputMessage::Enter {
@@ -2201,28 +2861,40 @@ mod tests {
             0,
             &env.inputs(),
         );
-        let inject_down = |vk| {
-            ControlAction::Inject(InputEvent::Key {
-                scan_code: 0,
-                vk,
-                extended: false,
-                down: true,
-            })
-        };
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::Inject(_)))
+        );
         assert_eq!(
-            actions,
-            vec![
+            actions[2..],
+            [
+                inject_down(0xA1), // RShift
+                inject_down(0xA2), // LCtrl — MOD bit order
                 ControlAction::SendInputMsg {
                     to: device(2),
-                    msg: InputMessage::EnterAnswer {
+                    msg: InputMessage::Floor {
                         session: 7,
-                        answer: EnterAnswer::Granted
+                        active: true,
+                        holder: Some(device(2))
                     }
                 },
                 ControlAction::Badge(Some("beta".to_string())),
-                inject_down(0xA1), // RShift
-                inject_down(0xA2), // LCtrl — MOD bit order
+                ControlAction::SyncGuests(Vec::new()),
             ]
+        );
+        let actions = m.on_motion(
+            device(2),
+            MotionDatagram::new(7, 1, 10, 10),
+            10,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::Inject(InputEvent::MouseMove {
+                x: 10,
+                y: 10
+            })]
         );
     }
 
@@ -2234,9 +2906,10 @@ mod tests {
         let mut m = machine();
 
         // (1) Busy before (2) roster: a non-member Entering while we
-        // are already ControlledBy still hears Busy.
+        // are already the controller (Remote) still hears Busy — under
+        // ADR 0011 a `ControlledBy` target only says Busy at the leg cap.
         let env = Env::new();
-        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
         let actions = m.on_input(
             device(9),
             &InputMessage::Enter {
@@ -2410,6 +3083,9 @@ mod tests {
         let env = Env::new();
         let mut m = machine();
         let actions = enter_controlled(&mut m, &env, 2, 55, 100);
+        // Granted, the badge, then one settled ruling (ADR 0011 rule 3):
+        // with an idle local user the first leg wins the floor at grant,
+        // so the takeover ruling, badge and empty sprite set follow.
         assert_eq!(
             actions,
             vec![
@@ -2421,6 +3097,16 @@ mod tests {
                     }
                 },
                 ControlAction::Badge(Some("beta".to_string())),
+                ControlAction::SendInputMsg {
+                    to: device(2),
+                    msg: InputMessage::Floor {
+                        session: 55,
+                        active: true,
+                        holder: Some(device(2))
+                    }
+                },
+                ControlAction::Badge(Some("beta".to_string())),
+                ControlAction::SyncGuests(Vec::new()),
             ]
         );
         assert!(matches!(
@@ -2431,7 +3117,41 @@ mod tests {
             } if controller == device(2)
         ));
         assert_eq!(m.control_state(), ControlState::ControlledBy(device(2)));
-        // Forwarded input injects; the controller's Leave ends it.
+        // The leg holds the floor: keys and motion inject at once, no
+        // further rulings.
+        assert_eq!(
+            m.on_input(
+                device(2),
+                &InputMessage::Key {
+                    session: 55,
+                    scan_code: 30,
+                    vk: 0x41,
+                    extended: false,
+                    down: true,
+                },
+                105,
+                &env.inputs(),
+            ),
+            vec![ControlAction::Inject(InputEvent::Key {
+                scan_code: 30,
+                vk: 0x41,
+                extended: false,
+                down: true,
+            })]
+        );
+        let actions = m.on_motion(
+            device(2),
+            MotionDatagram::new(55, 1, 20, 20),
+            108,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::Inject(InputEvent::MouseMove {
+                x: 20,
+                y: 20
+            })]
+        );
         let actions = m.on_input(
             device(2),
             &InputMessage::Key {
@@ -2461,7 +3181,11 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::ReleaseAll, ControlAction::Badge(None)]
+            vec![
+                ControlAction::ReleaseAll,
+                ControlAction::Badge(None),
+                ControlAction::SyncGuests(Vec::new()),
+            ]
         );
         assert_eq!(m.phase(), ControlPhase::Local);
     }
@@ -2532,7 +3256,8 @@ mod tests {
                     session: hop_s,
                     deadline_ms,
                     ..
-                })
+                }),
+                ..
             } if target == device(2) && session == s && u == device(3)
                 && hop_s == hop && deadline_ms == 50 + ENTER_DEADLINE_MS
         ));
@@ -2615,7 +3340,11 @@ mod tests {
         let actions = m.on_link_down(device(2), &env.inputs());
         assert_eq!(
             actions,
-            vec![ControlAction::ReleaseAll, ControlAction::Badge(None)]
+            vec![
+                ControlAction::ReleaseAll,
+                ControlAction::Badge(None),
+                ControlAction::SyncGuests(Vec::new()),
+            ]
         );
         assert_eq!(m.phase(), ControlPhase::Local);
         // An unrelated peer's link going down touches nothing.
@@ -2685,8 +3414,8 @@ mod tests {
         let mut m = machine();
         enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
         // Each delta yields the newest vpos; the writer keeps latest-wins.
-        let a1 = m.on_local_input(InputEvent::MouseDelta { dx: 5, dy: 5 }, &env.inputs());
-        let a2 = m.on_local_input(InputEvent::MouseDelta { dx: 10, dy: -3 }, &env.inputs());
+        let a1 = m.on_local_input(InputEvent::MouseDelta { dx: 5, dy: 5 }, 0, &env.inputs());
+        let a2 = m.on_local_input(InputEvent::MouseDelta { dx: 10, dy: -3 }, 0, &env.inputs());
         assert_eq!(
             a1,
             vec![ControlAction::SendMotion(PxPoint { x: 2007, y: 405 })]
@@ -2697,7 +3426,7 @@ mod tests {
         );
         assert_eq!(m.vpos(), PxPoint { x: 2017, y: 402 });
         // Deltas clamp to the target's monitor union.
-        let a3 = m.on_local_input(InputEvent::MouseDelta { dx: 5000, dy: 0 }, &env.inputs());
+        let a3 = m.on_local_input(InputEvent::MouseDelta { dx: 5000, dy: 0 }, 0, &env.inputs());
         assert_eq!(
             a3,
             vec![ControlAction::SendMotion(PxPoint { x: 3000, y: 402 })]
@@ -2717,7 +3446,7 @@ mod tests {
             0,
         );
         assert!(
-            m.on_local_input(InputEvent::MouseDelta { dx: 50, dy: 50 }, &env.inputs())
+            m.on_local_input(InputEvent::MouseDelta { dx: 50, dy: 50 }, 0, &env.inputs())
                 .is_empty()
         );
         assert_eq!(m.vpos(), PxPoint { x: 0, y: 0 });
@@ -2739,7 +3468,7 @@ mod tests {
             PxPoint { x: 999, y: 400 },
             30,
         );
-        let actions = m.on_local_input(InputEvent::MouseDelta { dx: 3, dy: 4 }, &env.inputs());
+        let actions = m.on_local_input(InputEvent::MouseDelta { dx: 3, dy: 4 }, 0, &env.inputs());
         assert_eq!(
             actions,
             vec![ControlAction::SendMotion(PxPoint { x: 2005, y: 404 })]
@@ -2877,7 +3606,8 @@ mod tests {
             ControlPhase::Remote {
                 target,
                 session,
-                pending: None
+                pending: None,
+                ..
             } if target == device(3) && session == hop
         ));
         // vpos re-anchored to the hop entry in device 3's space.
@@ -2950,7 +3680,8 @@ mod tests {
             ControlPhase::Remote {
                 target,
                 session,
-                pending: None
+                pending: None,
+                ..
             } if target == device(2) && session == s
         ));
         // vpos stayed in device 2's space.
@@ -2977,7 +3708,8 @@ mod tests {
             ControlPhase::Remote {
                 target,
                 session,
-                pending: None
+                pending: None,
+                ..
             } if target == device(2) && session == s
         ));
     }
@@ -3005,7 +3737,8 @@ mod tests {
             ControlPhase::Remote {
                 target,
                 session,
-                pending: None
+                pending: None,
+                ..
             } if target == device(2) && session == s
         ));
     }
@@ -3058,7 +3791,8 @@ mod tests {
             ControlPhase::Remote {
                 target,
                 session,
-                pending: None
+                pending: None,
+                ..
             } if target == device(3) && session == hop
         ));
     }
@@ -3187,8 +3921,9 @@ mod tests {
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
         let motion = |seq| MotionDatagram::new(55, seq, 10, 20);
-        // First datagram lands.
-        let actions = m.on_motion(device(2), motion(5), 10);
+        // The first leg won the floor at grant: its first datagram
+        // injects directly, no ruling.
+        let actions = m.on_motion(device(2), motion(5), 10, &env.inputs());
         assert_eq!(
             actions,
             vec![ControlAction::Inject(InputEvent::MouseMove {
@@ -3197,16 +3932,33 @@ mod tests {
             })]
         );
         // Same or older seq is stale.
-        assert!(m.on_motion(device(2), motion(5), 11).is_empty());
-        assert!(m.on_motion(device(2), motion(4), 12).is_empty());
-        // Wrong session and wrong peer never inject.
         assert!(
-            m.on_motion(device(2), MotionDatagram::new(56, 99, 0, 0), 13)
+            m.on_motion(device(2), motion(5), 11, &env.inputs())
                 .is_empty()
         );
-        assert!(m.on_motion(device(3), motion(99), 14).is_empty());
+        assert!(
+            m.on_motion(device(2), motion(4), 12, &env.inputs())
+                .is_empty()
+        );
+        // Wrong session and wrong peer never inject.
+        assert!(
+            m.on_motion(
+                device(2),
+                MotionDatagram::new(56, 99, 0, 0),
+                13,
+                &env.inputs()
+            )
+            .is_empty()
+        );
+        assert!(
+            m.on_motion(device(3), motion(99), 14, &env.inputs())
+                .is_empty()
+        );
         // A newer one lands.
-        assert!(!m.on_motion(device(2), motion(6), 15).is_empty());
+        assert!(
+            !m.on_motion(device(2), motion(6), 15, &env.inputs())
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3255,6 +4007,7 @@ mod tests {
                 },
                 ControlAction::ReleaseAll,
                 ControlAction::Badge(None),
+                ControlAction::SyncGuests(Vec::new()),
             ]
         );
         assert_eq!(m.phase(), ControlPhase::Local);
@@ -3385,7 +4138,7 @@ mod tests {
         let mut m = machine();
         enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
         // Move vpos near the monitor's right edge.
-        m.on_local_input(InputEvent::MouseDelta { dx: 990, dy: 0 }, &env.inputs());
+        m.on_local_input(InputEvent::MouseDelta { dx: 990, dy: 0 }, 0, &env.inputs());
         assert_eq!(m.vpos(), PxPoint { x: 2992, y: 400 });
         // The monitor shrinks but keeps its id: vpos re-clamps inside.
         env.displays
@@ -3428,10 +4181,10 @@ mod tests {
         let env = Env::new();
         let mut m = machine();
         // 'a' goes down while Observe and never comes up before crossing.
-        m.on_local_input(key(0x41, true), &env.inputs());
+        m.on_local_input(key(0x41, true), 0, &env.inputs());
         // 'b' went down and back up while Observe — the OS saw both.
-        m.on_local_input(key(0x42, true), &env.inputs());
-        m.on_local_input(key(0x42, false), &env.inputs());
+        m.on_local_input(key(0x42, true), 0, &env.inputs());
+        m.on_local_input(key(0x42, false), 0, &env.inputs());
         enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
         let actions = m.on_panic();
         let held = actions
@@ -3473,6 +4226,7 @@ mod tests {
                 x: 999,
                 y: 400,
             },
+            0,
             &env.inputs(),
         );
         enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
@@ -3485,6 +4239,7 @@ mod tests {
                 x: 0,
                 y: 0,
             },
+            0,
             &env.inputs(),
         );
         assert!(matches!(
@@ -3510,9 +4265,9 @@ mod tests {
         let env = Env::new();
         let mut m = machine();
         // LShift (vk 0xA0) and LCtrl (vk 0xA2) held at crossing time.
-        m.on_local_input(key(0xa0, true), &env.inputs());
-        m.on_local_input(key(0xa2, true), &env.inputs());
-        m.on_local_input(key(0x41, true), &env.inputs()); // 'a': not a modifier
+        m.on_local_input(key(0xa0, true), 0, &env.inputs());
+        m.on_local_input(key(0xa2, true), 0, &env.inputs());
+        m.on_local_input(key(0x41, true), 0, &env.inputs()); // 'a': not a modifier
         let actions = m.on_crossing(
             device(2),
             PxPoint { x: 2002, y: 400 },
@@ -3533,8 +4288,8 @@ mod tests {
             10,
             &env.inputs(),
         );
-        m.on_local_input(key(0xa2, false), &env.inputs());
-        m.on_local_input(key(0xa4, true), &env.inputs());
+        m.on_local_input(key(0xa2, false), 0, &env.inputs());
+        m.on_local_input(key(0xa4, true), 0, &env.inputs());
         let actions = m.on_crossing(
             device(3),
             PxPoint { x: 4002, y: 100 },
@@ -3603,7 +4358,7 @@ mod tests {
         // Global switch off ends the leg with an orderly Leave.
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
-        let actions = m.on_consent_revoked(None);
+        let actions = m.on_consent_revoked(None, &env.inputs());
         assert_eq!(leave_to(&actions), Some(device(2)));
         assert!(
             actions
@@ -3620,15 +4375,18 @@ mod tests {
         // one for the controller ends it.
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
-        assert!(m.on_consent_revoked(Some(device(3))).is_empty());
+        assert!(
+            m.on_consent_revoked(Some(device(3)), &env.inputs())
+                .is_empty()
+        );
         assert!(matches!(m.phase(), ControlPhase::ControlledBy { .. }));
         assert_eq!(
-            leave_to(&m.on_consent_revoked(Some(device(2)))),
+            leave_to(&m.on_consent_revoked(Some(device(2)), &env.inputs())),
             Some(device(2))
         );
         assert_eq!(m.phase(), ControlPhase::Local);
         // Nothing to end while Local.
-        assert!(m.on_consent_revoked(None).is_empty());
+        assert!(m.on_consent_revoked(None, &env.inputs()).is_empty());
     }
 
     #[test]
@@ -3636,7 +4394,7 @@ mod tests {
         let env = Env::new();
         let mut m = machine();
         // Win goes down; Win+L hides its release on the secure desktop.
-        m.on_local_input(key(0x5b, true), &env.inputs());
+        m.on_local_input(key(0x5b, true), 0, &env.inputs());
         m.on_session_event();
         let actions = m.on_crossing(
             device(2),
@@ -3675,7 +4433,7 @@ mod tests {
         let mut m = machine();
         let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
         // A key forwards with the live session tag.
-        let actions = m.on_local_input(key(0x41, true), &env.inputs());
+        let actions = m.on_local_input(key(0x41, true), 0, &env.inputs());
         assert_eq!(
             actions,
             vec![ControlAction::SendInputMsg {
@@ -3697,6 +4455,7 @@ mod tests {
                 x: 0,
                 y: 0,
             },
+            0,
             &env.inputs(),
         );
         assert_eq!(
@@ -3713,7 +4472,7 @@ mod tests {
             }]
         );
         // Wheel forwards too.
-        let actions = m.on_local_input(InputEvent::Wheel { dx: 0, dy: -120 }, &env.inputs());
+        let actions = m.on_local_input(InputEvent::Wheel { dx: 0, dy: -120 }, 0, &env.inputs());
         assert_eq!(
             actions,
             vec![ControlAction::SendInputMsg {
@@ -3727,7 +4486,7 @@ mod tests {
         );
         // Absolute MouseMove events are the trigger's, not the machine's.
         assert!(
-            m.on_local_input(InputEvent::MouseMove { x: 5, y: 5 }, &env.inputs())
+            m.on_local_input(InputEvent::MouseMove { x: 5, y: 5 }, 0, &env.inputs())
                 .is_empty()
         );
     }
@@ -3964,5 +4723,659 @@ mod tests {
             !m.on_input(device(3), &pong(hop, 1, 1_310), 1_330, &env.inputs())
                 .is_empty()
         );
+    }
+
+    // --- ADR 0011: several cursors on one screen ---------------------
+
+    /// The `(to, active, holder)` of every `Floor` ruling in `actions`.
+    fn floor_msgs(actions: &[ControlAction]) -> Vec<(DeviceId, bool, Option<DeviceId>)> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                ControlAction::SendInputMsg {
+                    to,
+                    msg:
+                        InputMessage::Floor {
+                            session: _,
+                            active,
+                            holder,
+                        },
+                } => Some((*to, *active, *holder)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The guest-sprite sets `SyncGuests` actions carried.
+    fn sprite_sets(actions: &[ControlAction]) -> Vec<Vec<yoink_platform::GuestSprite>> {
+        actions
+            .iter()
+            .filter_map(|a| match a {
+                ControlAction::SyncGuests(guests) => Some(guests.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Like [`Env::new`] but every listed device is online, named and
+    /// linked into device 1 — for multi-controller tests past the
+    /// three-device default room.
+    fn env_many(devices: &[u8]) -> Env {
+        let mut env = Env::new();
+        for (i, &d) in devices.iter().enumerate() {
+            let n = 10 + i as u8;
+            env.displays.set(
+                ldevice(d),
+                vec![monitor(
+                    "m1",
+                    6000 + 1000 * i32::from(n),
+                    0,
+                    7000 + 1000 * i32::from(n),
+                    800,
+                )],
+            );
+            env.layout
+                .links
+                .push(link(u64::from(n), 1, Side::Right, d, Side::Left));
+            env.online.insert(device(d));
+            env.names.insert(device(d), format!("dev{n}"));
+        }
+        env
+    }
+
+    #[test]
+    fn second_enter_granted_as_guest_under_cap() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        // ADR 0011: a second Enter under the 4-leg cap is admitted as a
+        // guest, not refused Busy.
+        let actions = enter_controlled(&mut m, &env, 3, 77, 10);
+        assert_eq!(m.controlled_count(), 2);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SendInputMsg { to, msg: InputMessage::EnterAnswer { answer: EnterAnswer::Granted, .. } } if *to == device(3)))
+        );
+        // Both legs hear the same ruling: leg 2 took the floor at its
+        // grant (idle local), leg 3 joins as its guest.
+        assert_eq!(
+            floor_msgs(&actions),
+            vec![
+                (device(2), true, Some(device(2))),
+                (device(3), false, Some(device(2))),
+            ]
+        );
+        // Only the guest draws a sprite, at its Enter point.
+        let sets = sprite_sets(&actions);
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0].len(), 1);
+        assert_eq!(sets[0][0].device, layout_device(device(3)));
+    }
+
+    #[test]
+    fn fifth_enter_busy_at_cap() {
+        let env = env_many(&[4, 5, 6]);
+        let mut m = machine();
+        // Four live legs: the room's controller cap (ADR 0011).
+        enter_controlled(&mut m, &env, 2, 1, 0);
+        enter_controlled(&mut m, &env, 3, 2, 0);
+        enter_controlled(&mut m, &env, 4, 3, 0);
+        enter_controlled(&mut m, &env, 5, 4, 0);
+        assert_eq!(m.controlled_count(), MAX_CONTROLLERS);
+        let actions = m.on_input(
+            device(6),
+            &InputMessage::Enter {
+                session: 9,
+                x: 0,
+                y: 0,
+                held_mods: 0,
+            },
+            10,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::SendInputMsg {
+                to: device(6),
+                msg: InputMessage::EnterAnswer {
+                    session: 9,
+                    answer: EnterAnswer::Busy
+                }
+            }]
+        );
+        assert_eq!(m.controlled_count(), MAX_CONTROLLERS);
+    }
+
+    #[test]
+    fn re_enter_from_same_device_replaces_its_leg() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        // A second Enter from the same device with a new session tag
+        // replaces the leg — not a second leg, and not counted at cap.
+        let actions = enter_controlled(&mut m, &env, 2, 56, 10);
+        assert_eq!(m.controlled_count(), 1);
+        assert_eq!(m.leg_session(device(2)), Some(56));
+        assert!(actions.iter().any(|a| matches!(
+            a,
+            ControlAction::SendInputMsg {
+                msg: InputMessage::EnterAnswer {
+                    session: 56,
+                    answer: EnterAnswer::Granted
+                },
+                ..
+            }
+        )));
+        // The stale tag's input is dropped; the live one flows.
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::Wheel {
+                    session: 55,
+                    dx: 0,
+                    dy: -120
+                },
+                20,
+                &env.inputs(),
+            )
+            .is_empty()
+        );
+    }
+
+    /// A floor-holding leg's re-`Enter` replaces it: the old session's
+    /// injected held set comes up and the new `held_mods` seed —
+    /// otherwise mods the controller no longer holds would stay down
+    /// under the dead session tag (ADR 0011 handoff discipline).
+    #[test]
+    fn re_entered_floor_holder_reseeds_held_mods() {
+        let env = Env::new();
+        let mut m = machine();
+        m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 7,
+                x: 10,
+                y: 10,
+                held_mods: MOD_LCTRL,
+            },
+            0,
+            &env.inputs(),
+        );
+        // A second leg so the re-enter doesn't pass through a fresh
+        // floor — device 2 still holds it.
+        enter_controlled(&mut m, &env, 3, 9, 1);
+        assert_eq!(m.floor_holder(), Some(device(2)));
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 8,
+                x: 10,
+                y: 10,
+                held_mods: MOD_RSHIFT,
+            },
+            2,
+            &env.inputs(),
+        );
+        assert_eq!(m.leg_session(device(2)), Some(8));
+        assert_eq!(m.floor_holder(), Some(device(2)));
+        assert!(actions.contains(&ControlAction::ReleaseAll));
+        assert!(actions.contains(&ControlAction::Inject(InputEvent::Key {
+            scan_code: 0,
+            vk: 0xA1,
+            extended: false,
+            down: true,
+        })));
+        assert_eq!(
+            floor_msgs(&actions),
+            vec![
+                (device(2), true, Some(device(2))),
+                (device(3), false, Some(device(2))),
+            ]
+        );
+    }
+
+    /// While the local user holds the floor the badge names the
+    /// earliest leg; when that leg leaves, the name follows the mirror
+    /// to the next leg even though the floor never moved.
+    #[test]
+    fn earliest_leg_end_renames_the_badge_under_local_floor() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 1);
+        // The local user is using the PC: it holds the floor and the
+        // badge mirrors the earliest leg (device 2, "beta").
+        m.on_local_input(key(0x41, true), 10, &env.inputs());
+        assert_eq!(m.floor_holder(), None);
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Leave { session: 55 },
+            20,
+            &env.inputs(),
+        );
+        assert_eq!(m.controlled_count(), 1);
+        assert!(actions.contains(&ControlAction::Badge(Some("gamma".to_string()))));
+    }
+
+    /// Losing the floor notifies; getting it back when the holder
+    /// pauses says so too — the handoff notice promised it would come.
+    #[test]
+    fn floor_regained_notifies_the_controller() {
+        let env = Env::new();
+        let mut m = machine();
+        let session = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Floor {
+                session,
+                active: false,
+                holder: None,
+            },
+            10,
+            &env.inputs(),
+        );
+        assert!(matches!(
+            actions.as_slice(),
+            [ControlAction::EmitNotice(Notice::FloorChanged { .. })]
+        ));
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Floor {
+                session,
+                active: true,
+                holder: Some(device(1)),
+            },
+            20,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![ControlAction::EmitNotice(Notice::FloorRegained {
+                target_name: "beta".to_string()
+            })]
+        );
+    }
+
+    #[test]
+    fn guest_keys_dropped_holder_injects() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 0);
+        // Device 2 moves first: it takes the floor from the long-idle
+        // Local holder.
+        m.on_motion(
+            device(2),
+            MotionDatagram::new(55, 1, 10, 10),
+            10,
+            &env.inputs(),
+        );
+        assert_eq!(m.floor_holder(), Some(device(2)));
+        let key = |session| InputMessage::Key {
+            session,
+            scan_code: 30,
+            vk: 0x41,
+            extended: false,
+            down: true,
+        };
+        // The holder's key injects.
+        assert!(matches!(
+            m.on_input(device(2), &key(55), 20, &env.inputs())
+                .as_slice(),
+            [ControlAction::Inject(InputEvent::Key { .. })]
+        ));
+        // The guest's keys, buttons and wheel drop at the door —
+        // nothing it sent can get stuck (ADR 0011).
+        assert!(
+            m.on_input(device(3), &key(77), 21, &env.inputs())
+                .is_empty()
+        );
+        assert!(
+            m.on_input(
+                device(3),
+                &InputMessage::Button {
+                    session: 77,
+                    button: 1,
+                    down: true,
+                    x: 1,
+                    y: 1
+                },
+                22,
+                &env.inputs(),
+            )
+            .is_empty()
+        );
+        assert!(
+            m.on_input(
+                device(3),
+                &InputMessage::Wheel {
+                    session: 77,
+                    dx: 0,
+                    dy: -120
+                },
+                23,
+                &env.inputs(),
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn guest_motion_moves_its_sprite_without_the_floor() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 0);
+        m.on_motion(
+            device(2),
+            MotionDatagram::new(55, 1, 10, 10),
+            10,
+            &env.inputs(),
+        );
+        // Device 3 moves inside the hold window: no floor, no inject —
+        // just a sprite update carrying its new position and name.
+        let actions = m.on_motion(
+            device(3),
+            MotionDatagram::new(77, 1, 300, 300),
+            100,
+            &env.inputs(),
+        );
+        assert_eq!(m.floor_holder(), Some(device(2)));
+        assert_eq!(
+            actions,
+            vec![ControlAction::SyncGuests(vec![
+                yoink_platform::GuestSprite {
+                    device: layout_device(device(3)),
+                    name: "gamma".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(3))),
+                    x: 300,
+                    y: 300,
+                }
+            ])]
+        );
+    }
+
+    #[test]
+    fn floor_handoff_when_holder_goes_idle() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 0);
+        m.on_motion(
+            device(2),
+            MotionDatagram::new(55, 1, 10, 10),
+            100,
+            &env.inputs(),
+        );
+        // Inside the hold, device 3's motion stays a sprite.
+        let actions = m.on_motion(
+            device(3),
+            MotionDatagram::new(77, 1, 200, 200),
+            2_000,
+            &env.inputs(),
+        );
+        assert_eq!(floor_msgs(&actions), Vec::new());
+        assert_eq!(m.floor_holder(), Some(device(2)));
+        // The holder went quiet past HANDOFF_IDLE_MS and the hold ran
+        // out: the next guest to move takes the floor (ADR 0011). The
+        // outgoing holder's injected set releases first, both sessions
+        // hear the ruling, and device 2 becomes a sprite.
+        let actions = m.on_motion(
+            device(3),
+            MotionDatagram::new(77, 2, 300, 300),
+            3_500,
+            &env.inputs(),
+        );
+        assert_eq!(m.floor_holder(), Some(device(3)));
+        assert_eq!(actions[0], ControlAction::ReleaseAll);
+        assert_eq!(
+            floor_msgs(&actions),
+            vec![
+                (device(2), false, Some(device(3))),
+                (device(3), true, Some(device(3))),
+            ]
+        );
+        let sets = sprite_sets(&actions);
+        assert_eq!(
+            sets,
+            vec![vec![yoink_platform::GuestSprite {
+                device: layout_device(device(2)),
+                name: "beta".to_string(),
+                color: yoink_platform::guest_color(&layout_device(device(2))),
+                x: 10,
+                y: 10,
+            }]]
+        );
+        // The takeover motion itself injects at the end.
+        assert_eq!(
+            actions.last(),
+            Some(&ControlAction::Inject(InputEvent::MouseMove {
+                x: 300,
+                y: 300
+            }))
+        );
+        // The new holder's keys inject; the old holder's drop.
+        let key = |session| InputMessage::Key {
+            session,
+            scan_code: 30,
+            vk: 0x41,
+            extended: false,
+            down: true,
+        };
+        assert!(
+            !m.on_input(device(3), &key(77), 3_600, &env.inputs())
+                .is_empty()
+        );
+        assert!(
+            m.on_input(device(2), &key(55), 3_600, &env.inputs())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn floor_hold_blocks_the_snatch_back() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 0);
+        m.on_motion(
+            device(2),
+            MotionDatagram::new(55, 1, 10, 10),
+            0,
+            &env.inputs(),
+        );
+        // Handoff to 3 at 4000: hold restarts, so 2 cannot immediately
+        // snatch it back even while 3 pauses briefly.
+        m.on_motion(
+            device(3),
+            MotionDatagram::new(77, 1, 200, 200),
+            4_000,
+            &env.inputs(),
+        );
+        assert_eq!(m.floor_holder(), Some(device(3)));
+        let actions = m.on_motion(
+            device(2),
+            MotionDatagram::new(55, 2, 50, 50),
+            5_000,
+            &env.inputs(),
+        );
+        assert_eq!(m.floor_holder(), Some(device(3)));
+        assert_eq!(floor_msgs(&actions), Vec::new());
+    }
+
+    #[test]
+    fn local_input_preempts_the_floor_at_once() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 0);
+        m.on_motion(
+            device(2),
+            MotionDatagram::new(55, 1, 10, 10),
+            100,
+            &env.inputs(),
+        );
+        // Physical input on the target takes the floor immediately —
+        // no idle or hold wait — releasing the holder's injected set.
+        let actions = m.on_local_input(key(0x41, true), 1_000, &env.inputs());
+        assert_eq!(m.floor_holder(), None);
+        assert_eq!(actions[0], ControlAction::ReleaseAll);
+        assert_eq!(
+            floor_msgs(&actions),
+            vec![(device(2), false, None), (device(3), false, None),]
+        );
+        // While the local user keeps using it, guest motion stays a
+        // sprite; once local goes quiet and the hold expires the floor
+        // passes again.
+        let actions = m.on_motion(
+            device(3),
+            MotionDatagram::new(77, 1, 9, 9),
+            2_000,
+            &env.inputs(),
+        );
+        assert_eq!(floor_msgs(&actions), Vec::new());
+        let actions = m.on_motion(
+            device(3),
+            MotionDatagram::new(77, 2, 9, 9),
+            4_200,
+            &env.inputs(),
+        );
+        assert_eq!(m.floor_holder(), Some(device(3)));
+        assert_eq!(
+            floor_msgs(&actions),
+            vec![
+                (device(2), false, Some(device(3))),
+                (device(3), true, Some(device(3))),
+            ]
+        );
+    }
+
+    #[test]
+    fn legs_expire_and_leave_independently() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 10);
+        // A silent leg hits the lease alone: Leave out, its sprite
+        // gone, the other leg untouched (it still has 5 ms of lease).
+        let actions = m.tick(SESSION_LEASE_MS + 5, &env.inputs());
+        assert_eq!(leave_to(&actions), Some(device(2)));
+        assert_eq!(m.controlled_count(), 1);
+        assert!(matches!(
+            m.phase(),
+            ControlPhase::ControlledBy { controller, .. } if controller == device(3)
+        ));
+        // The survivor's orderly Leave ends the phase.
+        let actions = m.on_input(
+            device(3),
+            &InputMessage::Leave { session: 77 },
+            SESSION_LEASE_MS + 20,
+            &env.inputs(),
+        );
+        assert_eq!(
+            actions,
+            vec![
+                ControlAction::ReleaseAll,
+                ControlAction::Badge(None),
+                ControlAction::SyncGuests(Vec::new()),
+            ]
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+    }
+
+    #[test]
+    fn inject_blocked_ends_every_leg() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        enter_controlled(&mut m, &env, 3, 77, 0);
+        // Blocked injection is device-level: every session ends, each
+        // controller hears the fault (ADR 0011 fail-open).
+        let actions = m.on_inject_blocked();
+        let faults: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                ControlAction::SendInputMsg {
+                    to,
+                    msg: InputMessage::Fault { session, .. },
+                } => Some((*to, *session)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(faults, vec![(device(2), 55), (device(3), 77)]);
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SyncGuests(g) if g.is_empty()))
+        );
+    }
+
+    #[test]
+    fn floor_ruling_updates_the_remote_leg() {
+        let env = Env::new();
+        // Controller side: the target's Floor ruling lands on our
+        // Remote leg's floor field and surfaces the guest notice once.
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        assert_eq!(m.remote_floor(), Some(RemoteFloor::Active));
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Floor {
+                session: s,
+                active: false,
+                holder: Some(device(3)),
+            },
+            10,
+            &env.inputs(),
+        );
+        assert_eq!(m.remote_floor(), Some(RemoteFloor::GuestPeer(device(3))));
+        assert_eq!(
+            actions,
+            vec![ControlAction::EmitNotice(Notice::FloorChanged {
+                holder_name: "gamma".to_string()
+            })]
+        );
+        // A repeat ruling repeats no notice; a late one for a dead
+        // session drops untouched (I8).
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::Floor {
+                    session: s,
+                    active: false,
+                    holder: Some(device(3)),
+                },
+                20,
+                &env.inputs(),
+            )
+            .is_empty()
+        );
+        assert!(
+            m.on_input(
+                device(2),
+                &InputMessage::Floor {
+                    session: s + 99,
+                    active: true,
+                    holder: None,
+                },
+                30,
+                &env.inputs(),
+            )
+            .is_empty()
+        );
+        // The target's local user holds it: GuestLocal.
+        m.on_input(
+            device(2),
+            &InputMessage::Floor {
+                session: s,
+                active: false,
+                holder: None,
+            },
+            40,
+            &env.inputs(),
+        );
+        assert_eq!(m.remote_floor(), Some(RemoteFloor::GuestLocal));
     }
 }

@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use yoink_layout::PxPoint;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
-    HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent, InputHeartbeat,
-    InputInjector, MapPlacement, MapScene, MouseButton, SessionBadge, SessionEvent, SessionEvents,
-    TopologyOverlay,
+    GuestSprite, HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent,
+    InputHeartbeat, InputInjector, MapPlacement, MapScene, MouseButton, SessionBadge, SessionEvent,
+    SessionEvents, TopologyOverlay,
 };
 
 /// Locks `mutex`, recovering it if a holder panicked: the scripted
@@ -489,6 +489,9 @@ struct OverlayState {
     cursors: Vec<(f32, f32)>,
     /// Every placement applied, in order.
     placements: Vec<MapPlacement>,
+    /// Every guest-sprite set `set_guests` was called with, in order
+    /// (phase-3b §P3b-C).
+    guests: Vec<Vec<GuestSprite>>,
     /// `show` calls.
     shows: u32,
     /// `hide` calls.
@@ -525,6 +528,12 @@ impl FakeOverlay {
     /// Every placement applied, in order.
     pub fn placements(&self) -> Vec<MapPlacement> {
         lock(&self.state).placements.clone()
+    }
+
+    /// Every guest-sprite set the fake was given, in order (phase-3b
+    /// §P3b-C); the latest is what would be drawn.
+    pub fn guests(&self) -> Vec<Vec<GuestSprite>> {
+        lock(&self.state).guests.clone()
     }
 
     /// `show` calls so far.
@@ -566,6 +575,10 @@ impl TopologyOverlay for FakeOverlay {
 
     fn set_placement(&mut self, placement: MapPlacement) {
         lock(&self.state).placements.push(placement);
+    }
+
+    fn set_guests(&mut self, guests: Vec<GuestSprite>) {
+        lock(&self.state).guests.push(guests);
     }
 }
 

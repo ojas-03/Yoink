@@ -29,10 +29,11 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DC_BRUSH, DC_PEN, DeleteObject, Ellipse, EndPaint, FillRect,
-    GetMonitorInfoW, GetStockObject, HDC, HGDIOBJ, InvalidateRect, LineTo,
+    BeginPaint, CreateSolidBrush, DC_BRUSH, DC_PEN, DEFAULT_GUI_FONT, DeleteObject, Ellipse,
+    EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HDC, HGDIOBJ, InvalidateRect, LineTo,
     MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, MoveToEx, NULL_BRUSH, NULL_PEN,
-    PAINTSTRUCT, Rectangle, SelectObject, SetDCBrushColor, SetDCPenColor,
+    PAINTSTRUCT, Polygon, Rectangle, SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor,
+    SetTextColor, TextOutW,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -49,10 +50,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use yoink_platform::{InputError, MapPlacement, MapRect, MapScene, TopologyOverlay};
+use yoink_platform::{GuestSprite, InputError, MapPlacement, MapRect, MapScene, TopologyOverlay};
 
 /// The overlay's class name.
 const OVERLAY_CLASS: PCWSTR = w!("Yoink.TopologyOverlay");
+/// The guest-cursor sprite's class name (phase-3b §P3b-C).
+const GUEST_CLASS: PCWSTR = w!("Yoink.GuestSprite");
 /// Opacity out of 255: readable, yet the screen shows through.
 const OVERLAY_ALPHA: u8 = 224;
 /// Fill and ink colours (`0x00BBGGRR`).
@@ -84,6 +87,12 @@ const WM_OVERLAY_UPDATE: u32 = WM_APP + 2;
 /// topmost window cannot settle above the map for long.
 const TOPMOST_TIMER: usize = 1;
 const TOPMOST_MS: u32 = 1_000;
+/// A guest sprite's size in 96-dpi px: a small arrow plus the device
+/// name beside it (phase-3b §P3b-C).
+const GUEST_W: i32 = 132;
+const GUEST_H: i32 = 22;
+/// Most label characters drawn; longer device names truncate.
+const GUEST_LABEL_MAX: usize = 24;
 
 /// `px` 96-dpi pixels at `dpi`, rounded.
 fn scale(px: i32, dpi: u32) -> i32 {
@@ -151,6 +160,8 @@ trait OverlayOs {
     fn set_cursor(&mut self, x: f32, y: f32);
     /// Repositions the map.
     fn set_placement(&mut self, placement: MapPlacement);
+    /// Replaces the guest-sprite set (phase-3b §P3b-C).
+    fn set_guests(&mut self, guests: Vec<GuestSprite>);
 }
 
 /// The overlay's lifecycle: `shown` is whether the map is on screen.
@@ -193,6 +204,10 @@ impl<O: OverlayOs> OverlayLifecycle<O> {
 
     fn set_placement(&mut self, placement: MapPlacement) {
         self.os.set_placement(placement);
+    }
+
+    fn set_guests(&mut self, guests: Vec<GuestSprite>) {
+        self.os.set_guests(guests);
     }
 }
 
@@ -239,6 +254,10 @@ impl TopologyOverlay for WinTopologyOverlay {
     fn set_placement(&mut self, placement: MapPlacement) {
         self.0.set_placement(placement);
     }
+
+    fn set_guests(&mut self, guests: Vec<GuestSprite>) {
+        self.0.set_guests(guests);
+    }
 }
 
 /// Everything the window needs to draw, last-write-wins. Written by the
@@ -253,6 +272,8 @@ struct WantedState {
     cursor: Option<(f32, f32)>,
     /// Where on screen the map sits.
     placement: MapPlacement,
+    /// The guest cursors to draw (phase-3b §P3b-C), empty for none.
+    guests: Vec<GuestSprite>,
 }
 
 /// The shared [`WantedState`].
@@ -330,8 +351,9 @@ impl OverlayOs for OverlayThread {
         let _ = self.request(|w| {
             w.shown = false;
             // The next session's dot must not paint where the last one
-            // rested before its first move arrives.
+            // rested before its first move arrives — nor its guests.
             w.cursor = None;
+            w.guests.clear();
         });
     }
 
@@ -345,6 +367,10 @@ impl OverlayOs for OverlayThread {
 
     fn set_placement(&mut self, placement: MapPlacement) {
         let _ = self.request(|w| w.placement = placement);
+    }
+
+    fn set_guests(&mut self, guests: Vec<GuestSprite>) {
+        let _ = self.request(|w| w.guests = guests);
     }
 }
 
@@ -366,12 +392,24 @@ impl Drop for OverlayThread {
     }
 }
 
+/// One live guest-sprite window (phase-3b §P3b-C): the `HWND` as an
+/// integer (not `Send`) and the sprite it currently draws, so updates
+/// for the same device move the window instead of churning it.
+struct GuestWin {
+    /// The window, as an integer.
+    hwnd: isize,
+    /// What it draws — colour, label, position.
+    sprite: GuestSprite,
+}
+
 /// What the window proc needs, owned by the overlay thread: the shared
 /// wanted state plus the newest copy of it the window applied.
 struct Painter {
     wanted: Wanted,
     /// What the window currently shows.
     applied: WantedState,
+    /// The live guest-sprite windows, one per drawn guest.
+    guests: Vec<GuestWin>,
 }
 
 thread_local! {
@@ -395,20 +433,20 @@ fn with_painter<R>(f: impl FnOnce(&mut Painter) -> R) -> Option<R> {
         .flatten()
 }
 
-/// Registers the class once per process.
-fn ensure_class(hinst: HINSTANCE) -> Result<(), u32> {
-    static REGISTERED: AtomicBool = AtomicBool::new(false);
-    if REGISTERED.load(Ordering::SeqCst) {
-        return Ok(());
-    }
+/// Registers one window class, tolerating a racing registration.
+fn register_class(
+    hinst: HINSTANCE,
+    name: PCWSTR,
+    proc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
+) -> Result<(), u32> {
     let class = WNDCLASSW {
-        lpfnWndProc: Some(overlay_wnd_proc),
+        lpfnWndProc: proc,
         hInstance: hinst,
-        lpszClassName: OVERLAY_CLASS,
+        lpszClassName: name,
         ..Default::default()
     };
-    // SAFETY: `class` is fully initialised; the name is static and
-    // `overlay_wnd_proc` matches `WNDPROC`.
+    // SAFETY: `class` is fully initialised; the name is static and the
+    // proc matches `WNDPROC`.
     if unsafe { RegisterClassW(&class) } == 0 {
         let code = last_error();
         // A racing registration won: its class is identical.
@@ -416,6 +454,17 @@ fn ensure_class(hinst: HINSTANCE) -> Result<(), u32> {
             return Err(code);
         }
     }
+    Ok(())
+}
+
+/// Registers both classes once per process.
+fn ensure_class(hinst: HINSTANCE) -> Result<(), u32> {
+    static REGISTERED: AtomicBool = AtomicBool::new(false);
+    if REGISTERED.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    register_class(hinst, OVERLAY_CLASS, Some(overlay_wnd_proc))?;
+    register_class(hinst, GUEST_CLASS, Some(guest_wnd_proc))?;
     REGISTERED.store(true, Ordering::SeqCst);
     Ok(())
 }
@@ -475,6 +524,7 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
         *slot.borrow_mut() = Some(Painter {
             wanted,
             applied: WantedState::default(),
+            guests: Vec::new(),
         });
     });
     // SAFETY: `GetCurrentThreadId` has no preconditions.
@@ -492,14 +542,25 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
             }
         }
     }
+    // The guest windows go with the map: created on this thread,
+    // destroyed once each here.
+    let guest_hwnds = with_painter(|p| p.guests.drain(..).map(|g| g.hwnd).collect::<Vec<_>>())
+        .unwrap_or_default();
+    for g in guest_hwnds {
+        // SAFETY: each `HWND` is a live window owned by this thread.
+        let _ = unsafe { DestroyWindow(HWND(g as _)) };
+    }
     // SAFETY: created on this thread and destroyed exactly once; the
     // timer dies with the window.
     let _ = unsafe { DestroyWindow(hwnd) };
 }
 
 /// Applies the wanted state: shows and places the map (re-layout when
-/// the placement moved), repaints the scene and cursor, or hides it.
+/// the placement moved), repaints the scene and cursor, or hides it —
+/// then reconciles the guest-sprite windows, which live independently
+/// of the map's shown state (they draw whenever sessions say so).
 fn update(hwnd: HWND) {
+    sync_guest_windows();
     let change = with_painter(|p| {
         let wanted = p
             .wanted
@@ -699,6 +760,199 @@ fn last_error() -> u32 {
     unsafe { GetLastError() }.0
 }
 
+/// `0xRRGGBB` (the palette) to a `COLORREF` (`0x00BBGGRR`).
+fn palette_color(rrggbb: u32) -> COLORREF {
+    COLORREF(((rrggbb & 0xFF) << 16) | (rrggbb & 0xFF00) | ((rrggbb >> 16) & 0xFF))
+}
+
+/// Reconciles the live guest windows against `wanted.guests`
+/// (phase-3b §P3b-C): one small layered window per guest device —
+/// a device with a window is moved and repainted, a device without
+/// gets one, a window whose device is gone is destroyed. Runs on the
+/// overlay thread, so every `HWND` it makes it also destroys.
+fn sync_guest_windows() {
+    let wanted = with_painter(|p| {
+        p.wanted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .guests
+            .clone()
+    })
+    .unwrap_or_default();
+
+    // Drop windows whose device left the set.
+    let dead = with_painter(|p| {
+        let (keep, gone): (Vec<_>, Vec<_>) = p
+            .guests
+            .drain(..)
+            .partition(|g| wanted.iter().any(|w| w.device == g.sprite.device));
+        p.guests = keep;
+        gone.into_iter().map(|g| g.hwnd).collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    for hwnd in dead {
+        // SAFETY: `hwnd` is a live window owned by this thread.
+        let _ = unsafe { DestroyWindow(HWND(hwnd as _)) };
+    }
+
+    for sprite in &wanted {
+        // Same device: refresh the sprite the window draws.
+        let found = with_painter(|p| {
+            p.guests
+                .iter_mut()
+                .find(|g| g.sprite.device == sprite.device)
+                .map(|g| {
+                    let same = g.sprite == *sprite;
+                    g.sprite = sprite.clone();
+                    (g.hwnd, same)
+                })
+        })
+        .flatten();
+        match found {
+            Some((hwnd, same)) => {
+                // SAFETY: `hwnd` is a live window owned by this thread.
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd as _),
+                        Some(HWND_TOPMOST),
+                        sprite.x,
+                        sprite.y,
+                        0,
+                        0,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    if !same {
+                        let _ = InvalidateRect(Some(HWND(hwnd as _)), None, true);
+                    }
+                }
+            }
+            None => {
+                if let Some(g) = create_guest_window(sprite) {
+                    let _ = with_painter(|p| p.guests.push(g));
+                }
+            }
+        }
+    }
+}
+
+/// Creates one shown guest-sprite window for `sprite` on the calling
+/// (overlay) thread. `None` on any failure — cosmetic, never fatal.
+fn create_guest_window(sprite: &GuestSprite) -> Option<GuestWin> {
+    // SAFETY: a null module name returns this executable's handle.
+    let hinst: HINSTANCE = unsafe { GetModuleHandleW(PCWSTR::null()) }.ok()?.into();
+    ensure_class(hinst).ok()?;
+    // SAFETY: the class is registered; created at the sprite's screen
+    // position, shown by the WS_EX flags — a popup needs no ShowWindow.
+    // Destroyed by `run`/the next `sync_guest_windows` on this thread.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            GUEST_CLASS,
+            w!("Yoink"),
+            WS_POPUP,
+            sprite.x,
+            sprite.y,
+            GUEST_W,
+            GUEST_H,
+            None,
+            None,
+            Some(hinst),
+            None,
+        )
+    }
+    .ok()?;
+    // SAFETY: `hwnd` is live and layered; sprites draw fully opaque.
+    if unsafe { SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA) }.is_err() {
+        // SAFETY: created above on this thread, destroyed once.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return None;
+    }
+    Some(GuestWin {
+        hwnd: hwnd.0 as isize,
+        sprite: sprite.clone(),
+    })
+}
+
+/// Paints a guest sprite (phase-3b §P3b-C): the palette arrow at the
+/// window's origin — the cursor point itself — and the device name to
+/// its right on the same colour. Small and opaque; clicks pass through.
+fn paint_guest(hwnd: HWND) {
+    let Some(sprite) = with_painter(|p| {
+        p.guests
+            .iter()
+            .find(|g| g.hwnd == hwnd.0 as isize)
+            .map(|g| g.sprite.clone())
+    })
+    .flatten() else {
+        return;
+    };
+    let mut ps = PAINTSTRUCT::default();
+    // SAFETY: a paint cycle on our own window in its WM_PAINT. Brushes
+    // created here are deleted before `EndPaint`; the font is a stock
+    // object, only selected and restored.
+    unsafe {
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let mut rc = RECT::default();
+        let _ = GetClientRect(hwnd, &mut rc);
+        let ink = palette_color(sprite.color);
+
+        // Arrow: the classic cursor wedge, tip at the window origin.
+        let arrow = [
+            POINT { x: 1, y: 1 },
+            POINT { x: 1, y: 15 },
+            POINT { x: 5, y: 11 },
+            POINT { x: 8, y: 18 },
+            POINT { x: 10, y: 17 },
+            POINT { x: 7, y: 10 },
+            POINT { x: 12, y: 10 },
+        ];
+        let brush = CreateSolidBrush(ink);
+        if !brush.is_invalid() {
+            let old = SelectObject(hdc, HGDIOBJ::from(brush));
+            SelectObject(hdc, GetStockObject(NULL_PEN));
+            let _ = Polygon(hdc, &arrow);
+            SelectObject(hdc, old);
+            let _ = DeleteObject(HGDIOBJ::from(brush));
+        }
+
+        // The device name, vertically centred beside the arrow.
+        let label: Vec<u16> = {
+            let s: String = sprite.name.chars().take(GUEST_LABEL_MAX).collect();
+            s.encode_utf16().collect()
+        };
+        let old_font = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+        let _ = SetBkMode(hdc, windows::Win32::Graphics::Gdi::TRANSPARENT);
+        SetTextColor(hdc, ink);
+        let _ = TextOutW(hdc, 15, 3, &label);
+        SelectObject(hdc, old_font);
+
+        let _ = EndPaint(hwnd, &ps);
+    }
+}
+
+unsafe extern "system" fn guest_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    catch_unwind(AssertUnwindSafe(|| {
+        match msg {
+            WM_PAINT => paint_guest(hwnd),
+            WM_ERASEBKGND => return LRESULT(1),
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+            WM_NCHITTEST => return LRESULT(HTTRANSPARENT as isize),
+            WM_CLOSE => {}
+            // SAFETY: forwards this message unchanged to the default proc.
+            _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+        LRESULT(0)
+    }))
+    // A panic is contained (I5); the message still gets default handling.
+    // SAFETY: forwards this message unchanged to the default proc.
+    .unwrap_or_else(|_| unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) })
+}
+
 unsafe extern "system" fn overlay_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -770,6 +1024,7 @@ mod tests {
         Scene(usize, usize),
         Cursor(f32, f32),
         Placement(MapPlacement),
+        Guests(usize),
         Destroy,
     }
 
@@ -811,6 +1066,10 @@ mod tests {
 
         fn set_placement(&mut self, placement: MapPlacement) {
             self.log.borrow_mut().push(Call::Placement(placement));
+        }
+
+        fn set_guests(&mut self, guests: Vec<GuestSprite>) {
+            self.log.borrow_mut().push(Call::Guests(guests.len()));
         }
     }
 

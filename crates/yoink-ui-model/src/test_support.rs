@@ -40,6 +40,7 @@ pub(crate) fn snapshot() -> Snapshot {
         layout: yoink_layout::Layout::default(),
         broken_links: Vec::new(),
         control: ControlState::Local,
+        floor: yoink_core::FloorState::Holder,
         cursor_locked: false,
         remote_session: false,
         settings: Settings {
