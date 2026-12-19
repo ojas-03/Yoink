@@ -15,7 +15,9 @@ use toml::{Table, Value};
 use yoink_platform::{
     AppPaths, Clock, Hotkey, PersistenceError, atomic_write, quarantine_corrupt_file, read_bounded,
 };
-use yoink_proto::{CertFingerprint, DeviceId, RoomId, WireLayout, check_layout};
+use yoink_proto::{
+    CertFingerprint, DeviceId, MAX_SUCCESSION_CANDIDATES, RoomId, WireLayout, check_layout,
+};
 
 /// The `config.toml` format version this build writes. Older versions are
 /// migrated on load; newer ones are treated as corrupt.
@@ -117,6 +119,20 @@ impl Default for PersistedSettings {
     }
 }
 
+/// A device in a saved room's host chain that is tried when the recorded
+/// host does not answer (ADR 0009 §1.9).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedHost {
+    /// The device's id.
+    pub device_id: DeviceId,
+    /// The certificate the room proved for it.
+    pub cert_fp: CertFingerprint,
+    /// Its display name.
+    pub name: String,
+    /// Where it was last reached, most recent first.
+    pub last_addrs: Vec<SocketAddr>,
+}
+
 /// A room this device joined before and can rejoin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SavedRoom {
@@ -134,6 +150,11 @@ pub struct SavedRoom {
     pub last_addrs: Vec<SocketAddr>,
     /// Rejoin automatically when the host is seen.
     pub auto_rejoin: bool,
+    /// The room's host chain after the recorded host, tried in order on a
+    /// saved-room join (ADR 0009 §1.9). Files written before reclaim have
+    /// no key; they load as an empty list.
+    #[serde(default)]
+    pub fallback_hosts: Vec<SavedHost>,
 }
 
 /// The on-disk shape of `layouts.json` (spec 3.9, decision 1.5): the
@@ -383,6 +404,17 @@ fn validate_rooms(rooms: &[SavedRoom]) -> Result<(), &'static str> {
         if name_too_long(&room.room_name) || name_too_long(&room.host_name) {
             return Err("a room or host name is too long");
         }
+        if room.fallback_hosts.len() > MAX_SUCCESSION_CANDIDATES {
+            return Err("too many fallback hosts for a saved room");
+        }
+        for host in &room.fallback_hosts {
+            if host.last_addrs.len() > MAX_SAVED_ADDRS {
+                return Err("too many addresses for a fallback host");
+            }
+            if name_too_long(&host.name) {
+                return Err("a fallback host name is too long");
+            }
+        }
     }
     Ok(())
 }
@@ -454,6 +486,12 @@ mod tests {
                 "[2001:db8::1]:47100".parse().unwrap(),
             ],
             auto_rejoin: true,
+            fallback_hosts: vec![SavedHost {
+                device_id: DeviceId([n.wrapping_add(1); 32]),
+                cert_fp: CertFingerprint([n ^ 0x0f; 32]),
+                name: "OJAS_LAPTOP".to_string(),
+                last_addrs: vec!["192.168.1.21:47100".parse().unwrap()],
+            }],
         }
     }
 
@@ -569,6 +607,70 @@ mod tests {
         assert_eq!(load_settings(&paths, &clock).unwrap().value, changed);
         assert!(load_saved_rooms(&paths, &clock).unwrap().value.is_empty());
         assert_eq!(entries(&paths.config_dir), ["config.toml", "rooms.json"]);
+    }
+
+    #[test]
+    fn saved_room_fallback_hosts_roundtrip_and_bounds() {
+        let dir = TestDir::new("fallbacks");
+        let paths = dir.app_paths();
+        let clock = FakeClock::new(NOW);
+
+        // The list round-trips exactly (ADR 0009 §1.9).
+        save_saved_rooms(&paths, &[sample_room(1)]).unwrap();
+        let loaded = load_saved_rooms(&paths, &clock).unwrap();
+        assert_eq!(loaded.value, vec![sample_room(1)]);
+        assert_eq!(loaded.quarantined_corrupt, None);
+        assert_eq!(loaded.value[0].fallback_hosts.len(), 1);
+
+        // Over-limit fallback data quarantines the file on load.
+        let mut room = serde_json::to_value(sample_room(1)).unwrap();
+        let host = room["fallback_hosts"][0].clone();
+        room["fallback_hosts"] = (0..=MAX_SUCCESSION_CANDIDATES)
+            .map(|_| host.clone())
+            .collect();
+        let mut addrs = serde_json::to_value(sample_room(1)).unwrap();
+        addrs["fallback_hosts"][0]["last_addrs"] = (0..=MAX_SAVED_ADDRS)
+            .map(|port| serde_json::json!(format!("10.0.0.2:{}", 2000 + port)))
+            .collect();
+        let mut name = serde_json::to_value(sample_room(1)).unwrap();
+        name["fallback_hosts"][0]["name"] = "h".repeat(MAX_PERSISTED_NAME_CHARS + 1).into();
+        for rooms in [room, addrs, name] {
+            let bad = rooms_json_with(&serde_json::json!([rooms]));
+            plant(&paths.rooms_json(), &bad);
+            assert_quarantined(
+                load_saved_rooms(&paths, &clock).unwrap(),
+                &paths.rooms_json(),
+                &bad,
+            );
+        }
+        // And is refused on save without writing.
+        let mut over = sample_room(1);
+        over.fallback_hosts = vec![over.fallback_hosts[0].clone(); MAX_SUCCESSION_CANDIDATES + 1];
+        assert!(matches!(
+            save_saved_rooms(&paths, &[over]),
+            Err(PersistenceError::Serialize(_))
+        ));
+    }
+
+    #[test]
+    fn rooms_json_without_fallback_hosts_loads() {
+        let dir = TestDir::new("no-fallbacks");
+        let paths = dir.app_paths();
+        let clock = FakeClock::new(NOW);
+
+        // A file written before fallback hosts existed has no key; it
+        // loads with an empty list (ADR 0009 §1.9, schema stays v1).
+        let mut room = serde_json::to_value(sample_room(1)).unwrap();
+        room.as_object_mut().unwrap().remove("fallback_hosts");
+        plant(
+            &paths.rooms_json(),
+            &rooms_json_with(&serde_json::json!([room])),
+        );
+        let loaded = load_saved_rooms(&paths, &clock).unwrap();
+        assert_eq!(loaded.quarantined_corrupt, None);
+        assert_eq!(loaded.value.len(), 1);
+        assert!(loaded.value[0].fallback_hosts.is_empty());
+        assert_eq!(loaded.value[0].room_name, "Desk 1");
     }
 
     #[test]

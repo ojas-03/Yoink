@@ -273,6 +273,9 @@ struct Engine {
     pins: PinSet,
     /// The room's certificates from the last `AllowSessionFingerprints`.
     session_fps: BTreeSet<CertFingerprint>,
+    /// The saved-room join's target certificates, pinned for the length
+    /// of the attempt only (ADR 0009 §1.10).
+    join_pins: BTreeSet<CertFingerprint>,
     /// The canonical connection per peer.
     links: LinkRegistry,
     /// The control session on each peer's canonical connection.
@@ -448,6 +451,7 @@ impl Engine {
             accept_task: None,
             pins: PinSet::new(),
             session_fps: BTreeSet::new(),
+            join_pins: BTreeSet::new(),
             links: LinkRegistry::new(local_id),
             sessions: HashMap::new(),
             net_tx,
@@ -476,6 +480,9 @@ impl Engine {
         engine.rebuild_room_machine();
         engine.start_discovery();
         engine.start_endpoint();
+        // A reclaim marker left by the previous run starts a quiet walk
+        // down the room's host chain (ADR 0009 §1.9).
+        engine.startup_reclaim();
         if let Some(displays) = displays {
             engine.displays_task = Some(tokio::spawn(net::watch_displays(
                 displays,
@@ -2997,5 +3004,237 @@ mod tests {
         assert!(!is_trusted(&engine, &joiner));
         assert!(!engine.pins.contains(&joiner.cert_fp));
         assert_eq!(engine.pairings_in_flight, 0);
+    }
+
+    // ----- saved-room join walk and startup reclaim (ADR 0009 §1.9) -----
+
+    /// A member rejoining through its saved room walks the host chain:
+    /// the dead recorded host costs one candidate window, then the
+    /// acting host lets it back in — no code, no approval (ADR 0009
+    /// §1.9).
+    #[test]
+    fn headless_saved_room_rejoin_walks_fallback_hosts() {
+        let host = host();
+        let successor = Device::spawn("successor");
+        let walker = Device::spawn("walker");
+        join_and_approve(&host, &successor, false);
+        // Remembered, so the acting host lets it back in without asking.
+        join_and_approve(&host, &walker, true);
+        // The saved entry carries the chain once the record arrives.
+        let snap = walker.wait(|s| {
+            s.saved_rooms.iter().any(|r| {
+                r.fallback_hosts
+                    .iter()
+                    .any(|f| f.device_id == successor.id())
+            })
+        });
+        let saved = snap.saved_rooms[0].clone();
+        let room_id = saved.room_id;
+        assert_eq!(saved.host_device_id, host.id());
+
+        // The walker leaves; the host dies; the successor promotes.
+        walker.send(Command::LeaveRoom);
+        walker.wait(|s| s.room == RoomState::Idle);
+        let Device { core, events, .. } = host;
+        drop(core);
+        wait_closed(&events);
+        successor.wait(|s| s.room == RoomState::Reconnecting);
+        successor.clock.advance(Duration::from_secs(3));
+        successor.wait(|s| s.room == RoomState::Hosting);
+        drain(&walker.events);
+
+        walker.send(Command::JoinRoom {
+            target: RoomTarget::Saved(room_id),
+            code: None,
+        });
+        walker.wait(|s| s.room == RoomState::Joining);
+        // The recorded host is dead: its candidate window runs out and
+        // the walk lands on the successor.
+        walker.clock.advance(Duration::from_secs(9));
+        let joined = walker.wait(|s| s.room == RoomState::Joined);
+        assert_eq!(joined.roster[0].device_id, successor.id());
+        assert!(joined.roster[0].is_host);
+        assert!(
+            joined
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostChanged { .. }))
+        );
+        // Nobody was ever asked to approve anything.
+        assert!(!drain(&successor.events).iter().any(is_join_requested));
+        successor.wait(|s| s.roster.iter().all(|m| m.online));
+    }
+
+    /// A `create_room` while the quiet startup reclaim still walks the
+    /// chain cancels the attempt instead of raising `AlreadyInRoom`
+    /// (ADR 0009 §1.9). The new room's marker ends the old claim.
+    #[test]
+    fn headless_startup_reclaim_cancelled_by_user_create_room() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+        // Wait until the marker on disk names this device with a chain.
+        host.wait(|s| {
+            s.saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id() && !r.fallback_hosts.is_empty())
+        });
+        // Everyone is gone when the device comes back up.
+        let Device { core, events, .. } = member;
+        drop(core);
+        wait_closed(&events);
+
+        let host = host.restart();
+        // The reclaim attempt runs quietly — visible only as `Joining`.
+        host.wait(|s| s.room == RoomState::Joining);
+        host.send(Command::CreateRoom {
+            name: "Other".into(),
+        });
+        let created = host.wait(|s| s.room == RoomState::Hosting);
+        assert_eq!(created.active_room_name.as_deref(), Some("Other"));
+        // The cancelled attempt left no notice, and the new room's
+        // marker replaced the old room's claim.
+        assert!(created.notices.is_empty());
+        assert_eq!(created.saved_rooms.len(), 1);
+        assert_eq!(created.saved_rooms[0].room_name, "Other");
+        assert_eq!(created.saved_rooms[0].host_device_id, host.id());
+    }
+
+    /// A reclaim marker with nobody left to reclaim from: the quiet
+    /// attempt ends on its own with no notice (ADR 0009 §1.9).
+    #[test]
+    fn headless_startup_reclaim_without_host_stays_idle_silently() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+        host.wait(|s| {
+            s.saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id() && !r.fallback_hosts.is_empty())
+        });
+        let Device { core, events, .. } = member;
+        drop(core);
+        wait_closed(&events);
+
+        let host = host.restart();
+        host.wait(|s| s.room == RoomState::Joining);
+        // Every target's window ends; the chain had no other host.
+        host.clock.advance(Duration::from_secs(30));
+        let idle = host.wait(|s| s.room == RoomState::Idle);
+        assert!(idle.notices.is_empty());
+        assert_eq!(idle.active_room_name, None);
+        // A failed attempt keeps the marker: the room may still revive.
+        assert!(
+            idle.saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id())
+        );
+    }
+
+    /// The headline reclaim (ADR 0009 §1.9): the original host restarts
+    /// on the same data directory — no command is sent — and quietly
+    /// walks its saved host chain back to the room; the acting host
+    /// admits it prompt-free and hands the room back. The reclaim walk,
+    /// marker and quiet attempt are this task's half; the acting host's
+    /// prompt-free reclaim admit and `HostHandover` are T4a's
+    /// (`original_host_join_triggers_immediate_handover_back`), so this
+    /// runs only once the branches merge.
+    #[test]
+    fn headless_original_host_reclaims_automatically_on_startup() {
+        let host = host();
+        let b = Device::spawn("b");
+        let c = Device::spawn("c");
+        join_and_approve(&host, &b, false);
+        join_and_approve(&host, &c, false);
+        // The reclaim marker on disk names this device with the chain.
+        host.wait(|s| {
+            s.saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id() && r.fallback_hosts.len() == 2)
+        });
+
+        // The host leaves: `b` takes over by graceful handover.
+        host.send(Command::LeaveRoom);
+        b.wait(|s| s.room == RoomState::Hosting);
+        c.wait(|s| s.room == RoomState::Joined && s.roster[0].device_id == b.id());
+
+        // A restart on the same data dir sends no command: the marker's
+        // quiet walk reaches `b`, which hands the room back.
+        let host = host.restart();
+        // Members come back online one by one as their links land —
+        // wait for the whole roster to be up, not just the promotion.
+        let hosting =
+            host.wait(|s| s.room == RoomState::Hosting && s.roster.iter().all(|m| m.online));
+        assert_eq!(hosting.active_room_name.as_deref(), Some("Desk"));
+        assert!(hosting.notices.contains(&Notice::HostingAgain));
+        // The acting host is a member again; the other member sees the
+        // original host hosting again (the roster is append-only, so it
+        // sits at the tail).
+        b.wait(|s| s.room == RoomState::Joined);
+        c.wait(|s| {
+            s.roster
+                .iter()
+                .any(|m| m.device_id == host.id() && m.is_host)
+        });
+    }
+
+    /// The layout the acting host committed before handing the room
+    /// back reaches the reclaiming original host — revision ≥ the
+    /// acting host's last — and is persisted to its `layouts.json`
+    /// (ADR 0009 §1.9). Ignored until the T4a hand-back lands, as above.
+    #[test]
+    fn headless_layout_committed_before_handover_reaches_original_host() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+        host.wait(|s| s.layout.positions.len() == 2);
+        host.wait(|s| {
+            s.saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id() && !r.fallback_hosts.is_empty())
+        });
+        let paths = host._dir.app_paths();
+
+        // The host leaves; `member` hosts and commits a layout edit.
+        host.send(Command::LeaveRoom);
+        member.wait(|s| s.room == RoomState::Hosting);
+        let mut edited = member.snap().layout.clone();
+        let member_layout = layout_device(member.id());
+        let moved = {
+            let point = edited.positions.get_mut(&member_layout).unwrap();
+            point.x += 50.0;
+            *point
+        };
+        member.send(Command::ReplaceLayout {
+            base_revision: member.snap().layout.revision,
+            layout: edited,
+        });
+        let committed = member.wait(|s| {
+            s.layout
+                .positions
+                .get(&member_layout)
+                .is_some_and(|p| *p == moved)
+        });
+        let committed_revision = committed.layout.revision;
+
+        // The original host restarts and reclaims: the committed edit
+        // and its revision land on it, and `layouts.json` holds them.
+        let host = host.restart();
+        let hosting =
+            host.wait(|s| s.room == RoomState::Hosting && s.layout.revision >= committed_revision);
+        assert_eq!(hosting.layout.positions.get(&member_layout), Some(&moved));
+        let stored = crate::persistence::load_layout(&paths, host.clock.as_ref())
+            .unwrap()
+            .value
+            .expect("the reclaimed host persisted the layout");
+        assert!(stored.revision >= committed_revision);
+        assert_eq!(
+            stored
+                .positions
+                .iter()
+                .find(|p| p.device == member.id())
+                .map(|p| (p.x, p.y)),
+            Some((moved.x, moved.y))
+        );
     }
 }

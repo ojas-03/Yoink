@@ -36,12 +36,12 @@ use std::sync::Arc;
 use yoink_platform::Clock;
 use yoink_proto::{
     Capabilities, CertFingerprint, ControlMessage, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME,
-    DeviceId, JoinDecision, MAX_MEMBER_ADDRS, MAX_ROOM_DEVICES, RoomId, WireDeviceInfo,
-    WireErrorCode, WireMember, WireRememberedDevice, sanitize_name_or_default,
+    DeviceId, JoinDecision, MAX_MEMBER_ADDRS, MAX_ROOM_DEVICES, MAX_SUCCESSION_CANDIDATES, RoomId,
+    WireDeviceInfo, WireErrorCode, WireMember, WireRememberedDevice, sanitize_name_or_default,
 };
 
 use crate::contract::{Notice, RoomState};
-use crate::persistence::{MAX_SAVED_ADDRS, SavedRoom};
+use crate::persistence::{MAX_SAVED_ADDRS, SavedHost, SavedRoom};
 use crate::succession::{Succession, cap_remembered, next_host, rank_order};
 
 /// A member gives up reconnecting after this long (spec 3.7): long enough
@@ -172,6 +172,15 @@ pub enum RoomAction {
     },
     /// Persist the room so it can be rejoined later.
     SaveRoom(SavedRoom),
+    /// Send `to` the layout catch-up a fresh member needs: the current
+    /// `LayoutSync`, then every stored display report (ADR 0009 §1.9 —
+    /// the reclaiming original host must hold revision N before its
+    /// `HostHandover` lands; the engine post-pass never sees it because
+    /// the step-down has already left `Hosting`).
+    SendLayoutCatchup {
+        /// The member to catch up.
+        to: DeviceId,
+    },
     /// The machine promoted this device to host (ADR 0009 §1.7): the
     /// engine opens a host pairing gate, keeps the layout machine's
     /// history and writes the layout it already holds.
@@ -235,6 +244,37 @@ pub struct ProbeTarget {
     pub addrs: Vec<SocketAddr>,
 }
 
+/// A device a saved-room join may knock on (ADR 0009 §1.9): the recorded
+/// host or one of its `fallback_hosts`, each with the certificate and
+/// addresses the saved room proved for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinTarget {
+    /// The device.
+    pub device: DeviceId,
+    /// The certificate it must prove.
+    pub cert_fp: CertFingerprint,
+    /// Where it was last reached.
+    pub addrs: Vec<SocketAddr>,
+}
+
+/// Member: the walk down a saved room's host chain (ADR 0009 §1.9). Each
+/// target gets [`CANDIDATE_WINDOW_MS`]; a refusal or a dead `HostIs`
+/// marks it tried and the walk moves on.
+struct JoinWalk {
+    /// Every target the saved room knows, in rank order — the recorded
+    /// host first. `HostIs` hints are checked against this list; a
+    /// certificate is never taken from a message (§1.4).
+    known: Vec<JoinTarget>,
+    /// The targets already tried: unreachable, refused, or answered
+    /// "not hosting".
+    tried: BTreeSet<DeviceId>,
+    /// `HostIs` redirects followed so far; capped at [`MAX_HOST_IS_HOPS`].
+    hops: usize,
+    /// A quiet attempt — a startup reclaim or an automatic rejoin —
+    /// ends silently instead of showing a notice (§1.9).
+    quiet: bool,
+}
+
 /// The room lifecycle of this device, for both the host and member roles.
 pub struct RoomMachine {
     /// This device, with a sanitised name.
@@ -277,7 +317,13 @@ pub struct RoomMachine {
     /// Member: the succession walk after losing a host that left a
     /// record; `None` on the plain redial path.
     walk: Option<Walk>,
-    /// Member: whether the engine holds a live control link to `host`,
+    /// Member: the saved-room join walk — the recorded host, then each
+    /// fallback in order (ADR 0009 §1.9); `None` on a plain join.
+    join_walk: Option<JoinWalk>,
+    /// Member: the `remembered` flag of the last `Approved` or
+    /// `RosterSync`, kept so a saved-room rewrite after a record arrives
+    /// does not lose it.
+    saved_remembered: bool,
     /// as its link registry reports it. The early-promotion rule (ADR
     /// 0009 §1.6.5) counts only a link that is really down.
     host_link_up: bool,
@@ -366,6 +412,8 @@ impl RoomMachine {
             expected_room: ANY_ROOM,
             since_ms: 0,
             walk: None,
+            join_walk: None,
+            saved_remembered: false,
             host_link_up: false,
             peer_caps: BTreeMap::new(),
             succession: None,
@@ -568,8 +616,11 @@ impl RoomMachine {
         self.host_link_up = up;
     }
 
-    /// Creates a room hosted by this device. Refused unless `Idle`.
+    /// Creates a room hosted by this device. Refused unless `Idle` — a
+    /// quiet reclaim attempt still running is cancelled instead of
+    /// raising `AlreadyInRoom` (ADR 0009 §1.9).
     pub fn create_room(&mut self, name: &str, port: u16) -> Result<Vec<RoomAction>, Notice> {
+        let mut actions = self.cancel_quiet_join();
         if self.state != RoomState::Idle {
             return Err(Notice::AlreadyInRoom);
         }
@@ -594,20 +645,22 @@ impl RoomMachine {
             addrs: Vec::new(),
             monitors: Vec::new(),
         }];
-        Ok(vec![
-            self.advert(),
-            RoomAction::SaveRoom(self.self_marker()),
-        ])
+        actions.push(self.advert());
+        actions.push(RoomAction::SaveRoom(self.self_marker()));
+        Ok(actions)
     }
 
     /// Starts joining the room hosted by `host`; `room_id` is `None` when
     /// joining by address. The engine then dials and pairs, and calls
-    /// [`RoomMachine::on_control_connected`]. Refused unless `Idle`.
+    /// [`RoomMachine::on_control_connected`]. Refused unless `Idle` — a
+    /// quiet reclaim attempt still running is cancelled instead of
+    /// raising `AlreadyInRoom` (ADR 0009 §1.9).
     pub fn begin_join(
         &mut self,
         room_id: Option<RoomId>,
         host: DeviceId,
     ) -> Result<Vec<RoomAction>, Notice> {
+        let actions = self.cancel_quiet_join();
         if self.state != RoomState::Idle {
             return Err(Notice::AlreadyInRoom);
         }
@@ -618,7 +671,126 @@ impl RoomMachine {
         self.host = Some(host);
         self.expected_room = room_id.unwrap_or(ANY_ROOM);
         self.since_ms = self.clock.now_ms();
-        Ok(Vec::new())
+        Ok(actions)
+    }
+
+    /// Starts joining a saved room through its host chain (ADR 0009
+    /// §1.9): the recorded host first, then each `fallback_hosts` entry
+    /// in order, each getting [`CANDIDATE_WINDOW_MS`]. This device is
+    /// never a target — a marker written while hosting means "I was
+    /// hosting", and a click on it is a reclaim attempt through the
+    /// fallbacks, not a self-join. `quiet` marks an automatic attempt —
+    /// a startup reclaim or auto-rejoin — that ends silently instead of
+    /// raising a notice and yields to a `create_room`/`begin_join`.
+    ///
+    /// The returned [`RoomAction::RetargetHost`] points the host link at
+    /// the first target; the engine pins `cert_fp` for the dial exactly
+    /// as it does on the succession walk.
+    pub fn begin_saved_join(&mut self, room: &SavedRoom, quiet: bool) -> Vec<RoomAction> {
+        let mut actions = self.cancel_quiet_join();
+        if self.state != RoomState::Idle {
+            return actions;
+        }
+        let mut known: Vec<JoinTarget> = Vec::new();
+        let mut push = |device: DeviceId, cert_fp: CertFingerprint, addrs: &[SocketAddr]| {
+            if known.len() > MAX_SUCCESSION_CANDIDATES
+                || device == self.me.id
+                || known.iter().any(|t| t.device == device)
+            {
+                return;
+            }
+            known.push(JoinTarget {
+                device,
+                cert_fp,
+                addrs: cap_addrs(addrs, MAX_SAVED_ADDRS),
+            });
+        };
+        push(room.host_device_id, room.host_cert_fp, &room.last_addrs);
+        for host in &room.fallback_hosts {
+            push(host.device_id, host.cert_fp, &host.last_addrs);
+        }
+        let Some(first) = known.first().cloned() else {
+            // Nobody to dial: a self-marker with no fallbacks, or a
+            // saved room reduced to this device alone.
+            return actions;
+        };
+        self.state = RoomState::Joining;
+        self.expected_room = room.room_id;
+        self.join_walk = Some(JoinWalk {
+            known,
+            tried: BTreeSet::new(),
+            hops: 0,
+            quiet,
+        });
+        actions.extend(self.join_retarget(first));
+        actions
+    }
+
+    /// A quiet reclaim attempt still running is cancelled silently —
+    /// `create_room`/`begin_join` while it runs go ahead (ADR 0009 §1.9).
+    /// The host link it was using is closed.
+    fn cancel_quiet_join(&mut self) -> Vec<RoomAction> {
+        if self.state != RoomState::Joining || !self.join_walk.as_ref().is_some_and(|w| w.quiet) {
+            return Vec::new();
+        }
+        let host = self.host;
+        self.reset();
+        host.map_or_else(Vec::new, |peer| vec![RoomAction::DisconnectPeer { peer }])
+    }
+
+    /// Whether the current `Joining` state is a quiet saved-room walk —
+    /// the engine uses it to stop its reclaim attempt bookkeeping.
+    pub fn quiet_join_active(&self) -> bool {
+        self.state == RoomState::Joining && self.join_walk.as_ref().is_some_and(|w| w.quiet)
+    }
+
+    /// The room a saved-room join walk is dialling into; `None` when no
+    /// walk runs. The engine matches live adverts against it.
+    pub fn saved_join_room(&self) -> Option<RoomId> {
+        (self.state == RoomState::Joining && self.join_walk.is_some()).then_some(self.expected_room)
+    }
+
+    /// A live advert for the room being joined refreshed one target's
+    /// addresses (ADR 0009 §1.9): the advert names the host only by
+    /// fingerprint prefix, so it can update a target the saved room
+    /// already proved, never add one. A target already tried gets
+    /// another chance — its saved addresses may simply have been stale.
+    pub fn refresh_join_addrs(
+        &mut self,
+        host_fp_prefix: &str,
+        addrs: &[SocketAddr],
+    ) -> Vec<RoomAction> {
+        let fresh = cap_addrs(addrs, MAX_SAVED_ADDRS);
+        if fresh.is_empty() {
+            return Vec::new();
+        }
+        let Some(walk) = &mut self.join_walk else {
+            return Vec::new();
+        };
+        let Some(index) = walk
+            .known
+            .iter()
+            .position(|t| t.cert_fp.prefix_hex() == host_fp_prefix)
+        else {
+            return Vec::new();
+        };
+        if walk.known[index].addrs == fresh {
+            return Vec::new();
+        }
+        walk.known[index].addrs = fresh;
+        let target = walk.known[index].clone();
+        if target.device != self.me.id {
+            walk.tried.remove(&target.device);
+        }
+        if self.host != Some(target.device) {
+            return Vec::new();
+        }
+        self.host_addrs = cap_addrs(&target.addrs, MAX_MEMBER_ADDRS);
+        vec![RoomAction::RetargetHost {
+            host: target.device,
+            cert_fp: target.cert_fp,
+            addrs: self.host_addrs.clone(),
+        }]
     }
 
     /// Pairing with the host failed while joining.
@@ -900,6 +1072,13 @@ impl RoomMachine {
                 }
                 Vec::new()
             }
+            // The saved-room join's current target dropped its link: a
+            // dead end; the walk moves to the next fallback. A past
+            // target's stale link — targets disconnect after refusing —
+            // is filtered by the `host != peer` guard above (§1.9).
+            RoomState::Joining if self.join_walk.is_some() => {
+                self.join_target_failed(peer, Notice::DisconnectedTimeout)
+            }
             // The host went away before answering: report it as a lost
             // connection rather than a refusal.
             RoomState::Joining => self.fail(Notice::DisconnectedTimeout, false),
@@ -912,6 +1091,18 @@ impl RoomMachine {
         let elapsed = self.clock.now_ms().saturating_sub(self.since_ms);
         match self.state {
             RoomState::Hosting => self.host_tick(),
+            // A saved-room join target gets one candidate window to
+            // answer before the walk moves on (ADR 0009 §1.9).
+            RoomState::Joining if self.join_walk.is_some() => {
+                if elapsed >= CANDIDATE_WINDOW_MS {
+                    match self.host {
+                        Some(target) => self.join_target_failed(target, Notice::JoinTimedOut),
+                        None => self.join_step(Notice::JoinTimedOut),
+                    }
+                } else {
+                    Vec::new()
+                }
+            }
             RoomState::Joining if elapsed >= JOIN_APPROVAL_TIMEOUT_MS => {
                 self.fail(Notice::JoinTimedOut, true)
             }
@@ -1054,6 +1245,9 @@ impl RoomMachine {
             });
             actions.extend(self.succession_to(to));
         }
+        // The host chain may have changed with the roster: keep the
+        // reclaim marker's `fallback_hosts` current (ADR 0009 §1.9).
+        actions.push(RoomAction::SaveRoom(self.self_marker()));
         actions
     }
 
@@ -1218,6 +1412,7 @@ impl RoomMachine {
             }
             let mut actions = self.host_rejoin(index);
             if reclaims {
+                actions.push(RoomAction::SendLayoutCatchup { to: from });
                 actions.extend(self.step_down(from));
             }
             return actions;
@@ -1239,6 +1434,7 @@ impl RoomMachine {
             self.pending.retain(|p| p.device_id != from);
             let mut actions = self.admit(from, device.cert_fp, name, false);
             if reclaims {
+                actions.push(RoomAction::SendLayoutCatchup { to: from });
                 actions.extend(self.step_down(from));
             }
             return actions;
@@ -1408,12 +1604,17 @@ impl RoomMachine {
                 // successor of a graceful handover is only retried (§1.11).
                 if self.walk.is_some() {
                     self.walk_answer_useless(from)
+                } else if self.join_walk.is_some() {
+                    self.join_target_failed(from, Notice::from_wire_error(code))
                 } else {
                     self.fail(Notice::from_wire_error(code), true)
                 }
             }
             ControlMessage::HostIs { room_id, host } if self.walk.is_some() => {
                 self.host_is(from, room_id, host)
+            }
+            ControlMessage::HostIs { room_id, host } if self.join_walk.is_some() => {
+                self.join_host_is(from, room_id, host)
             }
             // `revision` is carried for forward use; the checks below
             // bind the handover to the sender, the roster and the
@@ -1447,8 +1648,18 @@ impl RoomMachine {
                 {
                     self.last_original_host = Some(record.original_host.id);
                     self.succession = Some(record);
+                    // Members save `fallback_hosts` from each new record
+                    // (ADR 0009 §1.9): rewrite the saved-room entry.
+                    return self
+                        .saved_room()
+                        .map_or_else(Vec::new, |saved| vec![RoomAction::SaveRoom(saved)]);
                 }
                 Vec::new()
+            }
+            // A target of a saved-room join answering `RoomClosed` is a
+            // dead end like any other refusal (ADR 0009 §1.9).
+            ControlMessage::RoomClosed if self.join_walk.is_some() && waiting => {
+                self.join_target_failed(from, Notice::RoomClosedByHost)
             }
             ControlMessage::MemberRemoved { device, .. }
                 if device == self.me.id && self.state != RoomState::Joining =>
@@ -1486,30 +1697,35 @@ impl RoomMachine {
         self.revision = revision;
         self.roster = roster;
         self.expected_room = room_id;
+        self.saved_remembered = remembered;
         // The walk landed: decide the banner while the record that names
         // the original host is still here (ADR 0009 §1.9).
         let reclaim = self
             .succession
             .as_ref()
             .is_some_and(|r| r.original_host.id == host.device_id);
+        // The saved entry is written before the record is cleared: its
+        // `fallback_hosts` come from it, and clearing first would clobber
+        // the on-disk chain with an empty list until the next record
+        // arrives — exactly the window a crash loses the chain in.
+        let saved = self.saved_room();
         self.succession = None;
         self.host_link_up = true;
         // A walk that landed under a different host is announced; landing
         // back on the lost host is just the plain reconnect it was.
         let walk = self.walk.take();
-        let saved = SavedRoom {
-            room_id,
-            room_name: self.room_name.clone(),
-            host_device_id: host.device_id,
-            host_cert_fp: host.cert_fp,
-            host_name: host.name.clone(),
-            last_addrs: cap_addrs(&host.addrs, MAX_SAVED_ADDRS),
-            auto_rejoin: remembered,
-        };
-        let mut actions = vec![self.allow_fingerprints(), RoomAction::SaveRoom(saved)];
-        if let Some(walk) = walk
-            && host.device_id != walk.origin
-        {
+        // A saved-room walk that landed: the banner names a host that is
+        // not the recorded one; a quiet attempt stays silent (§1.9).
+        let join_walk = self.join_walk.take();
+        let mut actions = vec![self.allow_fingerprints()];
+        if let Some(saved) = saved {
+            actions.push(RoomAction::SaveRoom(saved));
+        }
+        let walked_elsewhere = walk.is_some_and(|w| host.device_id != w.origin)
+            || join_walk.as_ref().is_some_and(|w| {
+                !w.quiet && w.known.first().is_some_and(|t| host.device_id != t.device)
+            });
+        if walked_elsewhere {
             actions.push(RoomAction::EmitNotice(if reclaim {
                 Notice::HostReclaimed {
                     host_name: host.name,
@@ -2014,7 +2230,163 @@ impl RoomMachine {
             host_name: self.me.name.clone(),
             last_addrs: Vec::new(),
             auto_rejoin: true,
+            fallback_hosts: self.fallback_hosts(),
         }
+    }
+
+    /// The saved-room entry this room is worth: the recorded host plus
+    /// its host chain (ADR 0009 §1.9). `None` outside a member's room.
+    fn saved_room(&self) -> Option<SavedRoom> {
+        let host_id = self.host?;
+        let host = self.roster.iter().find(|m| m.device_id == host_id)?;
+        Some(SavedRoom {
+            room_id: self.room_id,
+            room_name: self.room_name.clone(),
+            host_device_id: host.device_id,
+            host_cert_fp: host.cert_fp,
+            host_name: host.name.clone(),
+            last_addrs: cap_addrs(&host.addrs, MAX_SAVED_ADDRS),
+            auto_rejoin: self.saved_remembered,
+            fallback_hosts: self.fallback_hosts(),
+        })
+    }
+
+    /// The room's host chain after the current host, for the saved-room
+    /// entry (ADR 0009 §1.9): the original host first — it outranks every
+    /// successor — then the record's other candidates in rank order. This
+    /// device and the recorded host are never listed.
+    fn fallback_hosts(&self) -> Vec<SavedHost> {
+        let Some(record) = &self.succession else {
+            return Vec::new();
+        };
+        let primary = self.host.unwrap_or(self.me.id);
+        let mut fallbacks: Vec<SavedHost> = Vec::new();
+        let mut push = |device: DeviceId| {
+            if fallbacks.len() >= MAX_SUCCESSION_CANDIDATES
+                || device == self.me.id
+                || device == primary
+                || fallbacks.iter().any(|f| f.device_id == device)
+            {
+                return;
+            }
+            if let Some((cert_fp, name, addrs)) = self.known_named(device) {
+                fallbacks.push(SavedHost {
+                    device_id: device,
+                    cert_fp,
+                    name,
+                    last_addrs: cap_addrs(&addrs, MAX_SAVED_ADDRS),
+                });
+            }
+        };
+        push(record.original_host.id);
+        for &candidate in &record.candidates {
+            push(candidate);
+        }
+        fallbacks
+    }
+
+    /// The certificate, name and addresses this room knows `device` by:
+    /// its roster entry, or the succession record's original host (ADR
+    /// 0009 §1.4). Never taken from a message.
+    fn known_named(&self, device: DeviceId) -> Option<(CertFingerprint, String, Vec<SocketAddr>)> {
+        if let Some(member) = self.roster.iter().find(|m| m.device_id == device) {
+            return Some((member.cert_fp, member.name.clone(), member.addrs.clone()));
+        }
+        let record = self.succession.as_ref()?;
+        (record.original_host.id == device).then(|| {
+            (
+                record.original_host.cert_fp,
+                record.original_host.name.clone(),
+                record.original_host_addrs.clone(),
+            )
+        })
+    }
+
+    // ----- saved-room join walk (ADR 0009 §1.9) -----
+
+    /// Member: `peer` — the saved-room join's current target — refused,
+    /// dropped its link or let its window end: it joins `tried` and the
+    /// walk moves on to the next fallback.
+    fn join_target_failed(&mut self, peer: DeviceId, notice: Notice) -> Vec<RoomAction> {
+        if let Some(walk) = &mut self.join_walk {
+            walk.tried.insert(peer);
+        }
+        self.join_step(notice)
+    }
+
+    /// Picks the next join target, skipping every tried device, or ends
+    /// the join when the list ran out.
+    fn join_step(&mut self, notice: Notice) -> Vec<RoomAction> {
+        let next = self.join_walk.as_ref().and_then(|w| {
+            w.known
+                .iter()
+                .find(|t| !w.tried.contains(&t.device))
+                .cloned()
+        });
+        match next {
+            Some(target) => self.join_retarget(target),
+            None => self.join_fail(notice),
+        }
+    }
+
+    /// Member: points the host link at the next join target with a fresh
+    /// [`CANDIDATE_WINDOW_MS`] (ADR 0009 §1.9).
+    fn join_retarget(&mut self, target: JoinTarget) -> Vec<RoomAction> {
+        self.host = Some(target.device);
+        self.host_addrs = cap_addrs(&target.addrs, MAX_MEMBER_ADDRS);
+        self.since_ms = self.clock.now_ms();
+        if let Some(walk) = &mut self.join_walk {
+            walk.tried.insert(target.device);
+        }
+        vec![RoomAction::RetargetHost {
+            host: target.device,
+            cert_fp: target.cert_fp,
+            addrs: self.host_addrs.clone(),
+        }]
+    }
+
+    /// A `HostIs` hint from the join's current target (ADR 0009 §1.9 —
+    /// the same checks as the succession walk's, §1.4): the named host's
+    /// certificate is looked up in the saved room's own targets, never
+    /// taken from the message.
+    fn join_host_is(
+        &mut self,
+        from: DeviceId,
+        room_id: RoomId,
+        hinted: DeviceId,
+    ) -> Vec<RoomAction> {
+        let Some(walk) = &self.join_walk else {
+            return Vec::new();
+        };
+        let (hops_spent, dead_end) = (walk.hops >= MAX_HOST_IS_HOPS, walk.tried.contains(&hinted));
+        // The room must be the one being joined, and the hint must not
+        // name this device, the sender, or a known dead end.
+        if room_id != self.expected_room
+            || hinted == self.me.id
+            || hinted == from
+            || hops_spent
+            || dead_end
+        {
+            return self.join_target_failed(from, Notice::RoomClosedByHost);
+        }
+        let Some(target) = walk.known.iter().find(|t| t.device == hinted).cloned() else {
+            return self.join_target_failed(from, Notice::RoomClosedByHost);
+        };
+        if let Some(walk) = &mut self.join_walk {
+            walk.hops += 1;
+        }
+        self.join_retarget(target)
+    }
+
+    /// The saved-room join found no host: a quiet attempt ends silently,
+    /// a manual join tells the user (ADR 0009 §1.9).
+    fn join_fail(&mut self, notice: Notice) -> Vec<RoomAction> {
+        if self.join_walk.as_ref().is_some_and(|w| w.quiet) {
+            let host = self.host;
+            self.reset();
+            return host.map_or_else(Vec::new, |peer| vec![RoomAction::DisconnectPeer { peer }]);
+        }
+        self.fail(notice, true)
     }
 
     /// Builds the roster from the host's list, or `None` if the list is
@@ -2238,6 +2610,8 @@ mod tests {
                     RoomAction::StartAdvertising(a) => obs.advert = Some(a),
                     RoomAction::StopAdvertising => obs.advert = None,
                     RoomAction::Promoted => {}
+                    // An engine-side effect; `obs.log` already records it.
+                    RoomAction::SendLayoutCatchup { .. } => {}
                     RoomAction::RetargetHost { host, .. } => self.dials.push_back((id, host)),
                 }
             }
@@ -2452,6 +2826,7 @@ mod tests {
                     host_name: "Host".into(),
                     last_addrs: vec![],
                     auto_rejoin: true,
+                    fallback_hosts: vec![],
                 }),
             ]
         );
@@ -2584,6 +2959,9 @@ mod tests {
                     host_name: "Host".into(),
                     last_addrs: vec![addr(1, 1)],
                     auto_rejoin: false,
+                    // No migration speakers here: the record has no
+                    // candidates, so the chain has no fallbacks.
+                    fallback_hosts: vec![],
                 })
             );
             // The host fills in the member's addresses.
@@ -3251,7 +3629,27 @@ mod tests {
             wire.revision = revision + 1;
             ControlMessage::RoomSuccession(wire)
         };
-        assert!(h.mm(a).on_control_message(host, fresh).is_empty());
+        // An accepted record rewrites the saved room's fallback hosts
+        // (§1.9): every candidate but this device, after the recorded
+        // host.
+        assert_eq!(
+            h.mm(a).on_control_message(host, fresh),
+            vec![RoomAction::SaveRoom(SavedRoom {
+                room_id: h.m(a).room_id().unwrap(),
+                room_name: "Room".into(),
+                host_device_id: host,
+                host_cert_fp: fp(1),
+                host_name: "Host".into(),
+                last_addrs: vec![addr(1, 1)],
+                auto_rejoin: false,
+                fallback_hosts: vec![SavedHost {
+                    device_id: ms[1],
+                    cert_fp: fp(3),
+                    name: "PC-3".into(),
+                    last_addrs: vec![addr(3, 1)],
+                }],
+            })]
+        );
         assert_eq!(
             record_of(&h, a),
             Some((held.candidates.clone(), revision + 1))
@@ -3295,9 +3693,27 @@ mod tests {
             assert_eq!(h.m(a).succession(), Some(&held));
         }
         // A subset in rank order is consistent (the others may simply not
-        // speak migration) and replaces the record.
+        // speak migration) and replaces the record — the saved room's
+        // fallback hosts follow it (§1.9).
         let msg = succession_msg(&h, a, |w| w.candidates = vec![a, c]);
-        assert!(h.mm(a).on_control_message(host, msg).is_empty());
+        assert_eq!(
+            h.mm(a).on_control_message(host, msg),
+            vec![RoomAction::SaveRoom(SavedRoom {
+                room_id: h.m(a).room_id().unwrap(),
+                room_name: "Room".into(),
+                host_device_id: host,
+                host_cert_fp: fp(1),
+                host_name: "Host".into(),
+                last_addrs: vec![addr(1, 1)],
+                auto_rejoin: false,
+                fallback_hosts: vec![SavedHost {
+                    device_id: c,
+                    cert_fp: fp(4),
+                    name: "PC-4".into(),
+                    last_addrs: vec![addr(4, 1)],
+                }],
+            })]
+        );
         assert_eq!(h.m(a).succession().unwrap().candidates, vec![a, c]);
     }
 
@@ -4443,5 +4859,297 @@ mod tests {
         assert_eq!(h.state(c), RoomState::Joined);
         assert!(h.member(c, host).is_host);
         assert_eq!(h.state(host), RoomState::Hosting);
+    }
+
+    // ----- saved-room join walk (ADR 0009 §1.9) -----
+
+    /// A saved-room join tries the recorded host, then each fallback:
+    /// a dead recorded host costs one candidate window, then the walk
+    /// lands on the acting host (§1.9). The walker's own entry already
+    /// holds the chain the host's records built.
+    #[test]
+    fn saved_join_walks_fallbacks_after_dead_host() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (a, b) = (ms[0], ms[1]);
+        // b's saved entry names the host with `a` as its only fallback.
+        let saved = h.obs(b).saved.last().unwrap().clone();
+        assert_eq!(saved.host_device_id, host);
+        assert_eq!(saved.fallback_hosts.len(), 1);
+        assert_eq!(saved.fallback_hosts[0].device_id, a);
+
+        // b leaves the room entirely; the host dies; `a` promotes.
+        h.call(b, RoomMachine::leave_room);
+        h.kill(host);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(a), RoomState::Hosting);
+
+        // The dead recorded host gets its window, then the walk lands
+        // on `a`. `b` left the roster when it quit, so `a` prompts its
+        // user before letting it back in.
+        h.call(b, |m| m.begin_saved_join(&saved, false));
+        assert_eq!(h.state(b), RoomState::Joining);
+        h.advance(CANDIDATE_WINDOW_MS);
+        assert_eq!(h.state(b), RoomState::Joining);
+        assert_eq!(h.obs(a).prompts.len(), 1);
+        h.try_call(a, |m| m.answer_join(b, true, false)).unwrap();
+        assert_eq!(h.state(b), RoomState::Joined);
+        assert_eq!(h.m(b).host, Some(a));
+        assert!(h.conns.contains(&key(a, b)));
+        assert!(
+            h.obs(b)
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostChanged { host_name } if host_name == "PC-2"))
+        );
+    }
+
+    /// A join target that refuses is a dead end: the walk moves to the
+    /// next fallback (§1.9).
+    #[test]
+    fn saved_join_denied_target_moves_to_next_and_lands() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let a = ms[0];
+        let joiner = h.add_with_caps(9, "PC-9", MIGRATING);
+        let room_id = h.m(host).room_id().unwrap();
+        // The recorded "host" is member `a`: in the room but not
+        // hosting, so it refuses the knock.
+        let saved = SavedRoom {
+            room_id,
+            room_name: "Room".into(),
+            host_device_id: a,
+            host_cert_fp: fp(2),
+            host_name: "PC-2".into(),
+            last_addrs: vec![addr(2, 1)],
+            auto_rejoin: false,
+            fallback_hosts: vec![SavedHost {
+                device_id: host,
+                cert_fp: fp(1),
+                name: "Host".into(),
+                last_addrs: vec![addr(1, 1)],
+            }],
+        };
+        h.call(joiner, |m| m.begin_saved_join(&saved, false));
+        assert_eq!(h.state(joiner), RoomState::Joining);
+        // `a` refused; the walk moved to `host`, whose user is prompted.
+        // (`prompts` is cumulative: `a`'s own admission was the first.)
+        assert!(h.obs(host).prompts.iter().any(|(d, _, _)| *d == joiner));
+        assert!(h.obs(a).notices.is_empty());
+        h.try_call(host, |m| m.answer_join(joiner, true, false))
+            .unwrap();
+        assert_eq!(h.state(joiner), RoomState::Joined);
+        assert_eq!(h.m(joiner).host, Some(host));
+        // Landing on a fallback, not the recorded host, is announced.
+        assert_eq!(
+            h.obs(joiner).notices,
+            vec![Notice::HostChanged {
+                host_name: "Host".into()
+            }]
+        );
+    }
+
+    /// A `HostIs` hint from the walk's current target is followed only
+    /// when it names a device the saved room already proved (§1.4,
+    /// §1.9); a wrong room, an unknown device or a tried one is a dead
+    /// end for its sender.
+    #[test]
+    fn saved_join_host_is_hint_followed_for_known_target_only() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (a, b) = (ms[0], ms[1]);
+        let room_id = h.m(host).room_id().unwrap();
+        let joiner = h.add_with_caps(9, "PC-9", MIGRATING);
+        // Chain: recorded host `a`, then `b`, then the real `host`.
+        let saved = SavedRoom {
+            room_id,
+            room_name: "Room".into(),
+            host_device_id: a,
+            host_cert_fp: fp(2),
+            host_name: "PC-2".into(),
+            last_addrs: vec![addr(2, 1)],
+            auto_rejoin: false,
+            fallback_hosts: vec![
+                SavedHost {
+                    device_id: b,
+                    cert_fp: fp(3),
+                    name: "PC-3".into(),
+                    last_addrs: vec![addr(3, 1)],
+                },
+                SavedHost {
+                    device_id: host,
+                    cert_fp: fp(1),
+                    name: "Host".into(),
+                    last_addrs: vec![addr(1, 1)],
+                },
+            ],
+        };
+        // Machine-level, no pump: the walk starts on `a` and each
+        // injected `HostIs` is answered on the spot.
+        let actions = h.mm(joiner).begin_saved_join(&saved, false);
+        assert_eq!(
+            actions,
+            vec![RoomAction::RetargetHost {
+                host: a,
+                cert_fp: fp(2),
+                addrs: vec![addr(2, 1)],
+            }]
+        );
+        assert_eq!(h.m(joiner).host, Some(a));
+
+        // A hint naming a device outside the saved chain dead-ends `a`;
+        // the walk moves to `b`.
+        let actions = h.mm(joiner).on_control_message(
+            a,
+            ControlMessage::HostIs {
+                room_id,
+                host: id(7),
+            },
+        );
+        assert_eq!(
+            actions,
+            vec![RoomAction::RetargetHost {
+                host: b,
+                cert_fp: fp(3),
+                addrs: vec![addr(3, 1)],
+            }]
+        );
+
+        // A hint for another room id is ignored the same way: `b` is
+        // spent, the walk moves to `host`.
+        let actions = h.mm(joiner).on_control_message(
+            b,
+            ControlMessage::HostIs {
+                room_id: RoomId([0x77; 16]),
+                host,
+            },
+        );
+        assert_eq!(
+            actions,
+            vec![RoomAction::RetargetHost {
+                host,
+                cert_fp: fp(1),
+                addrs: vec![addr(1, 1)],
+            }]
+        );
+
+        // The real host pointing back at a tried device is the last
+        // dead end: a manual join fails with the refusal's notice.
+        let actions = h
+            .mm(joiner)
+            .on_control_message(host, ControlMessage::HostIs { room_id, host: a });
+        assert_eq!(
+            actions,
+            vec![
+                RoomAction::EmitNotice(Notice::RoomClosedByHost),
+                RoomAction::DisconnectPeer { peer: host },
+            ]
+        );
+        assert_eq!(h.m(joiner).state(), RoomState::Idle);
+    }
+
+    /// A quiet attempt — the startup reclaim — ends silently and yields
+    /// to a user action instead of raising `AlreadyInRoom` (§1.9).
+    #[test]
+    fn quiet_saved_join_fails_silently_and_yields_to_create_room() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let a = ms[0];
+        let saved = h.obs(a).saved.last().unwrap().clone();
+        h.call(a, RoomMachine::leave_room);
+        h.kill(host);
+
+        h.call(a, |m| m.begin_saved_join(&saved, true));
+        assert_eq!(h.state(a), RoomState::Joining);
+        h.advance(CANDIDATE_WINDOW_MS);
+        assert_eq!(h.state(a), RoomState::Idle);
+        assert!(h.obs(a).notices.is_empty());
+
+        h.call(a, |m| m.begin_saved_join(&saved, true));
+        assert_eq!(h.state(a), RoomState::Joining);
+        assert!(h.m(a).quiet_join_active());
+        let actions = h.mm(a).create_room("Mine", PORT).unwrap();
+        assert_eq!(h.state(a), RoomState::Hosting);
+        assert!(
+            actions
+                .iter()
+                .any(|act| matches!(act, RoomAction::DisconnectPeer { peer } if *peer == host))
+        );
+        assert!(h.obs(a).notices.is_empty());
+    }
+
+    /// The reclaim marker names the former host itself: the join skips
+    /// it — a self-join is never dialed — and walks the saved chain
+    /// straight to the acting host (§1.9), which admits it without a
+    /// prompt and hands the room back.
+    #[test]
+    fn self_marker_saved_join_skips_self_and_walks_fallbacks() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let a = ms[0];
+        let marker = h.obs(host).saved.last().unwrap().clone();
+        assert_eq!(marker.host_device_id, host);
+        assert_eq!(marker.fallback_hosts.len(), 1);
+        assert_eq!(marker.fallback_hosts[0].device_id, a);
+
+        // The host leaves, `a` takes over at once; the former host's
+        // restart walks the marker to `a`.
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(a), RoomState::Hosting);
+        let actions = h.mm(host).begin_saved_join(&marker, true);
+        assert_eq!(
+            actions,
+            vec![RoomAction::RetargetHost {
+                host: a,
+                cert_fp: fp(2),
+                addrs: vec![addr(2, 1)],
+            }]
+        );
+        assert_eq!(h.m(host).state(), RoomState::Joining);
+        h.apply(host, actions);
+        h.pump();
+        // The acting host admits the original host unprompted and hands
+        // the room straight back: the former host hosts again, `a`
+        // stays a member, nobody was asked.
+        assert!(h.obs(a).prompts.is_empty());
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert!(h.obs(host).notices.contains(&Notice::HostingAgain));
+        assert_eq!(h.state(a), RoomState::Joined);
+        assert!(h.member(a, host).is_host);
+    }
+
+    /// Members write `fallback_hosts` from each new succession record:
+    /// the room's host chain after the recorded host — the original
+    /// host first, then the other candidates in rank order — never
+    /// themselves and never a non-migration member (§1.9).
+    #[test]
+    fn member_saved_room_tracks_host_chain_from_records() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (a, b) = (ms[0], ms[1]);
+        // The recorded host is primary, so each member's chain holds
+        // only the other candidate.
+        for (member, other) in [(a, b), (b, a)] {
+            let saved = h.obs(member).saved.last().unwrap();
+            assert_eq!(saved.host_device_id, host);
+            assert_eq!(
+                saved
+                    .fallback_hosts
+                    .iter()
+                    .map(|f| f.device_id)
+                    .collect::<Vec<_>>(),
+                vec![other]
+            );
+        }
+        // A member that does not speak migration is never a fallback
+        // and gets no chain of its own.
+        let old = h.add_with_caps(4, "PC-4", Capabilities::LAYOUT);
+        h.join_approved(old, host);
+        let saved = h.obs(a).saved.last().unwrap();
+        assert_eq!(
+            saved
+                .fallback_hosts
+                .iter()
+                .map(|f| f.device_id)
+                .collect::<Vec<_>>(),
+            vec![b]
+        );
+        let saved = h.obs(old).saved.last().unwrap();
+        assert_eq!(saved.host_device_id, host);
+        assert!(saved.fallback_hosts.is_empty());
     }
 }
