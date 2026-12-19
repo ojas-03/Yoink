@@ -625,10 +625,17 @@ impl YoinkView {
         cx.notify();
     }
 
-    /// Room screen: "Leave room", "Close room", or "Cancel" while joining.
+    /// Room screen: "Leave room", or "Cancel" while joining.
     pub(crate) fn leave_room(&mut self, cx: &mut Context<Self>) {
         self.code_prompt.cancel();
         self.core.send(Command::LeaveRoom);
+        cx.notify();
+    }
+
+    /// Room screen: "Close room for everyone" (the host only; members
+    /// get no such button).
+    pub(crate) fn close_room(&mut self, cx: &mut Context<Self>) {
+        self.core.send(Command::CloseRoom);
         cx.notify();
     }
 

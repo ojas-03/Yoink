@@ -473,7 +473,18 @@ impl EditorModel {
     /// that merely echoes the model's own last commit keeps the undo
     /// history; a revision or layout the model did not produce is an
     /// external change and clears it (local history is linear).
+    ///
+    /// Losing the host role (step-down, ADR 0009 §1.9) cancels an
+    /// in-flight node or link drag and drops its draft: the edit is
+    /// never applied, and the last committed layout is what was handed
+    /// over. A pan drag is not an edit and may continue.
     pub fn sync(&mut self, state: &EditorState) {
+        if self.editable
+            && !state.editable
+            && matches!(self.drag, Some(Drag::Node { .. } | Drag::Link { .. }))
+        {
+            self.drag = None;
+        }
         if state.revision != self.revision || state.layout != self.base {
             self.undo_stack.clear();
             self.redo_stack.clear();
@@ -2743,6 +2754,165 @@ mod tests {
             committed.positions[&device(2)],
             DiagramPoint { x: 100.0, y: 0.0 }
         ));
+    }
+
+    #[test]
+    fn losing_host_role_cancels_drag_and_turns_read_only() {
+        // The acting host drags d2 when it steps down (ADR 0009 §1.9):
+        // the drag is cancelled, the draft is dropped, nothing applies.
+        let mut m = EditorModel::new();
+        m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
+
+        m.handle(EditorInput::PointerDown {
+            pos: at(310.0, 20.0),
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(200.0, 20.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let v = m.view();
+        let n2 = v.nodes.iter().find(|n| n.device == device(2)).unwrap();
+        assert!(close_pt(n2.origin, DiagramPoint { x: 190.0, y: 0.0 }));
+
+        // The host role is lost mid-drag: same layout, same revision.
+        let mut stepped_down = two_nodes((0.0, 0.0), (300.0, 0.0));
+        stepped_down.host_device = device(2);
+        stepped_down.editable = false;
+        m.sync(&stepped_down);
+
+        // d2 is back at its committed position and the page is read-only.
+        let v = m.view();
+        let n2 = v.nodes.iter().find(|n| n.device == device(2)).unwrap();
+        assert!(close_pt(n2.origin, DiagramPoint { x: 300.0, y: 0.0 }));
+        assert!(v.preview.is_none());
+        assert!(v.handles.is_empty());
+        assert!(!v.suggest_available);
+
+        // The release and any further input apply nothing.
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(200.0, 20.0),
+            button: PointerButton::Left,
+        });
+        assert!(applies(out).is_empty());
+        let out = m.handle(EditorInput::PointerMove {
+            pos: at(150.0, 20.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        assert!(applies(out).is_empty());
+        // The node press selected d2; Tab cycles back around to d1.
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        assert_eq!(m.selection(), Some(Selection::Device(device(1))));
+        assert!(m.handle(EditorInput::Key(EditorKey::ArrowRight)).is_empty());
+        assert!(
+            m.propose_link(
+                edge(1, "m1", Side::Right, Span::FULL),
+                edge(2, "m1", Side::Left, Span::FULL),
+                Direction::Both,
+            )
+            .is_empty()
+        );
+
+        // A link drag in flight is cancelled the same way: hosting
+        // again (the room was taken back), grab an edge handle, then
+        // lose the role before releasing.
+        let hosting = two_nodes((0.0, 0.0), (300.0, 0.0));
+        m.sync(&hosting);
+        let strip = m
+            .view()
+            .handles
+            .iter()
+            .find(|h| h.device == device(1) && h.side == Side::Right)
+            .map(|h| h.strip)
+            .unwrap();
+        let pos = at(
+            strip.origin.x + strip.size.w / 2.0,
+            strip.origin.y + strip.size.h / 2.0,
+        );
+        m.handle(EditorInput::PointerDown {
+            pos,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(150.0, 20.0),
+            buttons: BUTTON_BIT_LEFT,
+        });
+        assert!(m.view().preview.is_some());
+        let mut stepped_down = hosting;
+        stepped_down.editable = false;
+        m.sync(&stepped_down);
+        assert!(m.view().preview.is_none());
+        let out = m.handle(EditorInput::PointerUp {
+            pos: at(150.0, 20.0),
+            button: PointerButton::Left,
+        });
+        assert!(applies(out).is_empty());
+    }
+
+    #[test]
+    fn gaining_host_role_turns_editable_without_reset() {
+        // Hosting: commit an edit so the model has history.
+        let st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        let applied = applies_rev(m.handle(EditorInput::Key(EditorKey::ArrowRight)));
+        assert_eq!(applied.len(), 1);
+
+        // The engine echoes the commit back; the undo history stays.
+        let mut echo = st.clone();
+        echo.revision = applied[0].1.revision;
+        echo.layout = applied[0].1.clone();
+        m.sync(&echo);
+        assert!(m.can_undo());
+
+        // Stepped down: the page turns read-only. The layout carries
+        // over unchanged, so the history is not reset either.
+        let mut member = echo.clone();
+        member.editable = false;
+        member.host_device = device(2);
+        m.sync(&member);
+        assert!(m.view().handles.is_empty());
+        assert!(!m.can_undo());
+
+        // A member may still pan and select.
+        m.handle(EditorInput::PointerDown {
+            pos: at(0.0, 0.0),
+            button: PointerButton::Middle,
+        });
+        m.handle(EditorInput::PointerMove {
+            pos: at(5.0, 7.0),
+            buttons: BUTTON_BIT_MIDDLE,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos: at(5.0, 7.0),
+            button: PointerButton::Middle,
+        });
+        assert_eq!(m.view().pan, at(5.0, 7.0));
+        m.handle(EditorInput::Key(EditorKey::Tab));
+        assert_eq!(m.selection(), Some(Selection::Device(device(2))));
+
+        // The room is taken back (ADR 0009 §1.9): the same layout and
+        // revision carry on, so nothing is reset — the pan, the
+        // selection and the pre-step-down history are all still there.
+        let mut again = member;
+        again.editable = true;
+        again.host_device = device(1);
+        m.sync(&again);
+        let v = m.view();
+        assert!(!v.handles.is_empty());
+        assert_eq!(v.pan, at(5.0, 7.0));
+        assert_eq!(v.nodes.len(), 2);
+        assert_eq!(m.selection(), Some(Selection::Device(device(2))));
+        assert!(m.can_undo());
+        let applied = applies_rev(m.undo());
+        assert_eq!(applied.len(), 1);
+        assert_eq!(applied[0].0, 6);
+        assert_eq!(
+            applied[0].1.positions.get(&device(1)),
+            Some(&DiagramPoint { x: 0.0, y: 0.0 })
+        );
     }
 
     #[test]

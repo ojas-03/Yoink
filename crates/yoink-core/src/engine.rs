@@ -487,6 +487,7 @@ impl Engine {
                 remember,
             } => self.answer_join(device, allow, remember),
             Command::LeaveRoom => self.leave_room(),
+            Command::CloseRoom => self.close_room(),
             Command::RemoveMember { device } => self.remove_member(device),
             Command::DismissNotice { index } => {
                 if index < self.view.notices.len() {
@@ -708,11 +709,15 @@ impl Engine {
                         .unwrap_or_default();
                 }
                 self.view.pending_joins = room.pending_joins().to_vec();
+                self.view.original_host = room.original_host();
+                self.view.next_host = room.next_host();
             }
             None => {
                 self.view.active_room_name = None;
                 self.view.roster = Vec::new();
                 self.view.pending_joins = Vec::new();
+                self.view.original_host = None;
+                self.view.next_host = None;
             }
         }
         self.view.layout = self.layout.layout().clone();
@@ -740,6 +745,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::JoinRoom { .. } => "JoinRoom",
         Command::AnswerJoinRequest { .. } => "AnswerJoinRequest",
         Command::LeaveRoom => "LeaveRoom",
+        Command::CloseRoom => "CloseRoom",
         Command::RemoveMember { .. } => "RemoveMember",
         Command::DismissNotice { .. } => "DismissNotice",
         Command::UpdateDeviceName { .. } => "UpdateDeviceName",
@@ -788,6 +794,7 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::NowHosting => "NowHosting",
         Notice::HostingAgain => "HostingAgain",
         Notice::HostChanged { .. } => "HostChanged",
+        Notice::HostReclaimed { .. } => "HostReclaimed",
     }
 }
 
