@@ -523,6 +523,13 @@ pub trait InputCapture: Send + Sync {
     /// Removes capture entirely; every hook and helper window is gone
     /// on return (I10). Safe to call after a failed `start`.
     fn stop(&mut self);
+
+    /// Forgets every key the hooks believe is held. Called on lock,
+    /// unlock, suspend and resume: keys released on the secure desktop
+    /// (the Win of Win+L) never reach the hooks, and a phantom held
+    /// modifier would both leak into the next crossing and stop the
+    /// panic hotkey, which matches the held set exactly (I2).
+    fn forget_held(&self) {}
 }
 
 /// The cloneable engine-liveness handle [`InputCapture::start`] returns

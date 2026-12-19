@@ -49,9 +49,11 @@ pub struct EdgeInputs<'a> {
     /// Exclusive-fullscreen detection; `None` without an input stack.
     /// Queried only once a push would otherwise count.
     pub foreground: Option<&'a dyn ForegroundState>,
-    /// Whether `peer`'s negotiated capabilities are known to lack INPUT.
-    /// A peer with no link yet is not known to lack it.
-    pub lacks_input: &'a dyn Fn(DeviceId) -> bool,
+    /// Whether `peer` cannot be entered: not an online room member (a
+    /// device that left still has nodes and links in the layout), or its
+    /// negotiated capabilities are known to lack INPUT. A member with no
+    /// link yet is not known to lack it.
+    pub cannot_enter: &'a dyn Fn(DeviceId) -> bool,
 }
 
 impl EdgeInputs<'_> {
@@ -160,7 +162,7 @@ impl EdgeTrigger {
             return None;
         };
         let to = proto_device(crossing.to);
-        let blocked = (to != ctx.self_id && (ctx.lacks_input)(to))
+        let blocked = (to != ctx.self_id && (ctx.cannot_enter)(to))
             // A local fullscreen app pins only the local cursor; it must
             // never keep a `Remote` pointer from coming home.
             || (from == ctx.self_id && ctx.foreground.is_some_and(|f| f.exclusive_fullscreen()));
@@ -361,7 +363,7 @@ mod tests {
             delta: (i32, i32),
             now_ms: u64,
         ) -> Option<Crossing> {
-            let lacks_input = |peer: DeviceId| self.no_input.contains(&peer);
+            let cannot_enter = |peer: DeviceId| self.no_input.contains(&peer);
             let ctx = EdgeInputs {
                 layout: &self.layout,
                 displays: &self.displays,
@@ -370,7 +372,7 @@ mod tests {
                 cursor_locked: self.cursor_locked,
                 sharing_paused: self.sharing_paused,
                 foreground: Some(&self.foreground),
-                lacks_input: &lacks_input,
+                cannot_enter: &cannot_enter,
             };
             trigger.on_move(
                 &ctx,
