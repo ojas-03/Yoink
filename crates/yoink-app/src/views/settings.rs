@@ -3,7 +3,7 @@
 //! paired devices with what each may do.
 
 use gpui::{AnyElement, Context, Div, IntoElement, div, prelude::*};
-use yoink_core::{Command, Snapshot};
+use yoink_core::{Command, MapPlacement, Snapshot};
 use yoink_ui_model::{HotkeyField, SettingsViewModel, TrustedDeviceRow};
 
 use super::{card, error_text, field, muted, page_column, row_text};
@@ -88,6 +88,25 @@ impl YoinkView {
                     "This PC is used through Remote Desktop, so mouse and keyboard sharing is off.",
                 ))
             })
+            .child(div().flex().child(
+                Toggle::new(
+                    "minimap-placement",
+                    "Pin the room map to the left edge",
+                    vm.minimap_placement == MapPlacement::LeftMiddle,
+                )
+                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                    let placement = if *on {
+                        MapPlacement::LeftMiddle
+                    } else {
+                        MapPlacement::TopCentre
+                    };
+                    this.core.send(Command::SetMinimapPlacement(placement));
+                    cx.notify();
+                })),
+            ))
+            .child(muted(
+                "While a paired device controls this PC, a small map of the room shows where it moves the cursor. Off, it sits under the top centre; on, at the left edge.",
+            ))
             .children(HotkeyField::ALL.map(|f| self.hotkey_field(f, cx)))
             .child(muted(
                 "Type a combination such as ctrl+alt+shift+h, using ctrl, alt, shift or win plus one key.",

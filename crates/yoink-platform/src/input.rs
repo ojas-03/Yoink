@@ -622,6 +622,100 @@ pub trait SessionBadge: Send {
     fn hide(&mut self);
 }
 
+/// A rectangle in the mini-map's normalised scene space: every field is
+/// `0.0..=1.0`, so the overlay needs nothing but its own window size to
+/// place it (phase-3b §P3b-B).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapRect {
+    /// Left edge.
+    pub x: f32,
+    /// Top edge.
+    pub y: f32,
+    /// Width.
+    pub w: f32,
+    /// Height.
+    pub h: f32,
+}
+
+/// One device's box in a [`MapScene`]: the node outline plus its
+/// monitors inside it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapDevice {
+    /// The device the box stands for; also how a test recognises it.
+    pub device: yoink_layout::DeviceId,
+    /// The outer box.
+    pub rect: MapRect,
+    /// The device's monitors, inside `rect`.
+    pub monitors: Vec<MapRect>,
+    /// The device currently holding the cursor — drawn highlighted.
+    /// While this overlay is shown that is always this device.
+    pub held: bool,
+}
+
+/// A link drawn as one segment between the two linked monitor edges
+/// (phase-3b §P3b-B), in scene space.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MapLink {
+    /// One end.
+    pub x0: f32,
+    /// One end.
+    pub y0: f32,
+    /// The other end.
+    pub x1: f32,
+    /// The other end.
+    pub y1: f32,
+}
+
+/// What the topology mini-map draws (phase-3b §P3b-B): the room's
+/// devices as boxes with their monitors inside and the links between
+/// them, all in a normalised `0..1` space. Built by the engine once per
+/// layout revision — the overlay window only ever paints the newest
+/// scene it was given.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MapScene {
+    /// The devices in the room.
+    pub devices: Vec<MapDevice>,
+    /// The links between them.
+    pub links: Vec<MapLink>,
+}
+
+/// Where the topology mini-map sits while shown (phase-3b §P3b-B): a
+/// persisted user preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum MapPlacement {
+    /// Top centre of the primary monitor, under the "controlled by"
+    /// badge.
+    #[default]
+    TopCentre,
+    /// The middle of the primary monitor's left edge.
+    LeftMiddle,
+}
+
+/// The topology mini-map shown while this device is `ControlledBy`
+/// (phase-3b §P3b-B): a small overlay drawing the room layout and a dot
+/// for the injected cursor. Same rules as [`SessionBadge`]: a utility
+/// window on its own thread, topmost, click-through, never focused —
+/// and purely cosmetic, so none of the calls fail and a window that
+/// cannot be created degrades to "no map".
+pub trait TopologyOverlay: Send {
+    /// Shows the map. Idempotent.
+    fn show(&mut self);
+
+    /// Removes the map. Idempotent.
+    fn hide(&mut self);
+
+    /// Replaces the scene the map draws — the engine rebuilds it once
+    /// per layout revision while the map is up.
+    fn set_scene(&mut self, scene: MapScene);
+
+    /// Moves the cursor dot; `x`/`y` are in the same `0..1` scene space
+    /// as the [`MapScene`]. The engine throttles these to ~30/s.
+    fn set_cursor(&mut self, x: f32, y: f32);
+
+    /// Where on screen the map sits; may change while it is shown.
+    fn set_placement(&mut self, placement: MapPlacement);
+}
+
 /// Whether the foreground app occupies the screen exclusively (phase-3
 /// §1.10): edge crossings are suppressed while exclusive fullscreen —
 /// `SHQueryUserNotificationState` reporting `QUNS_RUNNING_D3D_FULL_SCREEN`
@@ -633,8 +727,9 @@ pub trait ForegroundState: Send + Sync {
 }
 
 /// The platform input stack wired into `EngineConfig::input` (phase-3
-/// §1.15): the five phase-3 traits plus [`SessionBadge`]. `None` means
-/// the build never installs hooks and shares no input.
+/// §1.15): the five phase-3 traits plus [`SessionBadge`] and the
+/// phase-3b [`TopologyOverlay`]. `None` means the build never installs
+/// hooks and shares no input.
 pub struct InputDevices {
     /// Observes or swallows local input (T2).
     pub capture: Box<dyn InputCapture>,
@@ -644,6 +739,8 @@ pub struct InputDevices {
     pub cursor: Box<dyn CursorPresenter>,
     /// The "controlled by" badge window.
     pub badge: Box<dyn SessionBadge>,
+    /// The topology mini-map under the badge (phase-3b §P3b-B).
+    pub overlay: Box<dyn TopologyOverlay>,
     /// Lock, suspend and remote-session notifications (T8).
     pub session_events: Box<dyn SessionEvents>,
     /// Exclusive-fullscreen detection for the edge trigger (T5).

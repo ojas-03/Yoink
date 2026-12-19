@@ -11,7 +11,8 @@ use yoink_layout::PxPoint;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent, InputHeartbeat,
-    InputInjector, MouseButton, SessionBadge, SessionEvent, SessionEvents,
+    InputInjector, MapPlacement, MapScene, MouseButton, SessionBadge, SessionEvent, SessionEvents,
+    TopologyOverlay,
 };
 
 /// Locks `mutex`, recovering it if a holder panicked: the scripted
@@ -479,6 +480,95 @@ impl SessionBadge for FakeSessionBadge {
     }
 }
 
+/// The scripted state of a [`FakeOverlay`].
+#[derive(Debug, Default)]
+struct OverlayState {
+    /// Every scene `set_scene` was called with, in order.
+    scenes: Vec<MapScene>,
+    /// Every cursor position `set_cursor` was called with, in order.
+    cursors: Vec<(f32, f32)>,
+    /// Every placement applied, in order.
+    placements: Vec<MapPlacement>,
+    /// `show` calls.
+    shows: u32,
+    /// `hide` calls.
+    hides: u32,
+    /// Whether `show` ran more recently than `hide`.
+    visible: bool,
+}
+
+/// A fake [`TopologyOverlay`]: records scenes, cursor updates and
+/// placements (phase-3b §P3b-B). `Arc`-shared, so a clone kept by the
+/// test observes the fake after it is boxed into [`InputDevices`].
+#[derive(Debug, Default, Clone)]
+pub struct FakeOverlay {
+    /// The shared record.
+    state: Arc<Mutex<OverlayState>>,
+}
+
+impl FakeOverlay {
+    /// A fake with nothing recorded.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every scene the fake was given, in order.
+    pub fn scenes(&self) -> Vec<MapScene> {
+        lock(&self.state).scenes.clone()
+    }
+
+    /// Every scene-space cursor position the fake was given, in order.
+    pub fn cursors(&self) -> Vec<(f32, f32)> {
+        lock(&self.state).cursors.clone()
+    }
+
+    /// Every placement applied, in order.
+    pub fn placements(&self) -> Vec<MapPlacement> {
+        lock(&self.state).placements.clone()
+    }
+
+    /// `show` calls so far.
+    pub fn show_count(&self) -> u32 {
+        lock(&self.state).shows
+    }
+
+    /// `hide` calls so far.
+    pub fn hide_count(&self) -> u32 {
+        lock(&self.state).hides
+    }
+
+    /// Whether the map would be on screen.
+    pub fn is_visible(&self) -> bool {
+        lock(&self.state).visible
+    }
+}
+
+impl TopologyOverlay for FakeOverlay {
+    fn show(&mut self) {
+        let mut state = lock(&self.state);
+        state.shows += 1;
+        state.visible = true;
+    }
+
+    fn hide(&mut self) {
+        let mut state = lock(&self.state);
+        state.hides += 1;
+        state.visible = false;
+    }
+
+    fn set_scene(&mut self, scene: MapScene) {
+        lock(&self.state).scenes.push(scene);
+    }
+
+    fn set_cursor(&mut self, x: f32, y: f32) {
+        lock(&self.state).cursors.push((x, y));
+    }
+
+    fn set_placement(&mut self, placement: MapPlacement) {
+        lock(&self.state).placements.push(placement);
+    }
+}
+
 /// A fake [`SessionEvents`]: a scripted remote-session flag plus an
 /// event queue the test drives explicitly (like [`crate::FakeDisplays`]).
 /// `Arc`-shared, so a clone kept by the test can still drive events
@@ -576,6 +666,8 @@ pub struct FakeInput {
     pub cursor: FakeCursorPresenter,
     /// The "controlled by" badge window.
     pub badge: FakeSessionBadge,
+    /// The topology mini-map under the badge.
+    pub overlay: FakeOverlay,
     /// Lock, suspend and remote-session notifications.
     pub session_events: FakeSessionEvents,
     /// Exclusive-fullscreen detection.
@@ -596,6 +688,7 @@ impl FakeInput {
             injector: Box::new(self.injector),
             cursor: Box::new(self.cursor),
             badge: Box::new(self.badge),
+            overlay: Box::new(self.overlay),
             session_events: Box::new(self.session_events),
             foreground: Box::new(self.foreground),
         }

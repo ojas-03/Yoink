@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 use yoink_platform::{
-    AppPaths, CaptureConfig, Clock, Hotkey, PersistenceError, atomic_write,
+    AppPaths, CaptureConfig, Clock, Hotkey, MapPlacement, PersistenceError, atomic_write,
     quarantine_corrupt_file, read_bounded,
 };
 use yoink_proto::{
@@ -99,6 +99,9 @@ pub struct PersistedSettings {
     pub panic_hotkey: Hotkey,
     /// The lock-cursor hotkey, in the same text form.
     pub lock_cursor_hotkey: Hotkey,
+    /// Where the topology mini-map sits while this device is controlled
+    /// (phase-3b §P3b-B): top centre under the badge, or left middle.
+    pub minimap_placement: MapPlacement,
     /// Permissions per peer, keyed by the peer's `DeviceId` in lowercase
     /// hex.
     pub per_device: BTreeMap<String, DevicePermissions>,
@@ -115,6 +118,7 @@ impl Default for PersistedSettings {
             allow_control: true,
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+            minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
         }
     }

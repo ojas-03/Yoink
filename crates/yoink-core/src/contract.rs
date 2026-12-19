@@ -13,7 +13,9 @@ use std::sync::{Arc, RwLock};
 use yoink_net::discovery::DiscoveredRoom;
 use yoink_net::pairing::PairingCode;
 use yoink_net::trust::TrustedPeer;
-use yoink_platform::{AppPaths, Clock, Displays, Hotkey, InputDevices, SecretStore, SystemClock};
+use yoink_platform::{
+    AppPaths, Clock, Displays, Hotkey, InputDevices, MapPlacement, SecretStore, SystemClock,
+};
 use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 
 use crate::persistence::{DevicePermissions, SavedRoom};
@@ -67,6 +69,9 @@ pub struct Settings {
     /// The key combo that pins the cursor to this device so edge
     /// crossings stop firing. Default Ctrl+Alt+L.
     pub lock_cursor_hotkey: Hotkey,
+    /// Where the topology mini-map sits while this device is controlled
+    /// (phase-3b §P3b-B).
+    pub minimap_placement: MapPlacement,
     /// What each peer may do. Peers without an entry get
     /// [`DevicePermissions::default`].
     pub per_device: BTreeMap<DeviceId, DevicePermissions>,
@@ -241,6 +246,9 @@ pub enum Command {
     /// The lock-cursor hotkey: toggles `Snapshot::cursor_locked`.
     /// Persisted.
     SetLockCursorHotkey(Hotkey),
+    /// Where the topology mini-map sits while this device is controlled
+    /// (phase-3b §P3b-B). Persisted; applies live while the map is up.
+    SetMinimapPlacement(MapPlacement),
     /// Pins or releases the cursor on this device; edge crossings are
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
@@ -795,6 +803,7 @@ impl Snapshot {
                 allow_control: true,
                 panic_hotkey: Hotkey::DEFAULT_PANIC,
                 lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+                minimap_placement: MapPlacement::TopCentre,
                 per_device: BTreeMap::new(),
             },
         }
