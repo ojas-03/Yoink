@@ -27,7 +27,7 @@ use yoink_net::pairing::{
     HostPairingGate, PairingCode, PairingError, run_host_pairing, run_joiner_pairing,
 };
 use yoink_platform::{Displays, DisplaysError};
-use yoink_proto::{CertFingerprint, ControlMessage, DeviceId, Hello, WireErrorCode};
+use yoink_proto::{CertFingerprint, ControlMessage, DeviceId, Hello, RoomId, WireErrorCode};
 
 /// Pairing connections the host serves at once; more are closed at once.
 /// Two lets a second device pair while a first is slow, and bounds how
@@ -40,9 +40,9 @@ pub(super) const MAX_CONCURRENT_PAIRINGS: usize = 2;
 pub(super) const NET_QUEUE: usize = 256;
 
 /// Control messages waiting to be written to one peer. The room sends a
-/// handful per change; a peer that stops reading loses messages beyond
-/// this rather than growing the queue (the roster revision lets it catch
-/// up on the next sync).
+/// handful per change; a peer that stops reading has its link closed when
+/// this overflows rather than growing the queue, and catches up when it
+/// reconnects.
 pub(super) const WRITER_QUEUE: usize = 64;
 
 /// Connections a redialer may hand over before the engine takes them.
@@ -70,6 +70,8 @@ pub(super) enum NetEvent {
     Outgoing(PeerConnection),
     /// Host: a joiner proved it knows the code.
     Paired {
+        /// The hosted room the pairing was served for.
+        room_id: RoomId,
         /// The joiner's device id, from its certificate.
         device_id: DeviceId,
         /// The joiner's certificate.
@@ -192,11 +194,14 @@ pub(super) async fn accept_loop(endpoint: Arc<TransportEndpoint>, net: mpsc::Sen
 }
 
 /// Host side of one pairing connection. The pairing future always runs to
-/// completion (cancelling it could dodge the attempt count). On success
-/// the joiner is pinned at once, so its control connection, which it
-/// dials right after, is not refused before the engine has stored it.
+/// completion (cancelling it mid-exchange could skip recording a wrong
+/// code against the lockout). On success the joiner is pinned at once,
+/// so its control connection, which it dials right after, is not refused
+/// before the engine has stored it; the engine drops the pin again if
+/// `room_id` is no longer hosted by then.
 pub(super) async fn host_pairing(
     conn: PeerConnection,
+    room_id: RoomId,
     hello: Hello,
     gate: Arc<Mutex<HostPairingGate>>,
     host_fp: CertFingerprint,
@@ -222,6 +227,7 @@ pub(super) async fn host_pairing(
             tracing::info!(peer = %conn.peer_fp.prefix_hex(), "device paired");
             pins.insert(conn.peer_fp);
             NetEvent::Paired {
+                room_id,
                 device_id: conn.peer_device_id,
                 cert_fp: conn.peer_fp,
                 name,

@@ -548,12 +548,22 @@ impl Engine {
                 }
             }
             NetEvent::Paired {
+                room_id,
                 device_id,
                 cert_fp,
                 name,
             } => {
                 self.pairings_in_flight = self.pairings_in_flight.saturating_sub(1);
-                self.trust_peer(device_id, cert_fp, name, false);
+                if self.hosted_room_id() == Some(room_id) {
+                    self.trust_peer(device_id, cert_fp, name, false);
+                } else {
+                    // The room closed while the device was pairing, so it
+                    // was never asked in: it is not trusted, and the pin
+                    // the pairing task added goes again.
+                    tracing::debug!(peer = %cert_fp.prefix_hex(), "pairing finished after its room closed; not trusted");
+                    self.recompute_pins();
+                    self.dirty = true;
+                }
             }
             NetEvent::PairFailed => {
                 self.pairings_in_flight = self.pairings_in_flight.saturating_sub(1);
@@ -711,8 +721,8 @@ impl Engine {
 
     /// Serves an incoming pairing connection while hosting.
     fn accept_pairing(&mut self, conn: PeerConnection) {
-        let gate = match (&self.gate, self.room_state()) {
-            (Some(gate), RoomState::Hosting) => Arc::clone(gate),
+        let (gate, room_id) = match (&self.gate, self.hosted_room_id()) {
+            (Some(gate), Some(room_id)) => (Arc::clone(gate), room_id),
             _ => {
                 conn.close(ERR_PROTOCOL, b"not hosting");
                 return;
@@ -731,6 +741,7 @@ impl Engine {
         self.pairings_in_flight += 1;
         tokio::spawn(net::host_pairing(
             conn,
+            room_id,
             hello,
             gate,
             host_fp,
@@ -960,11 +971,16 @@ impl Engine {
         }
     }
 
+    /// The room this device hosts; `None` unless hosting.
+    fn hosted_room_id(&self) -> Option<RoomId> {
+        (self.room_state() == RoomState::Hosting)
+            .then(|| self.room.as_ref().and_then(RoomMachine::room_id))
+            .flatten()
+    }
+
     /// Copies the discovered rooms into the snapshot, without our own.
     fn refresh_discovered(&mut self) {
-        let own = (self.room_state() == RoomState::Hosting)
-            .then(|| self.room.as_ref().and_then(RoomMachine::room_id))
-            .flatten();
+        let own = self.hosted_room_id();
         let rooms: Vec<_> = lock(&self.discovery)
             .rooms()
             .into_iter()
@@ -1060,17 +1076,38 @@ impl Engine {
         }
     }
 
-    /// Queues a control message for a peer's current session.
+    /// Queues a control message for a peer's current session. A message
+    /// that cannot be queued (the peer stopped reading and its queue is
+    /// full, or its writer failed) is not dropped silently: losing an
+    /// approval or a roster would leave the peer out of step with the
+    /// room. The link is closed instead, which goes through the normal
+    /// disconnect; the member reconnects and the rejoin resends the
+    /// current state.
     fn send_control(&mut self, to: DeviceId, msg: ControlMessage) {
         #[cfg(test)]
         let msg = self.tamper_outgoing(to, msg);
-        match self.sessions.get(&to) {
-            Some(session) => {
-                if session.writer.try_send(msg).is_err() {
-                    tracing::debug!(peer = %to.short_hex(), "control queue full or closed; message dropped");
-                }
+        let Some(session) = self.sessions.get(&to) else {
+            tracing::debug!(peer = %to.short_hex(), "no session; message dropped");
+            return;
+        };
+        let reason = match session.writer.try_send(msg) {
+            Ok(()) => return,
+            Err(mpsc::error::TrySendError::Full(_)) => "control queue full",
+            Err(mpsc::error::TrySendError::Closed(_)) => "control writer stopped",
+        };
+        let stable_id = session.stable_id;
+        match self
+            .links
+            .get(&to)
+            .filter(|conn| conn.stable_id() == stable_id)
+        {
+            Some(conn) if conn.close_reason().is_none() => {
+                tracing::warn!(peer = %to.short_hex(), reason, "control message not queued; closing the link");
+                conn.close(ERR_NORMAL, b"control backlog");
             }
-            None => tracing::debug!(peer = %to.short_hex(), "no session; message dropped"),
+            _ => {
+                tracing::debug!(peer = %to.short_hex(), reason, "link already closed or replaced; message dropped");
+            }
         }
     }
 
@@ -1458,5 +1495,24 @@ impl Engine {
                 conn.close(ERR_NORMAL, b"link lost");
             }
         }
+    }
+
+    /// Test builds: swaps the peer's writer queue for a full one nobody
+    /// reads, keeping the real queue open so the link stays up.
+    #[cfg(test)]
+    pub(super) fn jam_control_queue(&mut self, to: DeviceId) {
+        let Some(session) = self.sessions.get_mut(&to) else {
+            return;
+        };
+        let (jam, outbox) = mpsc::channel(1);
+        let Ok(slot) = jam.clone().try_reserve_owned() else {
+            return;
+        };
+        let writer = std::mem::replace(&mut session.writer, jam);
+        self.jammed.push(super::JammedQueue {
+            _writer: writer,
+            _slot: slot,
+            _outbox: outbox,
+        });
     }
 }

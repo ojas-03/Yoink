@@ -223,6 +223,14 @@ pub enum Command {
         /// Tamper with every such message, not just the next.
         persistent: bool,
     },
+    /// Test builds only: fills the queue of control messages waiting to be
+    /// written to `to` and keeps it full, as a peer that stopped reading
+    /// would, so the next message sent to it overflows.
+    #[cfg(test)]
+    JamControlQueue {
+        /// The peer whose queue is jammed.
+        to: DeviceId,
+    },
 }
 
 /// Where this device is in the room lifecycle (spec 3.3).
