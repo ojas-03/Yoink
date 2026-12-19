@@ -1,7 +1,9 @@
-//! Developer and CI commands. `cargo xtask ci` runs every check CI runs.
+//! Developer and CI commands. `cargo xtask ci` runs every check CI runs;
+//! `cargo xtask release` builds the release zip.
 #![forbid(unsafe_code)]
 
 mod ci;
+mod release;
 
 use std::process::ExitCode;
 
@@ -14,19 +16,29 @@ USAGE:
 COMMANDS:
     ci    Run every check CI runs: fmt, clippy, tests, deny, release build.
           Set YOINK_XTASK_DRY_RUN=1 to print the steps without running them.
+    release --version X.Y.Z
+          Build yoink-app with a static C runtime and write
+          dist/yoink-X.Y.Z-windows-x64.zip and dist/SHA256SUMS.txt.
+          X.Y.Z must equal the workspace version. Honours YOINK_XTASK_DRY_RUN.
 ";
 
 fn main() -> ExitCode {
-    match std::env::args().nth(1).as_deref() {
-        Some("ci") => match ci::run_ci() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("{e}");
-                ExitCode::FAILURE
-            }
-        },
+    let mut args = std::env::args().skip(1);
+    match args.next().as_deref() {
+        Some("ci") => report(ci::run_ci()),
+        Some("release") => report(release::run_release(args)),
         _ => {
             eprint!("{USAGE}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn report(result: Result<(), impl std::fmt::Display>) -> ExitCode {
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
             ExitCode::FAILURE
         }
     }

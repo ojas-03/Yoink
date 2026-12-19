@@ -1,6 +1,6 @@
 [package]
 name = "xtask"
-version = "0.0.0"
+version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,4 +12,7 @@ description = "Developer and CI commands for the Yoink workspace."
 workspace = true
 
 [dependencies]
+flate2.workspace = true
+ring.workspace = true
 thiserror.workspace = true
+zip.workspace = true
