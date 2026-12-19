@@ -13,7 +13,7 @@ use std::sync::{Arc, RwLock};
 use yoink_net::discovery::DiscoveredRoom;
 use yoink_net::pairing::PairingCode;
 use yoink_net::trust::TrustedPeer;
-use yoink_platform::{AppPaths, Clock, Displays, SecretStore, SystemClock};
+use yoink_platform::{AppPaths, Clock, Displays, Hotkey, InputDevices, SecretStore, SystemClock};
 use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 
 use crate::persistence::{DevicePermissions, SavedRoom};
@@ -58,6 +58,15 @@ pub struct Settings {
     pub sharing_paused: bool,
     /// Closing the main window hides Yoink to the tray instead of quitting.
     pub close_to_tray: bool,
+    /// The global master switch (I9): peers may control this device's
+    /// input only while it is on. Default on.
+    pub allow_control: bool,
+    /// The key combo that returns control to this device at once (I2).
+    /// Default Ctrl+Alt+Shift+H.
+    pub panic_hotkey: Hotkey,
+    /// The key combo that pins the cursor to this device so edge
+    /// crossings stop firing. Default Ctrl+Alt+L.
+    pub lock_cursor_hotkey: Hotkey,
     /// What each peer may do. Peers without an entry get
     /// [`DevicePermissions::default`].
     pub per_device: BTreeMap<DeviceId, DevicePermissions>,
@@ -83,6 +92,11 @@ pub struct EngineConfig {
     /// display reports (spec 3.4). `None` still converges on the shared
     /// layout but this device never reports monitors.
     pub displays: Option<Arc<dyn Displays>>,
+    /// The platform input stack (phase-3 §1.15): capture, injection,
+    /// cursor presentation, the "controlled by" badge, session events
+    /// and foreground state. `None` means no hooks are installed and no
+    /// input is shared.
+    pub input: Option<InputDevices>,
 }
 
 impl EngineConfig {
@@ -98,6 +112,7 @@ impl EngineConfig {
             // yoink-core cannot name the platform's real implementation;
             // the binary wires it in.
             displays: None,
+            input: None,
         }
     }
 }
@@ -127,6 +142,23 @@ pub enum RoomTarget {
     Address(SocketAddr),
     /// A room joined before, rejoined without a pairing code.
     Saved(RoomId),
+}
+
+/// Who this device's input belongs to right now (spec 3.3 plus
+/// `Entering`, a deliberate phase-3 extension — §1.15).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlState {
+    /// Input goes to local windows; nothing is shared.
+    Local,
+    /// A crossing fired and an `Enter` is waiting for the target's
+    /// answer. Capture is still `Observe`, so the user keeps full local
+    /// control for the whole wait.
+    Entering(DeviceId),
+    /// This device controls `0`'s input (capture `Swallow`, cursor
+    /// hidden).
+    Controlling(DeviceId),
+    /// `0` controls this device's input (the badge is shown).
+    ControlledBy(DeviceId),
 }
 
 /// Commands the UI sends into the engine (spec 3.3).
@@ -198,6 +230,21 @@ pub enum Command {
     /// Pause or resume all outbound sharing (input routing, clipboard,
     /// streams). While paused, nothing leaves this device.
     SetSharingPaused(bool),
+    /// The global master switch (I9): while off, this device refuses
+    /// every `Enter` — even from peers whose per-device permissions
+    /// allow control. Persisted.
+    SetAllowControl(bool),
+    /// The panic hotkey (I2): the input thread restores local control
+    /// the moment the combo is pressed, even if the engine is
+    /// deadlocked. Persisted.
+    SetPanicHotkey(Hotkey),
+    /// The lock-cursor hotkey: toggles `Snapshot::cursor_locked`.
+    /// Persisted.
+    SetLockCursorHotkey(Hotkey),
+    /// Pins or releases the cursor on this device; edge crossings are
+    /// suppressed while locked (§1.10). A runtime toggle, not
+    /// persisted.
+    SetCursorLocked(bool),
     /// The user agreed to replace a damaged identity with a new one.
     /// Ignored unless [`Snapshot::identity_corrupted`] is set.
     ConfirmResetIdentity,
@@ -349,6 +396,30 @@ pub enum Notice {
         /// The original host's display name.
         host_name: String,
     },
+    /// A control request was refused by the other device — its
+    /// settings deny control (I9), or it is paused or out of the room's
+    /// link path.
+    ControlRefused {
+        /// The device that refused.
+        peer_name: String,
+    },
+    /// A control request was refused because the other device is
+    /// already in a control session.
+    ControlBusy {
+        /// The device that is busy.
+        peer_name: String,
+    },
+    /// Injection on the other device was blocked (secure desktop,
+    /// elevated UI, UIPI), so the session ended (phase-3 §1.5/§1.7
+    /// `Fault` path).
+    InputBlocked {
+        /// The device whose injection was blocked.
+        peer_name: String,
+    },
+    /// This session is remote (RDP): input capture and injection are
+    /// disabled and control sessions are refused (spec edge case,
+    /// phase-3 §1.14).
+    RemoteSessionUnsupported,
 }
 
 impl Notice {
@@ -448,6 +519,15 @@ pub struct Snapshot {
     /// The links currently unusable because an end names a device or
     /// monitor that has not reported displays. They heal when it returns.
     pub broken_links: Vec<yoink_layout::LinkId>,
+    /// Who this device's input belongs to (spec 3.3, phase-3 §1.15).
+    pub control: ControlState,
+    /// The cursor is pinned to this device: edge crossings are
+    /// suppressed until the lock-cursor hotkey or
+    /// [`Command::SetCursorLocked`] releases it. A runtime toggle.
+    pub cursor_locked: bool,
+    /// This session is remote (RDP): input capture and injection are
+    /// unavailable (phase-3 §1.14).
+    pub remote_session: bool,
     /// Current settings.
     pub settings: Settings,
 }
@@ -483,6 +563,9 @@ impl fmt::Debug for Snapshot {
             .field("notices", &self.notices)
             .field("layout", &self.layout)
             .field("broken_links", &self.broken_links)
+            .field("control", &self.control)
+            .field("cursor_locked", &self.cursor_locked)
+            .field("remote_session", &self.remote_session)
             .field("settings", &self.settings)
             .finish()
     }
@@ -645,11 +728,17 @@ impl Snapshot {
             notices: Vec::new(),
             layout: yoink_layout::Layout::default(),
             broken_links: Vec::new(),
+            control: ControlState::Local,
+            cursor_locked: false,
+            remote_session: false,
             settings: Settings {
                 device_name: name,
                 sharing_paused: false,
                 // Matches `PersistedSettings::default` (spec 3.1).
                 close_to_tray: true,
+                allow_control: true,
+                panic_hotkey: Hotkey::DEFAULT_PANIC,
+                lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
                 per_device: BTreeMap::new(),
             },
         }

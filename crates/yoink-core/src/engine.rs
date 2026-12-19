@@ -28,14 +28,14 @@ use yoink_net::endpoint::{PinSet, TransportEndpoint};
 use yoink_net::identity::{DeviceIdentity, IdentityError, IdentityStore, default_device_name};
 use yoink_net::pairing::HostPairingGate;
 use yoink_net::trust::TrustStore;
-use yoink_platform::{AppPaths, Clock};
+use yoink_platform::{AppPaths, Clock, InputDevices};
 use yoink_proto::{
     Capabilities, CertFingerprint, ControlMessage, DeviceId, MAX_NAME_CHARS, RoomId, sanitize_name,
 };
 
 use crate::contract::{
-    Command, DeviceInfo, EngineConfig, Event, MAX_NOTICES, Notice, RoomState, Settings,
-    SharedSnapshot, Snapshot,
+    Command, ControlState, DeviceInfo, EngineConfig, Event, MAX_NOTICES, Notice, RoomState,
+    Settings, SharedSnapshot, Snapshot,
 };
 use crate::layout::LayoutMachine;
 use crate::layout_wire::layout_device;
@@ -226,6 +226,11 @@ struct Engine {
     local_monitors: Option<Vec<yoink_layout::Monitor>>,
     /// The display-change watcher task; `None` without a `Displays`.
     displays_task: Option<JoinHandle<()>>,
+    /// The platform input stack (phase-3 §1.15); `None` means this
+    /// device never installs hooks and shares no input. Capture and
+    /// injection start when the control machine lands (T4b); until then
+    /// only `remote_session` is consulted, in [`Engine::refresh_view`].
+    input: Option<InputDevices>,
     /// The generation stamped on the next display report this device
     /// originates. Per-device and only increasing, so a stale report is
     /// ignored; it survives rooms so a rejoin after the host forgot the
@@ -324,8 +329,18 @@ impl Engine {
             bind_addr,
             enable_mdns,
             displays,
+            input,
         } = config;
         let mut notices = Vec::new();
+
+        // Phase-3 §1.14: a remote (RDP) session cannot capture or inject
+        // input; the flag is published and the user told once at startup.
+        if input
+            .as_ref()
+            .is_some_and(|i| i.session_events.remote_session())
+        {
+            notices.push(Notice::RemoteSessionUnsupported);
+        }
 
         let settings = match load_settings(&paths, clock.as_ref()) {
             Ok(outcome) => {
@@ -405,6 +420,7 @@ impl Engine {
             catchup_sent: BTreeSet::new(),
             local_monitors: None,
             displays_task: None,
+            input,
             report_generation: 0,
             displays_failed: false,
             layout_reported: false,
@@ -522,6 +538,23 @@ impl Engine {
             Command::SetCloseToTray(on) => self.update_settings(|s| s.close_to_tray = on),
             Command::SetSharingPaused(paused) => {
                 self.update_settings(|s| s.sharing_paused = paused);
+            }
+            Command::SetAllowControl(on) => self.update_settings(|s| s.allow_control = on),
+            // T4b applies the new combo to the live capture as well; the
+            // setting is what `CaptureConfig` is built from.
+            Command::SetPanicHotkey(hotkey) => {
+                self.update_settings(|s| s.panic_hotkey = hotkey);
+            }
+            Command::SetLockCursorHotkey(hotkey) => {
+                self.update_settings(|s| s.lock_cursor_hotkey = hotkey);
+            }
+            // A runtime toggle: §1.10 suppresses edge crossings while
+            // the cursor is locked.
+            Command::SetCursorLocked(locked) => {
+                if self.view.cursor_locked != locked {
+                    self.view.cursor_locked = locked;
+                    self.dirty = true;
+                }
             }
             Command::ConfirmResetIdentity => self.reset_identity(),
             Command::ReplaceLayout {
@@ -694,8 +727,20 @@ impl Engine {
             device_name: name,
             sharing_paused: self.settings.sharing_paused,
             close_to_tray: self.settings.close_to_tray,
+            allow_control: self.settings.allow_control,
+            panic_hotkey: self.settings.panic_hotkey,
+            lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
             per_device,
         };
+        // Phase-3 §1.14: capture and injection are unavailable in a
+        // remote session, so the flag mirrors the platform probe.
+        self.view.remote_session = self
+            .input
+            .as_ref()
+            .is_some_and(|i| i.session_events.remote_session());
+        // The control session machine lands in T4b; until then the
+        // snapshot always reports local control.
+        self.view.control = ControlState::Local;
         self.view.room = self.room_state();
         match &self.room {
             Some(room) => {
@@ -756,6 +801,10 @@ fn command_kind(command: &Command) -> &'static str {
         Command::RemoveTrustedDevice { .. } => "RemoveTrustedDevice",
         Command::SetCloseToTray(_) => "SetCloseToTray",
         Command::SetSharingPaused(_) => "SetSharingPaused",
+        Command::SetAllowControl(_) => "SetAllowControl",
+        Command::SetPanicHotkey(_) => "SetPanicHotkey",
+        Command::SetLockCursorHotkey(_) => "SetLockCursorHotkey",
+        Command::SetCursorLocked(_) => "SetCursorLocked",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         Command::ReplaceLayout { .. } => "ReplaceLayout",
         #[cfg(test)]
@@ -798,6 +847,10 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::HostingAgain => "HostingAgain",
         Notice::HostChanged { .. } => "HostChanged",
         Notice::HostReclaimed { .. } => "HostReclaimed",
+        Notice::ControlRefused { .. } => "ControlRefused",
+        Notice::ControlBusy { .. } => "ControlBusy",
+        Notice::InputBlocked { .. } => "InputBlocked",
+        Notice::RemoteSessionUnsupported => "RemoteSessionUnsupported",
     }
 }
 
@@ -876,6 +929,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             enable_mdns: false,
             displays: None,
+            input: None,
         }
     }
 
@@ -1122,6 +1176,7 @@ mod tests {
                 sharing_paused: true,
                 close_to_tray: false,
                 per_device: BTreeMap::from([(peer.to_hex(), perms)]),
+                ..PersistedSettings::default()
             }
         );
 

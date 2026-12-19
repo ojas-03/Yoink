@@ -226,7 +226,9 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::RemovedByHost
         | Notice::ConnectionLostReconnecting
         | Notice::LayoutUpdateRejected
-        | Notice::DisplaysUnavailable => Severity::Warning,
+        | Notice::DisplaysUnavailable
+        | Notice::InputBlocked { .. }
+        | Notice::RemoteSessionUnsupported => Severity::Warning,
         Notice::AlreadyInRoom
         | Notice::AuthenticationRequired
         | Notice::JoinDenied
@@ -236,7 +238,9 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::NowHosting
         | Notice::HostingAgain
         | Notice::HostChanged { .. }
-        | Notice::HostReclaimed { .. } => Severity::Info,
+        | Notice::HostReclaimed { .. }
+        | Notice::ControlRefused { .. }
+        | Notice::ControlBusy { .. } => Severity::Info,
     }
 }
 
@@ -294,6 +298,21 @@ pub fn render_notice_text(notice: &Notice) -> String {
             "{} took the room back.",
             display_name(host_name, DEFAULT_DEVICE_NAME)
         ),
+        Notice::ControlRefused { peer_name } => format!(
+            "{} didn't let you take control. Check that it allows control.",
+            display_name(peer_name, DEFAULT_DEVICE_NAME)
+        ),
+        Notice::ControlBusy { peer_name } => format!(
+            "{} is already controlling or controlled by another PC. Try again later.",
+            display_name(peer_name, DEFAULT_DEVICE_NAME)
+        ),
+        Notice::InputBlocked { peer_name } => format!(
+            "Windows blocked the input you sent to {}, so control ended. It may be showing a secure screen or an admin prompt.",
+            display_name(peer_name, DEFAULT_DEVICE_NAME)
+        ),
+        Notice::RemoteSessionUnsupported => {
+            "Yoink can't capture or inject input while this PC is used through Remote Desktop. Use Yoink at the PC itself.".to_owned()
+        }
     }
 }
 
@@ -362,6 +381,16 @@ mod tests {
             Notice::HostReclaimed {
                 host_name: "Workshop".to_owned(),
             },
+            Notice::ControlRefused {
+                peer_name: "Office PC".to_owned(),
+            },
+            Notice::ControlBusy {
+                peer_name: "Workshop".to_owned(),
+            },
+            Notice::InputBlocked {
+                peer_name: "Office PC".to_owned(),
+            },
+            Notice::RemoteSessionUnsupported,
         ]
     }
 
@@ -393,6 +422,10 @@ mod tests {
             Notice::HostingAgain => 23,
             Notice::HostChanged { .. } => 24,
             Notice::HostReclaimed { .. } => 25,
+            Notice::ControlRefused { .. } => 26,
+            Notice::ControlBusy { .. } => 27,
+            Notice::InputBlocked { .. } => 28,
+            Notice::RemoteSessionUnsupported => 29,
         }
     }
 
@@ -436,7 +469,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 26);
+        assert_eq!(covered.len(), 30);
 
         let mut texts = HashSet::new();
         for notice in &notices {

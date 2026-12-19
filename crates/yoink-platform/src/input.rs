@@ -1,0 +1,788 @@
+//! Input capture, injection, cursor presentation and session traits
+//! (spec 3.4, phase-3 plan §1.4–§1.6 and §1.14–§1.15). The Win32
+//! implementations live in `yoink-platform-windows`; the fakes in
+//! `yoink-testkit`.
+//!
+//! Invariant I6 applies to every type here: `Debug` output never prints
+//! keycodes, because a scan code or virtual-key number is keystroke
+//! content. [`Hotkey`] is the exception — it is a configured setting,
+//! printed by name the way `config.toml` stores it.
+
+use std::collections::BTreeSet;
+use std::fmt;
+use std::sync::Arc;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use yoink_layout::PxPoint;
+
+/// Why an input call failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum InputError {
+    /// An OS call failed; carries its raw error code.
+    #[error("os error {0}")]
+    Os(u32),
+    /// Injection was refused: a secure desktop (lock screen, UAC) or
+    /// UIPI is in the way (phase-3 §1.5 `Fault` path).
+    #[error("input injection was blocked")]
+    Blocked,
+    /// The platform cannot perform this operation at all.
+    #[error("input operation unsupported on this platform")]
+    Unsupported,
+}
+
+/// A mouse button, matching the Win32 button set. On the wire
+/// (phase-3 §1.1) it travels as `button: u8`; invalid codes are a
+/// decode-time drop, not a crash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum MouseButton {
+    /// The left (primary) button.
+    Left,
+    /// The right (secondary) button.
+    Right,
+    /// The middle (wheel) button.
+    Middle,
+    /// The first extra button (XBUTTON1, usually "back").
+    X1,
+    /// The second extra button (XBUTTON2, usually "forward").
+    X2,
+}
+
+/// One captured or injectable input event (spec §3.4 plus the phase-3
+/// extensions `MouseDelta` and `vk` on `Key`, §1.1/§1.4). `Copy` and
+/// fixed-size so the input thread can push it onto a pre-allocated ring
+/// without allocating (I4).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InputEvent {
+    /// Absolute cursor position in physical pixels, virtual-desktop
+    /// coordinates (may be negative).
+    MouseMove {
+        /// Horizontal coordinate.
+        x: i32,
+        /// Vertical coordinate.
+        y: i32,
+    },
+    /// Relative mouse motion from the raw-input sink. Only this covers
+    /// motion the clamped hook position cannot express — the cursor
+    /// pinned at a screen edge while the user keeps pushing (§1.4).
+    MouseDelta {
+        /// Horizontal movement in pixels.
+        dx: i32,
+        /// Vertical movement in pixels.
+        dy: i32,
+    },
+    /// A mouse button transition at a cursor position (spec §3.6).
+    MouseButton {
+        /// Which button.
+        button: MouseButton,
+        /// `true` for down, `false` for up.
+        down: bool,
+        /// Cursor x at the transition.
+        x: i32,
+        /// Cursor y at the transition.
+        y: i32,
+    },
+    /// Wheel rotation in raw units: 120 per notch, fractional notches
+    /// possible on high-resolution wheels (spec §3.4).
+    Wheel {
+        /// Horizontal wheel units.
+        dx: i32,
+        /// Vertical wheel units.
+        dy: i32,
+    },
+    /// A key transition. `scan_code == 0` is legal only when `vk != 0`:
+    /// scancode injection is primary and `vk` the fallback for keys
+    /// scancodes cannot express (Pause, media) — §1.1.
+    Key {
+        /// The scan code.
+        scan_code: u16,
+        /// The virtual-key code.
+        vk: u16,
+        /// The extended-key flag (right-side modifiers, arrows, ...).
+        extended: bool,
+        /// `true` for down, `false` for up.
+        down: bool,
+    },
+}
+
+/// Stands in for a keycode in `Debug` output (I6).
+struct Redacted;
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl fmt::Debug for InputEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::MouseMove { x, y } => f
+                .debug_struct("MouseMove")
+                .field("x", &x)
+                .field("y", &y)
+                .finish(),
+            Self::MouseDelta { dx, dy } => f
+                .debug_struct("MouseDelta")
+                .field("dx", &dx)
+                .field("dy", &dy)
+                .finish(),
+            Self::MouseButton { button, down, x, y } => f
+                .debug_struct("MouseButton")
+                .field("button", &button)
+                .field("down", &down)
+                .field("x", &x)
+                .field("y", &y)
+                .finish(),
+            Self::Wheel { dx, dy } => f
+                .debug_struct("Wheel")
+                .field("dx", &dx)
+                .field("dy", &dy)
+                .finish(),
+            Self::Key { extended, down, .. } => f
+                .debug_struct("Key")
+                .field("scan_code", &Redacted)
+                .field("vk", &Redacted)
+                .field("extended", &extended)
+                .field("down", &down)
+                .finish(),
+        }
+    }
+}
+
+/// Whether captured input still reaches local applications (spec §3.4,
+/// phase-3 §1.7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureMode {
+    /// Events are reported and still delivered locally. The mode while
+    /// `Local` (the edge trigger needs the motion) and while an `Enter`
+    /// is in flight — swallowing starts only on `Granted`.
+    Observe,
+    /// Events are reported and NOT delivered locally. The mode while
+    /// `Remote`.
+    Swallow,
+}
+
+/// What the capture thread reports (phase-3 §1.4): input events and the
+/// control events that ride the same ring, so nothing needs polling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CaptureEvent {
+    /// A captured input event.
+    Input(InputEvent),
+    /// The panic hotkey matched (I2). The hook already restored local
+    /// input; this tells the engine to tear the session down.
+    PanicHotkey,
+    /// The lock-cursor hotkey toggled. Locking the cursor is an engine
+    /// decision — crossings are suppressed while locked (§1.10).
+    LockCursorToggled,
+    /// The engine heartbeat went stale, or a non-droppable event could
+    /// not be queued: capture failed open and stopped swallowing (I1).
+    WatchdogTripped,
+    /// A hook was found dead and reinstalled (§1.3 liveness probes).
+    HookReinstalled,
+}
+
+/// The queue the input thread pushes events into: a cloneable,
+/// try-send-only `async_channel::Sender` (phase-3 §1.4). Hook callbacks
+/// never block (I4); a `forward_capture` task drains it into the
+/// engine's `NetEvent` queue, coalescing motion latest-wins.
+pub type CaptureSink = async_channel::Sender<CaptureEvent>;
+
+/// A key the injector currently holds down, identified the same way an
+/// injected [`InputEvent::Key`] is — `scan_code == 0` marks a vk-only
+/// key, so `vk` is part of the identity.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HeldKey {
+    /// The scan code (0 for vk-only keys).
+    pub scan_code: u16,
+    /// The virtual-key code (0 when only a scancode was injected).
+    pub vk: u16,
+    /// The extended-key flag.
+    pub extended: bool,
+}
+
+impl fmt::Debug for HeldKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // I6: keycodes never appear in Debug output.
+        f.write_str("HeldKey(<redacted>)")
+    }
+}
+
+/// Everything an injector still holds down: the set
+/// [`InputInjector::release_all`] must release (I3). The control machine
+/// mirrors it to restore a consistent local state on handover (§1.11).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HeldState {
+    /// Held keys.
+    pub keys: BTreeSet<HeldKey>,
+    /// Held mouse buttons.
+    pub buttons: BTreeSet<MouseButton>,
+}
+
+/// A key combination of modifiers plus exactly one non-modifier key:
+/// the panic hotkey (I2) and the lock-cursor hotkey. The text form —
+/// `ctrl+alt+shift+h` — is what [`Hotkey::parse`] reads, `Display`
+/// writes and `config.toml` persists. `vk` is a Win32 virtual-key code;
+/// it is a *configured* key, not captured input, so `Debug` prints the
+/// same text form.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Hotkey {
+    /// Ctrl must be held.
+    pub ctrl: bool,
+    /// Alt must be held.
+    pub alt: bool,
+    /// Shift must be held.
+    pub shift: bool,
+    /// The Windows key must be held.
+    pub win: bool,
+    /// The virtual-key code of the non-modifier key.
+    pub vk: u16,
+}
+
+/// The named (non-alphanumeric) keys [`Hotkey::parse`] accepts and
+/// `Display` prints, with their Win32 virtual-key codes.
+const NAMED_KEYS: &[(&str, u16)] = &[
+    ("backspace", 0x08),
+    ("tab", 0x09),
+    ("enter", 0x0D),
+    ("pause", 0x13),
+    ("capslock", 0x14),
+    ("escape", 0x1B),
+    ("space", 0x20),
+    ("pageup", 0x21),
+    ("pagedown", 0x22),
+    ("end", 0x23),
+    ("home", 0x24),
+    ("left", 0x25),
+    ("up", 0x26),
+    ("right", 0x27),
+    ("down", 0x28),
+    ("printscreen", 0x2C),
+    ("insert", 0x2D),
+    ("delete", 0x2E),
+    ("numlock", 0x90),
+    ("scrolllock", 0x91),
+];
+
+/// Aliases [`Hotkey::parse`] accepts beside the canonical names; the
+/// canonical name is what `Display` writes back.
+const KEY_ALIASES: &[(&str, u16)] = &[
+    ("return", 0x0D),
+    ("esc", 0x1B),
+    ("pgup", 0x21),
+    ("pgdn", 0x22),
+    ("prtsc", 0x2C),
+    ("ins", 0x2D),
+    ("del", 0x2E),
+];
+
+/// The virtual-key code a single key token names, or `None`.
+fn key_token_vk(token: &str) -> Option<u16> {
+    if token.len() == 1 {
+        let c = token.as_bytes()[0];
+        return match c {
+            b'a'..=b'z' => Some(0x41 + u16::from(c - b'a')),
+            b'0'..=b'9' => Some(0x30 + u16::from(c - b'0')),
+            _ => None,
+        };
+    }
+    if let Some(&(_, vk)) = NAMED_KEYS.iter().find(|(name, _)| *name == token) {
+        return Some(vk);
+    }
+    if let Some(&(_, vk)) = KEY_ALIASES.iter().find(|(name, _)| *name == token) {
+        return Some(vk);
+    }
+    // `f1` ..= `f24`: VK_F1 is 0x70.
+    if let Some(n) = token
+        .strip_prefix('f')
+        .and_then(|rest| rest.parse::<u16>().ok())
+        .filter(|n| (1..=24).contains(n))
+    {
+        return Some(0x70 + n - 1);
+    }
+    // `vk` plus hex, `0x` prefix optional — the `Display` fallback for
+    // keys without a name.
+    if let Some(rest) = token.strip_prefix("vk") {
+        return u16::from_str_radix(rest.strip_prefix("0x").unwrap_or(rest), 16)
+            .ok()
+            .filter(|vk| *vk != 0);
+    }
+    None
+}
+
+/// The canonical name `Display` uses for `vk`.
+fn key_vk_name(vk: u16) -> Option<String> {
+    match vk {
+        0x41..=0x5a => Some(char::from(b'a' + u8::try_from(vk - 0x41).unwrap_or(0)).to_string()),
+        0x30..=0x39 => Some(char::from(b'0' + u8::try_from(vk - 0x30).unwrap_or(0)).to_string()),
+        0x70..=0x87 => Some(format!("f{}", vk - 0x70 + 1)),
+        _ => NAMED_KEYS
+            .iter()
+            .find(|(_, v)| *v == vk)
+            .map(|(name, _)| (*name).to_string()),
+    }
+}
+
+impl Hotkey {
+    /// The panic hotkey when the user has not chosen one (I2):
+    /// Ctrl+Alt+Shift+H.
+    pub const DEFAULT_PANIC: Hotkey = Hotkey {
+        ctrl: true,
+        alt: true,
+        shift: true,
+        win: false,
+        vk: 0x48, // 'h'
+    };
+
+    /// The lock-cursor hotkey when the user has not chosen one:
+    /// Ctrl+Alt+L.
+    pub const DEFAULT_LOCK_CURSOR: Hotkey = Hotkey {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        win: false,
+        vk: 0x4c, // 'l'
+    };
+
+    /// Parses `text` such as `ctrl+alt+shift+h`. Tokens are
+    /// case-insensitive `+`-separated parts: the modifier names `ctrl`
+    /// (`control`), `alt`, `shift`, `win` (`meta`, `super`), then one key
+    /// — a letter or digit, `f1`..`f24`, a [`NAMED_KEYS`] name or alias,
+    /// or `vk` plus hexadecimal. Returns `None` when there is no
+    /// non-modifier key, more than one, or an unknown token.
+    pub fn parse(text: &str) -> Option<Self> {
+        let mut hotkey = Hotkey {
+            ctrl: false,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: 0,
+        };
+        let mut have_key = false;
+        for token in text.split('+') {
+            let part = token.trim().to_ascii_lowercase();
+            match part.as_str() {
+                "ctrl" | "control" => hotkey.ctrl = true,
+                "alt" => hotkey.alt = true,
+                "shift" => hotkey.shift = true,
+                "win" | "meta" | "super" => hotkey.win = true,
+                _ => {
+                    if have_key {
+                        // A second non-modifier token is malformed.
+                        return None;
+                    }
+                    hotkey.vk = key_token_vk(&part)?;
+                    have_key = true;
+                }
+            }
+        }
+        have_key.then_some(hotkey)
+    }
+}
+
+impl fmt::Debug for Hotkey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+impl fmt::Display for Hotkey {
+    /// Writes the canonical `ctrl+alt+shift+h` form [`Hotkey::parse`]
+    /// reads back.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut first = true;
+        for (flag, name) in [
+            (self.ctrl, "ctrl"),
+            (self.alt, "alt"),
+            (self.shift, "shift"),
+            (self.win, "win"),
+        ] {
+            if flag {
+                if !first {
+                    f.write_str("+")?;
+                }
+                f.write_str(name)?;
+                first = false;
+            }
+        }
+        if !first {
+            f.write_str("+")?;
+        }
+        match key_vk_name(self.vk) {
+            Some(name) => f.write_str(&name),
+            None => write!(f, "vk0x{:02x}", self.vk),
+        }
+    }
+}
+
+/// A hotkey is a string in both human-readable and binary formats.
+impl Serialize for Hotkey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+/// Serde visitor that reads a hotkey from its text form.
+struct HotkeyVisitor;
+
+impl de::Visitor<'_> for HotkeyVisitor {
+    type Value = Hotkey;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a hotkey such as \"ctrl+alt+shift+h\"")
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        // The error names the expected shape only; it never echoes the
+        // input, which may be arbitrarily long (I8 on disk data).
+        Hotkey::parse(v).ok_or_else(|| E::custom("expected a hotkey such as \"ctrl+alt+shift+h\""))
+    }
+}
+
+impl<'de> Deserialize<'de> for Hotkey {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_str(HotkeyVisitor)
+    }
+}
+
+/// The hotkeys the capture path matches on its own thread (phase-3
+/// §1.4): matching must work even while the engine is deadlocked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureConfig {
+    /// Returns control to the local device at once (I2).
+    pub panic_hotkey: Hotkey,
+    /// Toggles whether the cursor is pinned to this device.
+    pub lock_cursor_hotkey: Hotkey,
+}
+
+impl Default for CaptureConfig {
+    fn default() -> Self {
+        Self {
+            panic_hotkey: Hotkey::DEFAULT_PANIC,
+            lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+        }
+    }
+}
+
+/// Observes or swallows local input; detects the panic and lock-cursor
+/// hotkeys on the input thread itself (spec §3.4, phase-3 §1.4).
+///
+/// `Sync` because `set_mode`/`configure` are called from the engine
+/// thread while the capture runs on the input thread. Call ordering:
+/// [`InputCapture::start`] returns a cloneable [`InputHeartbeat`]
+/// handle; the engine spawns the `HEARTBEAT_INTERVAL_MS` task on the
+/// handle after `start` and never needs the capture object itself for
+/// heartbeats, so [`InputCapture::stop`] keeps its exclusive `&mut`
+/// contract.
+pub trait InputCapture: Send + Sync {
+    /// Installs capture and starts pushing [`CaptureEvent`]s into
+    /// `sink`. Returns the liveness handle the engine's heartbeat task
+    /// beats on (I1). On `Err`, no hooks are installed and nothing is
+    /// queued.
+    fn start(&mut self, sink: CaptureSink) -> Result<Arc<dyn InputHeartbeat>, InputError>;
+
+    /// Switches between [`CaptureMode::Observe`] and
+    /// [`CaptureMode::Swallow`]. Immediate: the hook callbacks read the
+    /// mode on the very next event.
+    fn set_mode(&self, mode: CaptureMode);
+
+    /// Writes one engine-liveness beat (I1). The engine's interval task
+    /// beats through the [`InputHeartbeat`] handle `start` returns —
+    /// this method performs the same write for callers that hold the
+    /// capture object itself.
+    fn heartbeat(&self);
+
+    /// Replaces the hotkeys the input thread matches. May be called
+    /// while capture runs.
+    fn configure(&self, config: CaptureConfig);
+
+    /// Removes capture entirely; every hook and helper window is gone
+    /// on return (I10). Safe to call after a failed `start`.
+    fn stop(&mut self);
+}
+
+/// The cloneable engine-liveness handle [`InputCapture::start`] returns
+/// (phase-3 §1.2, I1): interior mutability over the shared state block
+/// the hook callbacks read. The engine's `HEARTBEAT_INTERVAL_MS` task
+/// holds one clone; clones may outlive the capture object.
+pub trait InputHeartbeat: Send + Sync {
+    /// Writes one engine-liveness beat. The hook callbacks only swallow
+    /// while a beat is fresher than `WATCHDOG_MS`.
+    fn beat(&self);
+}
+
+/// Injects mouse and keyboard input as the session's target (spec §3.4,
+/// phase-3 §1.5). `Send` but not `Sync`: the engine's input path calls
+/// it serially.
+pub trait InputInjector: Send {
+    /// Injects one event. `Err(InputError::Blocked)` means the OS
+    /// refused (secure desktop, elevated UI, UIPI) — the session's
+    /// `Fault` path, not a crash.
+    fn inject(&mut self, event: &InputEvent) -> Result<(), InputError>;
+
+    /// Replays key-ups and button-ups for everything still held (I3).
+    /// MUST NOT fail: it runs on every session end, including panic and
+    /// watchdog paths.
+    fn release_all(&mut self);
+
+    /// What is currently held down — the tracking behind
+    /// [`InputInjector::release_all`].
+    fn held(&self) -> HeldState;
+}
+
+/// Hides and parks the local cursor and restores it at a point (spec
+/// §3.4, phase-3 §1.6): while `Remote`, a topmost layered shim window
+/// with a transparent class cursor follows the hardware cursor — it
+/// dies with the process, so a crash cannot strand a hidden cursor.
+pub trait CursorPresenter: Send {
+    /// Hides the local cursor under the shim window (enters `Remote`).
+    fn hide(&mut self) -> Result<(), InputError>;
+
+    /// Destroys the shim and moves the cursor to `at` — the session
+    /// start point or a mapped re-entry (returns to `Local`).
+    fn show_at(&mut self, at: PxPoint) -> Result<(), InputError>;
+
+    /// Parks the cursor out of the way while it stays hidden (the
+    /// auxiliary of §1.6).
+    fn park(&mut self) -> Result<(), InputError>;
+}
+
+/// A session-change or power notification (phase-3 §1.14): every one
+/// ends control sessions fail-open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SessionEvent {
+    /// The session was locked (secure desktop).
+    Locked,
+    /// The session was unlocked.
+    Unlocked,
+    /// The machine is suspending.
+    Suspended,
+    /// The machine resumed from suspend.
+    Resumed,
+    /// The session became remote (RDP connected).
+    BecameRemote,
+    /// The session became console again (RDP disconnected).
+    BecameConsole,
+}
+
+/// Lock, unlock, suspend, resume and console/remote session
+/// notifications (spec §3.4, phase-3 §1.14).
+pub trait SessionEvents: Send {
+    /// Whether the process runs in a remote (RDP) session — the
+    /// startup `GetSystemMetrics(SM_REMOTESESSION)` check behind
+    /// `Snapshot.remote_session`.
+    fn remote_session(&self) -> bool;
+
+    /// One receiver for [`SessionEvent`]s. Like the other platform
+    /// event channels, clones share one queue rather than broadcast:
+    /// use a single consumer.
+    fn events(&self) -> async_channel::Receiver<SessionEvent>;
+}
+
+/// The "controlled by" badge window shown while this device is
+/// `ControlledBy` (phase-3 §1.15): a platform utility window behind a
+/// trait, not GPUI (spec §3.1 gives utility windows to the window-owning
+/// thread). Best-effort and cosmetic — the calls do not fail.
+pub trait SessionBadge: Send {
+    /// Shows the badge naming the controller.
+    fn show(&mut self, controller_name: &str);
+
+    /// Removes the badge.
+    fn hide(&mut self);
+}
+
+/// Whether the foreground app occupies the screen exclusively (phase-3
+/// §1.10): edge crossings are suppressed while exclusive fullscreen —
+/// `SHQueryUserNotificationState` reporting `QUNS_RUNNING_D3D_FULL_SCREEN`
+/// or `QUNS_BUSY` on Win32.
+pub trait ForegroundState: Send + Sync {
+    /// Whether an exclusive-fullscreen or attention-grabbing app is in
+    /// the foreground.
+    fn exclusive_fullscreen(&self) -> bool;
+}
+
+/// The platform input stack wired into `EngineConfig::input` (phase-3
+/// §1.15): the five phase-3 traits plus [`SessionBadge`]. `None` means
+/// the build never installs hooks and shares no input.
+pub struct InputDevices {
+    /// Observes or swallows local input (T2).
+    pub capture: Box<dyn InputCapture>,
+    /// Injects input and releases held keys (T3).
+    pub injector: Box<dyn InputInjector>,
+    /// Hides, parks and restores the local cursor (T6).
+    pub cursor: Box<dyn CursorPresenter>,
+    /// The "controlled by" badge window.
+    pub badge: Box<dyn SessionBadge>,
+    /// Lock, suspend and remote-session notifications (T8).
+    pub session_events: Box<dyn SessionEvents>,
+    /// Exclusive-fullscreen detection for the edge trigger (T5).
+    pub foreground: Box<dyn ForegroundState>,
+}
+
+impl fmt::Debug for InputDevices {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("InputDevices").finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn input_event_debug_redacts_keycodes() {
+        // I6: a scan code or vk is keystroke content — Debug must not
+        // print either, on the event itself or wrapped in CaptureEvent.
+        let key = InputEvent::Key {
+            scan_code: 0x1e,
+            vk: 0x41,
+            extended: false,
+            down: true,
+        };
+        for text in [
+            format!("{key:?}"),
+            format!("{:?}", CaptureEvent::Input(key)),
+        ] {
+            for leaked in ["0x1e", "1e}", "30", "0x41", "41}", "65"] {
+                assert!(!text.contains(leaked), "{leaked:?} leaks in {text:?}");
+            }
+            assert!(text.contains("<redacted>"), "{text:?}");
+            // The observable fields still show.
+            assert!(text.contains("down: true"), "{text:?}");
+            assert!(text.contains("extended: false"), "{text:?}");
+        }
+
+        // Non-key variants keep their payloads: positions and button
+        // names are not keystroke content.
+        let text = format!(
+            "{:?}",
+            InputEvent::MouseButton {
+                button: MouseButton::X2,
+                down: true,
+                x: 3839,
+                y: 0,
+            }
+        );
+        assert!(text.contains("X2") && text.contains("3839"), "{text:?}");
+        assert!(format!("{:?}", InputEvent::MouseMove { x: -5, y: 7 }).contains("-5"));
+        assert!(format!("{:?}", InputEvent::MouseDelta { dx: 3, dy: -9 }).contains("-9"));
+        assert!(format!("{:?}", InputEvent::Wheel { dx: 0, dy: 120 }).contains("120"));
+
+        // Held-key tracking redacts the same way.
+        let key = HeldKey {
+            scan_code: 0x1e,
+            vk: 0x41,
+            extended: false,
+        };
+        let mut held = HeldState::default();
+        held.keys.insert(key);
+        let text = format!("{held:?}");
+        for leaked in ["0x1e", "30", "0x41", "65"] {
+            assert!(!text.contains(leaked), "{leaked:?} leaks in {text:?}");
+        }
+    }
+
+    #[test]
+    fn hotkey_parse_display_roundtrip() {
+        let cases = [
+            ("ctrl+alt+shift+h", Hotkey::DEFAULT_PANIC),
+            ("ctrl+alt+l", Hotkey::DEFAULT_LOCK_CURSOR),
+            (
+                "f5",
+                Hotkey {
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    win: false,
+                    vk: 0x74,
+                },
+            ),
+            (
+                "shift+win+delete",
+                Hotkey {
+                    ctrl: false,
+                    alt: false,
+                    shift: true,
+                    win: true,
+                    vk: 0x2e,
+                },
+            ),
+            (
+                "ctrl+alt+shift+win+f24",
+                Hotkey {
+                    ctrl: true,
+                    alt: true,
+                    shift: true,
+                    win: true,
+                    vk: 0x87,
+                },
+            ),
+            (
+                "9",
+                Hotkey {
+                    ctrl: false,
+                    alt: false,
+                    shift: false,
+                    win: false,
+                    vk: 0x39,
+                },
+            ),
+        ];
+        for (text, hotkey) in cases {
+            assert_eq!(Hotkey::parse(text), Some(hotkey), "{text:?}");
+            assert_eq!(hotkey.to_string(), text);
+            // parse(display(x)) is the identity.
+            assert_eq!(Hotkey::parse(&hotkey.to_string()), Some(hotkey));
+        }
+
+        // Case-insensitive, whitespace-tolerant, with accepted aliases.
+        assert_eq!(
+            Hotkey::parse(" CTRL+ALT+SHIFT+H "),
+            Some(Hotkey::DEFAULT_PANIC)
+        );
+        assert_eq!(
+            Hotkey::parse("ctrl+alt+delete"),
+            Hotkey::parse("ctrl+alt+del")
+        );
+        assert_eq!(Hotkey::parse("ctrl+return"), Hotkey::parse("ctrl+enter"));
+        assert_eq!(Hotkey::parse("meta+escape"), Hotkey::parse("win+esc"));
+
+        // A nameless key survives the round-trip through `vk0x..`.
+        let nameless = Hotkey {
+            ctrl: true,
+            alt: false,
+            shift: false,
+            win: false,
+            vk: 0xe5,
+        };
+        assert_eq!(nameless.to_string(), "ctrl+vk0xe5");
+        assert_eq!(Hotkey::parse("ctrl+vk0xe5"), Some(nameless));
+
+        // Malformed inputs are refused.
+        for bad in [
+            "",
+            "ctrl",
+            "ctrl+",
+            "+h",
+            "ctrl++h",
+            "ctrl+alt+shift+h+f1",
+            "bogus",
+            "ctrl+bogus",
+            "f0",
+            "f25",
+            "vk0x0",
+            "ctrl+alt+shift++",
+            "h f",
+        ] {
+            assert_eq!(Hotkey::parse(bad), None, "{bad:?}");
+        }
+
+        // The persisted form round-trips through serde too.
+        let parsed = Hotkey::parse("ctrl+alt+shift+h").unwrap();
+        assert_eq!(parsed.to_string(), "ctrl+alt+shift+h");
+        assert_eq!(parsed.vk, 0x48);
+        assert_eq!(Hotkey::DEFAULT_LOCK_CURSOR.vk, 0x4c);
+        assert_eq!(CaptureConfig::default().panic_hotkey, Hotkey::DEFAULT_PANIC);
+    }
+}
