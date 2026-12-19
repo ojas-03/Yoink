@@ -33,6 +33,7 @@
 
 mod capture;
 mod cursor;
+mod devices;
 mod foreground;
 mod hooks;
 mod hotkey;
@@ -47,6 +48,7 @@ mod watchdog;
 
 pub use capture::{WinInputCapture, WinInputHeartbeat};
 pub use cursor::WinCursorPresenter;
+pub use devices::input_devices;
 pub use foreground::WinForegroundState;
 pub use inject::WinInputInjector;
 pub use sys_events::WinSessionEvents;
