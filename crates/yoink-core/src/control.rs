@@ -17,7 +17,7 @@
 //! `Local`) and `Remote.pending` (a hop in flight) share the
 //! [`ENTER_DEADLINE_MS`] budget and the answer machinery.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use yoink_layout::{
     DeviceId as LayoutDeviceId, Direction, DisplayMap, EdgeRef, Layout, Monitor, MonitorId, PxPoint,
@@ -46,6 +46,11 @@ pub const SESSION_LEASE_MS: u64 = 3_000;
 /// The writer's ping cadence while a session lives (§1.7). The machine
 /// never sends pings itself — the constant lives here for the writer.
 pub const SESSION_PING_MS: u64 = 250;
+
+/// How many round-trip samples a [`ControlMachine`]'s probe keeps for its
+/// percentiles (P3-T10): about four minutes of pongs at
+/// [`SESSION_PING_MS`], 8 KiB. Older samples fall out of the window.
+pub const PROBE_SAMPLES: usize = 1024;
 
 /// Where this device's input currently goes (§1.7). Deliberate extension
 /// of spec 3.8's `Local | Remote` pair: `Entering` and `Remote.pending`
@@ -148,6 +153,122 @@ pub enum ControlAction {
     Badge(Option<String>),
     /// Tell the user something.
     EmitNotice(Notice),
+    /// A `Pong` on the live `Remote` leg measured one round trip
+    /// (P3-T10). For the engine's log; numbers only (I6).
+    RttSample {
+        /// The target that answered.
+        peer: DeviceId,
+        /// Milliseconds from the `Ping`'s send to its `Pong`.
+        rtt_ms: u64,
+    },
+    /// A `Remote` leg ended — orderly, fail-open or by a hop — and its
+    /// probe was reset. The engine logs the summary with its own motion
+    /// counters for the session.
+    SessionEnded {
+        /// The target of the ended leg.
+        peer: DeviceId,
+        /// The ended leg's session id.
+        session: u32,
+        /// Round trips measured over the leg.
+        rtt: ProbeSummary,
+    },
+}
+
+/// What a session probe measured over one `Remote` leg (P3-T10).
+/// `count`, `min_ms` and `max_ms` cover the whole leg; the percentiles
+/// (nearest rank) cover the newest [`PROBE_SAMPLES`]. All zero when no
+/// `Pong` was measured.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProbeSummary {
+    /// Round trips measured.
+    pub count: u64,
+    /// Fastest round trip, ms.
+    pub min_ms: u64,
+    /// Median round trip, ms.
+    pub p50_ms: u64,
+    /// 95th-percentile round trip, ms.
+    pub p95_ms: u64,
+    /// 99th-percentile round trip, ms.
+    pub p99_ms: u64,
+    /// Slowest round trip, ms.
+    pub max_ms: u64,
+}
+
+/// Round-trip probe of the live `Remote` leg (P3-T10). The input writer
+/// numbers its `Ping`s from 1 per channel and stamps them with the
+/// engine clock the machine is fed; the target echoes both in its
+/// `Pong`, so the round trip is `now - sent_ms` and no per-ping state
+/// is kept here.
+#[derive(Debug, Default)]
+struct SessionProbe {
+    /// The newest round trips, ms, oldest first; at most
+    /// [`PROBE_SAMPLES`].
+    last_rtts: VecDeque<u64>,
+    /// Round trips measured over the leg (may exceed the window).
+    count: u64,
+    /// Fastest round trip over the leg.
+    min_ms: u64,
+    /// Slowest round trip over the leg.
+    max_ms: u64,
+    /// Highest `Ping` sequence measured; only a newer one counts.
+    last_seq: u32,
+    /// When the leg's `Enter` went out. Every `Ping` on its channel was
+    /// sent later, so an older stamp is not one of this leg's.
+    since_ms: u64,
+}
+
+impl SessionProbe {
+    /// A fresh probe for a leg whose `Enter` went out at `since_ms`.
+    fn new(since_ms: u64) -> Self {
+        Self {
+            since_ms,
+            ..Self::default()
+        }
+    }
+
+    /// Records the `Pong` answering `Ping{seq, sent_ms}` at `now_ms` and
+    /// returns the round trip. A sequence not newer than the last one
+    /// measured (a duplicate or replay) or a stamp outside the leg's
+    /// lifetime is not one of this leg's pings and is ignored.
+    fn record(&mut self, seq: u32, sent_ms: u64, now_ms: u64) -> Option<u64> {
+        if seq <= self.last_seq || sent_ms < self.since_ms || sent_ms > now_ms {
+            return None;
+        }
+        self.last_seq = seq;
+        let rtt = now_ms - sent_ms;
+        if self.last_rtts.len() == PROBE_SAMPLES {
+            self.last_rtts.pop_front();
+        }
+        self.last_rtts.push_back(rtt);
+        self.min_ms = if self.count == 0 {
+            rtt
+        } else {
+            self.min_ms.min(rtt)
+        };
+        self.max_ms = self.max_ms.max(rtt);
+        self.count += 1;
+        Some(rtt)
+    }
+
+    /// The leg's summary so far.
+    fn summary(&self) -> ProbeSummary {
+        let mut sorted: Vec<u64> = self.last_rtts.iter().copied().collect();
+        sorted.sort_unstable();
+        // Nearest rank: the smallest sample with at least `p`% of the
+        // window at or below it.
+        let rank = |p: usize| {
+            let idx = (sorted.len() * p).div_ceil(100).saturating_sub(1);
+            sorted.get(idx).copied().unwrap_or(0)
+        };
+        ProbeSummary {
+            count: self.count,
+            min_ms: self.min_ms,
+            p50_ms: rank(50),
+            p95_ms: rank(95),
+            p99_ms: rank(99),
+            max_ms: self.max_ms,
+        }
+    }
 }
 
 /// The room context a [`ControlMachine`] method needs at call time — the
@@ -219,6 +340,9 @@ pub struct ControlMachine {
     /// The local cursor position when the first crossing fired — the
     /// exit point for ends that carry no mapped re-entry.
     home: PxPoint,
+    /// Round trips of the live `Remote` leg; replaced whenever a leg is
+    /// granted or ends.
+    probe: SessionProbe,
 }
 
 impl ControlMachine {
@@ -235,6 +359,7 @@ impl ControlMachine {
             pressed: HeldState::default(),
             local_pressed: HeldState::default(),
             home: PxPoint::default(),
+            probe: SessionProbe::default(),
         }
     }
 
@@ -257,6 +382,12 @@ impl ControlMachine {
     /// Meaningless in every other phase.
     pub fn vpos(&self) -> PxPoint {
         self.vpos
+    }
+
+    /// Round trips measured on the live `Remote` leg so far (P3-T10);
+    /// all zero outside `Remote`.
+    pub fn probe_summary(&self) -> ProbeSummary {
+        self.probe.summary()
     }
 
     /// A resolved edge crossing (§1.10's trigger output): `target` is the
@@ -368,11 +499,25 @@ impl ControlMachine {
                     Vec::new()
                 }
             }
-            InputMessage::Pong { session, .. } => {
-                if self.live_session(from) == Some(session) {
-                    self.last_rx_ms = now_ms;
+            InputMessage::Pong {
+                session,
+                seq,
+                sent_ms,
+            } => {
+                if self.live_session(from) != Some(session) {
+                    return Vec::new();
                 }
-                Vec::new()
+                // Any Pong on the live leg refreshes the lease, measured
+                // or not; only the controller's own pings are measured.
+                self.last_rx_ms = now_ms;
+                if !matches!(self.phase, ControlPhase::Remote { .. }) {
+                    return Vec::new();
+                }
+                self.probe
+                    .record(seq, sent_ms, now_ms)
+                    .map(|rtt_ms| ControlAction::RttSample { peer: from, rtt_ms })
+                    .into_iter()
+                    .collect()
             }
             InputMessage::Fault { session, kind } => self.on_fault(from, session, kind, ctx),
             InputMessage::Key {
@@ -987,7 +1132,7 @@ impl ControlMachine {
                 target,
                 session: s,
                 entry,
-                ..
+                deadline_ms,
             } if target == from && s == session => match answer {
                 EnterAnswer::Granted => {
                     self.phase = ControlPhase::Remote {
@@ -995,6 +1140,7 @@ impl ControlMachine {
                         session: s,
                         pending: None,
                     };
+                    self.probe = SessionProbe::new(enter_sent_ms(deadline_ms));
                     self.anchor_vpos(target, entry, ctx);
                     self.last_rx_ms = now_ms;
                     vec![
@@ -1029,11 +1175,13 @@ impl ControlMachine {
                     };
                     self.anchor_vpos(p.target, p.entry, ctx);
                     self.last_rx_ms = now_ms;
+                    let ended = self.close_probe(target, s, enter_sent_ms(p.deadline_ms));
                     vec![
                         Self::send(target, InputMessage::Leave { session: s }),
                         // Reset the writer's motion slot to the new
                         // target's space so no stale position flushes.
                         ControlAction::SendMotion(p.entry),
+                        ended,
                     ]
                 }
                 EnterAnswer::Busy => {
@@ -1167,6 +1315,7 @@ impl ControlMachine {
             actions.push(Self::send(target, InputMessage::Leave { session }));
         }
         actions.extend(self.restore_actions(exit));
+        actions.push(self.close_probe(target, session, 0));
         self.vmonitor = None;
         self.phase = match pending {
             Some(p) => ControlPhase::Entering {
@@ -1202,6 +1351,7 @@ impl ControlMachine {
             }
         }
         actions.extend(self.restore_actions(exit));
+        actions.push(self.close_probe(target, session, 0));
         self.vmonitor = None;
         self.phase = ControlPhase::Local;
         actions
@@ -1286,12 +1436,29 @@ impl ControlMachine {
             .map(|m| m.id.clone());
     }
 
+    /// Ends the probe of the `Remote` leg `target`/`session` with its
+    /// `SessionEnded` report and starts a fresh one for the next leg,
+    /// whose `Enter` went out at `next_since_ms` (0 when none follows).
+    fn close_probe(&mut self, target: DeviceId, session: u32, next_since_ms: u64) -> ControlAction {
+        let ended = std::mem::replace(&mut self.probe, SessionProbe::new(next_since_ms));
+        ControlAction::SessionEnded {
+            peer: target,
+            session,
+            rtt: ended.summary(),
+        }
+    }
+
     /// Drops a `Remote`'s pending hop without touching the live leg.
     fn clear_pending(&mut self) {
         if let ControlPhase::Remote { pending, .. } = &mut self.phase {
             *pending = None;
         }
     }
+}
+
+/// When the `Enter` whose deadline is `deadline_ms` went out.
+fn enter_sent_ms(deadline_ms: u64) -> u64 {
+    deadline_ms.saturating_sub(ENTER_DEADLINE_MS)
 }
 
 /// The monitors `device` last reported, or none.
@@ -3576,5 +3743,183 @@ mod tests {
         );
         assert!(m.tick(2 * SESSION_LEASE_MS - 200, &env.inputs()).is_empty());
         assert!(matches!(m.phase(), ControlPhase::Remote { .. }));
+    }
+
+    // --- Measurement (P3-T10) ------------------------------------------
+
+    /// A `Pong` on the live session from `device(2)`.
+    fn pong(session: u32, seq: u32, sent_ms: u64) -> InputMessage {
+        InputMessage::Pong {
+            session,
+            seq,
+            sent_ms,
+        }
+    }
+
+    #[test]
+    fn pong_records_rtt_sample() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let actions = m.on_input(device(2), &pong(s, 1, 250), 262, &env.inputs());
+        assert_eq!(
+            actions,
+            vec![ControlAction::RttSample {
+                peer: device(2),
+                rtt_ms: 12
+            }]
+        );
+        let summary = m.probe_summary();
+        assert_eq!((summary.count, summary.min_ms, summary.max_ms), (1, 12, 12));
+        assert_eq!((summary.p50_ms, summary.p99_ms), (12, 12));
+        // The measured Pong refreshed the lease as before.
+        assert!(m.tick(262 + SESSION_LEASE_MS - 1, &env.inputs()).is_empty());
+        assert!(matches!(m.phase(), ControlPhase::Remote { .. }));
+    }
+
+    #[test]
+    fn probe_ring_bounded() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let extra = 10;
+        for i in 0..(PROBE_SAMPLES + extra) as u64 {
+            // Round trip `i` ms for ping `i + 1`.
+            let now = 10_000 + i * 250;
+            let seq = u32::try_from(i + 1).unwrap();
+            assert!(
+                !m.on_input(device(2), &pong(s, seq, now - i), now, &env.inputs())
+                    .is_empty()
+            );
+        }
+        assert_eq!(m.probe.last_rtts.len(), PROBE_SAMPLES);
+        // The oldest samples fell out of the window; the leg's count,
+        // min and max still cover them.
+        assert_eq!(m.probe.last_rtts.front(), Some(&(extra as u64)));
+        let summary = m.probe_summary();
+        assert_eq!(summary.count, (PROBE_SAMPLES + extra) as u64);
+        assert_eq!(summary.min_ms, 0);
+        assert_eq!(summary.max_ms, (PROBE_SAMPLES + extra - 1) as u64);
+    }
+
+    #[test]
+    fn probe_summary_percentiles_nearest_rank() {
+        assert_eq!(SessionProbe::default().summary(), ProbeSummary::default());
+        let mut probe = SessionProbe::new(0);
+        // 1..=100 ms, recorded slowest first: order must not matter.
+        for (seq, rtt) in (1..=100u64).rev().enumerate() {
+            let seq = u32::try_from(seq + 1).unwrap();
+            assert_eq!(probe.record(seq, 1_000 - rtt, 1_000), Some(rtt));
+        }
+        assert_eq!(
+            probe.summary(),
+            ProbeSummary {
+                count: 100,
+                min_ms: 1,
+                p50_ms: 50,
+                p95_ms: 95,
+                p99_ms: 99,
+                max_ms: 100,
+            }
+        );
+    }
+
+    #[test]
+    fn stale_or_unknown_pong_not_measured() {
+        let env = Env::new();
+        let mut m = machine();
+        // The Enter goes out at 1000: no ping of this leg is older.
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 1_000);
+        let ignored = [
+            // Stale session tag.
+            pong(s + 1, 1, 1_250),
+            pong(s.wrapping_sub(1), 1, 1_250),
+            // The writer numbers pings from 1.
+            pong(s, 0, 1_250),
+            // Stamped before the leg's Enter, or in the future.
+            pong(s, 1, 500),
+            pong(s, 1, 9_999),
+        ];
+        for msg in &ignored {
+            assert!(
+                m.on_input(device(2), msg, 1_300, &env.inputs()).is_empty(),
+                "{msg:?}"
+            );
+        }
+        assert_eq!(m.probe_summary().count, 0);
+        assert!(
+            !m.on_input(device(2), &pong(s, 3, 1_250), 1_300, &env.inputs())
+                .is_empty()
+        );
+        // A duplicate or an older sequence is not a fresh round trip.
+        for seq in [3, 2] {
+            assert!(
+                m.on_input(device(2), &pong(s, seq, 1_260), 1_300, &env.inputs())
+                    .is_empty()
+            );
+        }
+        // The wrong peer naming the live tag is dropped too.
+        assert!(
+            m.on_input(device(3), &pong(s, 4, 1_260), 1_300, &env.inputs())
+                .is_empty()
+        );
+        assert_eq!(m.probe_summary().count, 1);
+        // The ControlledBy side sends no pings, so it measures nothing.
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        assert!(
+            m.on_input(device(2), &pong(55, 1, 10), 20, &env.inputs())
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn session_end_reports_and_resets_probe() {
+        let env = Env::new();
+        let mut m = machine();
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        m.on_input(device(2), &pong(s, 1, 250), 270, &env.inputs());
+        let actions = m.on_panic();
+        let report = actions.iter().find_map(|a| match a {
+            ControlAction::SessionEnded { peer, session, rtt } => Some((*peer, *session, *rtt)),
+            _ => None,
+        });
+        let (peer, session, rtt) = report.expect("the ended leg reports its probe");
+        assert_eq!(
+            (peer, session, rtt.count, rtt.p50_ms),
+            (device(2), s, 1, 20)
+        );
+        assert_eq!(m.probe_summary(), ProbeSummary::default());
+
+        // A hop reports the old leg and measures the new one afresh.
+        let s = enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 1_000);
+        m.on_input(device(2), &pong(s, 1, 1_250), 1_255, &env.inputs());
+        let entered = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            1_300,
+        );
+        let (hop, ..) = enter_sent(&entered);
+        let granted = m.on_input(
+            device(3),
+            &InputMessage::EnterAnswer {
+                session: hop,
+                answer: EnterAnswer::Granted,
+            },
+            1_320,
+            &env.inputs(),
+        );
+        assert!(granted.iter().any(|a| matches!(
+            a,
+            ControlAction::SessionEnded { peer, session, rtt }
+                if *peer == device(2) && *session == s && rtt.count == 1
+        )));
+        assert_eq!(m.probe_summary().count, 0);
+        // A ping the hop's writer sent before the grant still counts.
+        assert!(
+            !m.on_input(device(3), &pong(hop, 1, 1_310), 1_330, &env.inputs())
+                .is_empty()
+        );
     }
 }

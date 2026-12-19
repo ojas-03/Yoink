@@ -21,7 +21,7 @@ use yoink_proto::{Capabilities, DeviceId, InputMessage, MotionDatagram};
 
 use super::Engine;
 use super::net;
-use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase};
+use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase, ProbeSummary};
 use crate::edge::EdgeInputs;
 use crate::layout::LayoutMachine;
 use crate::layout_wire::proto_device;
@@ -557,6 +557,13 @@ impl Engine {
                     }
                 }
                 ControlAction::EmitNotice(notice) => self.raise(notice),
+                // I6: numbers and the short peer id only.
+                ControlAction::RttSample { peer, rtt_ms } => {
+                    tracing::debug!(rtt_ms, peer = %peer.short_hex(), "pong");
+                }
+                ControlAction::SessionEnded { peer, session, rtt } => {
+                    self.log_session_end(peer, session, rtt);
+                }
             }
         }
         self.reap_input_channels();
@@ -636,6 +643,31 @@ impl Engine {
         input
             .motion
             .send_replace(MotionDatagram::new(tag, session.motion_seq, at.x, at.y));
+    }
+
+    /// The P3-T10 summary of an ended `Remote` leg: the machine's round
+    /// trips plus the motion counters of the channel the leg rode (zero
+    /// when it never came up). Numbers only (I6).
+    fn log_session_end(&mut self, peer: DeviceId, session: u32, rtt: ProbeSummary) {
+        let meter = self
+            .sessions
+            .get_mut(&peer)
+            .and_then(|s| s.out_meter.take());
+        let (motion_sent, max_motion_per_sec) =
+            meter.map_or((0, 0), |m| (m.sent(), m.max_per_sec()));
+        tracing::info!(
+            peer = %peer.short_hex(),
+            session,
+            rtt_count = rtt.count,
+            rtt_min_ms = rtt.min_ms,
+            rtt_p50_ms = rtt.p50_ms,
+            rtt_p95_ms = rtt.p95_ms,
+            rtt_p99_ms = rtt.p99_ms,
+            rtt_max_ms = rtt.max_ms,
+            motion_sent,
+            max_motion_per_sec,
+            "input session ended"
+        );
     }
 
     /// The local half of a `Remote` return (§1.11): a key-up for every

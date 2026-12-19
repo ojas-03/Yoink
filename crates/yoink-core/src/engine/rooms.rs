@@ -1022,6 +1022,7 @@ impl Engine {
                         in_session: None,
                         out_session: None,
                         motion_seq: 0,
+                        out_meter: None,
                     },
                 );
                 tokio::spawn(net::control_session(
@@ -1170,6 +1171,7 @@ impl Engine {
             return;
         };
         if input.opened {
+            session.out_meter = Some(Arc::clone(&input.meter));
             // A second `InputUp` for a re-opened attempt replaces the
             // dead one — the machine sees no channel churn either way.
             let replaced = session.input_out.replace(input);

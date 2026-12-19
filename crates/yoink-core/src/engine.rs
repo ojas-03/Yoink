@@ -154,6 +154,10 @@ struct Session {
     /// The `SendMotion` sequence number stamped on `input_out`'s next
     /// datagram.
     motion_seq: u32,
+    /// The motion counters of our newest opened channel (P3-T10). Kept
+    /// apart from `input_out`, which a dying channel clears before the
+    /// machine ends its leg; taken by that leg's `SessionEnded` log.
+    out_meter: Option<Arc<net::MotionMeter>>,
 }
 
 /// A join waiting for pairing with the host to finish.
@@ -4204,6 +4208,7 @@ mod tests {
                 opened,
                 writer,
                 motion,
+                meter: Default::default(),
             }
         };
         let (writer, _outbox) = tokio::sync::mpsc::channel(1);
@@ -4219,6 +4224,7 @@ mod tests {
                 in_session: Some(3),
                 out_session: Some(4),
                 motion_seq: 0,
+                out_meter: None,
             },
         );
         let ids = |engine: &super::Engine| {
