@@ -10,7 +10,7 @@
 //! [`Redialer`] to the host while joining or in a room; it is paused
 //! while the host's canonical link is incoming and dropped on leaving.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -107,8 +107,9 @@ impl Engine {
         }
     }
 
-    /// Devices the user chose to let into rooms without asking.
-    pub(super) fn remembered_devices(&self) -> BTreeSet<DeviceId> {
+    /// Devices the user chose to let into rooms without asking, with the
+    /// certificate each must connect with.
+    pub(super) fn remembered_devices(&self) -> BTreeMap<DeviceId, CertFingerprint> {
         self.trust
             .as_ref()
             .map(|trust| {
@@ -116,7 +117,7 @@ impl Engine {
                     .list()
                     .into_iter()
                     .filter(|p| p.remember_for_rooms)
-                    .map(|p| p.device_id)
+                    .map(|p| (p.device_id, p.cert_fp))
                     .collect()
             })
             .unwrap_or_default()
@@ -487,17 +488,21 @@ impl Engine {
         }
     }
 
-    /// Ends the hosted room for every member (host only, ADR 0009
-    /// §1.11). `RoomMachine::close_room` lands with graceful handover
-    /// (HM-T3); until then the `Hosting` branch of `leave_room` is
-    /// exactly that — `RoomClosed` to all members and pending joins
-    /// denied — so this delegates to it. The dedicated machine path
-    /// replaces the body when it merges.
+    /// Host only: closes the room for everyone (ADR 0009 §1.11 — the
+    /// pre-migration `leave_room` behaviour). `RoomClosed` to every
+    /// member, pending joins denied, the reclaim marker dropped.
+    /// A no-op unless the device is `Hosting`.
     pub(super) fn close_room(&mut self) {
-        if self.room_state() != RoomState::Hosting {
+        if !self.room_ready() {
             return;
         }
-        self.leave_room();
+        if self.room_state() == RoomState::Hosting {
+            self.persist_layout();
+        }
+        if let Some(room) = &mut self.room {
+            let actions = room.close_room();
+            self.apply(actions);
+        }
     }
 
     /// Removes a member from the hosted room.
@@ -974,6 +979,7 @@ impl Engine {
         let forward = tokio::spawn(net::forward_redialed(out_rx, self.net_tx.clone()));
         self.host_link = Some(HostLink {
             host,
+            cert_fp: host_fp,
             redialer,
             forward,
             _addrs: addrs_tx,
@@ -1000,7 +1006,21 @@ impl Engine {
                     .unwrap_or_default(),
             )
         });
-        self.start_host_link(host, cert_fp, addrs);
+        if self
+            .host_link
+            .as_ref()
+            .is_some_and(|link| link.host == host && link.cert_fp == cert_fp)
+        {
+            // Same target: refresh the dial candidates in place. A
+            // graceful walk re-points every engine tick, and respawning
+            // the redialer would abort any handshake still in flight.
+            let link = self.host_link.as_ref();
+            if let Some(link) = link {
+                let _ = link._addrs.send(addrs);
+            }
+        } else {
+            self.start_host_link(host, cert_fp, addrs);
+        }
         self.layout.on_host_changed();
         if let Some((addr, caps)) = existing
             && let Some(room) = &mut self.room
@@ -1141,6 +1161,16 @@ impl Engine {
                     fp_prefix,
                 }),
                 RoomAction::SaveRoom(saved) => self.save_room(saved),
+                RoomAction::ForgetSavedRoom { room_id } => {
+                    let before = self.view.saved_rooms.len();
+                    self.view.saved_rooms.retain(|r| r.room_id != room_id);
+                    if self.view.saved_rooms.len() != before
+                        && let Err(e) = save_saved_rooms(&self.paths, &self.view.saved_rooms)
+                    {
+                        tracing::warn!(error = %e, "saved rooms could not be written");
+                        self.raise(Notice::StorageUnavailable);
+                    }
+                }
                 RoomAction::Promoted => self.on_promoted(),
                 RoomAction::RetargetHost {
                     host,
@@ -1567,17 +1597,38 @@ impl Engine {
     }
 
     /// Stores a joined room, most recent first.
-    fn save_room(&mut self, saved: SavedRoom) {
-        // Only a host certificate its connection proved is ever stored.
-        if self.link_fp(&saved.host_device_id) != Some(saved.host_cert_fp) {
+    fn save_room(&mut self, mut saved: SavedRoom) {
+        let own = self
+            .identity
+            .as_ref()
+            .map(|i| (i.device_id(), i.cert_fingerprint()));
+        // The reclaim marker a host writes for its own room names the
+        // device itself, so no connection can vouch for it — it must
+        // match our own identity instead (ADR 0009 §1.9). Every other
+        // entry keeps the rule: only a host certificate its connection
+        // proved is ever stored.
+        let self_marker = own == Some((saved.host_device_id, saved.host_cert_fp));
+        if !self_marker && self.link_fp(&saved.host_device_id) != Some(saved.host_cert_fp) {
             tracing::debug!(
                 host = %saved.host_device_id.short_hex(),
                 "room not saved: host certificate does not match its connection"
             );
             return;
         }
+        if self_marker
+            && saved.last_addrs.is_empty()
+            && let Some(addr) = self.endpoint.as_ref().and_then(|e| e.local_addr().ok())
+        {
+            saved.last_addrs = vec![addr];
+        }
         let rooms = &mut self.view.saved_rooms;
         rooms.retain(|r| r.room_id != saved.room_id);
+        // At most one room is ever hosted: a new entry — for the hosted
+        // room itself or for a room joined elsewhere — ends the claim
+        // any older marker held (ADR 0009 §1.9).
+        if let Some((me, _)) = own {
+            rooms.retain(|r| r.host_device_id != me);
+        }
         rooms.insert(0, saved);
         rooms.truncate(MAX_SAVED_ROOMS);
         if let Err(e) = save_saved_rooms(&self.paths, &self.view.saved_rooms) {

@@ -15,6 +15,13 @@
 //! goes `Idle` when no candidate is left. A `HostIs` answer redirects
 //! the walk, capped at [`MAX_HOST_IS_HOPS`] hops.
 //!
+//! A host that leaves with a migration member online hands the room
+//! over instead of closing it (ADR 0009 §1.11): it names the next-ranked
+//! member in a `HostHandover` — that successor promotes at once, the
+//! others retarget to it inside one candidate window — while
+//! `close_room` keeps the old behaviour: `RoomClosed` for everyone, no
+//! fallbacks walked.
+//!
 //! [`RoomMachine`] is pure and deterministic: it performs no I/O, reads
 //! time only through a [`Clock`], and answers every input with a list of
 //! [`RoomAction`]s for the engine to carry out. The state is one enum, so
@@ -35,7 +42,7 @@ use yoink_proto::{
 
 use crate::contract::{Notice, RoomState};
 use crate::persistence::{MAX_SAVED_ADDRS, SavedRoom};
-use crate::succession::{Succession, next_host, rank_order};
+use crate::succession::{Succession, cap_remembered, next_host, rank_order};
 
 /// A member gives up reconnecting after this long (spec 3.7): long enough
 /// to ride out a Wi-Fi roam or a short sleep, short enough that a dead
@@ -164,6 +171,15 @@ pub enum RoomAction {
     /// engine opens a host pairing gate, keeps the layout machine's
     /// history and writes the layout it already holds.
     Promoted,
+    /// Drop the saved-room entry for `room_id` — the reclaim marker a
+    /// host writes for the room it hosts (ADR 0009 §1.9) is cleared when
+    /// the room ends for good: "Close room for everyone", or a leave no
+    /// migration member can survive. A leave that hands the room over
+    /// keeps the marker.
+    ForgetSavedRoom {
+        /// The room whose entry is dropped.
+        room_id: RoomId,
+    },
     /// Point the host link at `host` — the old host again, a succession
     /// candidate or a `HostIs` hint (ADR 0009 §1.6). The redialer pins
     /// `cert_fp` and dials `addrs`.
@@ -194,10 +210,10 @@ struct Walk {
     /// [`SUCCESSION_GRACE_MS`] while still targeting `origin`, then a
     /// fresh [`CANDIDATE_WINDOW_MS`] per retarget.
     deadline_ms: u64,
-    /// Whether the walk follows a graceful `HostHandover`, where the
-    /// named successor gets retries instead of being skipped (HM-T3).
-    #[allow(dead_code)]
-    graceful: bool,
+    /// The successor a graceful `HostHandover` named (ADR 0009 §1.11):
+    /// it is retried until its window ends instead of being skipped.
+    /// `None` on the crash path.
+    graceful: Option<DeviceId>,
 }
 
 /// The room lifecycle of this device, for both the host and member roles.
@@ -222,8 +238,10 @@ pub struct RoomMachine {
     pending: Vec<PendingJoin>,
     /// Roster revision; raised by the host on every change.
     revision: u64,
-    /// Host: devices admitted without a prompt.
-    remembered: BTreeSet<DeviceId>,
+    /// Host: devices admitted without a prompt, and the certificate
+    /// each must connect with (the trust store's "remember for rooms"
+    /// list). Kept across rooms.
+    remembered: BTreeMap<DeviceId, CertFingerprint>,
     /// Host: where each connected peer was seen, by device.
     peer_addrs: BTreeMap<DeviceId, Vec<SocketAddr>>,
     /// Host: when each offline member lost its connection.
@@ -251,9 +269,8 @@ pub struct RoomMachine {
     /// current roster revision, if one arrived and checked out.
     succession: Option<Succession>,
     /// Host: the remembered-device set the previous host handed on (ADR
-    /// 0009 §1.10), pinned for sessions while this device hosts.
-    /// Admitting them without a prompt arrives with the graceful-leave
-    /// work (HM-T3).
+    /// 0009 §1.10): its certificates are session-pinned and its devices
+    /// admitted without a prompt, only while this device hosts.
     inherited_remembered: Vec<WireRememberedDevice>,
     /// The last original host named by a succession record, kept for
     /// display across the gap until the host's new record arrives.
@@ -319,7 +336,7 @@ impl RoomMachine {
             roster: Vec::new(),
             pending: Vec::new(),
             revision: 0,
-            remembered: BTreeSet::new(),
+            remembered: BTreeMap::new(),
             peer_addrs: BTreeMap::new(),
             offline_since: BTreeMap::new(),
             host: None,
@@ -394,10 +411,19 @@ impl RoomMachine {
         next_host(self.succession.as_ref()?, &self.roster, &BTreeSet::new())
     }
 
-    /// Host: the devices that may join without a prompt (the trust store's
-    /// "remember for rooms" list). Kept across rooms.
-    pub fn set_remembered(&mut self, devices: BTreeSet<DeviceId>) {
+    /// Host: the devices that may join without a prompt, each with the
+    /// certificate it must connect with (the trust store's "remember for
+    /// rooms" list). Kept across rooms.
+    pub fn set_remembered(&mut self, devices: BTreeMap<DeviceId, CertFingerprint>) {
         self.remembered = devices;
+    }
+
+    /// Host: the remembered-device set the previous host handed on in its
+    /// succession record (ADR 0009 §1.10); empty otherwise. Its
+    /// certificates are session-pinned while this device hosts and dropped
+    /// with the room — never written to the trust store.
+    pub fn inherited_remembered(&self) -> &[WireRememberedDevice] {
+        &self.inherited_remembered
     }
 
     /// Whether the engine currently holds a control link to `host`. Only
@@ -433,7 +459,10 @@ impl RoomMachine {
             addrs: Vec::new(),
             monitors: Vec::new(),
         }];
-        Ok(vec![self.advert()])
+        Ok(vec![
+            self.advert(),
+            RoomAction::SaveRoom(self.self_marker()),
+        ])
     }
 
     /// Starts joining the room hosted by `host`; `room_id` is `None` when
@@ -564,16 +593,49 @@ impl RoomMachine {
         Ok(actions)
     }
 
-    /// Leaves the room. A host closes it for everyone. No-op when `Idle`.
+    /// Leaves the room. A member just drops off; a host hands the room
+    /// over to the next-ranked migration member (ADR 0009 §1.11): every
+    /// online migration member gets `HostHandover` naming the successor,
+    /// every other member `RoomClosed`, pending joins are denied, and the
+    /// device goes `Idle` with its reclaim marker kept. With no migration
+    /// member in the roster the room cannot survive — the host leaves
+    /// exactly as [`RoomMachine::close_room`] does and the marker is
+    /// cleared. No-op when `Idle`.
     pub fn leave_room(&mut self) -> Vec<RoomAction> {
         let mut actions = Vec::new();
         match self.state {
             RoomState::Idle => return actions,
             RoomState::Hosting => {
+                self.refresh_succession();
+                let successor = self.succession.as_ref().and_then(|record| {
+                    next_host(record, &self.roster, &BTreeSet::from([self.me.id]))
+                });
+                // The room outlives this host only if a migration member
+                // can still take over — an offline one may yet promote
+                // via the crash path. Otherwise the marker is cleared:
+                // the room ended, nothing can be reclaimed (§1.9).
+                let survives = self
+                    .succession
+                    .as_ref()
+                    .is_some_and(|r| !r.candidates.is_empty());
                 for member in self.roster.iter().filter(|m| !m.is_host && m.online) {
+                    let msg = match successor {
+                        Some(successor)
+                            if self
+                                .peer_caps
+                                .get(&member.device_id)
+                                .is_some_and(|c| c.contains(Capabilities::MIGRATION)) =>
+                        {
+                            ControlMessage::HostHandover {
+                                successor,
+                                revision: self.revision,
+                            }
+                        }
+                        _ => ControlMessage::RoomClosed,
+                    };
                     actions.push(RoomAction::SendControl {
                         to: member.device_id,
-                        msg: ControlMessage::RoomClosed,
+                        msg,
                     });
                     actions.push(RoomAction::DisconnectPeer {
                         peer: member.device_id,
@@ -583,6 +645,11 @@ impl RoomMachine {
                     actions.extend(deny(request.device_id, WireErrorCode::RoomClosedByHost));
                 }
                 actions.push(RoomAction::StopAdvertising);
+                if !survives {
+                    actions.push(RoomAction::ForgetSavedRoom {
+                        room_id: self.room_id,
+                    });
+                }
             }
             RoomState::Joined | RoomState::Joining | RoomState::Reconnecting => {
                 if let Some(host) = self.host {
@@ -596,6 +663,36 @@ impl RoomMachine {
                 }
             }
         }
+        self.reset();
+        actions
+    }
+
+    /// Closes the hosted room for everyone (ADR 0009 §1.11 — the
+    /// pre-migration `leave_room` host behaviour): every member gets
+    /// `RoomClosed` and goes `Idle` without walking the fallbacks,
+    /// pending joins are denied, and the reclaim marker is cleared.
+    /// No-op unless `Hosting`.
+    pub fn close_room(&mut self) -> Vec<RoomAction> {
+        if self.state != RoomState::Hosting {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        for member in self.roster.iter().filter(|m| !m.is_host && m.online) {
+            actions.push(RoomAction::SendControl {
+                to: member.device_id,
+                msg: ControlMessage::RoomClosed,
+            });
+            actions.push(RoomAction::DisconnectPeer {
+                peer: member.device_id,
+            });
+        }
+        for request in &self.pending {
+            actions.extend(deny(request.device_id, WireErrorCode::RoomClosedByHost));
+        }
+        actions.push(RoomAction::StopAdvertising);
+        actions.push(RoomAction::ForgetSavedRoom {
+            room_id: self.room_id,
+        });
         self.reset();
         actions
     }
@@ -628,7 +725,7 @@ impl RoomMachine {
                         tried: BTreeSet::from([peer]),
                         hops: 0,
                         deadline_ms: now + SUCCESSION_GRACE_MS,
-                        graceful: false,
+                        graceful: None,
                     });
                 }
                 vec![RoomAction::EmitNotice(Notice::ConnectionLostReconnecting)]
@@ -637,6 +734,13 @@ impl RoomMachine {
             // its window early; any other peer's link is irrelevant.
             RoomState::Reconnecting if self.walk.is_some() && self.host == Some(peer) => {
                 self.host_link_up = false;
+                // A link to the named successor dropping means "not
+                // promoted yet", not a failure (ADR 0009 §1.11): it is
+                // not counted tried and the next tick re-dials it while
+                // the window runs.
+                if self.walk.as_ref().is_some_and(|w| w.graceful == Some(peer)) {
+                    return Vec::new();
+                }
                 if let Some(walk) = &mut self.walk
                     && walk.tried.insert(peer)
                 {
@@ -668,6 +772,25 @@ impl RoomMachine {
                             self.walk_target_failed(target)
                         } else {
                             self.walk_step()
+                        }
+                    } else if walk.graceful.is_some()
+                        && walk.graceful == self.host
+                        && !self.host_link_up
+                    {
+                        // The named successor has not promoted yet: keep
+                        // dialling it until the handover window ends
+                        // (ADR 0009 §1.11). The engine's redialer does
+                        // this on its own; the tick just re-points it.
+                        let Some(target) = self.host else {
+                            return Vec::new();
+                        };
+                        match self.known_device(target) {
+                            Some((cert_fp, _)) => vec![RoomAction::RetargetHost {
+                                host: target,
+                                cert_fp,
+                                addrs: self.host_addrs.clone(),
+                            }],
+                            None => Vec::new(),
                         }
                     } else {
                         Vec::new()
@@ -793,7 +916,7 @@ impl RoomMachine {
                 room_name: self.room_name.clone(),
                 revision: self.revision,
                 members: self.wire_members(),
-                remembered: self.remembered.contains(&to),
+                remembered: self.is_remembered(to),
             }),
         }];
         actions.extend(self.succession_to(to));
@@ -801,16 +924,17 @@ impl RoomMachine {
     }
 
     /// Host: rebuilds the succession record for the current roster
-    /// revision. The original host and the remembered devices carry over
-    /// from the previous record; the first record names this device.
+    /// revision. The original host carries over from the previous record;
+    /// the first record names this device. The remembered set is the
+    /// inherited list followed by this host's own remembered devices,
+    /// capped deterministically (ADR 0009 §1.10).
     fn refresh_succession(&mut self) {
-        let (original_host, original_host_addrs, remembered) = match &self.succession {
+        let (original_host, original_host_addrs) = match &self.succession {
             Some(record) => (
                 record.original_host.clone(),
                 record.original_host_addrs.clone(),
-                record.remembered.clone(),
             ),
-            None => (self.me.clone(), Vec::new(), Vec::new()),
+            None => (self.me.clone(), Vec::new()),
         };
         let candidates = rank_order(&self.roster, original_host.id, &self.peer_caps);
         self.last_original_host = Some(original_host.id);
@@ -819,7 +943,7 @@ impl RoomMachine {
             original_host,
             original_host_addrs,
             candidates,
-            remembered,
+            remembered: cap_remembered(&self.inherited_remembered, &self.remembered),
         });
     }
 
@@ -864,6 +988,25 @@ impl RoomMachine {
         }
     }
 
+    /// Host: whether `device` is remembered — the local trust store's
+    /// list or the set inherited from the previous host (ADR 0009 §1.10).
+    /// Drives the `remembered` flag in `Approved`.
+    fn is_remembered(&self, device: DeviceId) -> bool {
+        self.remembered.contains_key(&device)
+            || self.inherited_remembered.iter().any(|r| r.id == device)
+    }
+
+    /// Host: whether `device` connecting with `cert_fp` joins without a
+    /// prompt. The certificate must match the remembered one — the local
+    /// trust store's, or the inherited record's (§1.10).
+    fn remembered_admits(&self, device: DeviceId, cert_fp: CertFingerprint) -> bool {
+        self.remembered.get(&device) == Some(&cert_fp)
+            || self
+                .inherited_remembered
+                .iter()
+                .any(|r| r.id == device && r.cert_fp == cert_fp)
+    }
+
     /// Handles a `JoinRequest` while hosting.
     fn host_join_request(
         &mut self,
@@ -891,7 +1034,11 @@ impl RoomMachine {
             return deny(from, WireErrorCode::RoomFull);
         }
         let name = sanitize_name_or_default(&device.name, DEFAULT_DEVICE_NAME);
-        if self.remembered.contains(&from) {
+        // Remembered devices join without a prompt: the local trust
+        // store's list plus, while hosting, the set the previous host
+        // handed on (ADR 0009 §1.10). The certificate must be the
+        // remembered one.
+        if self.remembered_admits(from, device.cert_fp) {
             return self.admit(from, device.cert_fp, name, false);
         }
         self.pending.push(PendingJoin {
@@ -941,7 +1088,7 @@ impl RoomMachine {
         remember: bool,
     ) -> Vec<RoomAction> {
         if remember {
-            self.remembered.insert(device);
+            self.remembered.insert(device, cert_fp);
         }
         self.roster.push(MemberInfo {
             device_id: device,
@@ -1055,15 +1202,22 @@ impl RoomMachine {
                 if waiting =>
             {
                 // A walk target that refuses to host is a dead end: mark
-                // it tried and move on (ADR 0009 §1.6).
+                // it tried and move on (ADR 0009 §1.6). The named
+                // successor of a graceful handover is only retried (§1.11).
                 if self.walk.is_some() {
-                    self.walk_target_failed(from)
+                    self.walk_answer_useless(from)
                 } else {
                     self.fail(Notice::from_wire_error(code), true)
                 }
             }
             ControlMessage::HostIs { room_id, host } if self.walk.is_some() => {
                 self.host_is(from, room_id, host)
+            }
+            // `revision` is carried for forward use; the checks below
+            // bind the handover to the sender, the roster and the
+            // current record, so a stale revision cannot misdirect.
+            ControlMessage::HostHandover { successor, .. } if self.state == RoomState::Joined => {
+                self.host_handover(from, successor)
             }
             ControlMessage::RosterSync {
                 revision,
@@ -1230,19 +1384,26 @@ impl RoomMachine {
         let Some(walk) = &self.walk else {
             return Vec::new();
         };
-        let (origin, hops_spent, dead_end) = (
+        let (origin, hops_spent, dead_end, graceful) = (
             walk.origin,
             walk.hops >= MAX_HOST_IS_HOPS,
             walk.tried.contains(&hinted),
+            walk.graceful.is_some(),
         );
         // The room must be the one being joined, and the hint must not
         // name this device or the sender.
         if room_id != self.expected_room || hinted == self.me.id || hinted == from {
-            return self.walk_target_failed(from);
+            return self.walk_answer_useless(from);
         }
         // Checked before the hop cap on purpose: a live origin is a
         // success outcome (§1.6.3), not a spent hop.
         if hinted == origin {
+            if graceful {
+                // The old host provably left — it sent the handover — so
+                // this is "not promoted yet" when the named successor
+                // says it, and just a stale answer otherwise (§1.11).
+                return self.walk_answer_useless(from);
+            }
             // The old host is alive; only this member lost it. Back to
             // the plain redial path with a fresh 30 s budget (§1.6.3).
             self.walk = None;
@@ -1262,15 +1423,63 @@ impl RoomMachine {
         // The hop cap is spent, or the hint points back into the dead:
         // "not hosting" counts against the sender.
         if hops_spent || dead_end {
-            return self.walk_target_failed(from);
+            return self.walk_answer_useless(from);
         }
         let Some((cert_fp, addrs)) = self.known_device(hinted) else {
-            return self.walk_target_failed(from);
+            return self.walk_answer_useless(from);
         };
         if let Some(walk) = &mut self.walk {
             walk.hops += 1;
         }
         self.retarget(hinted, cert_fp, addrs)
+    }
+
+    /// A `HostHandover` from the host that is leaving (ADR 0009 §1.11):
+    /// the named successor promotes at once — no grace period; every
+    /// other member retargets to it inside a [`CANDIDATE_WINDOW_MS`]
+    /// window during which a "not promoted yet" answer is retried
+    /// rather than counted. A handover naming a device that is neither
+    /// a candidate, the original host nor this device is ignored (§1.4).
+    fn host_handover(&mut self, from: DeviceId, successor: DeviceId) -> Vec<RoomAction> {
+        let Some(record) = self.succession.clone() else {
+            return Vec::new();
+        };
+        let named = successor == record.original_host.id || record.candidates.contains(&successor);
+        if successor == from || (successor != self.me.id && !named) {
+            return Vec::new();
+        }
+        let now = self.clock.now_ms();
+        self.state = RoomState::Reconnecting;
+        self.since_ms = now;
+        self.host_link_up = false;
+        self.walk = Some(Walk {
+            origin: from,
+            tried: BTreeSet::from([from]),
+            hops: 0,
+            deadline_ms: now + CANDIDATE_WINDOW_MS,
+            graceful: Some(successor),
+        });
+        if successor == self.me.id {
+            return self.promote_self();
+        }
+        match self.known_device(successor) {
+            Some((cert_fp, addrs)) => self.retarget(successor, cert_fp, addrs),
+            // The record is checked against the roster, so a named
+            // candidate is known; the original host may have left the
+            // roster. Walk on rather than stall.
+            None => self.walk_step(),
+        }
+    }
+
+    /// A walk target gave a dead-end answer: the named successor of a
+    /// graceful handover is retried instead — "not promoted yet" is not
+    /// a failure (ADR 0009 §1.11); the link it drops drives the redial.
+    /// Any other answerer counts as tried and the walk moves on.
+    fn walk_answer_useless(&mut self, peer: DeviceId) -> Vec<RoomAction> {
+        if self.walk.as_ref().is_some_and(|w| w.graceful == Some(peer)) {
+            return Vec::new();
+        }
+        self.walk_target_failed(peer)
     }
 
     /// The walk's current target `peer` answered "not hosting", dropped
@@ -1388,12 +1597,12 @@ impl RoomMachine {
                     .or_insert(Capabilities::MIGRATION);
             }
             // The acting host inherits the original host's remembered
-            // devices as session pins (§1.10).
+            // devices for this room only (§1.10): session-pinned and
+            // prompt-free while hosting, dropped with the room. They are
+            // kept out of `self.remembered`, which mirrors the local
+            // trust store; `is_remembered`/`remembered_admits` consult
+            // both.
             self.inherited_remembered = record.remembered.clone();
-            // §1.7: remembered = local ∪ inherited, so `Approved`
-            // keeps the remembered flag for devices the old host knew.
-            self.remembered
-                .extend(record.remembered.iter().map(|r| r.id));
         }
         let hosting_again = record
             .as_ref()
@@ -1422,6 +1631,9 @@ impl RoomMachine {
         let mut actions = self.roster_sync(None);
         actions.push(self.allow_fingerprints());
         actions.push(self.advert());
+        // Hosting again or newly hosting: write the reclaim marker (§1.9)
+        // — the room this device now hosts, pointing at itself.
+        actions.push(RoomAction::SaveRoom(self.self_marker()));
         actions.push(RoomAction::EmitNotice(if hosting_again {
             Notice::HostingAgain
         } else {
@@ -1429,6 +1641,27 @@ impl RoomMachine {
         }));
         actions.push(RoomAction::Promoted);
         actions
+    }
+
+    /// The saved-room entry this device writes for the room it hosts —
+    /// the reclaim marker (ADR 0009 §1.9). The engine fills in the bound
+    /// address.
+    /// T4 note: this marker shows up in `saved_rooms`, so
+    /// `resolve_target(Saved)` must skip entries with
+    /// `host_device_id == me` (a manual click should drive a reclaim
+    /// through the fallback hosts, not a join denied as a self-link),
+    /// and `startup_reclaim` decides who may act on it — the marker only
+    /// means "I was hosting".
+    fn self_marker(&self) -> SavedRoom {
+        SavedRoom {
+            room_id: self.room_id,
+            room_name: self.room_name.clone(),
+            host_device_id: self.me.id,
+            host_cert_fp: self.me.cert_fp,
+            host_name: self.me.name.clone(),
+            last_addrs: Vec::new(),
+            auto_rejoin: true,
+        }
     }
 
     /// Builds the roster from the host's list, or `None` if the list is
@@ -1639,7 +1872,15 @@ mod tests {
                         name,
                         fp_prefix,
                     } => obs.prompts.push((device_id, name, fp_prefix)),
-                    RoomAction::SaveRoom(s) => obs.saved.push(s),
+                    // `obs.saved` models the engine's list: one entry
+                    // per room id, newest last.
+                    RoomAction::SaveRoom(s) => {
+                        obs.saved.retain(|r| r.room_id != s.room_id);
+                        obs.saved.push(s);
+                    }
+                    RoomAction::ForgetSavedRoom { room_id } => {
+                        obs.saved.retain(|r| r.room_id != room_id);
+                    }
                     RoomAction::AllowSessionFingerprints(f) => obs.allowed = Some(f),
                     RoomAction::StartAdvertising(a) => obs.advert = Some(a),
                     RoomAction::StopAdvertising => obs.advert = None,
@@ -1842,12 +2083,24 @@ mod tests {
         assert_eq!(h.m(host).room_name(), Some("Living room"));
         assert_eq!(
             actions,
-            vec![RoomAction::StartAdvertising(RoomAdvert {
-                room_id,
-                room_name: "Living room".into(),
-                member_count: 1,
-                port: PORT,
-            })]
+            vec![
+                RoomAction::StartAdvertising(RoomAdvert {
+                    room_id,
+                    room_name: "Living room".into(),
+                    member_count: 1,
+                    port: PORT,
+                }),
+                // The host writes its own reclaim marker (§1.9).
+                RoomAction::SaveRoom(SavedRoom {
+                    room_id,
+                    room_name: "Living room".into(),
+                    host_device_id: host,
+                    host_cert_fp: fp(1),
+                    host_name: "Host".into(),
+                    last_addrs: vec![],
+                    auto_rejoin: true,
+                }),
+            ]
         );
         assert_eq!(
             h.m(host).roster(),
@@ -2371,7 +2624,7 @@ mod tests {
         let host = h.add(1, "Host");
         h.try_call(host, |m| m.create_room("Room", PORT)).unwrap();
         let a = h.add(2, "PC-2");
-        h.mm(host).set_remembered(BTreeSet::from([a]));
+        h.mm(host).set_remembered(BTreeMap::from([(a, fp(2))]));
         h.begin_join(a, host);
         assert_eq!(h.state(a), RoomState::Joined);
         assert!(h.obs(host).prompts.is_empty());
@@ -2715,9 +2968,10 @@ mod tests {
         assert_eq!(h.state(joiner), RoomState::Joining);
         assert!(h.mm(joiner).on_control_message(host, msg).is_empty());
         assert_eq!(h.m(joiner).succession(), None);
-        // HostHandover and HostIs change nothing yet.
+        // A HostHandover naming a non-candidate and a HostIs outside a
+        // walk change nothing either; valid ones act (HM-T3 tests).
         let handover = ControlMessage::HostHandover {
-            successor: a,
+            successor: id(9),
             revision: h.m(a).revision,
         };
         let host_is = ControlMessage::HostIs {
@@ -2891,7 +3145,9 @@ mod tests {
         assert!(h.obs(a).notices.contains(&Notice::NowHosting));
         assert_eq!(h.obs(a).advert.as_ref().unwrap().member_count, 1);
         assert!(h.m(a).succession().unwrap().candidates.is_empty());
-        assert_eq!(h.obs(a).saved.len(), 1); // only the join-time save
+        // The join-time save is replaced by the new host's own marker.
+        assert_eq!(h.obs(a).saved.len(), 1);
+        assert_eq!(h.obs(a).saved[0].host_device_id, a);
     }
 
     #[test]
@@ -3195,5 +3451,307 @@ mod tests {
         assert_eq!(h.ids(b), vec![b]);
         assert_eq!(h.obs(b).advert.as_ref().unwrap().member_count, 1);
         assert!(h.m(b).succession().unwrap().candidates.is_empty());
+    }
+
+    // ----- graceful handover (host migration, HM-T3; ADR 0009 §1.11) -----
+
+    #[test]
+    fn graceful_leave_sends_handover_to_migration_and_closed_to_old() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, Capabilities::LAYOUT, MIGRATING]);
+        let (a, old, c) = (ms[0], ms[1], ms[2]);
+        let revision = h.m(host).revision;
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(host), RoomState::Idle);
+        // The next-ranked migration member is named in every online
+        // migration member's handover; a 1.1 member is closed out.
+        let handover = ControlMessage::HostHandover {
+            successor: a,
+            revision,
+        };
+        assert_eq!(h.sent(host, a).last(), Some(&handover));
+        assert_eq!(h.sent(host, c).last(), Some(&handover));
+        assert_eq!(h.sent(host, old).last(), Some(&ControlMessage::RoomClosed));
+        // The named successor promoted at once and the other migration
+        // member landed on it; the 1.1 device is out of the room.
+        assert_eq!(h.state(a), RoomState::Hosting);
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, a).is_host);
+        assert_eq!(h.state(old), RoomState::Idle);
+        assert!(h.obs(old).notices.contains(&Notice::RoomClosedByHost));
+        // A leave that hands over keeps the reclaim marker (§1.9).
+        assert_eq!(h.obs(host).saved.len(), 1);
+        assert_eq!(h.obs(host).saved[0].host_device_id, host);
+    }
+
+    #[test]
+    fn handover_successor_promotes_without_grace() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        h.call(host, RoomMachine::leave_room);
+        // No grace period at all: the named successor hosts as soon as
+        // the handover lands, and the other member has already landed.
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert_eq!(h.ids(b), vec![b, c]);
+        assert!(h.obs(b).notices.contains(&Notice::NowHosting));
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, b).is_host);
+    }
+
+    #[test]
+    fn handover_retarget_retries_until_successor_promotes() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (s, c) = (ms[0], ms[1]);
+        let room_id = h.m(host).room_id().unwrap();
+        let revision = h.m(host).revision;
+        // s never receives the handover: its link to the host is gone
+        // silently, so its machine still sees that link as up.
+        h.conns.remove(&key(host, s));
+        h.call(host, RoomMachine::leave_room);
+        // c retargets s; s has not promoted and — still joined under the
+        // old host — answers HostIs naming it. That reads as "not
+        // promoted yet", not as a dead end: c retries inside its window
+        // instead of skipping s.
+        assert_eq!(retargets(&h, c), vec![s]);
+        assert_eq!(
+            h.sent(s, c).last(),
+            Some(&ControlMessage::HostIs { room_id, host })
+        );
+        h.advance(1);
+        assert_eq!(retargets(&h, c), vec![s, s]);
+        h.advance(1);
+        assert_eq!(retargets(&h, c), vec![s, s, s]);
+        assert_eq!(h.state(c), RoomState::Reconnecting);
+        // s finally gets the handover and promotes; the next retry lands.
+        h.call(s, |m| {
+            m.on_control_message(
+                host,
+                ControlMessage::HostHandover {
+                    successor: s,
+                    revision,
+                },
+            )
+        });
+        assert_eq!(h.state(s), RoomState::Hosting);
+        h.advance(1);
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert!(h.member(c, s).is_host);
+        assert_eq!(retargets(&h, c), vec![s, s, s, s]);
+    }
+
+    #[test]
+    fn handover_naming_non_candidate_ignored() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (a, b) = (ms[0], ms[1]);
+        let revision = h.m(a).revision;
+        // Neither a stranger nor the leaving host itself may be named.
+        let stray = h.add_with_caps(9, "PC-9", MIGRATING);
+        for successor in [stray, host] {
+            let msg = ControlMessage::HostHandover {
+                successor,
+                revision,
+            };
+            assert!(h.mm(a).on_control_message(host, msg).is_empty());
+            assert_eq!(h.state(a), RoomState::Joined);
+        }
+        // A handover not sent by the host is ignored as well.
+        let msg = ControlMessage::HostHandover {
+            successor: a,
+            revision,
+        };
+        assert!(h.mm(a).on_control_message(b, msg.clone()).is_empty());
+        assert_eq!(h.state(a), RoomState::Joined);
+        // And so is one that arrives while reconnecting (§1.4).
+        h.cut(a, host);
+        assert_eq!(h.state(a), RoomState::Reconnecting);
+        assert!(h.mm(a).on_control_message(host, msg).is_empty());
+    }
+
+    #[test]
+    fn lost_handover_self_heals_via_host_is() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (s, x, m) = (ms[0], ms[1], ms[2]);
+        // s goes offline, then m drops its host link before s rejoins —
+        // m's roster still shows s offline when the host leaves, so the
+        // named successor is not where m looks first.
+        h.cut(s, host);
+        h.cut(m, host);
+        assert_eq!(h.state(m), RoomState::Reconnecting);
+        h.reconnect(s, host);
+        assert_eq!(h.state(s), RoomState::Joined);
+        h.call(host, RoomMachine::leave_room);
+        // The handover named s and reached s and x: s hosts, x landed.
+        assert_eq!(h.state(s), RoomState::Hosting);
+        assert_eq!(h.state(x), RoomState::Joined);
+        // m lost its handover with the link; after the grace window its
+        // stale roster points at x — a member of the successor — which
+        // answers HostIs.
+        h.advance(SUCCESSION_GRACE_MS);
+        let room_id = h.m(s).room_id().unwrap();
+        assert_eq!(
+            h.sent(x, m).last(),
+            Some(&ControlMessage::HostIs { room_id, host: s })
+        );
+        // Following the hint lands m on the successor.
+        assert_eq!(retargets(&h, m), vec![x, s]);
+        assert_eq!(h.state(m), RoomState::Joined);
+        assert!(h.member(m, s).is_host);
+        assert_eq!(h.ids(s), vec![s, x, m]);
+    }
+
+    #[test]
+    fn leave_without_migration_members_closes_room_as_before() {
+        let (mut h, host, ms) = room_with(2);
+        let (a, b) = (ms[0], ms[1]);
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(host), RoomState::Idle);
+        for m in [a, b] {
+            assert_eq!(h.sent(host, m).last(), Some(&ControlMessage::RoomClosed));
+            assert_eq!(h.state(m), RoomState::Idle);
+            assert!(h.obs(m).notices.contains(&Notice::RoomClosedByHost));
+        }
+        // The room ended for everyone — nobody can take over — so the
+        // reclaim marker is cleared too (§1.9).
+        assert!(h.obs(host).saved.is_empty());
+    }
+
+    #[test]
+    fn close_room_for_everyone_sends_room_closed_and_clears_marker() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (a, b) = (ms[0], ms[1]);
+        let room_id = h.m(host).room_id().unwrap();
+        // The marker written at create is there to clear.
+        assert_eq!(h.obs(host).saved.len(), 1);
+        h.call(host, RoomMachine::close_room);
+        assert_eq!(h.state(host), RoomState::Idle);
+        for m in [a, b] {
+            assert_eq!(h.sent(host, m).last(), Some(&ControlMessage::RoomClosed));
+            assert_eq!(h.state(m), RoomState::Idle);
+            assert!(h.obs(m).notices.contains(&Notice::RoomClosedByHost));
+            // Members holding a record do not walk the fallbacks: the
+            // room is closed.
+            assert!(retargets(&h, m).is_empty());
+            assert!(!h.logged(m, &RoomAction::Promoted));
+        }
+        // And the reclaim marker is cleared (§1.9).
+        assert!(h.logged(host, &RoomAction::ForgetSavedRoom { room_id }));
+        assert!(h.obs(host).saved.is_empty());
+    }
+
+    #[test]
+    fn pending_joins_denied_on_handover() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let a = ms[0];
+        let joiner = h.add_with_caps(9, "PC-9", MIGRATING);
+        h.begin_join(joiner, host);
+        assert_eq!(h.state(joiner), RoomState::Joining);
+        assert!(h.obs(host).prompts.iter().any(|(d, _, _)| *d == joiner));
+        h.call(host, RoomMachine::leave_room);
+        // A pending join is refused, not handed over (ADR 0009 (b)).
+        assert_eq!(
+            h.sent(host, joiner).last(),
+            Some(&denied(WireErrorCode::RoomClosedByHost))
+        );
+        assert_eq!(h.state(joiner), RoomState::Idle);
+        assert_eq!(h.state(a), RoomState::Hosting);
+    }
+
+    #[test]
+    fn successor_admits_inherited_remembered_without_prompt() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let s = ms[0];
+        // The original host remembered r; the set lands in the record
+        // the members hold once the roster next changes.
+        h.mm(host).set_remembered(BTreeMap::from([(id(9), fp(9))]));
+        let r = h.add_with_caps(9, "PC-9", MIGRATING);
+        h.begin_join(r, host);
+        assert_eq!(h.state(r), RoomState::Joined); // remembered: no prompt
+        h.call(r, RoomMachine::leave_room);
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(s), RoomState::Hosting);
+        // The successor's own trust list knows nothing of r — admitting
+        // it comes from the inherited set alone.
+        h.begin_join(r, s);
+        assert_eq!(h.state(r), RoomState::Joined);
+        assert!(h.obs(s).prompts.is_empty());
+        assert!(h.sent(s, r).iter().any(|msg| matches!(
+            msg,
+            ControlMessage::JoinDecision(JoinDecision::Approved {
+                remembered: true,
+                ..
+            })
+        )));
+    }
+
+    #[test]
+    fn inherited_pins_dropped_on_step_down_and_leave() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (s, other) = (ms[0], ms[1]);
+        h.mm(host).set_remembered(BTreeMap::from([(id(9), fp(9))]));
+        // Refresh the record so the remembered set lands in it.
+        let trigger = h.add_with_caps(4, "PC-4", MIGRATING);
+        h.join_approved(trigger, host);
+        h.call(host, RoomMachine::leave_room);
+        assert_eq!(h.state(s), RoomState::Hosting);
+        // While hosting, the inherited certificate is pinned.
+        assert_eq!(h.m(s).inherited_remembered().len(), 1);
+        assert!(h.obs(s).allowed.as_ref().unwrap().contains(&fp(9)));
+        // Stepping down — leaving the room it was hosting — drops the
+        // inherited set.
+        h.call(s, RoomMachine::leave_room);
+        assert_eq!(h.state(s), RoomState::Idle);
+        assert_eq!(h.state(other), RoomState::Hosting);
+        assert!(h.m(s).inherited_remembered().is_empty());
+        // Joining another room, its session pins are that room's roster
+        // only: the inherited certificate is gone.
+        let host2 = h.add_with_caps(7, "Host-2", MIGRATING);
+        h.try_call(host2, |m| m.create_room("Other", PORT)).unwrap();
+        h.join_approved(s, host2);
+        let allowed = h.obs(s).allowed.as_ref().unwrap();
+        assert!(!allowed.contains(&fp(9)));
+    }
+
+    #[test]
+    fn remembered_set_capped_deterministically() {
+        let mut h = Harness::new();
+        let host = h.add_with_caps(1, "Host", MIGRATING);
+        h.try_call(host, |m| m.create_room("Room", PORT)).unwrap();
+        // 40 remembered devices — past the cap of 32.
+        h.mm(host)
+            .set_remembered((50..90).map(|n| (id(n), fp(n))).collect());
+        let s = h.add_with_caps(2, "PC-2", MIGRATING);
+        h.join_approved(s, host);
+        // The original host's entries lead, sorted by id, capped at 32.
+        let expected: Vec<DeviceId> = (50..82).map(id).collect();
+        assert_eq!(
+            h.m(s)
+                .succession()
+                .unwrap()
+                .remembered
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        // s takes over and inherits the capped set; its own locals —
+        // smaller ids even — append after the originals and are the
+        // ones the cap cuts.
+        h.kill(host);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(s), RoomState::Hosting);
+        assert_eq!(h.m(s).inherited_remembered().len(), 32);
+        h.mm(s)
+            .set_remembered((10..15).map(|n| (id(n), fp(n))).collect());
+        let c = h.add_with_caps(3, "PC-3", MIGRATING);
+        h.join_approved(c, s);
+        assert_eq!(
+            h.m(c)
+                .succession()
+                .unwrap()
+                .remembered
+                .iter()
+                .map(|r| r.id)
+                .collect::<Vec<_>>(),
+            expected
+        );
     }
 }
