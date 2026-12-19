@@ -469,19 +469,25 @@ impl YoinkView {
     fn sync_with_snapshot(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.core.snapshot();
         let editor_state = EditorModel::state_from_snapshot(&snapshot);
+        // A refused publish puts the draft back into "unsent work".
+        if self.editor.publish_pending()
+            && snapshot
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutUpdateRejected))
+        {
+            self.editor.note_publish_rejected();
+        }
         // Host edits stay in the draft until Sync; members see the room
         // layout at join and on Refresh (or when the roster or their
         // role changes — a handover hands over the new truth either
         // way). A newer room revision in between flags the toolbar
-        // hint instead of redrawing under them.
-        let same_members = self
-            .editor_state
-            .members
-            .iter()
-            .map(|m| m.device)
-            .eq(editor_state.members.iter().map(|m| m.device));
+        // hint instead of redrawing under them. The roster compare is
+        // on the whole member record so online flips and renames still
+        // refresh the page.
+        let roster_changed = self.editor_state.members != editor_state.members;
         let role_changed = self.editor_state.editable != editor_state.editable;
-        if editor_state.editable || role_changed || !same_members || !self.editor_seeded {
+        if editor_state.editable || role_changed || roster_changed || !self.editor_seeded {
             self.editor.sync(&editor_state);
             self.editor_seeded = true;
         }

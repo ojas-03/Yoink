@@ -398,6 +398,11 @@ pub struct EditorModel {
     /// node drag is in flight, when it keeps the old base plus the
     /// dragged node's live position.
     draft: Layout,
+    /// While a Sync publish is in flight: the (revision, layout) the
+    /// draft was built on, kept so a pre-commit snapshot can be told
+    /// apart from an external change and so an engine refusal can
+    /// restore the base.
+    pending_publish: Option<(u64, Layout)>,
     members: Vec<EditorMember>,
     pan: Vec2,
     zoom: f32,
@@ -463,6 +468,7 @@ impl EditorModel {
             revision: 0,
             base: Layout::default(),
             draft: Layout::default(),
+            pending_publish: None,
             members: Vec::new(),
             pan: Vec2::default(),
             zoom: 1.0,
@@ -492,10 +498,30 @@ impl EditorModel {
         {
             self.drag = None;
         }
+        self.this_device = state.this_device;
+        self.host_device = state.host_device;
+        self.editable = state.editable;
+        self.members = state.members.clone();
+        // While a publish is in flight, a snapshot built from the
+        // pre-commit engine state still shows the old base: it is not
+        // an external change and must not flicker the canvas or drop
+        // the undo history. Anything else means the publish resolved
+        // (echo or refusal already handled by `note_publish_rejected`).
+        if let Some((_, old)) = &self.pending_publish {
+            if same_layout(&state.layout, old) {
+                if self.selection_gone() {
+                    self.selection = None;
+                }
+                return;
+            }
+            self.pending_publish = None;
+        }
         // An echo of the room layout or of the unsynced draft keeps the
         // undo history; a layout the model did not produce is an
         // external change and clears it (local history is linear).
-        if !same_layout(&state.layout, &self.base) && !same_layout(&state.layout, &self.draft) {
+        let external =
+            !same_layout(&state.layout, &self.base) && !same_layout(&state.layout, &self.draft);
+        if external {
             self.undo_stack.clear();
             self.redo_stack.clear();
         }
@@ -503,12 +529,24 @@ impl EditorModel {
         // counts as unsent work if it differs from the room layout it
         // was editing (the very first sync finds an empty draft).
         let dirty = self.dirty();
-        self.this_device = state.this_device;
-        self.host_device = state.host_device;
-        self.editable = state.editable;
+        if dirty && external && state.editable {
+            // The room changed under the draft (e.g. the engine
+            // auto-placed a newly joined member): fold in positions it
+            // added and drop ones it removed so publishing cannot
+            // silently revert the room's change. "Added" means absent
+            // from the base the draft diverged from — a position the
+            // draft itself deleted stays gone.
+            for (dev, pos) in &state.layout.positions {
+                if !self.base.positions.contains_key(dev) {
+                    self.draft.positions.entry(*dev).or_insert(*pos);
+                }
+            }
+            self.draft
+                .positions
+                .retain(|d, _| state.layout.positions.contains_key(d));
+        }
         self.revision = state.revision;
         self.base = state.layout.clone();
-        self.members = state.members.clone();
         // A dirty draft is the host's unsent work; it survives until
         // `Sync` publishes it or `DiscardDraft` drops it. A clean draft
         // tracks the room's layout (a node drag leaves `draft` != `base`
@@ -521,6 +559,23 @@ impl EditorModel {
         // Drop a selection that names a gone device or link.
         if self.selection_gone() {
             self.selection = None;
+        }
+    }
+
+    /// Whether a Sync publish is waiting on the engine's echo (or
+    /// refusal).
+    pub fn publish_pending(&self) -> bool {
+        self.pending_publish.is_some()
+    }
+
+    /// The engine refused the last publish (`LayoutUpdateRejected`):
+    /// the room kept the old layout, so restore it as the base — the
+    /// draft becomes unsent work again and can be re-synced or
+    /// discarded.
+    pub fn note_publish_rejected(&mut self) {
+        if let Some((revision, base)) = self.pending_publish.take() {
+            self.revision = revision;
+            self.base = base;
         }
     }
 
@@ -1230,6 +1285,7 @@ impl EditorModel {
         if !self.editable || !self.dirty() {
             return Vec::new();
         }
+        self.pending_publish = Some((self.revision, self.base.clone()));
         let mut layout = self.draft.clone();
         layout.revision = self.revision + 1;
         let out = vec![EditorOutput::ApplyLayout {
@@ -4112,6 +4168,123 @@ mod tests {
         let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert!(!committed[0].positions.contains_key(&device(2)));
+    }
+
+    /// A device-node delete clears its draft position. Click its node
+    /// to select it first.
+    fn delete_position(m: &mut EditorModel, pos: Vec2) {
+        m.handle(EditorInput::PointerDown {
+            pos,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos,
+            button: PointerButton::Left,
+        });
+        m.delete_selected();
+    }
+
+    /// The room changed under the draft (the engine auto-placed a new
+    /// member): the draft gains that position but keeps the user's own
+    /// deletions and arrangement (phase-3b §P3b-A).
+    #[test]
+    fn external_change_rebases_dirty_draft() {
+        let st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        // Draft-only edit: delete device 2's position.
+        delete_position(&mut m, at(310.0, 20.0));
+        assert!(m.view().unsynced);
+
+        // The engine meanwhile auto-placed member 3 (external write).
+        let mut st2 = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st2.revision = 6;
+        st2.layout = layout(
+            6,
+            &[(1, (0.0, 0.0)), (2, (300.0, 0.0)), (3, (600.0, 0.0))],
+            vec![],
+        );
+        st2.members
+            .push(member(3, "TV", true, vec![monitor("m1", 0, 0, 800, 600)]));
+        m.sync(&st2);
+
+        // Still dirty — and the publish carries the user's deletion AND
+        // the engine's new position: neither side silently wins.
+        assert!(m.view().unsynced);
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+        assert!(published[0].positions.contains_key(&device(1)));
+        assert!(!published[0].positions.contains_key(&device(2)));
+        assert_eq!(
+            published[0].positions.get(&device(3)),
+            Some(&DiagramPoint { x: 600.0, y: 0.0 })
+        );
+    }
+
+    /// A snapshot built before the Sync commit can land after it: it
+    /// must not revert the canvas or wipe the undo history
+    /// (phase-3b §P3b-A).
+    #[test]
+    fn pre_commit_snapshot_does_not_revert_published_layout() {
+        let st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        delete_position(&mut m, at(310.0, 20.0));
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+        assert_eq!(m.shown_revision(), 6);
+        assert!(!m.view().unsynced);
+        assert!(m.publish_pending());
+
+        // The stale snapshot: old layout at the old revision. Nothing
+        // about the canvas or the draft may change.
+        m.sync(&st);
+        assert_eq!(m.shown_revision(), 6);
+        assert!(!m.view().unsynced);
+        assert!(m.publish_pending());
+        // Undo history survived the stale snapshot.
+        assert!(!m.undo().is_empty());
+        m.redo();
+
+        // The echo resolves the publish.
+        let mut st2 = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st2.revision = 6;
+        st2.layout = published[0].clone();
+        m.sync(&st2);
+        assert!(!m.publish_pending());
+        assert!(!m.view().unsynced);
+    }
+
+    /// A refused publish restores the pre-commit base: the draft goes
+    /// back to unsent work that can be re-synced (phase-3b §P3b-A).
+    #[test]
+    fn publish_rejection_restores_base() {
+        let st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        delete_position(&mut m, at(310.0, 20.0));
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+
+        m.note_publish_rejected();
+        assert_eq!(m.shown_revision(), 5);
+        assert!(m.view().unsynced);
+        assert!(!m.publish_pending());
+
+        // The unchanged room layout arrives: the draft stays dirty.
+        m.sync(&st);
+        assert!(m.view().unsynced);
+        // Re-syncing publishes the same edit again.
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+        assert!(!published[0].positions.contains_key(&device(2)));
     }
 
     #[test]

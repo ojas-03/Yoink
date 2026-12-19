@@ -631,6 +631,8 @@ impl Engine {
             self.pending_sync = None;
             return;
         }
+        // A second Sync supersedes a watch still in flight: its newer
+        // revision is what the report should describe.
         self.pending_sync = Some(PendingSync {
             revision: self.layout.layout().revision,
             confirmed: BTreeSet::new(),
@@ -675,7 +677,9 @@ impl Engine {
             .filter_map(|id| self.member_name(*id))
             .collect();
         self.raise(Notice::LayoutSynced {
-            confirmed: watch.confirmed.len(),
+            // A member can confirm and then drop before the watch
+            // finished; it no longer counts toward either side.
+            confirmed: watch.confirmed.intersection(&watch.expected).count(),
             total: watch.expected.len(),
             unconfirmed,
         });
@@ -1594,6 +1598,9 @@ impl Engine {
             // Left Hosting: an in-flight probe dial that lands late
             // must not be adopted into a link we no longer want.
             self.probe_peers.clear();
+            // A Sync watch only makes sense on the host: the members
+            // now answer its successor (or nobody).
+            self.pending_sync = None;
         }
         // Our monitors are reported once per stint: on becoming the host
         // they feed back through the machine (which relays them to the

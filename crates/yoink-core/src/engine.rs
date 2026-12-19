@@ -2807,6 +2807,120 @@ mod tests {
         }
     }
 
+    /// A member that confirmed and then left mid-watch counts on
+    /// neither side of the report (§P3b-A).
+    #[test]
+    fn layout_sync_counts_only_still_online_confirmations() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 1920, 1080)]);
+        let c = Device::spawn_with_displays("c", vec![monitor("c1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+        join_and_approve(&host, &c, false);
+        host.wait(|s| s.roster.len() == 4);
+        let converged = host.wait(|s| s.layout.positions.len() == 4);
+
+        // a and c never see the sync (silenced, ordered by the probe);
+        // b sees it, acks and then leaves — it must drop out of both
+        // counts when the deadline names the stragglers.
+        host.send(Command::SilenceControlTo { to: a.id() });
+        host.send(Command::SilenceControlTo { to: c.id() });
+        host.send(Command::SetCloseToTray(false));
+        host.wait(|s| !s.settings.close_to_tray);
+
+        let mut moved = converged.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 7.0;
+        let next_revision = converged.layout.revision + 1;
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+        // Adopted on b means its ack is already in flight.
+        b.wait(|s| s.layout.revision == next_revision);
+        b.send(Command::LeaveRoom);
+        host.wait(|s| s.roster.len() == 3);
+        host.clock.advance(Duration::from_secs(4));
+
+        let done = host.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { .. }))
+        });
+        let notice = done
+            .notices
+            .iter()
+            .find(|n| matches!(n, Notice::LayoutSynced { .. }))
+            .unwrap();
+        match notice {
+            Notice::LayoutSynced {
+                confirmed,
+                total,
+                unconfirmed,
+            } => {
+                assert_eq!((*confirmed, *total), (0, 2));
+                let mut names = unconfirmed.clone();
+                names.sort();
+                let mut expected_names: Vec<String> = converged
+                    .roster
+                    .iter()
+                    .filter(|m| m.device_id == a.id() || m.device_id == c.id())
+                    .map(|m| m.name.clone())
+                    .collect();
+                expected_names.sort();
+                assert_eq!(names, expected_names);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Leaving the room (and so the Hosting role) ends the watch: no
+    /// stale "didn't confirm" report lands afterwards (§P3b-A).
+    #[test]
+    fn layout_sync_watch_ends_when_the_room_closes() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("m", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+        host.wait(|s| s.roster.len() == 2);
+        let converged = host.wait(|s| s.layout.positions.len() == 2);
+
+        // The member never sees the sync, so the watch can only end by
+        // the deadline or by the room closing.
+        host.send(Command::SilenceControlTo { to: member.id() });
+        host.send(Command::SetCloseToTray(false));
+        host.wait(|s| !s.settings.close_to_tray);
+
+        let mut moved = converged.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 7.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+        host.wait(|s| s.layout.revision == converged.layout.revision + 1);
+
+        host.send(Command::LeaveRoom);
+        host.wait(|s| s.room == RoomState::Idle);
+        host.clock.advance(Duration::from_secs(4));
+        // Let a real tick pass; if the watch had survived it would now
+        // be past deadline and fire.
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(
+            !host
+                .snap()
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { .. }))
+        );
+    }
+
     /// Hosting alone: the Sync applies locally and the report says so
     /// (§P3b-A).
     #[test]
