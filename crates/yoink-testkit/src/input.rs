@@ -20,13 +20,22 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// The I1 fail-open bound in fake-clock milliseconds, mirroring
+/// `WATCHDOG_MS` in `yoink-platform-windows`'s input capture (phase-3
+/// §1.17): a heartbeat this stale can no longer justify swallowing.
+const WATCHDOG_MS: u64 = 2_000;
+
 /// The scripted state of a [`FakeInputCapture`].
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct CaptureState {
     /// The sink `start` was given; `None` before the first `start` and
     /// after `stop`.
     sink: Option<CaptureSink>,
-    /// Every `set_mode` call, in order.
+    /// The mode the fake is currently in (the watchdog reads this; the
+    /// last `set_mode` or a watchdog-forced `Observe`).
+    mode: CaptureMode,
+    /// Every mode the fake has been put in, in order — `set_mode`
+    /// calls and watchdog-forced `Observe` drops alike.
     modes: Vec<CaptureMode>,
     /// Every `configure` call, in order.
     configs: Vec<CaptureConfig>,
@@ -38,8 +47,29 @@ struct CaptureState {
     start_error: Option<InputError>,
 }
 
+impl Default for CaptureState {
+    fn default() -> Self {
+        Self {
+            sink: None,
+            mode: CaptureMode::Observe,
+            modes: Vec::new(),
+            configs: Vec::new(),
+            starts: 0,
+            stops: 0,
+            start_error: None,
+        }
+    }
+}
+
 /// A fake [`InputCapture`]: records modes, configs and the call
 /// ordering, and pushes scripted events into the sink `start` gave it.
+///
+/// The fake runs its own millisecond clock (advanced by
+/// [`FakeInputCapture::advance_ms`]) so tests can model the I1
+/// watchdog: heartbeats stamp the clock, and while the mode is
+/// [`CaptureMode::Swallow`] a heartbeat `WATCHDOG_MS` stale drops the
+/// fake back to `Observe` and pushes [`CaptureEvent::WatchdogTripped`]
+/// — the same contract the real capture's hook callbacks implement.
 #[derive(Debug, Default)]
 pub struct FakeInputCapture {
     /// `set_mode`/`configure` take `&self`, so the record lives behind
@@ -47,6 +77,11 @@ pub struct FakeInputCapture {
     state: Mutex<CaptureState>,
     /// The beat counter the returned [`FakeInputHeartbeat`] shares.
     beats: Arc<AtomicU64>,
+    /// The fake's clock, in milliseconds; shared with the heartbeat
+    /// handle so beats timestamp themselves.
+    now_ms: Arc<AtomicU64>,
+    /// Fake-clock timestamp of the most recent beat.
+    last_beat_ms: Arc<AtomicU64>,
 }
 
 impl FakeInputCapture {
@@ -92,6 +127,31 @@ impl FakeInputCapture {
     pub fn beats(&self) -> u64 {
         self.beats.load(Ordering::SeqCst)
     }
+
+    /// Advances the fake's clock by `ms` and applies the I1 watchdog:
+    /// while the fake is [`CaptureMode::Swallow`]-ing and the last beat
+    /// is `WATCHDOG_MS` stale, the mode drops to `Observe` (recorded in
+    /// [`FakeInputCapture::modes`]) and [`CaptureEvent::WatchdogTripped`]
+    /// is pushed — so a simulated dead engine never keeps input
+    /// swallowed for longer than 2 s.
+    pub fn advance_ms(&self, ms: u64) {
+        let now = self.now_ms.fetch_add(ms, Ordering::SeqCst) + ms;
+        let mut state = lock(&self.state);
+        if state.mode == CaptureMode::Swallow
+            && now.saturating_sub(self.last_beat_ms.load(Ordering::SeqCst)) >= WATCHDOG_MS
+        {
+            state.mode = CaptureMode::Observe;
+            state.modes.push(CaptureMode::Observe);
+            if let Some(sink) = &state.sink {
+                let _ = sink.try_send(CaptureEvent::WatchdogTripped);
+            }
+        }
+    }
+
+    /// The fake's current time in milliseconds.
+    pub fn now_ms(&self) -> u64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
 }
 
 impl InputCapture for FakeInputCapture {
@@ -104,15 +164,21 @@ impl InputCapture for FakeInputCapture {
         state.sink = Some(sink);
         Ok(Arc::new(FakeInputHeartbeat {
             beats: Arc::clone(&self.beats),
+            now_ms: Arc::clone(&self.now_ms),
+            last_beat_ms: Arc::clone(&self.last_beat_ms),
         }))
     }
 
     fn set_mode(&self, mode: CaptureMode) {
-        lock(&self.state).modes.push(mode);
+        let mut state = lock(&self.state);
+        state.mode = mode;
+        state.modes.push(mode);
     }
 
     fn heartbeat(&self) {
         self.beats.fetch_add(1, Ordering::SeqCst);
+        self.last_beat_ms
+            .store(self.now_ms.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 
     fn configure(&self, config: CaptureConfig) {
@@ -133,11 +199,17 @@ impl InputCapture for FakeInputCapture {
 pub struct FakeInputHeartbeat {
     /// The shared beat counter.
     beats: Arc<AtomicU64>,
+    /// The fake's clock, shared with [`FakeInputCapture`].
+    now_ms: Arc<AtomicU64>,
+    /// Where beats timestamp themselves for the watchdog.
+    last_beat_ms: Arc<AtomicU64>,
 }
 
 impl InputHeartbeat for FakeInputHeartbeat {
     fn beat(&self) {
         self.beats.fetch_add(1, Ordering::SeqCst);
+        self.last_beat_ms
+            .store(self.now_ms.load(Ordering::SeqCst), Ordering::SeqCst);
     }
 }
 
