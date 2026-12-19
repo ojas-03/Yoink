@@ -33,8 +33,9 @@ pub use layout_wire::{
 pub use persistence::{
     DevicePermissions, LAYOUTS_SCHEMA_VERSION, LoadOutcome, MAX_PER_DEVICE_ENTRIES,
     MAX_PERSISTED_FILE_BYTES, MAX_PERSISTED_NAME_CHARS, MAX_SAVED_ADDRS, MAX_SAVED_ROOMS,
-    PersistedLayout, PersistedSettings, ROOMS_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, SavedRoom,
-    load_layout, load_saved_rooms, load_settings, save_layout, save_saved_rooms, save_settings,
+    PersistedLayout, PersistedSettings, ROOMS_SCHEMA_VERSION, SETTINGS_SCHEMA_VERSION, SavedHost,
+    SavedRoom, load_layout, load_saved_rooms, load_settings, save_layout, save_saved_rooms,
+    save_settings,
 };
 
 pub use yoink_net::discovery::DiscoveredRoom;

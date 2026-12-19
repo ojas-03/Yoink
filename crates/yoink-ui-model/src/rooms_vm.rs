@@ -407,6 +407,7 @@ mod tests {
             host_name: host.to_owned(),
             last_addrs: Vec::new(),
             auto_rejoin: true,
+            fallback_hosts: Vec::new(),
         }
     }
 

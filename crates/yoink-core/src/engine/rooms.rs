@@ -44,6 +44,20 @@ use crate::room::{RoomAction, RoomAdvert, RoomMachine};
 /// they notice at once instead of after the idle timeout.
 const SHUTDOWN_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// The age a room advert may have and still refresh a saved-room join
+/// target's addresses (ADR 0009 §1.9): the host chain's `last_addrs` go
+/// stale across restarts, while an advert this fresh is proof of life.
+const RECLAIM_DISCOVERY_MS: u64 = 10_000;
+
+/// Where a join goes, worked out from a [`RoomTarget`].
+enum ResolvedJoin {
+    /// A discovered or addressed host, paired first if untrusted.
+    Peer(ResolvedTarget),
+    /// A saved room: the machine walks the recorded host, then each
+    /// `fallback_hosts` entry in rank order (ADR 0009 §1.9).
+    Saved(SavedRoom),
+}
+
 /// Where a join goes, worked out from a [`RoomTarget`].
 struct ResolvedTarget {
     /// The room asked for; `None` when joining by address.
@@ -219,7 +233,7 @@ impl Engine {
     }
 
     /// Replaces the endpoint's pins with trusted peers, the room's session
-    /// fingerprints and unsaved pairings.
+    /// fingerprints, saved-join target certificates and unsaved pairings.
     pub(super) fn recompute_pins(&mut self) {
         let mut pins: BTreeSet<CertFingerprint> = self
             .trust
@@ -227,6 +241,7 @@ impl Engine {
             .map(|trust| trust.list().into_iter().map(|p| p.cert_fp).collect())
             .unwrap_or_default();
         pins.extend(self.session_fps.iter().copied());
+        pins.extend(self.join_pins.iter().copied());
         pins.extend(self.unsaved_pins.iter().copied());
         self.pins.replace_all(pins);
     }
@@ -263,7 +278,8 @@ impl Engine {
         if !self.room_ready() {
             return;
         }
-        if self.room_state() != RoomState::Idle {
+        // A quiet reclaim attempt yields to a user action (ADR 0009 §1.9).
+        if self.room_state() != RoomState::Idle && !self.quiet_join_active() {
             self.raise(Notice::AlreadyInRoom);
             return;
         }
@@ -295,11 +311,14 @@ impl Engine {
     }
 
     /// Joins a room: at once if the host is trusted, else after pairing.
+    /// A saved room walks its host chain instead — no code is involved
+    /// (ADR 0009 §1.9) — and a quiet reclaim attempt still running is
+    /// cancelled rather than raising `AlreadyInRoom`.
     pub(super) fn join_room(&mut self, target: RoomTarget, code: Option<PairingCode>) {
         if !self.room_ready() {
             return;
         }
-        if self.room_state() != RoomState::Idle {
+        if self.room_state() != RoomState::Idle && !self.quiet_join_active() {
             self.raise(Notice::AlreadyInRoom);
             return;
         }
@@ -309,6 +328,12 @@ impl Engine {
                 self.raise(notice);
                 return;
             }
+        };
+        let ResolvedJoin::Peer(resolved) = resolved else {
+            if let ResolvedJoin::Saved(saved) = resolved {
+                self.begin_saved_join(saved, false);
+            }
+            return;
         };
         if let Some((host, host_fp)) = resolved.trusted_host {
             if resolved.addrs.is_empty() {
@@ -354,16 +379,20 @@ impl Engine {
         self.dirty = true;
     }
 
-    /// Works out where a join goes.
-    fn resolve_target(&self, target: RoomTarget) -> Result<ResolvedTarget, Notice> {
+    /// Works out where a join goes. A saved room resolves to its whole
+    /// entry: the machine orders it into the host-first walk, skipping
+    /// this device — the self-marker means "I was hosting", so a click
+    /// on it is a reclaim attempt through the fallback hosts, never a
+    /// self-join (ADR 0009 §1.9).
+    fn resolve_target(&self, target: RoomTarget) -> Result<ResolvedJoin, Notice> {
         match target {
-            RoomTarget::Address(addr) => Ok(ResolvedTarget {
+            RoomTarget::Address(addr) => Ok(ResolvedJoin::Peer(ResolvedTarget {
                 room_id: None,
                 addrs: vec![addr],
                 trusted_host: None,
                 check: HostCheck::Any,
                 label: addr.to_string(),
-            }),
+            })),
             RoomTarget::Discovered {
                 room_id,
                 host_fp_prefix,
@@ -386,13 +415,13 @@ impl Engine {
                     Some(room) => (sort_candidate_addrs(&room.addrs, &[]), room.host_name),
                     None => (Vec::new(), prefix.clone()),
                 };
-                Ok(ResolvedTarget {
+                Ok(ResolvedJoin::Peer(ResolvedTarget {
                     room_id: Some(room_id),
                     addrs,
                     trusted_host,
                     check: HostCheck::Prefix(prefix),
                     label,
-                })
+                }))
             }
             RoomTarget::Saved(room_id) => {
                 let saved = self
@@ -401,21 +430,39 @@ impl Engine {
                     .iter()
                     .find(|r| r.room_id == room_id)
                     .ok_or(Notice::ProtocolError)?;
-                let fp = saved.host_cert_fp;
-                let trusted = self
-                    .trust
-                    .as_ref()
-                    .is_some_and(|t| t.is_fingerprint_pinned(&fp))
-                    || self.unsaved_pins.contains(&fp);
-                Ok(ResolvedTarget {
-                    room_id: Some(room_id),
-                    addrs: saved.last_addrs.clone(),
-                    trusted_host: trusted.then_some((saved.host_device_id, fp)),
-                    check: HostCheck::Exact(fp),
-                    label: saved.host_name.clone(),
-                })
+                Ok(ResolvedJoin::Saved(saved.clone()))
             }
         }
+    }
+
+    /// Joins a saved room by walking its host chain (ADR 0009 §1.9): the
+    /// recorded host, then each fallback. Every target's certificate is
+    /// pinned for the length of the attempt — the chain's entries were
+    /// proven by this device's own handshakes — and dropped when the
+    /// attempt ends (§1.10). `quiet` marks the startup reclaim: it ends
+    /// silently and yields to a `create_room`/`join_room`.
+    fn begin_saved_join(&mut self, saved: SavedRoom, quiet: bool) {
+        if self.room.is_none() {
+            return;
+        }
+        self.join_pins = std::iter::once(saved.host_cert_fp)
+            .chain(saved.fallback_hosts.iter().map(|h| h.cert_fp))
+            .collect();
+        self.recompute_pins();
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        let actions = room.begin_saved_join(&saved, quiet);
+        self.apply(actions);
+    }
+
+    /// Whether a quiet saved-room join — the startup reclaim — is
+    /// running; a user action cancels it instead of raising
+    /// `AlreadyInRoom` (ADR 0009 §1.9).
+    fn quiet_join_active(&self) -> bool {
+        self.room
+            .as_ref()
+            .is_some_and(RoomMachine::quiet_join_active)
     }
 
     /// Starts joining a trusted host and dials it.
@@ -431,6 +478,13 @@ impl Engine {
         };
         match room.begin_join(room_id, host) {
             Ok(actions) => {
+                // A peer join never uses the saved-room chain's pins;
+                // without this the cancelled quiet attempt's certs stay
+                // pinned for the whole user `Joining` phase (§1.10).
+                if !self.join_pins.is_empty() {
+                    self.join_pins.clear();
+                    self.recompute_pins();
+                }
                 self.start_host_link(host, host_fp, addrs);
                 self.apply(actions);
             }
@@ -1119,6 +1173,34 @@ impl Engine {
 
     // ----- timers -----
 
+    /// One-time startup reclaim (ADR 0009 §1.9): when this device was
+    /// hosting a room when it last ran — its saved-rooms marker names it
+    /// as host — it quietly walks the room's saved host chain to take
+    /// the room back. Without a marker, or with no reachable host left,
+    /// the device stays `Idle` with no notice.
+    pub(super) fn startup_reclaim(&mut self) {
+        let Some(me) = self
+            .identity
+            .as_ref()
+            .map(yoink_net::identity::DeviceIdentity::device_id)
+        else {
+            return;
+        };
+        if self.room_state() != RoomState::Idle {
+            return;
+        }
+        let Some(saved) = self
+            .view
+            .saved_rooms
+            .iter()
+            .find(|r| r.host_device_id == me && r.auto_rejoin)
+            .cloned()
+        else {
+            return;
+        };
+        self.begin_saved_join(saved, true);
+    }
+
     /// The periodic tick: room timers, code rotation, discovery expiry.
     pub(super) fn on_tick(&mut self) {
         if let Some(room) = &mut self.room {
@@ -1144,13 +1226,30 @@ impl Engine {
     }
 
     /// Copies the discovered rooms into the snapshot, without our own.
+    /// A fresh advert for a room being joined through its saved chain
+    /// also refreshes that target's addresses (ADR 0009 §1.9): the chain
+    /// only proves the certificate; the advert is fresher addressing.
     fn refresh_discovered(&mut self) {
         let own = self.hosted_room_id();
+        let now = self.clock.now_ms();
         let rooms: Vec<_> = lock(&self.discovery)
             .rooms()
             .into_iter()
             .filter(|r| Some(r.room_id) != own)
             .collect();
+        let joining = self.room.as_ref().and_then(RoomMachine::saved_join_room);
+        if let Some(room_id) = joining {
+            let mut actions = Vec::new();
+            for advert in &rooms {
+                if advert.room_id == room_id
+                    && now.saturating_sub(advert.last_seen_ms) <= RECLAIM_DISCOVERY_MS
+                    && let Some(room) = &mut self.room
+                {
+                    actions.extend(room.refresh_join_addrs(&advert.host_fp_prefix, &advert.addrs));
+                }
+            }
+            self.apply(actions);
+        }
         if rooms != self.view.discovered {
             self.view.discovered = rooms;
             self.dirty = true;
@@ -1182,6 +1281,13 @@ impl Engine {
                     fp_prefix,
                 }),
                 RoomAction::SaveRoom(saved) => self.save_room(saved),
+                RoomAction::SendLayoutCatchup { to } => {
+                    // Emitted mid-step-down: the machine's state is
+                    // already `Reconnecting`, so the post-apply pass
+                    // cannot see this member come online — send it now.
+                    self.catchup_sent.insert(to);
+                    self.send_layout_catchup(to);
+                }
                 RoomAction::ForgetSavedRoom { room_id } => {
                     let before = self.view.saved_rooms.len();
                     self.view.saved_rooms.retain(|r| r.room_id != room_id);
@@ -1248,6 +1354,14 @@ impl Engine {
             }
         } else {
             self.layout_reported = false;
+        }
+        // The saved-room join's target certificates are pinned for the
+        // length of the attempt only (ADR 0009 §1.10): once it lands,
+        // the roster's session pins cover the room; once it ends, nobody
+        // may keep them.
+        if state != RoomState::Joining && !self.join_pins.is_empty() {
+            self.join_pins.clear();
+            self.recompute_pins();
         }
         if state == RoomState::Idle {
             if !self.session_fps.is_empty() {

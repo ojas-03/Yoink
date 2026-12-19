@@ -154,8 +154,6 @@ pub(super) enum HostCheck {
     Any,
     /// The advertised fingerprint prefix (lowercase hex).
     Prefix(String),
-    /// The full fingerprint (a saved room).
-    Exact(CertFingerprint),
 }
 
 /// Everything a joiner pairing task needs.
@@ -268,15 +266,15 @@ pub(super) async fn joiner_pairing(job: JoinerJob, net: mpsc::Sender<NetEvent>) 
 /// Dials, checks and pairs; returns the (closed) connection and the
 /// host's name.
 async fn pair_with_host(job: JoinerJob) -> Result<(PeerConnection, String), JoinFailure> {
-    let exact = match &job.check {
-        HostCheck::Exact(fp) => Some(*fp),
-        HostCheck::Any | HostCheck::Prefix(_) => None,
-    };
+    // Saved-room joins never reach pairing: their whole host chain is
+    // pinned for the attempt and walked without a code (ADR 0009 §1.9),
+    // so no expected certificate is passed here — `Prefix` is checked
+    // on the answered connection below.
     let conn = dial_candidates_parallel(
         &job.endpoint,
         &job.addrs,
         Alpn::Pair,
-        exact,
+        None,
         PAIR_DIAL_TIMEOUT,
     )
     .await
