@@ -159,6 +159,17 @@ struct Tamper {
     persistent: bool,
 }
 
+/// Test builds: see `Command::JamControlQueue`.
+#[cfg(test)]
+struct JammedQueue {
+    /// The session's real writer queue; dropping it would close the link.
+    _writer: mpsc::Sender<ControlMessage>,
+    /// Holds the jammed queue's only slot.
+    _slot: mpsc::OwnedPermit<ControlMessage>,
+    /// The jammed queue's receiver; never read.
+    _outbox: mpsc::Receiver<ControlMessage>,
+}
+
 impl Drop for HostLink {
     fn drop(&mut self) {
         self.forward.abort();
@@ -268,6 +279,10 @@ struct Engine {
     /// Test builds: a lie to tell in outgoing control messages.
     #[cfg(test)]
     tamper: Option<Tamper>,
+    /// Test builds: what keeps jammed control queues full and their
+    /// sessions' real writers open. See `Command::JamControlQueue`.
+    #[cfg(test)]
+    jammed: Vec<JammedQueue>,
 }
 
 use net::NetEvent;
@@ -403,6 +418,8 @@ impl Engine {
             dirty: true,
             #[cfg(test)]
             tamper: None,
+            #[cfg(test)]
+            jammed: Vec::new(),
         };
         // One notice per kind of startup problem is enough.
         for notice in notices {
@@ -509,6 +526,8 @@ impl Engine {
                     persistent,
                 });
             }
+            #[cfg(test)]
+            Command::JamControlQueue { to } => self.jam_control_queue(to),
         }
     }
 
@@ -720,6 +739,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SimulateLinkLoss => "SimulateLinkLoss",
         #[cfg(test)]
         Command::TamperControl { .. } => "TamperControl",
+        #[cfg(test)]
+        Command::JamControlQueue { .. } => "JamControlQueue",
     }
 }
 
@@ -2197,5 +2218,141 @@ mod tests {
                 && reported_monitors(s, host.id()) == ["h1"]
         });
         assert_eq!(b.snap().layout, host.snap().layout);
+    }
+
+    // ----- engine handlers driven directly -----
+
+    /// An engine loaded on the calling thread instead of its own, so a
+    /// test can feed it network events in an exact order. Must be called
+    /// (and the engine dropped) inside a Tokio runtime context.
+    fn local_engine(dir: &TestDir) -> super::Engine {
+        let (events, _) = async_channel::bounded(crate::contract::EVENT_QUEUE_CAPACITY);
+        let published = Arc::new(std::sync::RwLock::new(Arc::new(Snapshot::placeholder())));
+        super::Engine::load(config(&dir.app_paths()), events, published)
+    }
+
+    /// The room the engine hosts.
+    fn hosted_room(engine: &super::Engine) -> RoomId {
+        assert_eq!(engine.room_state(), RoomState::Hosting);
+        engine
+            .room
+            .as_ref()
+            .and_then(crate::room::RoomMachine::room_id)
+            .unwrap()
+    }
+
+    /// What `host_pairing` does when a joiner proves the code: it pins
+    /// the joiner at once and reports `Paired` for the room it served.
+    fn finish_pairing(engine: &mut super::Engine, room_id: RoomId, joiner: &TrustedPeer) {
+        engine.pairings_in_flight += 1;
+        engine.pins.insert(joiner.cert_fp);
+        engine.on_net(super::NetEvent::Paired {
+            room_id,
+            device_id: joiner.device_id,
+            cert_fp: joiner.cert_fp,
+            name: joiner.name.clone(),
+        });
+    }
+
+    fn is_trusted(engine: &super::Engine, joiner: &TrustedPeer) -> bool {
+        engine
+            .trust
+            .as_ref()
+            .and_then(|trust| trust.get(&joiner.device_id))
+            .is_some()
+    }
+
+    fn local_runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn pairing_finished_while_hosting_trusts_and_pins_the_joiner() {
+        let dir = TestDir::new("paired-hosting");
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut engine = local_engine(&dir);
+        engine.create_room("Desk");
+        let room_id = hosted_room(&engine);
+        let joiner = trusted(7);
+
+        finish_pairing(&mut engine, room_id, &joiner);
+
+        assert!(is_trusted(&engine, &joiner));
+        assert!(engine.pins.contains(&joiner.cert_fp));
+        assert_eq!(engine.pairings_in_flight, 0);
+    }
+
+    /// The host left while a joiner was still pairing: the joiner was
+    /// never admitted, so it must not end up trusted or pinned.
+    #[test]
+    fn pairing_finished_after_host_left_does_not_trust_the_joiner() {
+        let dir = TestDir::new("paired-after-leave");
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut engine = local_engine(&dir);
+        engine.create_room("Desk");
+        let room_id = hosted_room(&engine);
+        engine.leave_room();
+        assert_eq!(engine.room_state(), RoomState::Idle);
+        let joiner = trusted(7);
+
+        finish_pairing(&mut engine, room_id, &joiner);
+
+        assert!(!is_trusted(&engine, &joiner));
+        assert!(!engine.pins.contains(&joiner.cert_fp));
+        assert!(!engine.unsaved_pins.contains(&joiner.cert_fp));
+        assert_eq!(engine.pairings_in_flight, 0);
+    }
+
+    /// The host closed the room and opened a new one while a joiner was
+    /// pairing with the old one's code.
+    #[test]
+    fn pairing_for_a_previous_room_does_not_trust_the_joiner() {
+        let dir = TestDir::new("paired-old-room");
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut engine = local_engine(&dir);
+        engine.create_room("Desk");
+        let old_room = hosted_room(&engine);
+        engine.leave_room();
+        engine.create_room("Desk");
+        assert_ne!(hosted_room(&engine), old_room);
+        let joiner = trusted(7);
+
+        finish_pairing(&mut engine, old_room, &joiner);
+
+        assert!(!is_trusted(&engine, &joiner));
+        assert!(!engine.pins.contains(&joiner.cert_fp));
+    }
+
+    /// The host's writer queue to a member is full when the next roster
+    /// change is sent: the link is closed instead of the message being
+    /// dropped, and the member reconnects and catches up on the roster
+    /// it would otherwise never have seen.
+    #[test]
+    fn control_queue_overflow_closes_the_link_and_member_catches_up() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        host.send(Command::JamControlQueue { to: member.id() });
+        // Commands run in order: once this lands the queue is jammed.
+        host.send(Command::SetCloseToTray(false));
+        host.wait(|s| !s.settings.close_to_tray);
+
+        let late = Device::spawn("late");
+        join_and_approve(&host, &late, false);
+
+        let caught_up = member.wait(|s| {
+            s.notices.contains(&Notice::ConnectionLostReconnecting)
+                && s.room == RoomState::Joined
+                && s.roster.len() == 3
+        });
+        assert!(caught_up.roster.iter().any(|m| m.device_id == late.id()));
+        host.wait(|s| s.roster.len() == 3 && s.roster.iter().all(|m| m.online));
     }
 }
