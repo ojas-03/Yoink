@@ -7,6 +7,7 @@
 #![warn(missing_docs)]
 
 pub mod contract;
+pub mod control;
 mod engine;
 pub mod layout;
 pub mod layout_wire;
@@ -24,6 +25,10 @@ pub use contract::{
 /// binary needs no direct `yoink-platform` dependency.
 pub use yoink_platform::{AppPaths, Displays, Hotkey, InputDevices, SecretStore};
 
+pub use control::{
+    ControlAction, ControlInputs, ControlMachine, ControlPhase, ENTER_DEADLINE_MS, PendingEnter,
+    SESSION_LEASE_MS, SESSION_PING_MS,
+};
 pub use layout::{LayoutAction, LayoutMachine, LayoutReject};
 pub use layout_wire::{
     LayoutWireError, layout_device, layout_from_wire, layout_to_wire, monitor_from_wire,
