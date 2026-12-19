@@ -32,6 +32,9 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT, SendInput,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateCursor, CreateWindowExW, DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW,
     GetCursorPos, HWND_TOPMOST, LWA_ALPHA, MA_NOACTIVATE, MSG, MsgWaitForMultipleObjects,
@@ -95,6 +98,8 @@ trait ShimOs {
     fn park_point(&mut self) -> Result<PxPoint, InputError>;
     /// Makes the shim catch up with the cursor now.
     fn wake(shim: &Self::Shim);
+    /// Makes Windows re-evaluate the cursor shape now. Best effort.
+    fn refresh_shape(&mut self);
 }
 
 /// The presenter's lifecycle: `hidden` exactly while a shim lives.
@@ -127,7 +132,11 @@ impl<O: ShimOs> ShimLifecycle<O> {
     /// cursor.
     fn show_at(&mut self, at: PxPoint) -> Result<(), InputError> {
         self.shim = None;
-        self.os.set_cursor(at)
+        self.os.set_cursor(at)?;
+        // The shape is only re-evaluated on the next mouse event, so a
+        // still cursor stayed invisible until moved (alpha finding).
+        self.os.refresh_shape();
+        Ok(())
     }
 
     /// Parks a hidden cursor; a visible one is left where the user put
@@ -157,6 +166,24 @@ impl ShimOs for Win32 {
         // SAFETY: plain setter; coordinates are physical pixels under
         // per-monitor-V2 DPI awareness.
         unsafe { SetCursorPos(at.x, at.y) }.map_err(|e| InputError::Os(e.code().0 as u32))
+    }
+
+    fn refresh_shape(&mut self) {
+        // A tagged zero-length relative move: the hooks skip Yoink's own
+        // injections and the raw sink drops zero deltas, so nothing but
+        // the cursor shape notices it.
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    dwExtraInfo: state::INJECT_MAGIC,
+                    ..Default::default()
+                },
+            },
+        };
+        // SAFETY: one fully initialised INPUT; the size is its own.
+        let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
     }
 
     fn park_point(&mut self) -> Result<PxPoint, InputError> {
@@ -503,6 +530,7 @@ mod tests {
         SetCursor(PxPoint),
         ParkPoint,
         Wake,
+        Refresh,
     }
 
     const PARK: PxPoint = PxPoint { x: 960, y: 520 };
@@ -556,6 +584,10 @@ mod tests {
         fn wake(shim: &FakeShim) {
             shim.0.borrow_mut().push(Call::Wake);
         }
+
+        fn refresh_shape(&mut self) {
+            self.log.borrow_mut().push(Call::Refresh);
+        }
     }
 
     #[test]
@@ -584,11 +616,14 @@ mod tests {
         // show_at tears the shim down before placing the cursor.
         p.show_at(exit).unwrap();
         assert!(!p.hidden());
-        assert_eq!(os.take(), [Call::Destroy, Call::SetCursor(exit)]);
+        assert_eq!(
+            os.take(),
+            [Call::Destroy, Call::SetCursor(exit), Call::Refresh]
+        );
 
         // Repeated show_at only places the cursor again.
         p.show_at(exit).unwrap();
-        assert_eq!(os.take(), [Call::SetCursor(exit)]);
+        assert_eq!(os.take(), [Call::SetCursor(exit), Call::Refresh]);
 
         // A second session spawns a fresh shim.
         p.hide().unwrap();

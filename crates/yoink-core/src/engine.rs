@@ -3777,8 +3777,18 @@ mod tests {
                 .then_some(())
         });
 
-        // Back over b1's left edge: home, at the mapped re-entry.
-        push(InputEvent::MouseDelta { dx: -10, dy: 0 });
+        // Inward past the re-arm distance, then back over b1's left
+        // edge: home, at the mapped re-entry.
+        push(InputEvent::MouseDelta { dx: 30, dy: 0 });
+        // Queued deltas coalesce: let the inward move land first.
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 1953, y: 540 })
+                .then_some(())
+        });
+        push(InputEvent::MouseDelta { dx: -60, dy: 0 });
         a.wait(|s| s.control == ControlState::Local);
         b.wait(|s| s.control == ControlState::Local);
         assert!(
