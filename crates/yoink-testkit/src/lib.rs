@@ -6,11 +6,16 @@
 
 pub mod clock;
 pub mod displays;
+pub mod input;
 pub mod secret_store;
 pub mod sim_net;
 
 pub use clock::FakeClock;
 pub use displays::FakeDisplays;
+pub use input::{
+    CursorCall, FakeCursorPresenter, FakeForegroundState, FakeInput, FakeInputCapture,
+    FakeInputHeartbeat, FakeInputInjector, FakeSessionBadge, FakeSessionEvents,
+};
 pub use secret_store::MemSecretStore;
 pub use sim_net::{SimNetwork, SimPacket};
 

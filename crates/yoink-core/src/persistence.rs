@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 use yoink_platform::{
-    AppPaths, Clock, PersistenceError, atomic_write, quarantine_corrupt_file, read_bounded,
+    AppPaths, Clock, Hotkey, PersistenceError, atomic_write, quarantine_corrupt_file, read_bounded,
 };
 use yoink_proto::{CertFingerprint, DeviceId, RoomId, WireLayout, check_layout};
 
@@ -89,6 +89,13 @@ pub struct PersistedSettings {
     pub sharing_paused: bool,
     /// Closing the main window hides it to the tray instead of quitting.
     pub close_to_tray: bool,
+    /// The global master switch (I9): peers may control this device's
+    /// input only while it is on. Default on.
+    pub allow_control: bool,
+    /// The panic hotkey (I2), in `ctrl+alt+shift+h` text form.
+    pub panic_hotkey: Hotkey,
+    /// The lock-cursor hotkey, in the same text form.
+    pub lock_cursor_hotkey: Hotkey,
     /// Permissions per peer, keyed by the peer's `DeviceId` in lowercase
     /// hex.
     pub per_device: BTreeMap<String, DevicePermissions>,
@@ -101,6 +108,10 @@ impl Default for PersistedSettings {
             sharing_paused: false,
             // Spec 3.1: closing the window hides Yoink to the tray.
             close_to_tray: true,
+            // I9's master switch defaults on; narrowing is per-device.
+            allow_control: true,
+            panic_hotkey: Hotkey::DEFAULT_PANIC,
+            lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             per_device: BTreeMap::new(),
         }
     }
@@ -578,6 +589,7 @@ mod tests {
                 sharing_paused: true,
                 close_to_tray: false,
                 per_device: BTreeMap::new(),
+                ..PersistedSettings::default()
             }
         );
         // Load does not rewrite the file; the next save writes v1.
@@ -607,6 +619,58 @@ mod tests {
             &paths.config_toml(),
             bad,
         );
+    }
+
+    #[test]
+    fn settings_without_input_fields_load_defaults() {
+        let dir = TestDir::new("input-defaults");
+        let paths = dir.app_paths();
+        let clock = FakeClock::new(NOW);
+
+        // A config.toml written before phase 3 has no input fields; the
+        // serde defaults fill them (the master switch on, I2's panic
+        // hotkey, the lock-cursor hotkey).
+        let old = b"schema_version = 1\ndevice_name = \"OJAS_PREDATOR\"\nsharing_paused = true\nclose_to_tray = false\n";
+        plant(&paths.config_toml(), old);
+        let loaded = load_settings(&paths, &clock).unwrap();
+        assert_eq!(loaded.quarantined_corrupt, None);
+        assert_eq!(
+            loaded.value,
+            PersistedSettings {
+                device_name: Some("OJAS_PREDATOR".to_string()),
+                sharing_paused: true,
+                close_to_tray: false,
+                ..PersistedSettings::default()
+            }
+        );
+        assert!(loaded.value.allow_control);
+        assert_eq!(
+            loaded.value.panic_hotkey,
+            Hotkey {
+                ctrl: true,
+                alt: true,
+                shift: true,
+                win: false,
+                vk: 0x48, // 'h'
+            }
+        );
+        assert_eq!(loaded.value.panic_hotkey.to_string(), "ctrl+alt+shift+h");
+        assert_eq!(loaded.value.lock_cursor_hotkey.to_string(), "ctrl+alt+l");
+
+        // An override parses through the same `ctrl+alt+shift+h` form.
+        plant(
+            &paths.config_toml(),
+            b"schema_version = 1\nallow_control = false\npanic_hotkey = \"ctrl+shift+f9\"\nlock_cursor_hotkey = \"win+f2\"\n",
+        );
+        let loaded = load_settings(&paths, &clock).unwrap();
+        assert_eq!(loaded.quarantined_corrupt, None);
+        assert!(!loaded.value.allow_control);
+        assert_eq!(loaded.value.panic_hotkey.to_string(), "ctrl+shift+f9");
+        assert_eq!(loaded.value.lock_cursor_hotkey.to_string(), "win+f2");
+
+        // And the values round-trip through save.
+        save_settings(&paths, &loaded.value).unwrap();
+        assert_eq!(load_settings(&paths, &clock).unwrap().value, loaded.value);
     }
 
     #[test]

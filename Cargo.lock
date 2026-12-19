@@ -6439,6 +6439,7 @@ version = "0.0.0"
 dependencies = [
  "async-channel",
  "dirs",
+ "serde",
  "thiserror",
  "yoink-layout",
 ]
@@ -6470,6 +6471,7 @@ name = "yoink-testkit"
 version = "0.0.0"
 dependencies = [
  "async-channel",
+ "yoink-core",
  "yoink-layout",
  "yoink-net",
  "yoink-platform",

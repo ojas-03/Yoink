@@ -1,0 +1,55 @@
+//! Hand-built snapshots for view-model tests.
+
+use std::collections::BTreeMap;
+
+use yoink_core::{ControlState, DeviceInfo, Hotkey, RoomState, Settings, Snapshot};
+use yoink_proto::{CertFingerprint, DeviceId};
+
+/// A device id whose bytes are all `n`.
+pub(crate) fn device(n: u8) -> DeviceId {
+    DeviceId([n; 32])
+}
+
+/// A certificate fingerprint whose bytes are all `n`.
+pub(crate) fn cert(n: u8) -> CertFingerprint {
+    CertFingerprint([n; 32])
+}
+
+/// An idle snapshot for device 1 ("Desk PC", fingerprint 0x11...)
+/// listening on the default port, with nothing else in it.
+pub(crate) fn snapshot() -> Snapshot {
+    Snapshot {
+        this_device: DeviceInfo {
+            id: device(1),
+            fp_prefix: cert(0x11).prefix_hex(),
+            name: "Desk PC".to_owned(),
+        },
+        identity_corrupted: false,
+        room: RoomState::Idle,
+        active_room_name: None,
+        host_pairing_code: None,
+        listen_port: Some(yoink_core::DEFAULT_PORT),
+        discovered: Vec::new(),
+        saved_rooms: Vec::new(),
+        trusted_peers: Vec::new(),
+        roster: Vec::new(),
+        original_host: None,
+        next_host: None,
+        pending_joins: Vec::new(),
+        notices: Vec::new(),
+        layout: yoink_layout::Layout::default(),
+        broken_links: Vec::new(),
+        control: ControlState::Local,
+        cursor_locked: false,
+        remote_session: false,
+        settings: Settings {
+            device_name: "Desk PC".to_owned(),
+            sharing_paused: false,
+            close_to_tray: true,
+            allow_control: true,
+            panic_hotkey: Hotkey::DEFAULT_PANIC,
+            lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+            per_device: BTreeMap::new(),
+        },
+    }
+}

@@ -6,12 +6,18 @@
 #![warn(missing_docs)]
 
 pub mod displays;
+pub mod input;
 pub mod persistence;
 pub mod secret_store;
 pub mod time;
 
 pub use displays::{
     Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,
+};
+pub use input::{
+    CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
+    HeldKey, HeldState, Hotkey, InputCapture, InputDevices, InputError, InputEvent, InputHeartbeat,
+    InputInjector, MouseButton, SessionBadge, SessionEvent, SessionEvents,
 };
 pub use persistence::{
     AppPaths, MAX_QUARANTINE_SUFFIX, PersistenceError, atomic_write, quarantine_corrupt_file,

@@ -1,0 +1,704 @@
+//! Scripted fakes for the phase-3 input traits (spec 3.4): tests record
+//! what the engine asks of the platform and drive capture, session and
+//! foreground events by hand, so multi-device simulations never install
+//! a real hook or call `SendInput`.
+
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use yoink_layout::PxPoint;
+use yoink_platform::{
+    CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
+    HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent, InputHeartbeat,
+    InputInjector, MouseButton, SessionBadge, SessionEvent, SessionEvents,
+};
+
+/// Locks `mutex`, recovering it if a holder panicked: the scripted
+/// state stays consistent after any single update.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The scripted state of a [`FakeInputCapture`].
+#[derive(Debug, Default)]
+struct CaptureState {
+    /// The sink `start` was given; `None` before the first `start` and
+    /// after `stop`.
+    sink: Option<CaptureSink>,
+    /// Every `set_mode` call, in order.
+    modes: Vec<CaptureMode>,
+    /// Every `configure` call, in order.
+    configs: Vec<CaptureConfig>,
+    /// Successful `start` calls.
+    starts: u32,
+    /// `stop` calls.
+    stops: u32,
+    /// Makes `start` fail with this error instead of recording.
+    start_error: Option<InputError>,
+}
+
+/// A fake [`InputCapture`]: records modes, configs and the call
+/// ordering, and pushes scripted events into the sink `start` gave it.
+#[derive(Debug, Default)]
+pub struct FakeInputCapture {
+    /// `set_mode`/`configure` take `&self`, so the record lives behind
+    /// a lock (never held across a `.await` — this is not a hot path).
+    state: Mutex<CaptureState>,
+    /// The beat counter the returned [`FakeInputHeartbeat`] shares.
+    beats: Arc<AtomicU64>,
+}
+
+impl FakeInputCapture {
+    /// A stopped fake with nothing recorded.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Makes [`InputCapture::start`] fail with `error` until cleared.
+    pub fn fail_starts_with(&self, error: Option<InputError>) {
+        lock(&self.state).start_error = error;
+    }
+
+    /// Queues a scripted event, as the input thread would. Silently
+    /// dropped before `start` and after `stop`, like a dead hook.
+    pub fn push_event(&self, event: CaptureEvent) {
+        if let Some(sink) = &lock(&self.state).sink {
+            let _ = sink.try_send(event);
+        }
+    }
+
+    /// Every mode set so far, in order.
+    pub fn modes(&self) -> Vec<CaptureMode> {
+        lock(&self.state).modes.clone()
+    }
+
+    /// Every [`CaptureConfig`] applied so far, in order.
+    pub fn configs(&self) -> Vec<CaptureConfig> {
+        lock(&self.state).configs.clone()
+    }
+
+    /// Successful `start` calls.
+    pub fn starts(&self) -> u32 {
+        lock(&self.state).starts
+    }
+
+    /// `stop` calls.
+    pub fn stops(&self) -> u32 {
+        lock(&self.state).stops
+    }
+
+    /// The beats the heartbeat handles have written so far (I1).
+    pub fn beats(&self) -> u64 {
+        self.beats.load(Ordering::SeqCst)
+    }
+}
+
+impl InputCapture for FakeInputCapture {
+    fn start(&mut self, sink: CaptureSink) -> Result<Arc<dyn InputHeartbeat>, InputError> {
+        let mut state = lock(&self.state);
+        if let Some(error) = state.start_error {
+            return Err(error);
+        }
+        state.starts += 1;
+        state.sink = Some(sink);
+        Ok(Arc::new(FakeInputHeartbeat {
+            beats: Arc::clone(&self.beats),
+        }))
+    }
+
+    fn set_mode(&self, mode: CaptureMode) {
+        lock(&self.state).modes.push(mode);
+    }
+
+    fn heartbeat(&self) {
+        self.beats.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn configure(&self, config: CaptureConfig) {
+        lock(&self.state).configs.push(config);
+    }
+
+    fn stop(&mut self) {
+        let mut state = lock(&self.state);
+        state.stops += 1;
+        state.sink = None;
+    }
+}
+
+/// The heartbeat handle [`FakeInputCapture::start`] returns: every beat
+/// lands on the counter the fake reports through
+/// [`FakeInputCapture::beats`].
+#[derive(Debug)]
+pub struct FakeInputHeartbeat {
+    /// The shared beat counter.
+    beats: Arc<AtomicU64>,
+}
+
+impl InputHeartbeat for FakeInputHeartbeat {
+    fn beat(&self) {
+        self.beats.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A fake [`InputInjector`]: records injected events and tracks held
+/// keys and buttons the way §1.5's real injector does.
+#[derive(Debug, Default)]
+pub struct FakeInputInjector {
+    /// Every accepted inject plus the ups `release_all` replayed.
+    injected: Vec<InputEvent>,
+    /// `release_all` calls.
+    releases: u32,
+    /// What a scripted `inject` fails with until cleared.
+    error: Option<InputError>,
+    /// The held set `held()` reports.
+    held: HeldState,
+    /// Where each held button went down; the replayed up carries it.
+    button_pos: BTreeMap<MouseButton, PxPoint>,
+}
+
+impl FakeInputInjector {
+    /// A fake holding nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every accepted event plus the ups `release_all` replayed, in
+    /// order.
+    pub fn injected(&self) -> &[InputEvent] {
+        &self.injected
+    }
+
+    /// `release_all` calls so far.
+    pub fn releases(&self) -> u32 {
+        self.releases
+    }
+
+    /// Makes every `inject` fail with `error` (for example
+    /// [`InputError::Blocked`], the secure-desktop path) until cleared.
+    pub fn set_error(&mut self, error: Option<InputError>) {
+        self.error = error;
+    }
+}
+
+impl InputInjector for FakeInputInjector {
+    fn inject(&mut self, event: &InputEvent) -> Result<(), InputError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        self.injected.push(*event);
+        match *event {
+            InputEvent::Key {
+                scan_code,
+                vk,
+                extended,
+                down,
+            } => {
+                let key = HeldKey {
+                    scan_code,
+                    vk,
+                    extended,
+                };
+                if down {
+                    self.held.keys.insert(key);
+                } else {
+                    self.held.keys.remove(&key);
+                }
+            }
+            InputEvent::MouseButton { button, down, x, y } => {
+                if down {
+                    self.held.buttons.insert(button);
+                    self.button_pos.insert(button, PxPoint { x, y });
+                } else {
+                    self.held.buttons.remove(&button);
+                    self.button_pos.remove(&button);
+                }
+            }
+            InputEvent::MouseMove { .. }
+            | InputEvent::MouseDelta { .. }
+            | InputEvent::Wheel { .. } => {}
+        }
+        Ok(())
+    }
+
+    fn release_all(&mut self) {
+        self.releases += 1;
+        // I3: replays an up for everything still held — keys, and each
+        // button at the position it went down. Must not fail.
+        for key in std::mem::take(&mut self.held.keys) {
+            self.injected.push(InputEvent::Key {
+                scan_code: key.scan_code,
+                vk: key.vk,
+                extended: key.extended,
+                down: false,
+            });
+        }
+        for (button, pos) in std::mem::take(&mut self.button_pos) {
+            self.injected.push(InputEvent::MouseButton {
+                button,
+                down: false,
+                x: pos.x,
+                y: pos.y,
+            });
+        }
+        self.held.buttons.clear();
+    }
+
+    fn held(&self) -> HeldState {
+        self.held.clone()
+    }
+}
+
+/// One recorded [`CursorPresenter`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CursorCall {
+    /// `hide()`.
+    Hidden,
+    /// `show_at(point)`.
+    ShownAt(PxPoint),
+    /// `park()`.
+    Parked,
+}
+
+/// A fake [`CursorPresenter`]: records calls, with a scripted error
+/// knob so engine tests can cover the failure paths.
+#[derive(Debug, Default)]
+pub struct FakeCursorPresenter {
+    /// Every call, in order.
+    calls: Vec<CursorCall>,
+    /// What a scripted call fails with until cleared.
+    error: Option<InputError>,
+}
+
+impl FakeCursorPresenter {
+    /// A fake with nothing recorded.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every call, in order.
+    pub fn calls(&self) -> &[CursorCall] {
+        &self.calls
+    }
+
+    /// Makes every call fail with `error` until cleared — window
+    /// creation and `SetCursorPos` can fail on the real impl.
+    pub fn set_error(&mut self, error: Option<InputError>) {
+        self.error = error;
+    }
+}
+
+impl CursorPresenter for FakeCursorPresenter {
+    fn hide(&mut self) -> Result<(), InputError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        self.calls.push(CursorCall::Hidden);
+        Ok(())
+    }
+
+    fn show_at(&mut self, at: PxPoint) -> Result<(), InputError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        self.calls.push(CursorCall::ShownAt(at));
+        Ok(())
+    }
+
+    fn park(&mut self) -> Result<(), InputError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        self.calls.push(CursorCall::Parked);
+        Ok(())
+    }
+}
+
+/// A fake [`SessionBadge`]: records shown names and hide calls.
+#[derive(Debug, Default)]
+pub struct FakeSessionBadge {
+    /// Every name `show` was called with, in order.
+    shown: Vec<String>,
+    /// `hide` calls.
+    hides: u32,
+    /// Whether `show` ran more recently than `hide`.
+    visible: bool,
+}
+
+impl FakeSessionBadge {
+    /// A fake with nothing recorded.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Every name `show` was called with, in order.
+    pub fn shown_names(&self) -> &[String] {
+        &self.shown
+    }
+
+    /// `hide` calls so far.
+    pub fn hide_count(&self) -> u32 {
+        self.hides
+    }
+
+    /// Whether the badge would be on screen.
+    pub fn is_visible(&self) -> bool {
+        self.visible
+    }
+}
+
+impl SessionBadge for FakeSessionBadge {
+    fn show(&mut self, controller_name: &str) {
+        self.shown.push(controller_name.to_owned());
+        self.visible = true;
+    }
+
+    fn hide(&mut self) {
+        self.hides += 1;
+        self.visible = false;
+    }
+}
+
+/// A fake [`SessionEvents`]: a scripted remote-session flag plus an
+/// event queue the test drives explicitly (like [`crate::FakeDisplays`]).
+#[derive(Debug)]
+pub struct FakeSessionEvents {
+    /// What `remote_session()` reports.
+    remote: AtomicBool,
+    /// Produces session events.
+    tx: async_channel::Sender<SessionEvent>,
+    /// The single queue every `events()` call clones.
+    rx: async_channel::Receiver<SessionEvent>,
+}
+
+impl FakeSessionEvents {
+    /// A fake reporting `remote` from `remote_session()`.
+    pub fn new(remote: bool) -> Self {
+        let (tx, rx) = async_channel::unbounded();
+        Self {
+            remote: AtomicBool::new(remote),
+            tx,
+            rx,
+        }
+    }
+
+    /// Changes what `remote_session()` reports.
+    pub fn set_remote(&self, remote: bool) {
+        self.remote.store(remote, Ordering::SeqCst);
+    }
+
+    /// Queues a session event, as a `WTS_SESSION_*` notification or
+    /// `WM_POWERBROADCAST` would.
+    pub fn push_event(&self, event: SessionEvent) {
+        let _ = self.tx.try_send(event);
+    }
+}
+
+impl Default for FakeSessionEvents {
+    fn default() -> Self {
+        Self::new(false)
+    }
+}
+
+impl SessionEvents for FakeSessionEvents {
+    fn remote_session(&self) -> bool {
+        self.remote.load(Ordering::SeqCst)
+    }
+
+    fn events(&self) -> async_channel::Receiver<SessionEvent> {
+        self.rx.clone()
+    }
+}
+
+/// A fake [`ForegroundState`]: a scripted exclusive-fullscreen flag.
+#[derive(Debug, Default)]
+pub struct FakeForegroundState {
+    /// What `exclusive_fullscreen()` reports.
+    exclusive: AtomicBool,
+}
+
+impl FakeForegroundState {
+    /// A fake reporting `exclusive` from `exclusive_fullscreen()`.
+    pub fn new(exclusive: bool) -> Self {
+        Self {
+            exclusive: AtomicBool::new(exclusive),
+        }
+    }
+
+    /// Changes what `exclusive_fullscreen()` reports.
+    pub fn set_exclusive(&self, exclusive: bool) {
+        self.exclusive.store(exclusive, Ordering::SeqCst);
+    }
+}
+
+impl ForegroundState for FakeForegroundState {
+    fn exclusive_fullscreen(&self) -> bool {
+        self.exclusive.load(Ordering::SeqCst)
+    }
+}
+
+/// A whole fake input stack (phase-3 §1.15): every trait of
+/// [`InputDevices`] as a scripted fake. [`FakeInput::bundle`] packs it
+/// for `EngineConfig::input`.
+#[derive(Debug, Default)]
+pub struct FakeInput {
+    /// Observes or swallows local input.
+    pub capture: FakeInputCapture,
+    /// Injects input and releases held keys.
+    pub injector: FakeInputInjector,
+    /// Hides, parks and restores the local cursor.
+    pub cursor: FakeCursorPresenter,
+    /// The "controlled by" badge window.
+    pub badge: FakeSessionBadge,
+    /// Lock, suspend and remote-session notifications.
+    pub session_events: FakeSessionEvents,
+    /// Exclusive-fullscreen detection.
+    pub foreground: FakeForegroundState,
+}
+
+impl FakeInput {
+    /// A fake stack in the default, console-session state.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Packs the fakes into the platform bundle `EngineConfig::input`
+    /// takes.
+    pub fn bundle(self) -> InputDevices {
+        InputDevices {
+            capture: Box::new(self.capture),
+            injector: Box::new(self.injector),
+            cursor: Box::new(self.cursor),
+            badge: Box::new(self.badge),
+            session_events: Box::new(self.session_events),
+            foreground: Box::new(self.foreground),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+    use std::path::PathBuf;
+
+    use yoink_core::{AppPaths, EngineConfig};
+
+    use crate::{FakeClock, MemSecretStore};
+
+    #[test]
+    fn fake_capture_records_modes_and_heartbeats() {
+        let (sink, rx) = async_channel::unbounded();
+        let mut capture = FakeInputCapture::new();
+
+        // Nothing is pushed before `start`.
+        capture.push_event(CaptureEvent::PanicHotkey);
+        assert!(rx.try_recv().is_err());
+
+        let heartbeat = capture.start(sink).unwrap();
+        capture.set_mode(CaptureMode::Observe);
+        capture.set_mode(CaptureMode::Swallow);
+        capture.configure(CaptureConfig::default());
+        assert_eq!(
+            capture.modes(),
+            [CaptureMode::Observe, CaptureMode::Swallow]
+        );
+        assert_eq!(capture.configs(), [CaptureConfig::default()]);
+
+        // The returned handle carries the engine's liveness beats (I1);
+        // clones beat the same counter the fake reports — and so does
+        // `heartbeat(&self)` on the capture object.
+        let clone = Arc::clone(&heartbeat);
+        heartbeat.beat();
+        clone.beat();
+        capture.heartbeat();
+        assert_eq!(capture.beats(), 3);
+
+        // Scripted events reach the sink `start` was given.
+        let motion = InputEvent::MouseDelta { dx: 5, dy: -7 };
+        capture.push_event(CaptureEvent::Input(motion));
+        assert_eq!(rx.try_recv().unwrap(), CaptureEvent::Input(motion));
+
+        // `stop` releases the sink; the cloneable handle keeps working.
+        capture.stop();
+        capture.push_event(CaptureEvent::PanicHotkey);
+        assert!(rx.try_recv().is_err());
+        heartbeat.beat();
+        assert_eq!(capture.beats(), 4);
+        assert_eq!((capture.starts(), capture.stops()), (1, 1));
+
+        // A scripted start failure propagates and records no start.
+        let mut broken = FakeInputCapture::new();
+        broken.fail_starts_with(Some(InputError::Os(5)));
+        let (sink2, _rx2) = async_channel::unbounded();
+        assert!(matches!(broken.start(sink2), Err(InputError::Os(5))));
+        assert_eq!(broken.starts(), 0);
+        broken.fail_starts_with(None);
+        let (sink3, _rx3) = async_channel::unbounded();
+        assert!(broken.start(sink3).is_ok());
+        assert_eq!(broken.starts(), 1);
+    }
+
+    #[test]
+    fn fake_injector_tracks_held_and_releases() {
+        let mut injector = FakeInputInjector::new();
+        assert!(injector.held().keys.is_empty());
+        assert!(injector.held().buttons.is_empty());
+
+        let key_down = InputEvent::Key {
+            scan_code: 0x1e,
+            vk: 0x41,
+            extended: false,
+            down: true,
+        };
+        let button_down = InputEvent::MouseButton {
+            button: MouseButton::Left,
+            down: true,
+            x: 10,
+            y: 20,
+        };
+        injector.inject(&key_down).unwrap();
+        injector.inject(&button_down).unwrap();
+        injector
+            .inject(&InputEvent::MouseMove { x: 11, y: 21 })
+            .unwrap();
+
+        let held = injector.held();
+        assert_eq!(
+            held.keys.iter().collect::<Vec<_>>(),
+            [&HeldKey {
+                scan_code: 0x1e,
+                vk: 0x41,
+                extended: false,
+            }]
+        );
+        assert_eq!(
+            held.buttons.iter().collect::<Vec<_>>(),
+            [&MouseButton::Left]
+        );
+
+        // A matching up clears the hold without `release_all`.
+        injector
+            .inject(&InputEvent::Key {
+                scan_code: 0x1e,
+                vk: 0x41,
+                extended: false,
+                down: false,
+            })
+            .unwrap();
+        assert!(injector.held().keys.is_empty());
+
+        // A vk-only key (a media key, scan_code 0) is held too.
+        injector
+            .inject(&InputEvent::Key {
+                scan_code: 0,
+                vk: 0xad,
+                extended: false,
+                down: true,
+            })
+            .unwrap();
+        assert_eq!(injector.held().keys.len(), 1);
+
+        // `release_all` replays an up for every held input — the key,
+        // and the button at the spot it went down — then clears (I3).
+        injector.release_all();
+        assert_eq!(injector.releases(), 1);
+        let log = injector.injected();
+        assert_eq!(
+            &log[log.len() - 2..],
+            [
+                InputEvent::Key {
+                    scan_code: 0,
+                    vk: 0xad,
+                    extended: false,
+                    down: false,
+                },
+                InputEvent::MouseButton {
+                    button: MouseButton::Left,
+                    down: false,
+                    x: 10,
+                    y: 20,
+                },
+            ]
+        );
+        assert!(injector.held().keys.is_empty());
+        assert!(injector.held().buttons.is_empty());
+        // It never fails, even with nothing held.
+        injector.release_all();
+        assert_eq!(injector.releases(), 2);
+
+        // A scripted failure propagates and holds nothing.
+        injector.set_error(Some(InputError::Blocked));
+        assert!(matches!(
+            injector.inject(&key_down),
+            Err(InputError::Blocked)
+        ));
+        assert!(injector.held().keys.is_empty());
+        injector.set_error(None);
+        injector.inject(&key_down).unwrap();
+        assert_eq!(injector.held().keys.len(), 1);
+    }
+
+    #[test]
+    fn fake_bundle_builds_engine_config() {
+        let fake = FakeInput::new();
+        fake.session_events.set_remote(true);
+        fake.session_events.push_event(SessionEvent::Locked);
+        fake.foreground.set_exclusive(true);
+
+        let mut config = EngineConfig {
+            paths: AppPaths::with_root(PathBuf::from("cfg"), PathBuf::from("data")),
+            secrets: Arc::new(MemSecretStore),
+            clock: Arc::new(FakeClock::new(0)),
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            enable_mdns: false,
+            displays: None,
+            input: Some(fake.bundle()),
+        };
+        assert!(config.input.is_some());
+
+        // The boxed stack is a working one: every trait is reachable
+        // through `InputDevices` the way the engine will call it.
+        let input = config.input.as_mut().unwrap();
+        let (sink, _rx) = async_channel::unbounded();
+        let heartbeat = input.capture.start(sink).unwrap();
+        heartbeat.beat();
+        input.capture.set_mode(CaptureMode::Swallow);
+        input.capture.configure(CaptureConfig::default());
+        input.capture.stop();
+
+        input
+            .injector
+            .inject(&InputEvent::MouseMove { x: 0, y: 0 })
+            .unwrap();
+        input.injector.release_all();
+        input.cursor.hide().unwrap();
+        input.cursor.park().unwrap();
+        input.cursor.show_at(PxPoint { x: 100, y: 50 }).unwrap();
+        input.badge.show("peer");
+        input.badge.hide();
+        // The scripted event survived the move into the bundle.
+        assert_eq!(
+            input.session_events.events().try_recv(),
+            Ok(SessionEvent::Locked)
+        );
+        assert!(input.session_events.remote_session());
+        assert!(input.foreground.exclusive_fullscreen());
+    }
+
+    #[test]
+    fn fakes_satisfy_the_trait_bounds() {
+        fn send_sync<T: Send + Sync>() {}
+        fn send<T: Send>() {}
+        send_sync::<FakeInputCapture>();
+        send_sync::<FakeInputHeartbeat>();
+        send::<FakeInputInjector>();
+        send::<FakeCursorPresenter>();
+        send::<FakeSessionBadge>();
+        send::<FakeSessionEvents>();
+        send_sync::<FakeForegroundState>();
+        // The bundle moves to the engine thread.
+        send::<InputDevices>();
+    }
+}
