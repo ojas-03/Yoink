@@ -12,8 +12,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Capabilities, CertFingerprint, CodecError, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId,
-    MAX_MEMBER_ADDRS, MAX_NAME_CHARS, MAX_ROOM_DEVICES, ProtocolVersion, RoomId, WireLayout,
-    WireMonitor, check_layout, check_monitors, sanitize_name_or_default,
+    MAX_INHERITED_REMEMBERED, MAX_MEMBER_ADDRS, MAX_NAME_CHARS, MAX_ROOM_DEVICES,
+    MAX_SUCCESSION_CANDIDATES, ProtocolVersion, RoomId, WireLayout, WireMonitor, check_layout,
+    check_monitors, sanitize_name_or_default,
 };
 
 /// A device as described on the wire.
@@ -71,6 +72,35 @@ pub struct WireMember {
     pub is_host: bool,
     /// Whether the host currently has a connection to this member.
     pub online: bool,
+}
+
+/// A device the original host lets into the room without a prompt, as
+/// handed on to a successor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireRememberedDevice {
+    /// The device.
+    pub id: DeviceId,
+    /// The certificate it must connect with.
+    pub cert_fp: CertFingerprint,
+}
+
+/// Who takes over the room if the host goes away. Sent by the host right
+/// after every `Approved` and `RosterSync`, to `MIGRATION` members only.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireSuccession {
+    /// The roster revision this record belongs to.
+    pub revision: u64,
+    /// The device that created the room. Its name is sanitised on decode.
+    pub original_host: WireDeviceInfo,
+    /// Where the original host was last reached, at most
+    /// [`MAX_MEMBER_ADDRS`].
+    pub original_host_addrs: Vec<SocketAddr>,
+    /// Members that may take over, best first, the current host left out;
+    /// at most [`MAX_SUCCESSION_CANDIDATES`], no duplicates.
+    pub candidates: Vec<DeviceId>,
+    /// The original host's remembered devices, at most
+    /// [`MAX_INHERITED_REMEMBERED`], no duplicate ids.
+    pub remembered: Vec<WireRememberedDevice>,
 }
 
 /// A reason code sent to a peer. Carries no free text.
@@ -285,13 +315,33 @@ pub enum ControlMessage {
         /// The whole layout.
         layout: WireLayout,
     },
+    /// The host's succession record (host to `MIGRATION` members only).
+    RoomSuccession(WireSuccession),
+    /// The host leaves and names who takes over (host to `MIGRATION`
+    /// members only).
+    HostHandover {
+        /// The device taking over.
+        successor: DeviceId,
+        /// The roster revision the choice was made from.
+        revision: u64,
+    },
+    /// Reply to a `JoinRequest` from a room member: "I don't host this
+    /// room; `host` does." Sent instead of `Denied`, then the link is
+    /// closed (`MIGRATION` peers only).
+    HostIs {
+        /// The room asked for.
+        room_id: RoomId,
+        /// Who hosts it.
+        host: DeviceId,
+    },
 }
 
 impl ControlMessage {
     /// Checks the protocol limits (invariant I8): names at most
     /// [`MAX_NAME_CHARS`] characters, at most [`MAX_ROOM_DEVICES`]
-    /// members and [`MAX_MEMBER_ADDRS`] addresses per member, and the
-    /// monitor, link and position bounds of the layout messages.
+    /// members and [`MAX_MEMBER_ADDRS`] addresses per member, the
+    /// monitor, link and position bounds of the layout messages, and the
+    /// candidate and remembered-device bounds of `RoomSuccession`.
     pub fn check_limits(&self) -> Result<(), CodecError> {
         match self {
             Self::Hello(hello) => check_name(&hello.device.name),
@@ -304,6 +354,7 @@ impl ControlMessage {
             } => check_name(room_name).and_then(|()| check_members(members)),
             Self::DisplayReport { monitors, .. } => check_monitors(monitors),
             Self::LayoutSync { layout, .. } => check_layout(layout),
+            Self::RoomSuccession(record) => check_succession(record),
             Self::HelloReject { .. }
             | Self::JoinDecision(JoinDecision::Denied { .. })
             | Self::LeaveRoom
@@ -311,7 +362,9 @@ impl ControlMessage {
             | Self::RoomClosed
             | Self::Ping { .. }
             | Self::Pong { .. }
-            | Self::Error { .. } => Ok(()),
+            | Self::Error { .. }
+            | Self::HostHandover { .. }
+            | Self::HostIs { .. } => Ok(()),
         }
     }
 
@@ -333,6 +386,7 @@ impl ControlMessage {
                     sanitize_device(&mut member.device);
                 }
             }
+            Self::RoomSuccession(record) => sanitize_device(&mut record.original_host),
             _ => {}
         }
         Ok(())
@@ -383,6 +437,37 @@ fn check_members(members: &[WireMember]) -> Result<(), CodecError> {
         }
     }
     Ok(())
+}
+
+/// Checks a succession record's counts, then that no candidate and no
+/// remembered id appears twice. The lists are bounded before they are
+/// compared, so the pairwise checks stay small.
+fn check_succession(record: &WireSuccession) -> Result<(), CodecError> {
+    check_name(&record.original_host.name)?;
+    if record.original_host_addrs.len() > MAX_MEMBER_ADDRS {
+        return Err(CodecError::Invalid("too many addresses"));
+    }
+    if record.candidates.len() > MAX_SUCCESSION_CANDIDATES {
+        return Err(CodecError::Invalid("too many candidates"));
+    }
+    if has_duplicate(&record.candidates, |id| *id) {
+        return Err(CodecError::Invalid("duplicate candidate"));
+    }
+    if record.remembered.len() > MAX_INHERITED_REMEMBERED {
+        return Err(CodecError::Invalid("too many remembered devices"));
+    }
+    if has_duplicate(&record.remembered, |r| r.id) {
+        return Err(CodecError::Invalid("duplicate remembered device"));
+    }
+    Ok(())
+}
+
+/// Whether two items share a key. Quadratic; only for bounded lists.
+fn has_duplicate<T, K: PartialEq>(items: &[T], key: impl Fn(&T) -> K) -> bool {
+    items.iter().enumerate().any(|(i, a)| {
+        let a = key(a);
+        items.iter().skip(i + 1).any(|b| key(b) == a)
+    })
 }
 
 /// Sanitises a device name, falling back to [`DEFAULT_DEVICE_NAME`].
@@ -502,19 +587,224 @@ mod tests {
     }
 
     #[test]
-    fn protocol_minor_bumped_and_old_peers_still_compatible() {
-        // Phase 2 added layout sync: V1 is now minor 1.
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 1 });
-        // A peer still on minor 0 is accepted: the majors match and any
-        // minor is compatible. The flags both sides share come back.
+    fn protocol_minor_2_advertises_migration_and_1_1_compatible() {
+        // Host migration made V1 minor 2.
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 2 });
+        // A distinct flag from layout sync.
+        assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
-            hello(1, 0, 0b1).check_compatible(ProtocolVersion::V1, Capabilities::LAYOUT),
+            Capabilities::MIGRATION.intersection(Capabilities::LAYOUT),
+            Capabilities::default()
+        );
+        let both = Capabilities(Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0);
+        // A 1.1 peer (layout only) is still accepted, and the shared set
+        // leaves migration out: it must never be sent the new variants.
+        let shared =
+            hello(1, 1, Capabilities::LAYOUT.0).check_compatible(ProtocolVersion::V1, both);
+        assert_eq!(shared, Ok(Capabilities::LAYOUT));
+        assert!(!shared.unwrap().contains(Capabilities::MIGRATION));
+        // A peer still on minor 0 is accepted too.
+        assert_eq!(
+            hello(1, 0, 0b1).check_compatible(ProtocolVersion::V1, both),
+            Ok(Capabilities::LAYOUT)
+        );
+        // Two 1.2 peers share both flags.
+        assert_eq!(
+            hello(1, 2, both.0).check_compatible(ProtocolVersion::V1, both),
+            Ok(both)
+        );
+        // A 1.2 peer checked by a 1.1 device: migration is dropped.
+        let old_local = ProtocolVersion { major: 1, minor: 1 };
+        assert_eq!(
+            hello(1, 2, both.0).check_compatible(old_local, Capabilities::LAYOUT),
             Ok(Capabilities::LAYOUT)
         );
         // A peer advertising nothing gets the empty set back.
         assert_eq!(
-            hello(1, 9, 0).check_compatible(ProtocolVersion::V1, Capabilities::LAYOUT),
+            hello(1, 9, 0).check_compatible(ProtocolVersion::V1, both),
             Ok(Capabilities::default())
+        );
+    }
+
+    fn wire_id(n: u8) -> DeviceId {
+        DeviceId([n; 32])
+    }
+
+    /// A record at every limit: 4 candidates, 32 remembered devices, 16
+    /// addresses and a 64-character name.
+    fn full_succession() -> WireSuccession {
+        WireSuccession {
+            revision: u64::MAX,
+            original_host: WireDeviceInfo {
+                id: wire_id(1),
+                cert_fp: CertFingerprint([0xf1; 32]),
+                name: "\u{e9}".repeat(MAX_NAME_CHARS),
+            },
+            original_host_addrs: (0..MAX_MEMBER_ADDRS)
+                .map(|i| {
+                    let ip = std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, i as u16);
+                    SocketAddr::from((ip, u16::MAX))
+                })
+                .collect(),
+            candidates: (2..2 + MAX_SUCCESSION_CANDIDATES as u8)
+                .map(wire_id)
+                .collect(),
+            remembered: (0..MAX_INHERITED_REMEMBERED as u8)
+                .map(|n| WireRememberedDevice {
+                    id: DeviceId([0x80 | n; 32]),
+                    cert_fp: CertFingerprint([0xff - n; 32]),
+                })
+                .collect(),
+        }
+    }
+
+    fn assert_roundtrips(msg: &ControlMessage) {
+        let framed = crate::encode_control(msg).unwrap();
+        let (decoded, rest) = crate::decode_control_frame(&framed).unwrap();
+        assert!(rest.is_empty());
+        assert_eq!(&decoded, msg);
+    }
+
+    /// Asserts `msg` is rejected by `check_limits`, the encoder and, when
+    /// a misbehaving peer serialises it raw, by both decoders.
+    fn assert_rejected_everywhere(msg: &ControlMessage, err: CodecError) {
+        assert_eq!(msg.check_limits(), Err(err.clone()));
+        assert_eq!(crate::encode_control(msg), Err(err.clone()));
+        let raw = postcard::to_allocvec(msg).unwrap();
+        assert_eq!(crate::decode_control_payload(&raw), Err(err.clone()));
+        let mut framed = u32::try_from(raw.len()).unwrap().to_be_bytes().to_vec();
+        framed.extend_from_slice(&raw);
+        assert_eq!(
+            crate::decode_control_frame(&framed).map(|(m, _)| m),
+            Err(err)
+        );
+    }
+
+    #[test]
+    fn room_succession_roundtrip_and_limits() {
+        assert_eq!(MAX_SUCCESSION_CANDIDATES, 4);
+        assert_eq!(MAX_INHERITED_REMEMBERED, 32);
+        let full = ControlMessage::RoomSuccession(full_succession());
+        assert_roundtrips(&full);
+        // The worst case fits a frame with lots of room to spare.
+        let framed = crate::encode_control(&full).unwrap();
+        assert!(framed.len() < 4 * 1024, "{} bytes", framed.len());
+        // An empty record is valid too.
+        let empty = ControlMessage::RoomSuccession(WireSuccession {
+            revision: 0,
+            original_host: WireDeviceInfo {
+                id: wire_id(1),
+                cert_fp: CertFingerprint([1; 32]),
+                name: "Host".into(),
+            },
+            original_host_addrs: vec![],
+            candidates: vec![],
+            remembered: vec![],
+        });
+        assert_roundtrips(&empty);
+
+        // The original host's name is sanitised on decode, falling back
+        // to the default when nothing is left.
+        let named = |name: &str| {
+            let mut record = full_succession();
+            record.original_host.name = name.into();
+            ControlMessage::RoomSuccession(record)
+        };
+        let framed = crate::encode_control(&named("\u{202E}Desk\n")).unwrap();
+        assert_eq!(
+            crate::decode_control_frame(&framed).unwrap().0,
+            named("Desk")
+        );
+        let framed = crate::encode_control(&named("\u{7} ")).unwrap();
+        assert_eq!(
+            crate::decode_control_frame(&framed).unwrap().0,
+            named(DEFAULT_DEVICE_NAME)
+        );
+        let mut msg = named(" Desk\u{200F} ");
+        msg.validate().unwrap();
+        assert_eq!(msg, named("Desk"));
+    }
+
+    #[test]
+    fn room_succession_over_limits_rejected() {
+        let with = |change: &dyn Fn(&mut WireSuccession)| {
+            let mut record = full_succession();
+            change(&mut record);
+            ControlMessage::RoomSuccession(record)
+        };
+        // 5 candidates.
+        assert_rejected_everywhere(
+            &with(&|r| r.candidates.push(wire_id(9))),
+            CodecError::Invalid("too many candidates"),
+        );
+        // A duplicate candidate, in an otherwise short list.
+        assert_rejected_everywhere(
+            &with(&|r| r.candidates = vec![wire_id(2), wire_id(3), wire_id(2)]),
+            CodecError::Invalid("duplicate candidate"),
+        );
+        // 33 remembered devices.
+        assert_rejected_everywhere(
+            &with(&|r| {
+                r.remembered.push(WireRememberedDevice {
+                    id: wire_id(9),
+                    cert_fp: CertFingerprint([9; 32]),
+                });
+            }),
+            CodecError::Invalid("too many remembered devices"),
+        );
+        // A duplicate remembered device, even with another certificate.
+        assert_rejected_everywhere(
+            &with(&|r| {
+                let mut twin = r.remembered[0].clone();
+                twin.cert_fp = CertFingerprint([0; 32]);
+                r.remembered[5] = twin;
+            }),
+            CodecError::Invalid("duplicate remembered device"),
+        );
+        // 17 addresses.
+        assert_rejected_everywhere(
+            &with(&|r| {
+                r.original_host_addrs
+                    .push(SocketAddr::from(([10, 0, 0, 1], 1)));
+            }),
+            CodecError::Invalid("too many addresses"),
+        );
+        // A name one character too long.
+        assert_rejected_everywhere(
+            &with(&|r| r.original_host.name = "n".repeat(MAX_NAME_CHARS + 1)),
+            CodecError::Invalid("name too long"),
+        );
+    }
+
+    #[test]
+    fn host_handover_and_host_is_roundtrip() {
+        let handover = ControlMessage::HostHandover {
+            successor: wire_id(3),
+            revision: 42,
+        };
+        let host_is = ControlMessage::HostIs {
+            room_id: RoomId([7; 16]),
+            host: wire_id(4),
+        };
+        let succession = ControlMessage::RoomSuccession(full_succession());
+        for msg in [&handover, &host_is, &succession] {
+            assert_eq!(msg.check_limits(), Ok(()));
+            assert_roundtrips(msg);
+        }
+        // The new variants are appended after `LayoutSync` (index 12), so
+        // every older variant keeps its index.
+        for (msg, index) in [(&succession, 13u8), (&handover, 14), (&host_is, 15)] {
+            assert_eq!(postcard::to_allocvec(msg).unwrap()[0], index);
+        }
+        assert_eq!(
+            postcard::to_allocvec(&ControlMessage::RoomClosed).unwrap(),
+            [7]
+        );
+        // Truncated bodies are decode errors, never panics.
+        let raw = postcard::to_allocvec(&host_is).unwrap();
+        assert_eq!(
+            crate::decode_control_payload(&raw[..raw.len() - 1]),
+            Err(CodecError::Decode)
         );
     }
 
@@ -549,7 +839,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 1 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 2 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");

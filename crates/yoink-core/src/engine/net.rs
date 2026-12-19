@@ -27,7 +27,9 @@ use yoink_net::pairing::{
     HostPairingGate, PairingCode, PairingError, run_host_pairing, run_joiner_pairing,
 };
 use yoink_platform::{Displays, DisplaysError};
-use yoink_proto::{CertFingerprint, ControlMessage, DeviceId, Hello, RoomId, WireErrorCode};
+use yoink_proto::{
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, RoomId, WireErrorCode,
+};
 
 /// Pairing connections the host serves at once; more are closed at once.
 /// Two lets a second device pair while a first is slow, and bounds how
@@ -109,6 +111,8 @@ pub(super) enum NetEvent {
         stable_id: usize,
         /// Where the peer was seen.
         addrs: Vec<SocketAddr>,
+        /// The capabilities both sides advertised in their `Hello`s.
+        capabilities: Capabilities,
     },
     /// A control message arrived.
     Control {
@@ -356,8 +360,11 @@ pub(super) async fn control_session(
         }
     })
     .await;
-    let (tx, mut rx) = match opened {
-        Ok(Ok((tx, rx, _peer_hello))) => (tx, rx),
+    let (tx, mut rx, capabilities) = match opened {
+        Ok(Ok((tx, rx, peer_hello))) => {
+            let shared = peer_hello.capabilities.intersection(hello.capabilities);
+            (tx, rx, shared)
+        }
         Ok(Err(e)) => {
             tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "control channel failed");
             conn.close(ERR_PROTOCOL, b"no control channel");
@@ -378,6 +385,7 @@ pub(super) async fn control_session(
             peer,
             stable_id,
             addrs: vec![conn.remote_addr],
+            capabilities,
         },
     )
     .await;

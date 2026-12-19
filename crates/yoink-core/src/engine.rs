@@ -30,7 +30,7 @@ use yoink_net::pairing::HostPairingGate;
 use yoink_net::trust::TrustStore;
 use yoink_platform::{AppPaths, Clock};
 use yoink_proto::{
-    CertFingerprint, ControlMessage, DeviceId, MAX_NAME_CHARS, RoomId, sanitize_name,
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, MAX_NAME_CHARS, RoomId, sanitize_name,
 };
 
 use crate::contract::{
@@ -51,6 +51,11 @@ const ENGINE_WORKER_THREADS: usize = 2;
 
 /// The device id shown while this device has no usable identity.
 const NO_DEVICE_ID: DeviceId = DeviceId([0; 32]);
+
+/// What this build advertises in its `Hello`: layout sync and host
+/// migration.
+const LOCAL_CAPABILITIES: Capabilities =
+    Capabilities(Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0);
 
 /// How often the room timers, the host's code rotation and discovery
 /// expiry are checked. The timers read the injected clock, so this only
@@ -276,6 +281,9 @@ struct Engine {
     outbox: Vec<Event>,
     /// The state changed since the last publish.
     dirty: bool,
+    /// What this device advertises in its `Hello`s. Always
+    /// [`LOCAL_CAPABILITIES`] outside tests.
+    local_caps: Capabilities,
     /// Test builds: a lie to tell in outgoing control messages.
     #[cfg(test)]
     tamper: Option<Tamper>,
@@ -416,6 +424,7 @@ impl Engine {
             events,
             outbox: Vec::new(),
             dirty: true,
+            local_caps: LOCAL_CAPABILITIES,
             #[cfg(test)]
             tamper: None,
             #[cfg(test)]
@@ -528,6 +537,8 @@ impl Engine {
             }
             #[cfg(test)]
             Command::JamControlQueue { to } => self.jam_control_queue(to),
+            #[cfg(test)]
+            Command::SetCapabilities(caps) => self.local_caps = caps,
         }
     }
 
@@ -741,6 +752,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::TamperControl { .. } => "TamperControl",
         #[cfg(test)]
         Command::JamControlQueue { .. } => "JamControlQueue",
+        #[cfg(test)]
+        Command::SetCapabilities(_) => "SetCapabilities",
     }
 }
 
@@ -788,7 +801,7 @@ mod tests {
     use yoink_net::pairing::PairingCode;
     use yoink_net::trust::{TrustStore, TrustedPeer};
     use yoink_platform::{AppPaths, Displays};
-    use yoink_proto::{CertFingerprint, DeviceId, RoomId};
+    use yoink_proto::{Capabilities, CertFingerprint, DeviceId, RoomId};
     use yoink_testkit::{FakeClock, FakeDisplays, MemSecretStore};
 
     use crate::contract::{
@@ -1311,6 +1324,15 @@ mod tests {
     impl Device {
         fn spawn(label: &str) -> Self {
             Self::spawn_parts(TestDir::new(label), Arc::new(FakeClock::new(NOW)), None)
+        }
+
+        /// A device advertising `caps` instead of this build's set, as an
+        /// older build would. Set before any command, so every connection
+        /// it makes or accepts uses them.
+        fn spawn_with_caps(label: &str, caps: Capabilities) -> Self {
+            let device = Self::spawn(label);
+            device.send(Command::SetCapabilities(caps));
+            device
         }
 
         /// A device whose platform reports `monitors` through a fake.
@@ -2354,5 +2376,129 @@ mod tests {
         });
         assert!(caught_up.roster.iter().any(|m| m.device_id == late.id()));
         host.wait(|s| s.roster.len() == 3 && s.roster.iter().all(|m| m.online));
+    }
+
+    /// A 1.1 member (layout only) in a room with 1.2 members never gets a
+    /// host migration message: a real 1.1 build would fail to decode it
+    /// and drop the link, which the stand-in mimics (see
+    /// `Command::SetCapabilities`), so any such message would show up as
+    /// a lost connection.
+    #[test]
+    fn headless_old_member_never_receives_migration_variants() {
+        let host = host();
+        let old = Device::spawn_with_caps("old", Capabilities::LAYOUT);
+        join_and_approve(&host, &old, false);
+        let newer = Device::spawn("newer");
+        join_and_approve(&host, &newer, false);
+        // A member leaves and another joins: two more roster changes,
+        // each followed by a record for the 1.2 members.
+        newer.send(Command::LeaveRoom);
+        newer.wait(|s| s.room == RoomState::Idle);
+        old.wait(|s| s.roster.len() == 2);
+        let late = Device::spawn("late");
+        join_and_approve(&host, &late, false);
+        let late_id = late.id();
+        let seen = old.wait(|s| s.roster.iter().any(|m| m.device_id == late_id));
+        assert_eq!(seen.room, RoomState::Joined);
+        assert!(
+            !seen.notices.contains(&Notice::ConnectionLostReconnecting),
+            "{:?}",
+            seen.notices
+        );
+        assert!(
+            !late
+                .snap()
+                .notices
+                .contains(&Notice::ConnectionLostReconnecting)
+        );
+        let hosted = host.wait(|s| s.roster.len() == 3 && s.roster.iter().all(|m| m.online));
+        assert!(hosted.roster.iter().any(|m| m.device_id == old.id()));
+    }
+
+    /// Opens a real control session from `a` to `b` on loopback and
+    /// returns the capabilities each side's `ControlUp` reports.
+    async fn control_up_caps(
+        a: &super::Engine,
+        b: &super::Engine,
+        b_events: &mut tokio::sync::mpsc::Receiver<super::NetEvent>,
+    ) -> (Capabilities, Capabilities) {
+        use tokio::sync::mpsc;
+        use yoink_net::Alpn;
+        use yoink_net::connector::Direction;
+
+        let b_fp = b.identity.as_ref().unwrap().cert_fingerprint();
+        let b_addr = SocketAddr::from(([127, 0, 0, 1], b.listen_port.unwrap()));
+        let endpoint = a.endpoint.clone().unwrap();
+        let conn = endpoint
+            .dial(b_addr, Alpn::Yoink, Some(b_fp))
+            .await
+            .unwrap();
+        let incoming = loop {
+            if let Some(super::NetEvent::Incoming(conn)) = b_events.recv().await {
+                break conn;
+            }
+        };
+        let (a_tx, mut a_rx) = mpsc::channel(8);
+        let (b_tx, mut b_rx) = mpsc::channel(8);
+        let (_a_writer, a_outbox) = mpsc::channel(1);
+        let (_b_writer, b_outbox) = mpsc::channel(1);
+        let a_hello = a.local_hello().unwrap();
+        let b_hello = b.local_hello().unwrap();
+        tokio::spawn(super::net::control_session(
+            conn,
+            Direction::Outgoing,
+            a_hello,
+            a_tx,
+            a_outbox,
+        ));
+        tokio::spawn(super::net::control_session(
+            incoming,
+            Direction::Incoming,
+            b_hello,
+            b_tx,
+            b_outbox,
+        ));
+        let up = |event: Option<super::NetEvent>| match event {
+            Some(super::NetEvent::ControlUp { capabilities, .. }) => capabilities,
+            Some(_) => panic!("expected ControlUp"),
+            None => panic!("session ended first"),
+        };
+        (up(a_rx.recv().await), up(b_rx.recv().await))
+    }
+
+    /// The capabilities a `ControlUp` carries are the ones both `Hello`s
+    /// advertised, whichever side dialed.
+    #[test]
+    fn control_up_carries_negotiated_capabilities() {
+        let (dir_a, dir_b) = (TestDir::new("caps-a"), TestDir::new("caps-b"));
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let a = local_engine(&dir_a);
+        let mut b = local_engine(&dir_b);
+        let mut b_events = b.net_rx.take().unwrap();
+        a.pins
+            .insert(b.identity.as_ref().unwrap().cert_fingerprint());
+        b.pins
+            .insert(a.identity.as_ref().unwrap().cert_fingerprint());
+
+        // This build advertises both flags.
+        let full = super::LOCAL_CAPABILITIES;
+        assert_eq!(a.local_caps, full);
+        assert!(full.contains(Capabilities::LAYOUT));
+        assert!(full.contains(Capabilities::MIGRATION));
+        for (b_caps, shared) in [
+            (full, full),
+            (Capabilities::LAYOUT, Capabilities::LAYOUT),
+            (Capabilities(u64::MAX), full),
+            (Capabilities::default(), Capabilities::default()),
+        ] {
+            b.local_caps = b_caps;
+            let got = runtime.block_on(async {
+                tokio::time::timeout(HANG_GUARD, control_up_caps(&a, &b, &mut b_events))
+                    .await
+                    .expect("no ControlUp in time")
+            });
+            assert_eq!(got, (shared, shared), "peer advertising {b_caps:?}");
+        }
     }
 }

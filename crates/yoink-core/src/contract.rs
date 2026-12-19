@@ -231,6 +231,10 @@ pub enum Command {
         /// The peer whose queue is jammed.
         to: DeviceId,
     },
+    /// Test builds only: what this device advertises in the `Hello` of
+    /// every later connection, so a test can stand in for an older build.
+    #[cfg(test)]
+    SetCapabilities(yoink_proto::Capabilities),
 }
 
 /// Where this device is in the room lifecycle (spec 3.3).

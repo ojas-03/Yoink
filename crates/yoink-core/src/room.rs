@@ -21,13 +21,14 @@ use std::sync::Arc;
 
 use yoink_platform::Clock;
 use yoink_proto::{
-    CertFingerprint, ControlMessage, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId,
-    JoinDecision, MAX_MEMBER_ADDRS, MAX_ROOM_DEVICES, RoomId, WireDeviceInfo, WireErrorCode,
-    WireMember, sanitize_name_or_default,
+    Capabilities, CertFingerprint, ControlMessage, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME,
+    DeviceId, JoinDecision, MAX_MEMBER_ADDRS, MAX_ROOM_DEVICES, RoomId, WireDeviceInfo,
+    WireErrorCode, WireMember, sanitize_name_or_default,
 };
 
 use crate::contract::{Notice, RoomState};
 use crate::persistence::{MAX_SAVED_ADDRS, SavedRoom};
+use crate::succession::{Succession, rank_order};
 
 /// A member gives up reconnecting after this long (spec 3.7): long enough
 /// to ride out a Wi-Fi roam or a short sleep, short enough that a dead
@@ -173,10 +174,19 @@ pub struct RoomMachine {
     expected_room: RoomId,
     /// Member: when the join started or the connection was lost.
     since_ms: u64,
+    /// The capabilities negotiated with each connected peer, kept while
+    /// the peer is in the roster so an offline member keeps its rank.
+    peer_caps: BTreeMap<DeviceId, Capabilities>,
+    /// Host: the record last sent. Member: the host's record for the
+    /// current roster revision, if one arrived and checked out.
+    succession: Option<Succession>,
 }
 
 /// At most `max` addresses, without duplicates, in order.
-fn cap_addrs<'a>(addrs: impl IntoIterator<Item = &'a SocketAddr>, max: usize) -> Vec<SocketAddr> {
+pub(crate) fn cap_addrs<'a>(
+    addrs: impl IntoIterator<Item = &'a SocketAddr>,
+    max: usize,
+) -> Vec<SocketAddr> {
     let mut out: Vec<SocketAddr> = Vec::new();
     for addr in addrs {
         if out.len() >= max {
@@ -238,6 +248,8 @@ impl RoomMachine {
             host_addrs: Vec::new(),
             expected_room: ANY_ROOM,
             since_ms: 0,
+            peer_caps: BTreeMap::new(),
+            succession: None,
         }
     }
 
@@ -264,6 +276,14 @@ impl RoomMachine {
     /// The current room's display name, once hosting or approved.
     pub fn room_name(&self) -> Option<&str> {
         self.has_room.then_some(self.room_name.as_str())
+    }
+
+    /// Who takes over if the host goes away. Host: the record it last
+    /// sent. Member: the host's record for the current roster revision;
+    /// `None` until one arrives, and always `None` under a host that does
+    /// not speak migration.
+    pub fn succession(&self) -> Option<&Succession> {
+        self.succession.as_ref()
     }
 
     /// Host: the devices that may join without a prompt (the trust store's
@@ -330,12 +350,17 @@ impl RoomMachine {
         self.fail(Notice::from_wire_error(code), false)
     }
 
-    /// A control connection to `peer` is up; `addrs` is where it was seen.
+    /// A control connection to `peer` is up; `addrs` is where it was seen
+    /// and `caps` the capabilities both sides advertised.
     pub fn on_control_connected(
         &mut self,
         peer: DeviceId,
         addrs: Vec<SocketAddr>,
+        caps: Capabilities,
     ) -> Vec<RoomAction> {
+        if peer != self.me.id {
+            self.peer_caps.insert(peer, caps);
+        }
         match self.state {
             RoomState::Hosting if peer != self.me.id => {
                 // Applied to the roster when the peer's JoinRequest is accepted.
@@ -458,6 +483,15 @@ impl RoomMachine {
 
     /// The control connection to `peer` closed.
     pub fn on_peer_disconnected(&mut self, peer: DeviceId) -> Vec<RoomAction> {
+        let actions = self.peer_lost(peer);
+        if self.member_index(peer).is_none() {
+            self.peer_caps.remove(&peer);
+        }
+        actions
+    }
+
+    /// The state change for a closed connection to `peer`.
+    fn peer_lost(&mut self, peer: DeviceId) -> Vec<RoomAction> {
         match self.state {
             RoomState::Hosting => self.host_peer_lost(peer),
             _ if self.host != Some(peer) => Vec::new(),
@@ -555,27 +589,39 @@ impl RoomMachine {
             .collect()
     }
 
-    /// A `RosterSync` to every online member except `except`.
-    fn roster_sync(&self, except: Option<DeviceId>) -> Vec<RoomAction> {
+    /// A `RosterSync` to every online member except `except`, each
+    /// followed by the succession record for members that speak
+    /// migration.
+    fn roster_sync(&mut self, except: Option<DeviceId>) -> Vec<RoomAction> {
+        self.refresh_succession();
         let members = self.wire_members();
-        self.roster
+        let targets: Vec<DeviceId> = self
+            .roster
             .iter()
             .filter(|m| !m.is_host && m.online && Some(m.device_id) != except)
-            .map(|m| RoomAction::SendControl {
-                to: m.device_id,
+            .map(|m| m.device_id)
+            .collect();
+        let mut actions = Vec::new();
+        for to in targets {
+            actions.push(RoomAction::SendControl {
+                to,
                 msg: ControlMessage::RosterSync {
                     revision: self.revision,
                     room_id: self.room_id,
                     room_name: self.room_name.clone(),
                     members: members.clone(),
                 },
-            })
-            .collect()
+            });
+            actions.extend(self.succession_to(to));
+        }
+        actions
     }
 
-    /// The approval sent to `to`, with the full roster.
-    fn approval(&self, to: DeviceId) -> RoomAction {
-        RoomAction::SendControl {
+    /// The approval sent to `to`, with the full roster, followed by the
+    /// succession record if `to` speaks migration.
+    fn approval(&mut self, to: DeviceId) -> Vec<RoomAction> {
+        self.refresh_succession();
+        let mut actions = vec![RoomAction::SendControl {
             to,
             msg: ControlMessage::JoinDecision(JoinDecision::Approved {
                 room_id: self.room_id,
@@ -584,7 +630,46 @@ impl RoomMachine {
                 members: self.wire_members(),
                 remembered: self.remembered.contains(&to),
             }),
-        }
+        }];
+        actions.extend(self.succession_to(to));
+        actions
+    }
+
+    /// Host: rebuilds the succession record for the current roster
+    /// revision. The original host and the remembered devices carry over
+    /// from the previous record; the first record names this device.
+    fn refresh_succession(&mut self) {
+        let (original_host, original_host_addrs, remembered) = match &self.succession {
+            Some(record) => (
+                record.original_host.clone(),
+                record.original_host_addrs.clone(),
+                record.remembered.clone(),
+            ),
+            None => (self.me.clone(), Vec::new(), Vec::new()),
+        };
+        let candidates = rank_order(&self.roster, original_host.id, &self.peer_caps);
+        self.succession = Some(Succession {
+            revision: self.revision,
+            original_host,
+            original_host_addrs,
+            candidates,
+            remembered,
+        });
+    }
+
+    /// Host: the succession record for `to`, only if the negotiated
+    /// capabilities include migration. A peer that does not must never
+    /// receive it.
+    fn succession_to(&self, to: DeviceId) -> Option<RoomAction> {
+        let migrates = self
+            .peer_caps
+            .get(&to)
+            .is_some_and(|caps| caps.contains(Capabilities::MIGRATION));
+        let record = self.succession.as_ref().filter(|_| migrates)?;
+        Some(RoomAction::SendControl {
+            to,
+            msg: ControlMessage::RoomSuccession(record.to_wire()),
+        })
     }
 
     /// Handles a message while hosting. Only `JoinRequest` and `LeaveRoom`
@@ -673,7 +758,7 @@ impl RoomMachine {
         if changed {
             self.revision += 1;
         }
-        let mut actions = vec![self.approval(device)];
+        let mut actions = self.approval(device);
         if changed {
             actions.extend(self.roster_sync(Some(device)));
         }
@@ -705,7 +790,7 @@ impl RoomMachine {
         disambiguate(&mut self.roster);
         self.offline_since.remove(&device);
         self.revision += 1;
-        let mut actions = vec![self.approval(device)];
+        let mut actions = self.approval(device);
         actions.extend(self.roster_sync(Some(device)));
         actions.push(self.allow_fingerprints());
         actions.push(self.advert());
@@ -717,6 +802,7 @@ impl RoomMachine {
         let member = self.roster.remove(index);
         self.offline_since.remove(&member.device_id);
         self.peer_addrs.remove(&member.device_id);
+        self.peer_caps.remove(&member.device_id);
         self.roster_changed()
     }
 
@@ -771,6 +857,7 @@ impl RoomMachine {
             for device in &evicted {
                 self.offline_since.remove(device);
                 self.peer_addrs.remove(device);
+                self.peer_caps.remove(device);
             }
             self.roster.retain(|m| !evicted.contains(&m.device_id));
             actions.extend(self.roster_changed());
@@ -818,7 +905,18 @@ impl RoomMachine {
                 self.roster = roster;
                 self.revision = revision;
                 self.room_name = sanitize_name_or_default(&room_name, DEFAULT_ROOM_NAME);
+                // The record belonged to the previous revision; the host
+                // sends the new one right after.
+                self.succession = None;
                 vec![self.allow_fingerprints()]
+            }
+            ControlMessage::RoomSuccession(wire) if self.state == RoomState::Joined => {
+                if wire.revision == self.revision
+                    && let Some(record) = Succession::from_wire(&wire, &self.roster, from)
+                {
+                    self.succession = Some(record);
+                }
+                Vec::new()
             }
             ControlMessage::MemberRemoved { device, .. }
                 if device == self.me.id && self.state != RoomState::Joining =>
@@ -856,6 +954,7 @@ impl RoomMachine {
         self.revision = revision;
         self.roster = roster;
         self.expected_room = room_id;
+        self.succession = None;
         let saved = SavedRoom {
             room_id,
             room_name: self.room_name.clone(),
@@ -917,7 +1016,7 @@ mod tests {
     use std::collections::{BTreeMap, VecDeque};
     use std::net::{IpAddr, Ipv4Addr};
     use std::time::Duration;
-    use yoink_proto::DEFAULT_ROOM_NAME;
+    use yoink_proto::{DEFAULT_ROOM_NAME, WireSuccession};
     use yoink_testkit::{FakeClock, SimNetwork};
 
     const PORT: u16 = 47100;
@@ -969,7 +1068,12 @@ mod tests {
         nodes: BTreeMap<DeviceId, Node>,
         conns: BTreeSet<(DeviceId, DeviceId)>,
         closing: VecDeque<(DeviceId, DeviceId)>,
+        /// What each device advertises in its `Hello`.
+        caps: BTreeMap<DeviceId, Capabilities>,
     }
+
+    /// What a 1.2 device advertises.
+    const MIGRATING: Capabilities = Capabilities(0b11);
 
     impl Harness {
         fn new() -> Self {
@@ -979,11 +1083,21 @@ mod tests {
                 nodes: BTreeMap::new(),
                 conns: BTreeSet::new(),
                 closing: VecDeque::new(),
+                caps: BTreeMap::new(),
             }
         }
 
+        /// A device that advertises layout sync only, as a 1.1 device
+        /// does; the tests written before host migration use these.
         fn add(&mut self, n: u8, name: &str) -> DeviceId {
             self.add_device(dev(n, name))
+        }
+
+        /// A device advertising `caps`.
+        fn add_with_caps(&mut self, n: u8, name: &str, caps: Capabilities) -> DeviceId {
+            let id = self.add_device(dev(n, name));
+            self.caps.insert(id, caps);
+            id
         }
 
         fn add_device(&mut self, d: WireDeviceInfo) -> DeviceId {
@@ -992,6 +1106,7 @@ mod tests {
             self.net.heal_partition(id);
             let clock: Arc<dyn Clock> = self.clock.clone();
             let m = RoomMachine::new(d, clock);
+            self.caps.insert(id, Capabilities::LAYOUT);
             self.nodes.insert(
                 id,
                 Node {
@@ -1111,9 +1226,14 @@ mod tests {
             }
             self.conns.insert(key(member, host));
             let (host_addrs, member_addrs) = (self.net.addrs(host), self.net.addrs(member));
-            let a = self.mm(host).on_control_connected(member, member_addrs);
+            let shared = self.caps[&host].intersection(self.caps[&member]);
+            let a = self
+                .mm(host)
+                .on_control_connected(member, member_addrs, shared);
             self.apply(host, a);
-            let a = self.mm(member).on_control_connected(host, host_addrs);
+            let a = self
+                .mm(member)
+                .on_control_connected(host, host_addrs, shared);
             self.apply(member, a);
             self.pump();
             true
@@ -1714,7 +1834,7 @@ mod tests {
         };
         let mut impostor = RoomMachine::new(impostor_dev.clone(), clock);
         impostor.begin_join(None, host).unwrap();
-        let req = impostor.on_control_connected(host, vec![addr(1, 1)]);
+        let req = impostor.on_control_connected(host, vec![addr(1, 1)], Capabilities::LAYOUT);
         let [RoomAction::SendControl { msg, .. }] = req.as_slice() else {
             panic!("{req:?}")
         };
@@ -1738,7 +1858,9 @@ mod tests {
         // A repeated request while pending gives one prompt.
         let p = h.add(3, "PC-3");
         h.begin_join(p, host);
-        h.call(p, |m| m.on_control_connected(host, vec![addr(1, 1)]));
+        h.call(p, |m| {
+            m.on_control_connected(host, vec![addr(1, 1)], Capabilities::LAYOUT)
+        });
         assert_eq!(h.sent(p, host).len(), 2);
         assert_eq!(h.m(host).pending_joins().len(), 1);
         assert_eq!(h.obs(host).prompts.iter().filter(|x| x.0 == p).count(), 1);
@@ -1899,5 +2021,276 @@ mod tests {
         h.reconnect(a, host);
         assert_eq!(h.member(host, a).addrs, new_a);
         assert_eq!(h.member(b, a).addrs, new_a);
+    }
+
+    // ----- succession record (host migration, HM-T1) -----
+
+    fn is_migration_variant(msg: &ControlMessage) -> bool {
+        matches!(
+            msg,
+            ControlMessage::RoomSuccession(_)
+                | ControlMessage::HostHandover { .. }
+                | ControlMessage::HostIs { .. }
+        )
+    }
+
+    /// Host 1 hosting "Room" with members approved in order; each entry
+    /// of `caps` is one member's capabilities.
+    fn room_with_caps(caps: &[Capabilities]) -> (Harness, DeviceId, Vec<DeviceId>) {
+        let mut h = Harness::new();
+        let host = h.add_with_caps(1, "Host", MIGRATING);
+        h.try_call(host, |m| m.create_room("Room", PORT)).unwrap();
+        let ms = caps
+            .iter()
+            .zip(2u8..)
+            .map(|(&c, n)| {
+                let d = h.add_with_caps(n, &format!("PC-{n}"), c);
+                h.join_approved(d, host);
+                d
+            })
+            .collect();
+        (h, host, ms)
+    }
+
+    /// The record `on` holds, as candidates and revision.
+    fn record_of(h: &Harness, on: DeviceId) -> Option<(Vec<DeviceId>, u64)> {
+        h.m(on)
+            .succession()
+            .map(|s| (s.candidates.clone(), s.revision))
+    }
+
+    /// A `RoomSuccession` built from `on`'s own record.
+    fn succession_msg(
+        h: &Harness,
+        on: DeviceId,
+        change: impl FnOnce(&mut WireSuccession),
+    ) -> ControlMessage {
+        let mut wire = h.m(on).succession().unwrap().to_wire();
+        change(&mut wire);
+        ControlMessage::RoomSuccession(wire)
+    }
+
+    #[test]
+    fn host_sends_succession_only_to_migration_members() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, Capabilities::LAYOUT, MIGRATING]);
+        let (a, old, c) = (ms[0], ms[1], ms[2]);
+        // A member advertising nothing at all is treated like a 1.1 one.
+        let bare = h.add_with_caps(5, "PC-5", Capabilities::default());
+        h.join_approved(bare, host);
+
+        // Every Approved and RosterSync to a migration member is followed
+        // at once by the record for the same revision.
+        for &m in &[a, c] {
+            let sent = h.sent(host, m);
+            assert!(!sent.is_empty());
+            for (i, msg) in sent.iter().enumerate() {
+                let revision = match msg {
+                    ControlMessage::JoinDecision(JoinDecision::Approved { revision, .. })
+                    | ControlMessage::RosterSync { revision, .. } => *revision,
+                    _ => continue,
+                };
+                let Some(ControlMessage::RoomSuccession(record)) = sent.get(i + 1) else {
+                    panic!("no record after {msg:?}");
+                };
+                assert_eq!(record.revision, revision);
+            }
+        }
+        // Nothing new ever reaches the others.
+        for &m in &[old, bare] {
+            let sent = h.sent(host, m);
+            assert!(!sent.is_empty());
+            assert!(!sent.iter().any(is_migration_variant), "{sent:?}");
+            assert_eq!(h.m(m).succession(), None);
+        }
+        // Candidates: migration members only, in join order; everyone
+        // holds the record for the current revision.
+        let revision = h.m(host).revision;
+        let expected = Some((vec![a, c], revision));
+        assert_eq!(record_of(&h, host), expected);
+        assert_eq!(record_of(&h, a), expected);
+        assert_eq!(record_of(&h, c), expected);
+        let record = h.m(a).succession().unwrap().clone();
+        assert_eq!(record.original_host, dev(1, "Host"));
+        assert!(record.remembered.is_empty());
+
+        // An offline member keeps its place; a member that left does not.
+        h.cut(a, host);
+        let revision = h.m(host).revision;
+        assert_eq!(record_of(&h, c), Some((vec![a, c], revision)));
+        h.call(c, RoomMachine::leave_room);
+        assert_eq!(record_of(&h, host).unwrap().0, vec![a]);
+        assert!(!h.sent(host, old).iter().any(is_migration_variant));
+
+        // A host whose own Hello lacks migration never sends a record,
+        // even to members that speak it.
+        let mut h = Harness::new();
+        let host = h.add_with_caps(1, "Host", Capabilities::LAYOUT);
+        h.try_call(host, |m| m.create_room("Room", PORT)).unwrap();
+        let a = h.add_with_caps(2, "PC-2", MIGRATING);
+        h.join_approved(a, host);
+        let b = h.add_with_caps(3, "PC-3", MIGRATING);
+        h.join_approved(b, host);
+        for m in [a, b] {
+            assert!(!h.sent(host, m).iter().any(is_migration_variant));
+            assert_eq!(h.m(m).succession(), None);
+        }
+    }
+
+    #[test]
+    fn member_keeps_succession_only_for_current_roster_revision() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let a = ms[0];
+        let revision = h.m(a).revision;
+        let held = h.m(a).succession().cloned().unwrap();
+        assert_eq!(held.revision, revision);
+
+        // Older and newer revisions are ignored.
+        for other in [revision - 1, revision + 1, 0, u64::MAX] {
+            let msg = succession_msg(&h, a, |w| w.revision = other);
+            assert!(h.mm(a).on_control_message(host, msg).is_empty());
+            assert_eq!(h.m(a).succession(), Some(&held));
+        }
+
+        // A newer roster drops the old record until the host's next one.
+        let next = ControlMessage::RosterSync {
+            revision: revision + 1,
+            room_id: h.m(host).room_id().unwrap(),
+            room_name: "Room".into(),
+            members: h.m(host).wire_members(),
+        };
+        let stale = succession_msg(&h, a, |_| {});
+        assert!(!h.mm(a).on_control_message(host, next).is_empty());
+        assert_eq!(h.m(a).succession(), None);
+        // The old record does not come back.
+        assert!(h.mm(a).on_control_message(host, stale).is_empty());
+        assert_eq!(h.m(a).succession(), None);
+        let fresh = {
+            let mut wire = held.to_wire();
+            wire.revision = revision + 1;
+            ControlMessage::RoomSuccession(wire)
+        };
+        assert!(h.mm(a).on_control_message(host, fresh).is_empty());
+        assert_eq!(
+            record_of(&h, a),
+            Some((held.candidates.clone(), revision + 1))
+        );
+
+        // A record is only taken while in the room.
+        let b = ms[1];
+        h.cut(b, host);
+        assert_eq!(h.state(b), RoomState::Reconnecting);
+        let before = h.m(b).succession().cloned();
+        let msg = succession_msg(&h, b, |_| {});
+        assert!(h.mm(b).on_control_message(host, msg).is_empty());
+        assert_eq!(h.m(b).succession().cloned(), before);
+        // Leaving forgets it.
+        h.call(a, RoomMachine::leave_room);
+        assert_eq!(h.m(a).succession(), None);
+    }
+
+    #[test]
+    fn succession_with_candidate_order_not_matching_roster_rank_ignored() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (a, b, c) = (ms[0], ms[1], ms[2]);
+        let held = h.m(a).succession().cloned().unwrap();
+        assert_eq!(held.candidates, vec![a, b, c]);
+
+        let with_candidates =
+            |h: &Harness, ids: Vec<DeviceId>| succession_msg(h, a, |w| w.candidates = ids);
+        let forged = [
+            // Reordered.
+            with_candidates(&h, vec![c, b, a]),
+            with_candidates(&h, vec![b, a]),
+            // Naming the host.
+            with_candidates(&h, vec![host, a, b]),
+            // Naming a device outside the roster.
+            with_candidates(&h, vec![a, id(9)]),
+            // The original host with another certificate.
+            succession_msg(&h, a, |w| w.original_host.cert_fp = fp(0xee)),
+        ];
+        for msg in forged {
+            assert!(h.mm(a).on_control_message(host, msg).is_empty());
+            assert_eq!(h.m(a).succession(), Some(&held));
+        }
+        // A subset in rank order is consistent (the others may simply not
+        // speak migration) and replaces the record.
+        let msg = succession_msg(&h, a, |w| w.candidates = vec![a, c]);
+        assert!(h.mm(a).on_control_message(host, msg).is_empty());
+        assert_eq!(h.m(a).succession().unwrap().candidates, vec![a, c]);
+    }
+
+    #[test]
+    fn succession_from_non_host_ignored() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (a, b) = (ms[0], ms[1]);
+        let held = h.m(a).succession().cloned().unwrap();
+        // A valid record, but from another member.
+        let msg = succession_msg(&h, b, |w| w.candidates = vec![b]);
+        assert!(h.mm(a).on_control_message(b, msg.clone()).is_empty());
+        assert!(h.mm(a).on_control_message(id(9), msg.clone()).is_empty());
+        assert_eq!(h.m(a).succession(), Some(&held));
+        // The host ignores records sent to it.
+        let host_record = h.m(host).succession().cloned();
+        assert!(h.mm(host).on_control_message(a, msg.clone()).is_empty());
+        assert_eq!(h.m(host).succession().cloned(), host_record);
+        // A joiner waiting for approval ignores one too, even from its host.
+        let joiner = h.add_with_caps(9, "PC-9", MIGRATING);
+        h.begin_join(joiner, host);
+        assert_eq!(h.state(joiner), RoomState::Joining);
+        assert!(h.mm(joiner).on_control_message(host, msg).is_empty());
+        assert_eq!(h.m(joiner).succession(), None);
+        // HostHandover and HostIs change nothing yet.
+        let handover = ControlMessage::HostHandover {
+            successor: a,
+            revision: h.m(a).revision,
+        };
+        let host_is = ControlMessage::HostIs {
+            room_id: h.m(host).room_id().unwrap(),
+            host: b,
+        };
+        for msg in [handover, host_is] {
+            assert!(h.mm(a).on_control_message(host, msg.clone()).is_empty());
+            assert!(h.mm(host).on_control_message(a, msg).is_empty());
+        }
+        assert_eq!(h.state(a), RoomState::Joined);
+        assert_eq!(h.state(host), RoomState::Hosting);
+    }
+
+    #[test]
+    fn roster_order_is_append_only_across_rejoin_and_eviction() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (a, b, c) = (ms[0], ms[1], ms[2]);
+        let agree = |h: &Harness, order: &[DeviceId]| {
+            for on in std::iter::once(host).chain(order.iter().copied().skip(1)) {
+                if h.state(on) == RoomState::Joined || on == host {
+                    assert_eq!(h.ids(on), order, "roster on {on:?}");
+                }
+            }
+            let candidates: Vec<DeviceId> = order.iter().copied().skip(1).collect();
+            assert_eq!(record_of(h, host).unwrap().0, candidates);
+        };
+        agree(&h, &[host, a, b, c]);
+
+        // A reconnect within 30 s keeps its place.
+        h.cut(b, host);
+        h.advance(MEMBER_UNREACHABLE_EVICT_MS - 1);
+        h.reconnect(b, host);
+        assert_eq!(h.state(b), RoomState::Joined);
+        agree(&h, &[host, a, b, c]);
+
+        // Leaving and joining again goes to the back of the line.
+        h.call(a, RoomMachine::leave_room);
+        agree(&h, &[host, b, c]);
+        h.join_approved(a, host);
+        agree(&h, &[host, b, c, a]);
+
+        // So does a member evicted after 30 s away.
+        h.partition(b);
+        h.advance(MEMBER_UNREACHABLE_EVICT_MS);
+        assert_eq!(h.state(b), RoomState::Idle);
+        agree(&h, &[host, c, a]);
+        h.net.heal_partition(b);
+        h.join_approved(b, host);
+        agree(&h, &[host, c, a, b]);
     }
 }

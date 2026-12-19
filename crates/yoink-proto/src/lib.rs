@@ -29,7 +29,7 @@ pub use layout_wire::{
 };
 pub use messages::{
     ControlMessage, Hello, JoinDecision, PairMessage, PairOutcome, WireDeviceInfo, WireErrorCode,
-    WireMember,
+    WireMember, WireRememberedDevice, WireSuccession,
 };
 pub use sanitize::{
     DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, sanitize_name, sanitize_name_or_default,
@@ -49,6 +49,13 @@ pub const MAX_MEMBER_ADDRS: usize = 16;
 
 /// Most devices in one room, host included (owner decision, spec 1.8).
 pub const MAX_ROOM_DEVICES: usize = 5;
+
+/// Most succession candidates in a `RoomSuccession`: every device of a
+/// full room except the host.
+pub const MAX_SUCCESSION_CANDIDATES: usize = MAX_ROOM_DEVICES - 1;
+
+/// Most remembered devices a `RoomSuccession` hands on to a successor.
+pub const MAX_INHERITED_REMEMBERED: usize = 32;
 
 /// Most monitors one device may report in a `DisplayReport`: beyond any
 /// real display setup.
