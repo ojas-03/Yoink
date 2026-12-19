@@ -16,15 +16,22 @@ use serde::de::DeserializeOwned;
 use crate::{CodecError, ControlMessage, MAX_CONTROL_FRAME_BYTES, PairMessage};
 
 /// Length of the frame header.
-const HEADER_LEN: usize = 4;
+pub(crate) const HEADER_LEN: usize = 4;
 
 /// Reads a frame header and checks the declared payload length against
 /// [`MAX_CONTROL_FRAME_BYTES`]. Call this before reading or allocating the
 /// body.
 pub fn check_frame_len(header: [u8; HEADER_LEN]) -> Result<usize, CodecError> {
+    check_frame_len_within(header, MAX_CONTROL_FRAME_BYTES)
+}
+
+/// [`check_frame_len`] against an explicit payload bound, for channels
+/// with a tighter limit than [`MAX_CONTROL_FRAME_BYTES`] (the input
+/// channel's [`MAX_INPUT_FRAME_BYTES`](crate::MAX_INPUT_FRAME_BYTES)).
+pub fn check_frame_len_within(header: [u8; HEADER_LEN], max: usize) -> Result<usize, CodecError> {
     let len = u32::from_be_bytes(header);
     match usize::try_from(len) {
-        Ok(len) if len <= MAX_CONTROL_FRAME_BYTES => Ok(len),
+        Ok(len) if len <= max => Ok(len),
         _ => Err(CodecError::FrameTooLarge(len)),
     }
 }
@@ -32,12 +39,12 @@ pub fn check_frame_len(header: [u8; HEADER_LEN]) -> Result<usize, CodecError> {
 /// Encodes `msg` as one frame, header included, after checking its limits.
 pub fn encode_control(msg: &ControlMessage) -> Result<Vec<u8>, CodecError> {
     msg.check_limits()?;
-    encode(msg)
+    encode_within(msg, MAX_CONTROL_FRAME_BYTES)
 }
 
 /// Decodes one control payload (without its header) and validates it.
 pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, CodecError> {
-    let mut msg: ControlMessage = decode(payload)?;
+    let mut msg: ControlMessage = decode_within(payload, MAX_CONTROL_FRAME_BYTES)?;
     msg.validate()?;
     Ok(msg)
 }
@@ -45,19 +52,19 @@ pub fn decode_control_payload(payload: &[u8]) -> Result<ControlMessage, CodecErr
 /// Decodes the first control frame in `framed` and returns it with the
 /// bytes that follow it.
 pub fn decode_control_frame(framed: &[u8]) -> Result<(ControlMessage, &[u8]), CodecError> {
-    let (payload, rest) = split_frame(framed)?;
+    let (payload, rest) = split_frame_within(framed, MAX_CONTROL_FRAME_BYTES)?;
     Ok((decode_control_payload(payload)?, rest))
 }
 
 /// Encodes `msg` as one frame, header included, after checking its limits.
 pub fn encode_pair(msg: &PairMessage) -> Result<Vec<u8>, CodecError> {
     msg.check_limits()?;
-    encode(msg)
+    encode_within(msg, MAX_CONTROL_FRAME_BYTES)
 }
 
 /// Decodes one pairing payload (without its header) and validates it.
 pub fn decode_pair_payload(payload: &[u8]) -> Result<PairMessage, CodecError> {
-    let mut msg: PairMessage = decode(payload)?;
+    let mut msg: PairMessage = decode_within(payload, MAX_CONTROL_FRAME_BYTES)?;
     msg.validate()?;
     Ok(msg)
 }
@@ -65,21 +72,22 @@ pub fn decode_pair_payload(payload: &[u8]) -> Result<PairMessage, CodecError> {
 /// Decodes the first pairing frame in `framed` and returns it with the
 /// bytes that follow it.
 pub fn decode_pair_frame(framed: &[u8]) -> Result<(PairMessage, &[u8]), CodecError> {
-    let (payload, rest) = split_frame(framed)?;
+    let (payload, rest) = split_frame_within(framed, MAX_CONTROL_FRAME_BYTES)?;
     Ok((decode_pair_payload(payload)?, rest))
 }
 
 /// `len` as a `FrameTooLarge` error, saturating at `u32::MAX`.
-fn too_large(len: usize) -> CodecError {
+pub(crate) fn too_large(len: usize) -> CodecError {
     CodecError::FrameTooLarge(u32::try_from(len).unwrap_or(u32::MAX))
 }
 
 /// Serialises `msg` after a header placeholder, then fills in the length.
-fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, CodecError> {
+/// The payload may be at most `max` bytes.
+pub(crate) fn encode_within<T: Serialize>(msg: &T, max: usize) -> Result<Vec<u8>, CodecError> {
     let mut out =
         postcard::to_extend(msg, vec![0u8; HEADER_LEN]).map_err(|_| CodecError::Encode)?;
     let len = out.len() - HEADER_LEN;
-    if len > MAX_CONTROL_FRAME_BYTES {
+    if len > max {
         return Err(too_large(len));
     }
     let header = u32::try_from(len).map_err(|_| too_large(len))?;
@@ -89,9 +97,12 @@ fn encode<T: Serialize>(msg: &T) -> Result<Vec<u8>, CodecError> {
 
 /// Deserialises exactly one message filling all of `payload`. Plain
 /// `postcard::from_bytes` ignores trailing bytes, so the remainder is
-/// checked here.
-fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, CodecError> {
-    if payload.len() > MAX_CONTROL_FRAME_BYTES {
+/// checked here. A payload over `max` is refused before it is parsed.
+pub(crate) fn decode_within<T: DeserializeOwned>(
+    payload: &[u8],
+    max: usize,
+) -> Result<T, CodecError> {
+    if payload.len() > max {
         return Err(too_large(payload.len()));
     }
     match postcard::take_from_bytes(payload) {
@@ -101,14 +112,14 @@ fn decode<T: DeserializeOwned>(payload: &[u8]) -> Result<T, CodecError> {
 }
 
 /// Splits the first frame in `framed` into its payload and the bytes after
-/// it. The header is checked before the body is looked at.
-fn split_frame(framed: &[u8]) -> Result<(&[u8], &[u8]), CodecError> {
+/// it. The header is checked against `max` before the body is looked at.
+pub(crate) fn split_frame_within(framed: &[u8], max: usize) -> Result<(&[u8], &[u8]), CodecError> {
     let Some((header, body)) = framed.split_first_chunk::<HEADER_LEN>() else {
         return Err(CodecError::Incomplete {
             needed: HEADER_LEN - framed.len(),
         });
     };
-    let len = check_frame_len(*header)?;
+    let len = check_frame_len_within(*header, max)?;
     if body.len() < len {
         return Err(CodecError::Incomplete {
             needed: len - body.len(),
@@ -133,6 +144,7 @@ mod tests {
         JoinDecision, MAX_INHERITED_REMEMBERED, MAX_MEMBER_ADDRS, MAX_MONITORS_PER_DEVICE,
         MAX_NAME_CHARS, MAX_ROOM_DEVICES, MAX_SUCCESSION_CANDIDATES, PairOutcome, ProtocolVersion,
         RoomId, WireDeviceInfo, WireErrorCode, WireMember, WireRememberedDevice, WireSuccession,
+        decode_input_frame, decode_input_payload, decode_motion, encode_input, encode_motion,
         sanitize_name_or_default,
     };
 
@@ -753,6 +765,18 @@ mod tests {
                 if let Ok(msg) = decode_pair_payload(input) {
                     prop_assert!(msg.check_limits().is_ok());
                     prop_assert!(encode_pair(&msg).is_ok());
+                }
+                if let Ok((msg, rest)) = decode_input_frame(input) {
+                    prop_assert!(msg.check_limits().is_ok());
+                    prop_assert!(rest.len() + 4 <= input.len());
+                    prop_assert!(encode_input(&msg).is_ok());
+                }
+                if let Ok(msg) = decode_input_payload(input) {
+                    prop_assert!(msg.check_limits().is_ok());
+                    prop_assert!(encode_input(&msg).is_ok());
+                }
+                if let Ok(motion) = decode_motion(input) {
+                    prop_assert!(encode_motion(&motion).is_ok());
                 }
             }
         }

@@ -418,7 +418,7 @@ impl PairMessage {
 }
 
 /// Rejects names longer than [`MAX_NAME_CHARS`] characters.
-fn check_name(name: &str) -> Result<(), CodecError> {
+pub(crate) fn check_name(name: &str) -> Result<(), CodecError> {
     if name.chars().count() > MAX_NAME_CHARS {
         return Err(CodecError::Invalid("name too long"));
     }
@@ -471,7 +471,7 @@ fn has_duplicate<T, K: PartialEq>(items: &[T], key: impl Fn(&T) -> K) -> bool {
 }
 
 /// Sanitises a device name, falling back to [`DEFAULT_DEVICE_NAME`].
-fn sanitize_device(device: &mut WireDeviceInfo) {
+pub(crate) fn sanitize_device(device: &mut WireDeviceInfo) {
     device.name = sanitize_name_or_default(&device.name, DEFAULT_DEVICE_NAME);
 }
 
@@ -588,8 +588,9 @@ mod tests {
 
     #[test]
     fn protocol_minor_2_advertises_migration_and_1_1_compatible() {
-        // Host migration made V1 minor 2.
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 2 });
+        // Host migration made V1 minor 2; input sharing later made it
+        // minor 3 (see ids::tests::protocol_minor_3_advertises_input).
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 3 });
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -839,7 +840,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 2 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 3 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");

@@ -31,9 +31,9 @@ use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
 use quinn::{ReadExactError, VarInt};
 use rustls::pki_types::CertificateDer;
 use yoink_proto::{
-    CertFingerprint, CodecError, ControlMessage, DeviceId, Hello, PairMessage, ProtocolVersion,
-    WireErrorCode, check_frame_len, decode_control_payload, decode_pair_payload, encode_control,
-    encode_pair,
+    Capabilities, CertFingerprint, CodecError, ControlMessage, DeviceId, Hello, InputMessage,
+    PairMessage, ProtocolVersion, WireErrorCode, check_frame_len_within, decode_control_payload,
+    decode_input_payload, decode_pair_payload, encode_control, encode_input, encode_pair,
 };
 
 use crate::identity::DeviceIdentity;
@@ -174,6 +174,11 @@ pub enum TransportError {
     /// `HelloReject`) or by us (we sent one and closed the connection).
     #[error("peer rejected handshake: {0:?}")]
     Rejected(WireErrorCode),
+    /// The channel needs a capability one `Hello` did not advertise —
+    /// locally (checked before any stream is touched) or the peer's
+    /// (refused at the `Hello`). The connection stays up.
+    #[error("channel capability not negotiated: {0:?}")]
+    MissingCapability(Capabilities),
     /// A message arrived where the protocol does not allow it.
     #[error("unexpected message during {0}")]
     UnexpectedMessage(&'static str),
@@ -472,6 +477,22 @@ trait ChannelKind {
     type Msg;
     /// The ALPN the channel belongs to.
     const ALPN: Alpn;
+    /// First byte on the stream: the dialer writes it before the
+    /// `Hello` frame and the acceptor checks it before reading one.
+    /// ALPN is negotiated per connection, not per stream, and the
+    /// `Hello`/`HelloReject` encodings are byte-identical across
+    /// channels — without the tag an `accept_control` could consume an
+    /// input stream (and vice versa) and complete a mismatched `Hello`.
+    const TAG: u8;
+    /// Capabilities both `Hello`s must advertise before the channel may
+    /// be used (invariant I9: consent advertised, not assumed). The
+    /// local `Hello` is checked before any stream is touched and the
+    /// peer's right after its `Hello`; a missing bit refuses the
+    /// channel without tearing down the connection.
+    const REQUIRED_CAPS: Capabilities;
+    /// Largest frame payload this channel accepts: checked at the
+    /// header before the body is allocated or read (invariant I8).
+    const MAX_FRAME_PAYLOAD: usize;
     /// One frame, header included.
     fn encode(msg: &Self::Msg) -> Result<Vec<u8>, CodecError>;
     /// One validated message from a payload.
@@ -490,6 +511,9 @@ struct ControlKind;
 impl ChannelKind for ControlKind {
     type Msg = ControlMessage;
     const ALPN: Alpn = Alpn::Yoink;
+    const TAG: u8 = 1;
+    const REQUIRED_CAPS: Capabilities = Capabilities(0);
+    const MAX_FRAME_PAYLOAD: usize = yoink_proto::MAX_CONTROL_FRAME_BYTES;
 
     fn encode(msg: &ControlMessage) -> Result<Vec<u8>, CodecError> {
         encode_control(msg)
@@ -525,6 +549,9 @@ struct PairKind;
 impl ChannelKind for PairKind {
     type Msg = PairMessage;
     const ALPN: Alpn = Alpn::Pair;
+    const TAG: u8 = 2;
+    const REQUIRED_CAPS: Capabilities = Capabilities(0);
+    const MAX_FRAME_PAYLOAD: usize = yoink_proto::MAX_CONTROL_FRAME_BYTES;
 
     fn encode(msg: &PairMessage) -> Result<Vec<u8>, CodecError> {
         encode_pair(msg)
@@ -554,6 +581,46 @@ impl ChannelKind for PairKind {
     }
 }
 
+/// The input channel on `yoink/1` (phase-3 §1.1): a second bidirectional
+/// stream carrying ordered input so it cannot head-of-line-block room
+/// control; absolute cursor positions ride the datagram lane.
+struct InputKind;
+
+impl ChannelKind for InputKind {
+    type Msg = InputMessage;
+    const ALPN: Alpn = Alpn::Yoink;
+    const TAG: u8 = 3;
+    const REQUIRED_CAPS: Capabilities = Capabilities::INPUT;
+    const MAX_FRAME_PAYLOAD: usize = yoink_proto::MAX_INPUT_FRAME_BYTES;
+
+    fn encode(msg: &InputMessage) -> Result<Vec<u8>, CodecError> {
+        encode_input(msg)
+    }
+
+    fn decode(payload: &[u8]) -> Result<InputMessage, CodecError> {
+        decode_input_payload(payload)
+    }
+
+    fn hello(hello: Hello) -> InputMessage {
+        InputMessage::Hello(hello)
+    }
+
+    fn reject(code: WireErrorCode, local_version: ProtocolVersion) -> InputMessage {
+        InputMessage::HelloReject {
+            code,
+            local_version,
+        }
+    }
+
+    fn hello_step(msg: InputMessage) -> HelloStep {
+        match msg {
+            InputMessage::Hello(hello) => HelloStep::Hello(hello),
+            InputMessage::HelloReject { code, .. } => HelloStep::Reject(code),
+            _ => HelloStep::Other,
+        }
+    }
+}
+
 /// Writes whole frames to a stream.
 struct FrameWriter {
     /// The stream.
@@ -578,6 +645,8 @@ impl FrameWriter {
 struct FrameReader {
     /// The stream.
     recv: quinn::RecvStream,
+    /// The largest payload this channel accepts.
+    max_payload: usize,
 }
 
 impl FrameReader {
@@ -595,7 +664,7 @@ impl FrameReader {
             }
             Err(ReadExactError::ReadError(e)) => return Err(read_error(e)),
         }
-        let len = check_frame_len(header)?;
+        let len = check_frame_len_within(header, self.max_payload)?;
         let mut body = vec![0u8; len];
         match self.recv.read_exact(&mut body).await {
             Ok(()) => Ok(Some(body)),
@@ -648,7 +717,10 @@ impl<K: ChannelKind> TypedReceiver<K> {
     /// Wraps a stream.
     fn new(recv: quinn::RecvStream) -> Self {
         Self {
-            reader: FrameReader { recv },
+            reader: FrameReader {
+                recv,
+                max_payload: K::MAX_FRAME_PAYLOAD,
+            },
             kind: PhantomData,
         }
     }
@@ -674,6 +746,12 @@ pub struct PairSender(TypedSender<PairKind>);
 /// Receives [`PairMessage`]s on a `yoink-pair/1` channel.
 pub struct PairReceiver(TypedReceiver<PairKind>);
 
+/// Sends [`InputMessage`]s on a `yoink/1` input channel.
+pub struct InputSender(TypedSender<InputKind>);
+
+/// Receives [`InputMessage`]s on a `yoink/1` input channel.
+pub struct InputReceiver(TypedReceiver<InputKind>);
+
 /// Implements `Debug` without fields for a channel half.
 macro_rules! opaque_debug {
     ($($name:ident),*) => {
@@ -685,7 +763,14 @@ macro_rules! opaque_debug {
     };
 }
 
-opaque_debug!(ControlSender, ControlReceiver, PairSender, PairReceiver);
+opaque_debug!(
+    ControlSender,
+    ControlReceiver,
+    PairSender,
+    PairReceiver,
+    InputSender,
+    InputReceiver
+);
 
 impl ControlSender {
     /// Sends one message after checking its limits.
@@ -723,6 +808,26 @@ impl PairReceiver {
     /// The next validated, sanitised message; `None` when the peer
     /// finished the channel cleanly.
     pub async fn recv(&mut self) -> Result<Option<PairMessage>, TransportError> {
+        self.0.recv().await
+    }
+}
+
+impl InputSender {
+    /// Sends one message after checking its limits.
+    pub async fn send(&mut self, msg: &InputMessage) -> Result<(), TransportError> {
+        self.0.send(msg).await
+    }
+
+    /// Ends the channel; the peer's receiver then returns `None`.
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        self.0.finish()
+    }
+}
+
+impl InputReceiver {
+    /// The next validated message; `None` when the peer finished the
+    /// channel cleanly.
+    pub async fn recv(&mut self) -> Result<Option<InputMessage>, TransportError> {
         self.0.recv().await
     }
 }
@@ -810,6 +915,34 @@ impl PeerConnection {
         Ok((PairSender(tx), PairReceiver(rx), hello))
     }
 
+    /// Opens the input channel (controller side): a second bidirectional
+    /// stream on the same connection, running the same `Hello` exchange
+    /// as [`open_control`](Self::open_control). `yoink/1` only. Motion
+    /// does not use this stream; it rides [`send_datagram`](Self::send_datagram).
+    ///
+    /// Both `Hello`s must advertise `Capabilities::INPUT` (protocol
+    /// 1.3): a local `Hello` without it fails before a stream opens; a
+    /// peer `Hello` without it is refused at the `Hello` with a
+    /// channel-scoped `HelloReject` — the connection stays up.
+    pub async fn open_input(
+        &self,
+        local_hello: &Hello,
+    ) -> Result<(InputSender, InputReceiver, Hello), TransportError> {
+        let (tx, rx, hello) = self.open_channel::<InputKind>(local_hello).await?;
+        Ok((InputSender(tx), InputReceiver(rx), hello))
+    }
+
+    /// Accepts the input channel (target side); see
+    /// [`accept_control`](Self::accept_control) and
+    /// [`open_input`](Self::open_input).
+    pub async fn accept_input(
+        &self,
+        local_hello: &Hello,
+    ) -> Result<(InputSender, InputReceiver, Hello), TransportError> {
+        let (tx, rx, hello) = self.accept_channel::<InputKind>(local_hello).await?;
+        Ok((InputSender(tx), InputReceiver(rx), hello))
+    }
+
     /// Fails unless the connection negotiated `expected`.
     fn require_alpn(&self, expected: Alpn) -> Result<(), TransportError> {
         if self.alpn == expected {
@@ -822,32 +955,99 @@ impl PeerConnection {
         }
     }
 
-    /// Dialer side of the `Hello` exchange.
+    /// Dialer side of the `Hello` exchange: writes the channel tag,
+    /// then `Hello`.
     async fn open_channel<K: ChannelKind>(
         &self,
         local_hello: &Hello,
     ) -> Result<(TypedSender<K>, TypedReceiver<K>, Hello), TransportError> {
         self.require_alpn(K::ALPN)?;
-        let (send, recv) = self.conn.open_bi().await?;
+        self.require_caps::<K>(local_hello)?;
+        let (mut send, recv) = self.conn.open_bi().await?;
+        send.write_all(&[K::TAG]).await.map_err(write_error)?;
         let mut tx = TypedSender::<K>::new(send);
         let mut rx = TypedReceiver::<K>::new(recv);
         tx.send(&K::hello(local_hello.clone())).await?;
         let peer = self.read_peer_hello(&mut tx, &mut rx, local_hello).await?;
+        if !peer.capabilities.contains(K::REQUIRED_CAPS) {
+            // The peer's Hello does not offer what this channel needs:
+            // refuse the stream, not the connection.
+            self.refuse_channel::<K>(
+                &mut tx,
+                WireErrorCode::ProtocolViolation,
+                local_hello.version,
+            )
+            .await;
+            return Err(TransportError::MissingCapability(K::REQUIRED_CAPS));
+        }
         Ok((tx, rx, peer))
     }
 
-    /// Acceptor side of the `Hello` exchange.
+    /// Acceptor side of the `Hello` exchange: checks the channel tag,
+    /// reads the peer's `Hello`, replies with ours.
     async fn accept_channel<K: ChannelKind>(
         &self,
         local_hello: &Hello,
     ) -> Result<(TypedSender<K>, TypedReceiver<K>, Hello), TransportError> {
         self.require_alpn(K::ALPN)?;
-        let (send, recv) = self.conn.accept_bi().await?;
+        self.require_caps::<K>(local_hello)?;
+        let (mut send, mut recv) = self.conn.accept_bi().await?;
+        let mut tag = [0u8; 1];
+        match recv.read_exact(&mut tag).await {
+            Ok(()) => {}
+            Err(ReadExactError::FinishedEarly(_)) => {
+                return Err(TransportError::Stream(
+                    "stream ended before the channel tag".to_owned(),
+                ));
+            }
+            Err(ReadExactError::ReadError(e)) => return Err(read_error(e)),
+        }
+        if tag[0] != K::TAG {
+            // The stream carries a different channel's traffic: kill it
+            // so the peer's `open_*` fails loudly instead of the `Hello`
+            // exchange cross-wiring two protocols (control and input
+            // share an ALPN and identical `Hello` encodings).
+            let _ = send.reset(VarInt::from_u32(ERR_PROTOCOL));
+            let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL));
+            return Err(TransportError::UnexpectedMessage("channel tag"));
+        }
         let mut tx = TypedSender::<K>::new(send);
         let mut rx = TypedReceiver::<K>::new(recv);
         let peer = self.read_peer_hello(&mut tx, &mut rx, local_hello).await?;
+        if !peer.capabilities.contains(K::REQUIRED_CAPS) {
+            self.refuse_channel::<K>(
+                &mut tx,
+                WireErrorCode::ProtocolViolation,
+                local_hello.version,
+            )
+            .await;
+            return Err(TransportError::MissingCapability(K::REQUIRED_CAPS));
+        }
         tx.send(&K::hello(local_hello.clone())).await?;
         Ok((tx, rx, peer))
+    }
+
+    /// Fails unless `local_hello` advertises the capabilities `K` needs.
+    fn require_caps<K: ChannelKind>(&self, local_hello: &Hello) -> Result<(), TransportError> {
+        if local_hello.capabilities.contains(K::REQUIRED_CAPS) {
+            Ok(())
+        } else {
+            Err(TransportError::MissingCapability(K::REQUIRED_CAPS))
+        }
+    }
+
+    /// Sends a `HelloReject` then finishes the send half — a
+    /// channel-scoped refusal: the stream dies but, unlike
+    /// [`reject`](Self::reject), the connection stays up.
+    async fn refuse_channel<K: ChannelKind>(
+        &self,
+        tx: &mut TypedSender<K>,
+        code: WireErrorCode,
+        local_version: ProtocolVersion,
+    ) {
+        if tx.send(&K::reject(code, local_version)).await.is_ok() {
+            let _ = tx.finish();
+        }
     }
 
     /// Reads the peer's first message and checks it is a `Hello` for the
@@ -995,8 +1195,9 @@ mod tests {
     use std::time::Duration;
 
     use yoink_proto::{
-        Capabilities, CertFingerprint, CodecError, ControlMessage, DeviceId, Hello, PairMessage,
-        ProtocolVersion, WireDeviceInfo, WireErrorCode,
+        Capabilities, CertFingerprint, CodecError, ControlMessage, DeviceId, EnterAnswer, Hello,
+        InputMessage, MotionDatagram, PairMessage, ProtocolVersion, WireDeviceInfo, WireErrorCode,
+        decode_motion, encode_motion,
     };
     use yoink_testkit::FakeClock;
 
@@ -1220,6 +1421,52 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn input_channel_hello_and_roundtrip() {
+        let (client, server, c, s) = pinned_pair().await;
+        // Both hellos advertise input sharing (protocol 1.3).
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::INPUT;
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = Capabilities::INPUT;
+
+        let (opened, accepted) = guard(async {
+            tokio::join!(c.open_input(&client_hello), s.accept_input(&server_hello))
+        })
+        .await;
+        let (mut ctx, mut crx, peer_hello) = opened.unwrap();
+        let (mut stx, mut srx, peer_hello_back) = accepted.unwrap();
+        assert_eq!(&peer_hello, &server_hello);
+        assert_eq!(&peer_hello_back, &client_hello);
+
+        // Ordered input flows on the stream in both directions.
+        let enter = InputMessage::Enter {
+            session: 1,
+            x: 100,
+            y: -50,
+            held_mods: 0,
+        };
+        guard(ctx.send(&enter)).await.unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), Some(enter));
+        let answer = InputMessage::EnterAnswer {
+            session: 1,
+            answer: EnterAnswer::Granted,
+        };
+        guard(stx.send(&answer)).await.unwrap();
+        assert_eq!(guard(crx.recv()).await.unwrap(), Some(answer));
+        let leave = InputMessage::Leave { session: 1 };
+        guard(ctx.send(&leave)).await.unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), Some(leave));
+        ctx.finish().unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), None);
+
+        // Motion rides the same connection's datagram lane.
+        let motion = MotionDatagram::new(1, 7, 3839, -10);
+        c.send_datagram(&encode_motion(&motion).unwrap()).unwrap();
+        let payload = guard(s.read_datagram()).await.unwrap();
+        assert_eq!(decode_motion(&payload).unwrap(), motion);
+    }
+
+    #[tokio::test]
     async fn mismatched_alpn_fails_handshake() {
         let client = Node::new();
         let server = Node::new();
@@ -1279,6 +1526,17 @@ mod tests {
         );
         wrong(
             guard(s.accept_control(server.hello())).await.map(|_| ()),
+            Alpn::Pair,
+            Alpn::Yoink,
+        );
+        // The input channel is `yoink/1` only too.
+        wrong(
+            guard(c.open_input(client.hello())).await.map(|_| ()),
+            Alpn::Pair,
+            Alpn::Yoink,
+        );
+        wrong(
+            guard(s.accept_input(server.hello())).await.map(|_| ()),
             Alpn::Pair,
             Alpn::Yoink,
         );
@@ -1367,6 +1625,7 @@ mod tests {
         // bytes and never sends a body or finishes.
         let (_client, server, c, s) = pinned_pair().await;
         let (mut send, _recv) = guard(c.conn.open_bi()).await.unwrap();
+        guard(send.write_all(&[ControlKind::TAG])).await.unwrap();
         guard(send.write_all(&u32::MAX.to_be_bytes()))
             .await
             .unwrap();
@@ -1393,6 +1652,205 @@ mod tests {
         match guard(srx.recv()).await {
             Err(TransportError::Codec(CodecError::FrameTooLarge(n))) => assert_eq!(n, too_big),
             other => panic!("expected FrameTooLarge, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_tag_stops_crossed_streams() {
+        // Control and input share ALPN `yoink/1` and byte-identical
+        // `Hello` encodings: the channel tag is what keeps an
+        // `accept_control` from consuming an input stream (and the
+        // reverse) and completing a mismatched `Hello`.
+        let (client, server, c, s) = pinned_pair().await;
+        let mut input_hello = client.hello().clone();
+        input_hello.capabilities = Capabilities::INPUT;
+        let (opened, accepted) = guard(async {
+            tokio::join!(c.open_input(&input_hello), s.accept_control(server.hello()))
+        })
+        .await;
+        assert!(
+            matches!(
+                accepted,
+                Err(TransportError::UnexpectedMessage("channel tag"))
+            ),
+            "accept_control must refuse an input stream: {accepted:?}"
+        );
+        assert!(opened.is_err(), "the dialer's open must fail too");
+
+        let (client, server, c, s) = pinned_pair().await;
+        let mut input_hello = server.hello().clone();
+        input_hello.capabilities = Capabilities::INPUT;
+        let (opened, accepted) = guard(async {
+            tokio::join!(c.open_control(client.hello()), s.accept_input(&input_hello))
+        })
+        .await;
+        assert!(
+            matches!(
+                accepted,
+                Err(TransportError::UnexpectedMessage("channel tag"))
+            ),
+            "accept_input must refuse a control stream: {accepted:?}"
+        );
+        assert!(opened.is_err(), "the dialer's open must fail too");
+    }
+
+    #[tokio::test]
+    async fn input_channel_requires_input_capability() {
+        let (client, _server, c, _s) = pinned_pair().await;
+        // A local Hello without INPUT fails before a stream is touched.
+        match c.open_input(client.hello()).await {
+            Err(TransportError::MissingCapability(caps)) => {
+                assert_eq!(caps, Capabilities::INPUT);
+            }
+            other => panic!("expected MissingCapability, got {other:?}"),
+        }
+
+        // The acceptor's local Hello lacks INPUT: it refuses before
+        // accepting a stream. The dialer's open hangs on a stream
+        // nobody took — closing the connection unsticks it.
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::INPUT;
+        let open_fut = c.open_input(&client_hello);
+        tokio::pin!(open_fut);
+        match s.accept_input(server.hello()).await {
+            Err(TransportError::MissingCapability(caps)) => {
+                assert_eq!(caps, Capabilities::INPUT);
+            }
+            other => panic!("expected MissingCapability, got {other:?}"),
+        }
+        s.close(ERR_NORMAL, b"test done");
+        assert!(guard(open_fut).await.is_err());
+
+        // The peer's Hello lacks INPUT: the dialer's open completes the
+        // Hello exchange, then refuses the channel itself — the
+        // connection stays up and the acceptor reads the HelloReject.
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::INPUT;
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = Capabilities::INPUT;
+        // The acceptor completes its half with INPUT but the dialer
+        // then checks the peer's (acceptor's) Hello — which we give
+        // INPUT only on the local side; instead exercise the dialer's
+        // peer check: the server replies with an INPUT-less Hello.
+        let mut reply_hello = server.hello().clone();
+        reply_hello.capabilities = Capabilities::LAYOUT;
+        let (opened, accepted) = guard(async {
+            tokio::join!(c.open_input(&client_hello), async {
+                // Manual accept: the early local check would refuse a
+                // non-INPUT Hello, so accept a raw stream and run the
+                // Hello exchange by hand.
+                let (send, mut recv) = s.conn.accept_bi().await.unwrap();
+                let mut tag = [0u8; 1];
+                recv.read_exact(&mut tag).await.unwrap();
+                assert_eq!(tag[0], InputKind::TAG);
+                let mut rx = TypedReceiver::<InputKind>::new(recv);
+                let mut tx = TypedSender::<InputKind>::new(send);
+                match rx.recv().await.unwrap() {
+                    Some(InputMessage::Hello(_)) => {}
+                    other => panic!("expected Hello, got {other:?}"),
+                }
+                tx.send(&InputKind::hello(reply_hello.clone()))
+                    .await
+                    .unwrap();
+                match rx.recv().await.unwrap() {
+                    Some(InputMessage::HelloReject { code, .. }) => code,
+                    other => panic!("expected HelloReject, got {other:?}"),
+                }
+            })
+        })
+        .await;
+        match opened {
+            Err(TransportError::MissingCapability(caps)) => {
+                assert_eq!(caps, Capabilities::INPUT);
+            }
+            other => panic!("expected MissingCapability, got {other:?}"),
+        }
+        assert_eq!(accepted, WireErrorCode::ProtocolViolation);
+    }
+
+    #[tokio::test]
+    async fn input_frame_bound_enforced_at_the_channel() {
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::INPUT;
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = Capabilities::INPUT;
+        let (opened, accepted) = guard(async {
+            tokio::join!(c.open_input(&client_hello), s.accept_input(&server_hello))
+        })
+        .await;
+        let (mut ctx, _crx, _) = opened.unwrap();
+        let (_stx, mut srx, _) = accepted.unwrap();
+
+        // One byte over the input bound is refused at the header.
+        let too_big = u32::try_from(yoink_proto::MAX_INPUT_FRAME_BYTES + 1).unwrap();
+        guard(ctx.0.writer.send.write_all(&too_big.to_be_bytes()))
+            .await
+            .unwrap();
+        match guard(srx.recv()).await {
+            Err(TransportError::Codec(CodecError::FrameTooLarge(n))) => assert_eq!(n, too_big),
+            other => panic!("expected FrameTooLarge, got {other:?}"),
+        }
+
+        // Exactly at the bound passes the header check (and then fails
+        // decode — the bound itself does not reject it).
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::INPUT;
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = Capabilities::INPUT;
+        let (opened, accepted) = guard(async {
+            tokio::join!(c.open_input(&client_hello), s.accept_input(&server_hello))
+        })
+        .await;
+        let (mut ctx, _crx, _) = opened.unwrap();
+        let (_stx, mut srx, _) = accepted.unwrap();
+        let at_bound = u32::try_from(yoink_proto::MAX_INPUT_FRAME_BYTES).unwrap();
+        guard(ctx.0.writer.send.write_all(&at_bound.to_be_bytes()))
+            .await
+            .unwrap();
+        guard(
+            ctx.0
+                .writer
+                .send
+                .write_all(&vec![0u8; yoink_proto::MAX_INPUT_FRAME_BYTES]),
+        )
+        .await
+        .unwrap();
+        match guard(srx.recv()).await {
+            Err(TransportError::Codec(CodecError::Decode)) => {}
+            other => panic!("expected Decode (bound accepted), got {other:?}"),
+        }
+
+        // A frame larger than 1 KiB is still legal on the control
+        // channel — the tighter bound is input-only.
+        let (client, server, c, s) = pinned_pair().await;
+        let (opened, accepted) = guard(async {
+            tokio::join!(
+                c.open_control(client.hello()),
+                s.accept_control(server.hello())
+            )
+        })
+        .await;
+        let (mut ctx, _crx, _) = opened.unwrap();
+        let (_stx, mut srx, _) = accepted.unwrap();
+        let over_input = u32::try_from(yoink_proto::MAX_INPUT_FRAME_BYTES + 1).unwrap();
+        guard(ctx.0.writer.send.write_all(&over_input.to_be_bytes()))
+            .await
+            .unwrap();
+        guard(
+            ctx.0
+                .writer
+                .send
+                .write_all(&vec![0u8; yoink_proto::MAX_INPUT_FRAME_BYTES + 1]),
+        )
+        .await
+        .unwrap();
+        match guard(srx.recv()).await {
+            Err(TransportError::Codec(CodecError::Decode)) => {}
+            other => panic!("expected Decode (control bound is larger), got {other:?}"),
         }
     }
 

@@ -1,14 +1,13 @@
 //! Errors returned by the frame codec. Messages never echo peer bytes:
 //! they carry only lengths and fixed descriptions.
 
-use crate::MAX_CONTROL_FRAME_BYTES;
-
 /// Why a frame could not be encoded or decoded.
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum CodecError {
-    /// The declared or actual payload length is over
-    /// [`MAX_CONTROL_FRAME_BYTES`].
-    #[error("frame length {0} exceeds limit {max}", max = MAX_CONTROL_FRAME_BYTES)]
+    /// The declared or actual payload length is over the channel's
+    /// bound (control: [`crate::MAX_CONTROL_FRAME_BYTES`]; input:
+    /// [`crate::MAX_INPUT_FRAME_BYTES`]).
+    #[error("frame length {0} exceeds the channel's limit")]
     FrameTooLarge(u32),
     /// The buffer ends before the frame does.
     #[error("incomplete frame: need {needed} more bytes")]
