@@ -70,11 +70,13 @@ impl Default for CaptureState {
 /// [`CaptureMode::Swallow`] a heartbeat `WATCHDOG_MS` stale drops the
 /// fake back to `Observe` and pushes [`CaptureEvent::WatchdogTripped`]
 /// — the same contract the real capture's hook callbacks implement.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FakeInputCapture {
     /// `set_mode`/`configure` take `&self`, so the record lives behind
     /// a lock (never held across a `.await` — this is not a hot path).
-    state: Mutex<CaptureState>,
+    /// `Arc`-shared so a clone kept by the test observes the fake after
+    /// it is boxed into [`InputDevices`].
+    state: Arc<Mutex<CaptureState>>,
     /// The beat counter the returned [`FakeInputHeartbeat`] shares.
     beats: Arc<AtomicU64>,
     /// The fake's clock, in milliseconds; shared with the heartbeat
@@ -213,10 +215,9 @@ impl InputHeartbeat for FakeInputHeartbeat {
     }
 }
 
-/// A fake [`InputInjector`]: records injected events and tracks held
-/// keys and buttons the way §1.5's real injector does.
+/// The scripted state of a [`FakeInputInjector`].
 #[derive(Debug, Default)]
-pub struct FakeInputInjector {
+struct InjectorState {
     /// Every accepted inject plus the ups `release_all` replayed.
     injected: Vec<InputEvent>,
     /// `release_all` calls.
@@ -229,6 +230,16 @@ pub struct FakeInputInjector {
     button_pos: BTreeMap<MouseButton, PxPoint>,
 }
 
+/// A fake [`InputInjector`]: records injected events and tracks held
+/// keys and buttons the way §1.5's real injector does. `Arc`-shared, so
+/// a clone kept by the test observes the fake after it is boxed into
+/// [`InputDevices`].
+#[derive(Debug, Default, Clone)]
+pub struct FakeInputInjector {
+    /// The shared record.
+    state: Arc<Mutex<InjectorState>>,
+}
+
 impl FakeInputInjector {
     /// A fake holding nothing.
     pub fn new() -> Self {
@@ -237,28 +248,29 @@ impl FakeInputInjector {
 
     /// Every accepted event plus the ups `release_all` replayed, in
     /// order.
-    pub fn injected(&self) -> &[InputEvent] {
-        &self.injected
+    pub fn injected(&self) -> Vec<InputEvent> {
+        lock(&self.state).injected.clone()
     }
 
     /// `release_all` calls so far.
     pub fn releases(&self) -> u32 {
-        self.releases
+        lock(&self.state).releases
     }
 
     /// Makes every `inject` fail with `error` (for example
     /// [`InputError::Blocked`], the secure-desktop path) until cleared.
-    pub fn set_error(&mut self, error: Option<InputError>) {
-        self.error = error;
+    pub fn set_error(&self, error: Option<InputError>) {
+        lock(&self.state).error = error;
     }
 }
 
 impl InputInjector for FakeInputInjector {
     fn inject(&mut self, event: &InputEvent) -> Result<(), InputError> {
-        if let Some(error) = self.error {
+        let mut state = lock(&self.state);
+        if let Some(error) = state.error {
             return Err(error);
         }
-        self.injected.push(*event);
+        state.injected.push(*event);
         match *event {
             InputEvent::Key {
                 scan_code,
@@ -272,18 +284,18 @@ impl InputInjector for FakeInputInjector {
                     extended,
                 };
                 if down {
-                    self.held.keys.insert(key);
+                    state.held.keys.insert(key);
                 } else {
-                    self.held.keys.remove(&key);
+                    state.held.keys.remove(&key);
                 }
             }
             InputEvent::MouseButton { button, down, x, y } => {
                 if down {
-                    self.held.buttons.insert(button);
-                    self.button_pos.insert(button, PxPoint { x, y });
+                    state.held.buttons.insert(button);
+                    state.button_pos.insert(button, PxPoint { x, y });
                 } else {
-                    self.held.buttons.remove(&button);
-                    self.button_pos.remove(&button);
+                    state.held.buttons.remove(&button);
+                    state.button_pos.remove(&button);
                 }
             }
             InputEvent::MouseMove { .. }
@@ -294,30 +306,31 @@ impl InputInjector for FakeInputInjector {
     }
 
     fn release_all(&mut self) {
-        self.releases += 1;
+        let mut state = lock(&self.state);
+        state.releases += 1;
         // I3: replays an up for everything still held — keys, and each
         // button at the position it went down. Must not fail.
-        for key in std::mem::take(&mut self.held.keys) {
-            self.injected.push(InputEvent::Key {
+        for key in std::mem::take(&mut state.held.keys) {
+            state.injected.push(InputEvent::Key {
                 scan_code: key.scan_code,
                 vk: key.vk,
                 extended: key.extended,
                 down: false,
             });
         }
-        for (button, pos) in std::mem::take(&mut self.button_pos) {
-            self.injected.push(InputEvent::MouseButton {
+        for (button, pos) in std::mem::take(&mut state.button_pos) {
+            state.injected.push(InputEvent::MouseButton {
                 button,
                 down: false,
                 x: pos.x,
                 y: pos.y,
             });
         }
-        self.held.buttons.clear();
+        state.held.buttons.clear();
     }
 
     fn held(&self) -> HeldState {
-        self.held.clone()
+        lock(&self.state).held.clone()
     }
 }
 
@@ -332,14 +345,23 @@ pub enum CursorCall {
     Parked,
 }
 
-/// A fake [`CursorPresenter`]: records calls, with a scripted error
-/// knob so engine tests can cover the failure paths.
+/// The scripted state of a [`FakeCursorPresenter`].
 #[derive(Debug, Default)]
-pub struct FakeCursorPresenter {
+struct CursorState {
     /// Every call, in order.
     calls: Vec<CursorCall>,
     /// What a scripted call fails with until cleared.
     error: Option<InputError>,
+}
+
+/// A fake [`CursorPresenter`]: records calls, with a scripted error
+/// knob so engine tests can cover the failure paths. `Arc`-shared, so
+/// a clone kept by the test observes the fake after it is boxed into
+/// [`InputDevices`].
+#[derive(Debug, Default, Clone)]
+pub struct FakeCursorPresenter {
+    /// The shared record.
+    state: Arc<Mutex<CursorState>>,
 }
 
 impl FakeCursorPresenter {
@@ -349,52 +371,64 @@ impl FakeCursorPresenter {
     }
 
     /// Every call, in order.
-    pub fn calls(&self) -> &[CursorCall] {
-        &self.calls
+    pub fn calls(&self) -> Vec<CursorCall> {
+        lock(&self.state).calls.clone()
     }
 
     /// Makes every call fail with `error` until cleared — window
     /// creation and `SetCursorPos` can fail on the real impl.
-    pub fn set_error(&mut self, error: Option<InputError>) {
-        self.error = error;
+    pub fn set_error(&self, error: Option<InputError>) {
+        lock(&self.state).error = error;
     }
 }
 
 impl CursorPresenter for FakeCursorPresenter {
     fn hide(&mut self) -> Result<(), InputError> {
-        if let Some(error) = self.error {
+        let mut state = lock(&self.state);
+        if let Some(error) = state.error {
             return Err(error);
         }
-        self.calls.push(CursorCall::Hidden);
+        state.calls.push(CursorCall::Hidden);
         Ok(())
     }
 
     fn show_at(&mut self, at: PxPoint) -> Result<(), InputError> {
-        if let Some(error) = self.error {
+        let mut state = lock(&self.state);
+        if let Some(error) = state.error {
             return Err(error);
         }
-        self.calls.push(CursorCall::ShownAt(at));
+        state.calls.push(CursorCall::ShownAt(at));
         Ok(())
     }
 
     fn park(&mut self) -> Result<(), InputError> {
-        if let Some(error) = self.error {
+        let mut state = lock(&self.state);
+        if let Some(error) = state.error {
             return Err(error);
         }
-        self.calls.push(CursorCall::Parked);
+        state.calls.push(CursorCall::Parked);
         Ok(())
     }
 }
 
-/// A fake [`SessionBadge`]: records shown names and hide calls.
+/// The scripted state of a [`FakeSessionBadge`].
 #[derive(Debug, Default)]
-pub struct FakeSessionBadge {
+struct BadgeState {
     /// Every name `show` was called with, in order.
     shown: Vec<String>,
     /// `hide` calls.
     hides: u32,
     /// Whether `show` ran more recently than `hide`.
     visible: bool,
+}
+
+/// A fake [`SessionBadge`]: records shown names and hide calls.
+/// `Arc`-shared, so a clone kept by the test observes the fake after it
+/// is boxed into [`InputDevices`].
+#[derive(Debug, Default, Clone)]
+pub struct FakeSessionBadge {
+    /// The shared record.
+    state: Arc<Mutex<BadgeState>>,
 }
 
 impl FakeSessionBadge {
@@ -404,39 +438,43 @@ impl FakeSessionBadge {
     }
 
     /// Every name `show` was called with, in order.
-    pub fn shown_names(&self) -> &[String] {
-        &self.shown
+    pub fn shown_names(&self) -> Vec<String> {
+        lock(&self.state).shown.clone()
     }
 
     /// `hide` calls so far.
     pub fn hide_count(&self) -> u32 {
-        self.hides
+        lock(&self.state).hides
     }
 
     /// Whether the badge would be on screen.
     pub fn is_visible(&self) -> bool {
-        self.visible
+        lock(&self.state).visible
     }
 }
 
 impl SessionBadge for FakeSessionBadge {
     fn show(&mut self, controller_name: &str) {
-        self.shown.push(controller_name.to_owned());
-        self.visible = true;
+        let mut state = lock(&self.state);
+        state.shown.push(controller_name.to_owned());
+        state.visible = true;
     }
 
     fn hide(&mut self) {
-        self.hides += 1;
-        self.visible = false;
+        let mut state = lock(&self.state);
+        state.hides += 1;
+        state.visible = false;
     }
 }
 
 /// A fake [`SessionEvents`]: a scripted remote-session flag plus an
 /// event queue the test drives explicitly (like [`crate::FakeDisplays`]).
-#[derive(Debug)]
+/// `Arc`-shared, so a clone kept by the test can still drive events
+/// after the fake is boxed into [`InputDevices`].
+#[derive(Debug, Clone)]
 pub struct FakeSessionEvents {
     /// What `remote_session()` reports.
-    remote: AtomicBool,
+    remote: Arc<AtomicBool>,
     /// Produces session events.
     tx: async_channel::Sender<SessionEvent>,
     /// The single queue every `events()` call clones.
@@ -448,7 +486,7 @@ impl FakeSessionEvents {
     pub fn new(remote: bool) -> Self {
         let (tx, rx) = async_channel::unbounded();
         Self {
-            remote: AtomicBool::new(remote),
+            remote: Arc::new(AtomicBool::new(remote)),
             tx,
             rx,
         }
@@ -483,17 +521,19 @@ impl SessionEvents for FakeSessionEvents {
 }
 
 /// A fake [`ForegroundState`]: a scripted exclusive-fullscreen flag.
-#[derive(Debug, Default)]
+/// `Arc`-shared, so a clone kept by the test can still flip the flag
+/// after the fake is boxed into [`InputDevices`].
+#[derive(Debug, Default, Clone)]
 pub struct FakeForegroundState {
     /// What `exclusive_fullscreen()` reports.
-    exclusive: AtomicBool,
+    exclusive: Arc<AtomicBool>,
 }
 
 impl FakeForegroundState {
     /// A fake reporting `exclusive` from `exclusive_fullscreen()`.
     pub fn new(exclusive: bool) -> Self {
         Self {
-            exclusive: AtomicBool::new(exclusive),
+            exclusive: Arc::new(AtomicBool::new(exclusive)),
         }
     }
 
@@ -511,8 +551,10 @@ impl ForegroundState for FakeForegroundState {
 
 /// A whole fake input stack (phase-3 §1.15): every trait of
 /// [`InputDevices`] as a scripted fake. [`FakeInput::bundle`] packs it
-/// for `EngineConfig::input`.
-#[derive(Debug, Default)]
+/// for `EngineConfig::input`; every fake's record is `Arc`-shared, so a
+/// clone kept before `bundle` still observes and scripts the engine's
+/// copy.
+#[derive(Debug, Default, Clone)]
 pub struct FakeInput {
     /// Observes or swallows local input.
     pub capture: FakeInputCapture,
