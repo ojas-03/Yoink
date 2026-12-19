@@ -58,6 +58,8 @@ dirs = "6"
 async-channel = "2.5"
 # Structured logging (spec 4.4).
 tracing = "0.1"
+# Opt-in log file for the app binary (spec 4.4).
+tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "env-filter", "std"] }
 # Property tests (spec 4.3). Dev-dependency only.
 proptest = "1"
 
