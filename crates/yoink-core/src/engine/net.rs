@@ -11,6 +11,7 @@
 //! handled every event that names it (see
 //! [`LinkRegistry::remove_if_current`](yoink_net::LinkRegistry::remove_if_current)).
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -95,6 +96,50 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 /// `watch` slot and the newest wins — at most one datagram per tick.
 const MOTION_FLUSH: Duration = Duration::from_millis(1);
 
+/// The window [`MotionMeter`] measures the datagram rate over: the
+/// budget is at most 1000 motion messages per second (phase-3 edge
+/// cases), so one second, sliding.
+const MOTION_RATE_WINDOW: Duration = Duration::from_secs(1);
+
+/// What one input channel's motion flusher sent (P3-T10), shared with
+/// the engine for the session-end log. Only the flusher task writes it,
+/// once per datagram — never the capture thread.
+#[derive(Debug, Default)]
+pub(super) struct MotionMeter {
+    /// Datagrams sent.
+    sent: AtomicU64,
+    /// Most datagrams sent within any [`MOTION_RATE_WINDOW`].
+    max_per_sec: AtomicU64,
+}
+
+impl MotionMeter {
+    /// Datagrams sent so far.
+    pub(super) fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// The highest rate seen over any one-second window, datagrams/s.
+    pub(super) fn max_per_sec(&self) -> u64 {
+        self.max_per_sec.load(Ordering::Relaxed)
+    }
+
+    /// Counts one datagram sent at `now`. `recent` holds the send times
+    /// inside the trailing window; the flusher's pacing bounds it to
+    /// about 1000 entries.
+    fn note_sent(&self, recent: &mut VecDeque<tokio::time::Instant>, now: tokio::time::Instant) {
+        while recent
+            .front()
+            .is_some_and(|&t| now.duration_since(t) >= MOTION_RATE_WINDOW)
+        {
+            recent.pop_front();
+        }
+        recent.push_back(now);
+        self.sent.fetch_add(1, Ordering::Relaxed);
+        self.max_per_sec
+            .fetch_max(recent.len() as u64, Ordering::Relaxed);
+    }
+}
+
 /// The engine's handle on one peer's input channel (phase-3 §1.1):
 /// the write halves of the channel's two queues. The ordered stream
 /// takes [`InputMessage`]s; the datagram lane takes the newest cursor
@@ -114,6 +159,8 @@ pub(super) struct InputSession {
     /// The latest cursor position for the motion flusher; the machine
     /// replaces it (latest-wins) and the flusher sends at `MOTION_FLUSH`.
     pub(super) motion: watch::Sender<MotionDatagram>,
+    /// The flusher's counters for this channel's datagrams (P3-T10).
+    pub(super) meter: Arc<MotionMeter>,
 }
 
 /// Ids for input channels, handed out at open time — see
@@ -860,7 +907,8 @@ async fn input_channel(
     // after `changed`, so it never reaches the wire.
     let (motion, motion_rx) = watch::channel(MotionDatagram::new(0, 0, 0, 0));
     tokio::spawn(input_writer(tx, outbox, conn.clone(), ping));
-    tokio::spawn(motion_flusher(conn.clone(), motion_rx));
+    let meter = Arc::new(MotionMeter::default());
+    tokio::spawn(motion_flusher(conn.clone(), motion_rx, Arc::clone(&meter)));
     report(
         &net,
         NetEvent::InputUp {
@@ -871,6 +919,7 @@ async fn input_channel(
                 opened,
                 writer,
                 motion,
+                meter,
             },
         },
     )
@@ -983,9 +1032,15 @@ async fn input_writer(
 /// slot coalesces the machine's updates latest-wins — between a change
 /// and the paced send a newer position replaces what goes out. Ends
 /// when the session's handle drops the slot or the connection dies.
-async fn motion_flusher(conn: PeerConnection, mut motion: watch::Receiver<MotionDatagram>) {
+/// Every datagram sent is counted on `meter`.
+async fn motion_flusher(
+    conn: PeerConnection,
+    mut motion: watch::Receiver<MotionDatagram>,
+    meter: Arc<MotionMeter>,
+) {
     let mut pace = tokio::time::interval(MOTION_FLUSH);
     pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut recent = VecDeque::new();
     loop {
         if motion.changed().await.is_err() {
             return;
@@ -999,5 +1054,34 @@ async fn motion_flusher(conn: PeerConnection, mut motion: watch::Receiver<Motion
         if conn.send_datagram(&payload).is_err() {
             return;
         }
+        meter.note_sent(&mut recent, tokio::time::Instant::now());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The meter's rate is the most sends inside any one-second
+    /// window, sliding: a burst straddling a second boundary counts
+    /// whole, and sends a full second apart never share a window.
+    #[test]
+    fn motion_meter_max_rate_slides() {
+        let meter = MotionMeter::default();
+        let mut recent = VecDeque::new();
+        let t0 = tokio::time::Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        // 600 sends at 1 ms spacing from 500 ms: 500..1100 ms.
+        for ms in 500..1100 {
+            meter.note_sent(&mut recent, at(ms));
+        }
+        assert_eq!(meter.max_per_sec(), 600);
+        // Sparse sends a second apart: the window holds one at a time.
+        for s in 3..6 {
+            meter.note_sent(&mut recent, at(s * 1000));
+        }
+        assert_eq!(meter.sent(), 603);
+        assert_eq!(meter.max_per_sec(), 600);
+        assert_eq!(recent.len(), 1);
     }
 }

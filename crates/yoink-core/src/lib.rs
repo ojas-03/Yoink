@@ -27,8 +27,8 @@ pub use contract::{
 pub use yoink_platform::{AppPaths, Displays, Hotkey, InputDevices, SecretStore};
 
 pub use control::{
-    ControlAction, ControlInputs, ControlMachine, ControlPhase, ENTER_DEADLINE_MS, PendingEnter,
-    SESSION_LEASE_MS, SESSION_PING_MS,
+    ControlAction, ControlInputs, ControlMachine, ControlPhase, ENTER_DEADLINE_MS, PROBE_SAMPLES,
+    PendingEnter, ProbeSummary, SESSION_LEASE_MS, SESSION_PING_MS,
 };
 pub use edge::{CORNER_DEAD_PX, DRAG_PUSH_MS, DRAG_PUSH_PX, EdgeInputs, EdgeTrigger};
 pub use layout::{LayoutAction, LayoutMachine, LayoutReject};
