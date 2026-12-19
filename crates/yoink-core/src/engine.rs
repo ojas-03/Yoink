@@ -212,6 +212,23 @@ struct JammedQueue {
     _outbox: mpsc::Receiver<ControlMessage>,
 }
 
+/// How long the host's Sync button waits for member `LayoutAck`s before
+/// reporting who did not confirm.
+const SYNC_CONFIRM_MS: u64 = 3_000;
+
+/// The watch behind the host's Sync button: the revision sent and which
+/// online members confirmed adopting it.
+struct PendingSync {
+    /// The layout revision the acks belong to.
+    revision: u64,
+    /// Members that were online when the layout went out.
+    expected: BTreeSet<DeviceId>,
+    /// Of `expected`, who has acked so far.
+    confirmed: BTreeSet<DeviceId>,
+    /// When the watch reports the stragglers.
+    deadline_ms: u64,
+}
+
 impl Drop for HostLink {
     fn drop(&mut self) {
         self.forward.abort();
@@ -282,6 +299,9 @@ struct Engine {
     /// A target that just refused (or was busy) and when it may be asked
     /// again.
     cross_cooldown: Option<(DeviceId, u64)>,
+    /// The watch behind the host's Sync button: which online members the
+    /// last accepted `ReplaceLayout` was sent to, and who confirmed.
+    pending_sync: Option<PendingSync>,
     /// The sink `InputCapture::start` is given when capture starts
     /// (phase-3 §1.4); `forward_capture` already drains its receiver
     /// into [`NetEvent::LocalInput`]. `None` without input devices.
@@ -374,6 +394,10 @@ struct Engine {
     /// `Command::SimulateBlock`.
     #[cfg(any(test, feature = "test-hooks"))]
     blocked: BTreeSet<DeviceId>,
+    /// Test builds: peers that get nothing we send. See
+    /// `Command::SilenceControlTo`.
+    #[cfg(any(test, feature = "test-hooks"))]
+    silenced: BTreeSet<DeviceId>,
 }
 
 use net::NetEvent;
@@ -512,6 +536,7 @@ impl Engine {
             edge: crate::edge::EdgeTrigger::new(),
             last_crossing: None,
             cross_cooldown: None,
+            pending_sync: None,
             capture_sink: None,
             report_generation: 0,
             displays_failed: false,
@@ -549,6 +574,8 @@ impl Engine {
             jammed: Vec::new(),
             #[cfg(any(test, feature = "test-hooks"))]
             blocked: BTreeSet::new(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            silenced: BTreeSet::new(),
         };
         // One notice per kind of startup problem is enough.
         for notice in notices {
@@ -712,6 +739,10 @@ impl Engine {
             }
             #[cfg(any(test, feature = "test-hooks"))]
             Command::JamControlQueue { to } => self.jam_control_queue(to),
+            #[cfg(any(test, feature = "test-hooks"))]
+            Command::SilenceControlTo { to } => {
+                self.silenced.insert(to);
+            }
             #[cfg(any(test, feature = "test-hooks"))]
             Command::SetCapabilities(caps) => self.local_caps = caps,
             #[cfg(any(test, feature = "test-hooks"))]
@@ -972,6 +1003,8 @@ fn command_kind(command: &Command) -> &'static str {
         #[cfg(any(test, feature = "test-hooks"))]
         Command::JamControlQueue { .. } => "JamControlQueue",
         #[cfg(any(test, feature = "test-hooks"))]
+        Command::SilenceControlTo { .. } => "SilenceControlTo",
+        #[cfg(any(test, feature = "test-hooks"))]
         Command::SetCapabilities(_) => "SetCapabilities",
         #[cfg(any(test, feature = "test-hooks"))]
         Command::SimulateBlock { .. } => "SimulateBlock",
@@ -1006,6 +1039,7 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::DisconnectedTimeout => "DisconnectedTimeout",
         Notice::FirewallBlocked { .. } => "FirewallBlocked",
         Notice::LayoutUpdateRejected => "LayoutUpdateRejected",
+        Notice::LayoutSynced { .. } => "LayoutSynced",
         Notice::DisplaysUnavailable => "DisplaysUnavailable",
         Notice::NowHosting => "NowHosting",
         Notice::HostingAgain => "HostingAgain",
@@ -2617,6 +2651,306 @@ mod tests {
         // The member adopted the same placement through `LayoutSync`.
         let joined = member.wait(|s| s.layout.positions.contains_key(&me));
         assert_eq!(joined.layout, hosted.layout);
+    }
+
+    /// The host's Sync result: the member's `LayoutAck` completes the
+    /// watch and the banner names the full count (§P3b-A).
+    #[test]
+    fn layout_sync_reports_member_confirmation() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+        let converged = host.wait(|s| s.layout.positions.len() == 2);
+
+        let mut moved = converged.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 42.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+
+        let synced = host.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { confirmed, .. } if *confirmed == 1))
+        });
+        assert_eq!(synced.layout.revision, converged.layout.revision + 1);
+        assert!(
+            synced.notices.contains(&Notice::LayoutSynced {
+                confirmed: 1,
+                total: 1,
+                unconfirmed: Vec::new()
+            }),
+            "{:?}",
+            synced.notices
+        );
+    }
+
+    /// A member whose app stalled — the link is up, the roster keeps it
+    /// online, but it answers nothing — is named once the Sync watch
+    /// deadline passes (§P3b-A).
+    #[test]
+    fn layout_sync_deadline_names_unconfirmed_member() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+        host.wait(|s| s.roster.len() == 3);
+        let converged = host.wait(|s| s.layout.positions.len() == 3);
+
+        // b never sees the sync (and so never acks) but keeps its link:
+        // the silence lands before the ReplaceLayout — the later
+        // command's effect proves the order (commands run in order).
+        host.send(Command::SilenceControlTo { to: b.id() });
+        host.send(Command::SetCloseToTray(false));
+        host.wait(|s| !s.settings.close_to_tray);
+
+        let mut moved = converged.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 7.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+        host.wait(|s| s.layout.revision == converged.layout.revision + 1);
+        host.clock.advance(Duration::from_secs(4));
+
+        let done = host.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { .. }))
+        });
+        let notice = done
+            .notices
+            .iter()
+            .find(|n| matches!(n, Notice::LayoutSynced { .. }))
+            .unwrap();
+        match notice {
+            Notice::LayoutSynced {
+                confirmed,
+                total,
+                unconfirmed,
+            } => {
+                assert_eq!((*confirmed, *total), (1, 2));
+                let b_name = converged
+                    .roster
+                    .iter()
+                    .find(|m| m.device_id == b.id())
+                    .map(|m| m.name.clone())
+                    .unwrap();
+                assert_eq!(unconfirmed.as_slice(), &[b_name]);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// A member that leaves mid-watch drops out of the count instead of
+    /// stalling the report (§P3b-A).
+    #[test]
+    fn layout_sync_prunes_member_that_drops_mid_watch() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+        host.wait(|s| s.roster.len() == 3);
+        let converged = host.wait(|s| s.layout.positions.len() == 3);
+
+        // b leaves without seeing the sync: silenced first (ordered by
+        // the probe), so no stray ack can slip in before the roster
+        // change prunes it.
+        host.send(Command::SilenceControlTo { to: b.id() });
+        host.send(Command::SetCloseToTray(false));
+        host.wait(|s| !s.settings.close_to_tray);
+        b.send(Command::LeaveRoom);
+        host.wait(|s| s.roster.len() == 2);
+
+        let mut moved = converged.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 7.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+
+        let done = host.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { .. }))
+        });
+        let notice = done
+            .notices
+            .iter()
+            .find(|n| matches!(n, Notice::LayoutSynced { .. }))
+            .unwrap();
+        match notice {
+            Notice::LayoutSynced {
+                confirmed,
+                total,
+                unconfirmed,
+            } => {
+                assert_eq!((*confirmed, *total), (1, 1));
+                assert!(unconfirmed.is_empty());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// A member that confirmed and then left mid-watch counts on
+    /// neither side of the report (§P3b-A).
+    #[test]
+    fn layout_sync_counts_only_still_online_confirmations() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let a = Device::spawn_with_displays("a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 1920, 1080)]);
+        let c = Device::spawn_with_displays("c", vec![monitor("c1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &a, false);
+        join_and_approve(&host, &b, false);
+        join_and_approve(&host, &c, false);
+        host.wait(|s| s.roster.len() == 4);
+        let converged = host.wait(|s| s.layout.positions.len() == 4);
+
+        // a and c never see the sync (silenced, ordered by the probe);
+        // b sees it, acks and then leaves — it must drop out of both
+        // counts when the deadline names the stragglers.
+        host.send(Command::SilenceControlTo { to: a.id() });
+        host.send(Command::SilenceControlTo { to: c.id() });
+        host.send(Command::SetCloseToTray(false));
+        host.wait(|s| !s.settings.close_to_tray);
+
+        let mut moved = converged.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 7.0;
+        let next_revision = converged.layout.revision + 1;
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+        // Adopted on b means its ack is already in flight.
+        b.wait(|s| s.layout.revision == next_revision);
+        b.send(Command::LeaveRoom);
+        host.wait(|s| s.roster.len() == 3);
+        host.clock.advance(Duration::from_secs(4));
+
+        let done = host.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { .. }))
+        });
+        let notice = done
+            .notices
+            .iter()
+            .find(|n| matches!(n, Notice::LayoutSynced { .. }))
+            .unwrap();
+        match notice {
+            Notice::LayoutSynced {
+                confirmed,
+                total,
+                unconfirmed,
+            } => {
+                assert_eq!((*confirmed, *total), (0, 2));
+                let mut names = unconfirmed.clone();
+                names.sort();
+                let mut expected_names: Vec<String> = converged
+                    .roster
+                    .iter()
+                    .filter(|m| m.device_id == a.id() || m.device_id == c.id())
+                    .map(|m| m.name.clone())
+                    .collect();
+                expected_names.sort();
+                assert_eq!(names, expected_names);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Leaving the room (and so the Hosting role) ends the watch: no
+    /// stale "didn't confirm" report lands afterwards (§P3b-A).
+    #[test]
+    fn layout_sync_watch_ends_when_the_room_closes() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("m", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+        host.wait(|s| s.roster.len() == 2);
+        let converged = host.wait(|s| s.layout.positions.len() == 2);
+
+        // The member never sees the sync, so the watch can only end by
+        // the deadline or by the room closing.
+        host.send(Command::SilenceControlTo { to: member.id() });
+        host.send(Command::SetCloseToTray(false));
+        host.wait(|s| !s.settings.close_to_tray);
+
+        let mut moved = converged.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 7.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: moved,
+        });
+        host.wait(|s| s.layout.revision == converged.layout.revision + 1);
+
+        host.send(Command::LeaveRoom);
+        host.wait(|s| s.room == RoomState::Idle);
+        host.clock.advance(Duration::from_secs(4));
+        // Let a real tick pass; if the watch had survived it would now
+        // be past deadline and fire.
+        std::thread::sleep(Duration::from_millis(1200));
+        assert!(
+            !host
+                .snap()
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { .. }))
+        );
+    }
+
+    /// Hosting alone: the Sync applies locally and the report says so
+    /// (§P3b-A).
+    #[test]
+    fn layout_sync_alone_reports_zero_members() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let base = host.wait(|s| !s.layout.positions.is_empty());
+        let mut moved = base.layout.clone();
+        moved
+            .positions
+            .get_mut(&layout_device(host.id()))
+            .unwrap()
+            .x = 3.0;
+        host.send(Command::ReplaceLayout {
+            base_revision: base.layout.revision,
+            layout: moved,
+        });
+        let done = host.wait(|s| {
+            s.notices
+                .iter()
+                .any(|n| matches!(n, Notice::LayoutSynced { .. }))
+        });
+        assert!(
+            done.notices.contains(&Notice::LayoutSynced {
+                confirmed: 0,
+                total: 0,
+                unconfirmed: Vec::new()
+            }),
+            "{:?}",
+            done.notices
+        );
     }
 
     /// The host's layout comes back from `layouts.json` after a

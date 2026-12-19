@@ -319,7 +319,8 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::HostChanged { .. }
         | Notice::HostReclaimed { .. }
         | Notice::ControlRefused { .. }
-        | Notice::ControlBusy { .. } => Severity::Info,
+        | Notice::ControlBusy { .. }
+        | Notice::LayoutSynced { .. } => Severity::Info,
     }
 }
 
@@ -364,6 +365,24 @@ pub fn render_notice_text(notice: &Notice) -> String {
         }
         Notice::DisplaysUnavailable => {
             "Yoink couldn't see this PC's monitors, so other devices can't link to them. Check the display settings.".to_owned()
+        }
+        Notice::LayoutSynced {
+            confirmed,
+            total,
+            unconfirmed,
+        } => {
+            let device_word = |n: usize| if n == 1 { "device" } else { "devices" };
+            if *total == 0 {
+                "Layout saved — no other devices are online right now.".to_owned()
+            } else if unconfirmed.is_empty() {
+                format!("Layout synced to {} {}.", total, device_word(*total))
+            } else {
+                let names = unconfirmed.join(", ");
+                format!(
+                    "Layout synced to {confirmed} of {total} {} — {names} didn't confirm and will pick it up when back online.",
+                    device_word(*total)
+                )
+            }
         }
         Notice::NowHosting => {
             "You now host this room. Approve joins and arrange screens here.".to_owned()
@@ -470,6 +489,11 @@ mod tests {
                 peer_name: "Office PC".to_owned(),
             },
             Notice::RemoteSessionUnsupported,
+            Notice::LayoutSynced {
+                confirmed: 1,
+                total: 2,
+                unconfirmed: vec!["Office PC".to_owned()],
+            },
         ]
     }
 
@@ -505,6 +529,7 @@ mod tests {
             Notice::ControlBusy { .. } => 27,
             Notice::InputBlocked { .. } => 28,
             Notice::RemoteSessionUnsupported => 29,
+            Notice::LayoutSynced { .. } => 30,
         }
     }
 
@@ -548,7 +573,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 30);
+        assert_eq!(covered.len(), 31);
 
         let mut texts = HashSet::new();
         for notice in &notices {

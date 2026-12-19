@@ -286,6 +286,14 @@ pub enum Command {
         /// The peer whose queue is jammed.
         to: DeviceId,
     },
+    /// Test builds only: control messages to `to` are written nowhere,
+    /// as a peer whose app froze mid-room: the link stays up and the
+    /// roster keeps it online, but it answers nothing.
+    #[cfg(any(test, feature = "test-hooks"))]
+    SilenceControlTo {
+        /// The peer that never hears us again.
+        to: DeviceId,
+    },
     /// Test builds only: what this device advertises in the `Hello` of
     /// every later connection, so a test can stand in for an older build.
     #[cfg(any(test, feature = "test-hooks"))]
@@ -411,6 +419,18 @@ pub enum Notice {
     /// the edit or the new layout breaks a rule. Re-apply on the current
     /// [`Snapshot::layout`].
     LayoutUpdateRejected,
+    /// A [`Command::ReplaceLayout`] was applied here and sent to every
+    /// online member: how many confirmed it within the wait window, and
+    /// who did not. Members that went offline meanwhile are dropped
+    /// from the count; a member with no online peers sees `total` 0.
+    LayoutSynced {
+        /// Online members that confirmed the new layout.
+        confirmed: usize,
+        /// Online members the layout was sent to.
+        total: usize,
+        /// Display names of the members that did not confirm.
+        unconfirmed: Vec<String>,
+    },
     /// This device's monitors could not be enumerated, so other devices
     /// cannot see or link to them until enumeration succeeds again.
     DisplaysUnavailable,

@@ -33,7 +33,7 @@ use yoink_proto::{
 };
 
 use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
-use super::{Engine, HostLink, PendingPairing, Session, lock};
+use super::{Engine, HostLink, PendingPairing, PendingSync, SYNC_CONFIRM_MS, Session, lock};
 use crate::contract::{Event, Notice, RoomState, RoomTarget};
 use crate::layout::LayoutAction;
 use crate::layout_wire::{
@@ -608,9 +608,91 @@ impl Engine {
             return;
         }
         match self.layout.replace_layout(base_revision, layout) {
-            Ok(actions) => self.apply_layout(actions, 0),
+            Ok(actions) => {
+                self.apply_layout(actions, 0);
+                self.start_sync_watch();
+            }
             Err(_) => self.raise(Notice::LayoutUpdateRejected),
         }
+    }
+
+    /// The host just wrote a layout for the Sync button (§P3b-A): watch
+    /// for each online member's `LayoutAck` and report through
+    /// [`Notice::LayoutSynced`]. Engine-initiated syncs (catch-up,
+    /// auto-placement) are not watched.
+    fn start_sync_watch(&mut self) {
+        let expected: BTreeSet<DeviceId> = self.online_members();
+        if expected.is_empty() {
+            self.raise(Notice::LayoutSynced {
+                confirmed: 0,
+                total: 0,
+                unconfirmed: Vec::new(),
+            });
+            self.pending_sync = None;
+            return;
+        }
+        // A second Sync supersedes a watch still in flight: its newer
+        // revision is what the report should describe.
+        self.pending_sync = Some(PendingSync {
+            revision: self.layout.layout().revision,
+            confirmed: BTreeSet::new(),
+            deadline_ms: self.clock.now_ms().saturating_add(SYNC_CONFIRM_MS),
+            expected,
+        });
+    }
+
+    /// A member confirmed the watched revision: report and stop once
+    /// every expected member has acked.
+    pub(super) fn on_layout_ack(&mut self, sender: DeviceId, revision: u64) {
+        let Some(watch) = &mut self.pending_sync else {
+            return;
+        };
+        if watch.revision != revision || !watch.expected.contains(&sender) {
+            return;
+        }
+        watch.confirmed.insert(sender);
+        self.finish_sync_watch_if_done(false);
+    }
+
+    /// The watch completes once every still-online expected member has
+    /// confirmed; a member that went offline meanwhile is dropped from
+    /// the count. Past the deadline the stragglers are named.
+    pub(super) fn finish_sync_watch_if_done(&mut self, expired: bool) {
+        // An offline member can no longer confirm; it picks the layout
+        // up through catch-up when it is back.
+        let online = self.online_members();
+        let Some(watch) = &mut self.pending_sync else {
+            return;
+        };
+        watch.expected.retain(|m| online.contains(m));
+        if !watch.confirmed.is_superset(&watch.expected) && !expired {
+            return;
+        }
+        let Some(watch) = self.pending_sync.take() else {
+            return;
+        };
+        let unconfirmed: Vec<String> = watch
+            .expected
+            .difference(&watch.confirmed)
+            .filter_map(|id| self.member_name(*id))
+            .collect();
+        self.raise(Notice::LayoutSynced {
+            // A member can confirm and then drop before the watch
+            // finished; it no longer counts toward either side.
+            confirmed: watch.confirmed.intersection(&watch.expected).count(),
+            total: watch.expected.len(),
+            unconfirmed,
+        });
+    }
+
+    /// A roster member's display name for the sync report.
+    fn member_name(&self, id: DeviceId) -> Option<String> {
+        self.room.as_ref().and_then(|room| {
+            room.roster()
+                .iter()
+                .find(|m| m.device_id == id)
+                .map(|m| m.name.clone())
+        })
     }
 
     // ----- network events -----
@@ -794,8 +876,11 @@ impl Engine {
                         generation,
                         monitors,
                     } => self.on_display_report(peer, device, generation, monitors),
-                    ControlMessage::LayoutSync { layout, .. } => {
-                        self.on_layout_sync(peer, layout);
+                    ControlMessage::LayoutSync { revision, layout } => {
+                        self.on_layout_sync(peer, revision, layout);
+                    }
+                    ControlMessage::LayoutAck { revision } => {
+                        self.on_layout_ack(peer, revision);
                     }
                     msg => {
                         if let Some(room) = &mut self.room {
@@ -1369,6 +1454,17 @@ impl Engine {
         if lock(&self.discovery).prune_expired() {
             self.refresh_discovered();
         }
+        self.check_sync_watch();
+    }
+
+    /// Drives the Sync watch: drops gone members and reports the result
+    /// once everyone confirmed or the wait is over.
+    fn check_sync_watch(&mut self) {
+        let expired = self
+            .pending_sync
+            .as_ref()
+            .is_some_and(|w| self.clock.now_ms() >= w.deadline_ms);
+        self.finish_sync_watch_if_done(expired);
     }
 
     /// The room this device hosts; `None` unless hosting.
@@ -1502,6 +1598,9 @@ impl Engine {
             // Left Hosting: an in-flight probe dial that lands late
             // must not be adopted into a link we no longer want.
             self.probe_peers.clear();
+            // A Sync watch only makes sense on the host: the members
+            // now answer its successor (or nobody).
+            self.pending_sync = None;
         }
         // Our monitors are reported once per stint: on becoming the host
         // they feed back through the machine (which relays them to the
@@ -1557,6 +1656,12 @@ impl Engine {
     /// disconnect; the member reconnects and the rejoin resends the
     /// current state.
     fn send_control(&mut self, to: DeviceId, msg: ControlMessage) {
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            if self.silenced.contains(&to) {
+                return;
+            }
+        }
         #[cfg(any(test, feature = "test-hooks"))]
         let msg = self.tamper_outgoing(to, msg);
         let Some(session) = self.sessions.get(&to) else {
@@ -1713,8 +1818,9 @@ impl Engine {
 
     /// A `LayoutSync` arrived: a full layout replacement from the host.
     /// Accepted only while joined and only from the host; the machine
-    /// keeps the highest revision.
-    fn on_layout_sync(&mut self, sender: DeviceId, wire: yoink_proto::WireLayout) {
+    /// keeps the highest revision. Every adopted sync is acked so the
+    /// host's Sync button can report who has it (§P3b-A).
+    fn on_layout_sync(&mut self, sender: DeviceId, revision: u64, wire: yoink_proto::WireLayout) {
         if self.room_state() != RoomState::Joined
             || !self
                 .host_link
@@ -1736,6 +1842,11 @@ impl Engine {
         };
         let actions = self.layout.on_layout_sync(layout);
         self.apply_layout(actions, 0);
+        // Only an adopted sync counts: a stale one left our revision
+        // behind `revision`.
+        if self.layout.layout().revision >= revision {
+            self.send_control(sender, ControlMessage::LayoutAck { revision });
+        }
     }
 
     /// Carries out what the layout machine asked for. `report_generation`

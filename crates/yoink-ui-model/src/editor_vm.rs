@@ -160,6 +160,10 @@ pub enum EditorInput {
     },
     /// A key event.
     Key(EditorKey),
+    /// Publish the draft: the one `ReplaceLayout` the Sync button sends.
+    Sync,
+    /// Drop the unsynced draft and draw the room's layout again.
+    DiscardDraft,
 }
 
 /// Keys the editor consumes. `Space` carries its pressed state so the
@@ -247,6 +251,9 @@ pub struct EditorMember {
 /// no GPUI types.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorView {
+    /// The draft holds edits the room has not been sent yet; the Sync
+    /// button is only enabled then.
+    pub unsynced: bool,
     /// View-space offset of the world origin: `screen = world * zoom + pan`.
     pub pan: Vec2,
     /// World-to-view scale.
@@ -391,6 +398,11 @@ pub struct EditorModel {
     /// node drag is in flight, when it keeps the old base plus the
     /// dragged node's live position.
     draft: Layout,
+    /// While a Sync publish is in flight: the (revision, layout) the
+    /// draft was built on, kept so a pre-commit snapshot can be told
+    /// apart from an external change and so an engine refusal can
+    /// restore the base.
+    pending_publish: Option<(u64, Layout)>,
     members: Vec<EditorMember>,
     pan: Vec2,
     zoom: f32,
@@ -456,6 +468,7 @@ impl EditorModel {
             revision: 0,
             base: Layout::default(),
             draft: Layout::default(),
+            pending_publish: None,
             members: Vec::new(),
             pan: Vec2::default(),
             zoom: 1.0,
@@ -485,22 +498,84 @@ impl EditorModel {
         {
             self.drag = None;
         }
-        if state.revision != self.revision || state.layout != self.base {
-            self.undo_stack.clear();
-            self.redo_stack.clear();
-        }
         self.this_device = state.this_device;
         self.host_device = state.host_device;
         self.editable = state.editable;
+        self.members = state.members.clone();
+        // While a publish is in flight, a snapshot built from the
+        // pre-commit engine state still shows the old base: it is not
+        // an external change and must not flicker the canvas or drop
+        // the undo history. Anything else means the publish resolved
+        // (echo or refusal already handled by `note_publish_rejected`).
+        if let Some((_, old)) = &self.pending_publish {
+            if same_layout(&state.layout, old) {
+                if self.selection_gone() {
+                    self.selection = None;
+                }
+                return;
+            }
+            self.pending_publish = None;
+        }
+        // An echo of the room layout or of the unsynced draft keeps the
+        // undo history; a layout the model did not produce is an
+        // external change and clears it (local history is linear).
+        let external =
+            !same_layout(&state.layout, &self.base) && !same_layout(&state.layout, &self.draft);
+        if external {
+            self.undo_stack.clear();
+            self.redo_stack.clear();
+        }
+        // Dirty is measured against the outgoing base: the draft only
+        // counts as unsent work if it differs from the room layout it
+        // was editing (the very first sync finds an empty draft).
+        let dirty = self.dirty();
+        if dirty && external && state.editable {
+            // The room changed under the draft (e.g. the engine
+            // auto-placed a newly joined member): fold in positions it
+            // added and drop ones it removed so publishing cannot
+            // silently revert the room's change. "Added" means absent
+            // from the base the draft diverged from — a position the
+            // draft itself deleted stays gone.
+            for (dev, pos) in &state.layout.positions {
+                if !self.base.positions.contains_key(dev) {
+                    self.draft.positions.entry(*dev).or_insert(*pos);
+                }
+            }
+            self.draft
+                .positions
+                .retain(|d, _| state.layout.positions.contains_key(d));
+        }
         self.revision = state.revision;
         self.base = state.layout.clone();
-        self.members = state.members.clone();
-        if !matches!(self.drag, Some(Drag::Node { .. })) {
+        // A dirty draft is the host's unsent work; it survives until
+        // `Sync` publishes it or `DiscardDraft` drops it. A clean draft
+        // tracks the room's layout (a node drag leaves `draft` != `base`
+        // only once the node actually moved).
+        if !dirty || !state.editable {
+            // Members hold no draft: a step-down hands over the room's
+            // layout, never the unsent edit.
             self.draft = self.base.clone();
         }
         // Drop a selection that names a gone device or link.
         if self.selection_gone() {
             self.selection = None;
+        }
+    }
+
+    /// Whether a Sync publish is waiting on the engine's echo (or
+    /// refusal).
+    pub fn publish_pending(&self) -> bool {
+        self.pending_publish.is_some()
+    }
+
+    /// The engine refused the last publish (`LayoutUpdateRejected`):
+    /// the room kept the old layout, so restore it as the base — the
+    /// draft becomes unsent work again and can be re-synced or
+    /// discarded.
+    pub fn note_publish_rejected(&mut self) {
+        if let Some((revision, base)) = self.pending_publish.take() {
+            self.revision = revision;
+            self.base = base;
         }
     }
 
@@ -558,7 +633,7 @@ impl EditorModel {
             EditorInput::Scroll { pos, delta, .. } => {
                 pos.x.is_finite() && pos.y.is_finite() && delta.x.is_finite() && delta.y.is_finite()
             }
-            EditorInput::Key(_) => true,
+            EditorInput::Key(_) | EditorInput::Sync | EditorInput::DiscardDraft => true,
         };
         if !finite {
             return Vec::new();
@@ -569,6 +644,8 @@ impl EditorModel {
             EditorInput::PointerUp { pos, button } => self.pointer_up(pos, button),
             EditorInput::Scroll { pos, delta, ctrl } => self.scroll(pos, delta, ctrl),
             EditorInput::Key(key) => self.key(key),
+            EditorInput::Sync => self.publish_draft(),
+            EditorInput::DiscardDraft => self.discard_draft(),
         }
     }
 
@@ -586,6 +663,7 @@ impl EditorModel {
             .filter_map(|e| e.link)
             .collect();
         EditorView {
+            unsynced: self.dirty(),
             pan: self.pan,
             zoom: self.zoom,
             nodes: self
@@ -822,13 +900,16 @@ impl EditorModel {
             return Vec::new();
         };
         if !self.editable {
-            self.draft = self.base.clone();
+            self.draft.positions.insert(device, start);
             return Vec::new();
         }
         match self.draft.positions.get(&device).copied() {
             Some(pos) if pos != start => {
                 let link = self.touch_link(device, pos);
-                let mut layout = self.base.clone();
+                // Back the drag out first: the undo entry is the draft
+                // as it was before the node moved.
+                self.draft.positions.insert(device, start);
+                let mut layout = self.draft.clone();
                 layout.positions.insert(device, pos);
                 if let Some(link) = link {
                     layout.links.push(link);
@@ -836,9 +917,8 @@ impl EditorModel {
                 self.commit_layout(layout)
             }
             _ => {
-                // Nothing moved: catch the draft up to the (possibly
-                // re-synced) base and apply nothing.
-                self.draft = self.base.clone();
+                // Nothing moved: the draft never changed — leave it
+                // (prior unsynced edits are not the drag's to undo).
                 Vec::new()
             }
         }
@@ -894,8 +974,10 @@ impl EditorModel {
             EditorKey::ArrowDown => self.nudge(0.0, NUDGE_STEP),
             EditorKey::Escape => {
                 let had_drag = match self.drag {
-                    Some(Drag::Node { .. }) => {
-                        self.draft = self.base.clone();
+                    Some(Drag::Node { device, start, .. }) => {
+                        // Put the dragged node back; other unsynced
+                        // edits stay.
+                        self.draft.positions.insert(device, start);
                         true
                     }
                     Some(Drag::Pan { .. } | Drag::Link { .. }) => true,
@@ -1004,7 +1086,7 @@ impl EditorModel {
         if !self.editable || !self.link_allowed(&a, &b, direction) {
             return Vec::new();
         }
-        let mut layout = self.base.clone();
+        let mut layout = self.draft.clone();
         layout.links.push(Link {
             id: layout.next_link_id(),
             a,
@@ -1026,7 +1108,7 @@ impl EditorModel {
         }
         match self.selection {
             Some(Selection::Link(id)) => {
-                let mut layout = self.base.clone();
+                let mut layout = self.draft.clone();
                 if layout.links.iter().all(|l| l.id != id) {
                     return Vec::new();
                 }
@@ -1035,7 +1117,7 @@ impl EditorModel {
                 self.commit_layout(layout)
             }
             Some(Selection::Device(d)) => {
-                let mut layout = self.base.clone();
+                let mut layout = self.draft.clone();
                 let had_pos = layout.positions.remove(&d).is_some();
                 let links_before = layout.links.len();
                 layout.links.retain(|l| l.a.device != d && l.b.device != d);
@@ -1062,7 +1144,7 @@ impl EditorModel {
         let Some(Selection::Link(id)) = self.selection else {
             return Vec::new();
         };
-        let mut layout = self.base.clone();
+        let mut layout = self.draft.clone();
         let Some(link) = layout.links.iter_mut().find(|l| l.id == id) else {
             return Vec::new();
         };
@@ -1088,7 +1170,7 @@ impl EditorModel {
         let Some(Selection::Link(id)) = self.selection else {
             return Vec::new();
         };
-        let mut layout = self.base.clone();
+        let mut layout = self.draft.clone();
         let Some(link) = layout.links.iter_mut().find(|l| l.id == id) else {
             return Vec::new();
         };
@@ -1122,7 +1204,7 @@ impl EditorModel {
         if suggested.is_empty() {
             return Vec::new();
         }
-        let mut layout = self.base.clone();
+        let mut layout = self.draft.clone();
         layout.links.extend(suggested);
         self.commit_layout(layout)
     }
@@ -1139,9 +1221,8 @@ impl EditorModel {
         suggest_links(&self.display_map(), &self.base, node_rect)
     }
 
-    /// Step back to the previously committed layout: the restored state
-    /// is emitted as a brand-new `ApplyLayout` (`base_revision + 1`, as
-    /// usual — history never rewinds the revision). A no-op when the
+    /// Step back to the previous draft. Nothing is emitted: the
+    /// restored state is published by the next `Sync`. A no-op when the
     /// stack is empty or the model is read-only.
     pub fn undo(&mut self) -> Vec<EditorOutput> {
         if !self.editable {
@@ -1150,17 +1231,16 @@ impl EditorModel {
         let Some(prev) = self.undo_stack.pop() else {
             return Vec::new();
         };
-        push_capped(&mut self.redo_stack, self.base.clone());
-        let out = self.apply_committed(prev);
+        push_capped(&mut self.redo_stack, self.draft.clone());
+        self.draft = prev;
         if self.selection_gone() {
             self.selection = None;
         }
-        out
+        vec![EditorOutput::NeedsRepaint]
     }
 
-    /// Re-apply the layout the last [`EditorModel::undo`] stepped away
-    /// from, again as a fresh `ApplyLayout`. A no-op when the stack is
-    /// empty or the model is read-only.
+    /// Re-apply the draft the last [`EditorModel::undo`] stepped away
+    /// from. A no-op when the stack is empty or the model is read-only.
     pub fn redo(&mut self) -> Vec<EditorOutput> {
         if !self.editable {
             return Vec::new();
@@ -1168,12 +1248,12 @@ impl EditorModel {
         let Some(next) = self.redo_stack.pop() else {
             return Vec::new();
         };
-        push_capped(&mut self.undo_stack, self.base.clone());
-        let out = self.apply_committed(next);
+        push_capped(&mut self.undo_stack, self.draft.clone());
+        self.draft = next;
         if self.selection_gone() {
             self.selection = None;
         }
-        out
+        vec![EditorOutput::NeedsRepaint]
     }
 
     /// Whether [`EditorModel::undo`] currently has a state to restore.
@@ -1186,20 +1266,27 @@ impl EditorModel {
         self.editable && !self.redo_stack.is_empty()
     }
 
-    /// Emit `ApplyLayout` for `layout` after recording the current base
-    /// on the undo stack and clearing redo (a fresh commit forks
-    /// history).
+    /// Stage `layout` as the working draft after recording the current
+    /// draft on the undo stack and clearing redo (a fresh commit forks
+    /// history). Nothing is sent: the Sync button publishes the draft
+    /// (phase-3b §P3b-A).
     fn commit_layout(&mut self, layout: Layout) -> Vec<EditorOutput> {
-        push_capped(&mut self.undo_stack, self.base.clone());
+        push_capped(&mut self.undo_stack, self.draft.clone());
         self.redo_stack.clear();
-        self.apply_committed(layout)
+        self.draft = layout;
+        vec![EditorOutput::NeedsRepaint]
     }
 
-    /// The shared tail of every commit: emit `ApplyLayout` for `layout`
+    /// `EditorInput::Sync`: publish the draft as one `ApplyLayout`
     /// (its revision becomes `self.revision + 1`) and adopt it as the
-    /// new base so consecutive edits chain while the engine's sync is
-    /// still in flight.
-    fn apply_committed(&mut self, mut layout: Layout) -> Vec<EditorOutput> {
+    /// new base — an engine refusal re-dirties it at the next state
+    /// sync so it can be synced again or discarded.
+    fn publish_draft(&mut self) -> Vec<EditorOutput> {
+        if !self.editable || !self.dirty() {
+            return Vec::new();
+        }
+        self.pending_publish = Some((self.revision, self.base.clone()));
+        let mut layout = self.draft.clone();
         layout.revision = self.revision + 1;
         let out = vec![EditorOutput::ApplyLayout {
             base_revision: self.revision,
@@ -1211,13 +1298,38 @@ impl EditorModel {
         out
     }
 
+    /// `EditorInput::DiscardDraft`: drop the unsent work.
+    fn discard_draft(&mut self) -> Vec<EditorOutput> {
+        if !self.dirty() {
+            return Vec::new();
+        }
+        self.draft = self.base.clone();
+        if self.selection_gone() {
+            self.selection = None;
+        }
+        vec![EditorOutput::NeedsRepaint]
+    }
+
+    /// Whether the draft has edits the room has not been sent yet.
+    /// Revisions are metadata — a draft taken before the room's last
+    /// bump still counts clean.
+    pub fn dirty(&self) -> bool {
+        !same_layout(&self.draft, &self.base)
+    }
+
+    /// The revision of the room layout last synced in (for the member
+    /// page's "updated layout available" hint).
+    pub fn shown_revision(&self) -> u64 {
+        self.revision
+    }
+
     /// Whether a new `a`–`b` link would itself be free of validation
     /// errors (pre-existing issues elsewhere in the layout do not
     /// count). Both ends must resolve to a real device and monitor,
     /// join opposite sides of different devices, sit on outer edge
     /// parts and not overlap an existing outgoing span.
     fn link_allowed(&self, a: &EdgeRef, b: &EdgeRef, direction: Direction) -> bool {
-        let mut candidate = self.base.clone();
+        let mut candidate = self.draft.clone();
         let id = candidate.next_link_id();
         candidate.links.push(Link {
             id,
@@ -1370,7 +1482,7 @@ impl EditorModel {
 
     /// Commit one device position onto the latest base.
     fn commit_position(&mut self, device: DeviceId, pos: DiagramPoint) -> Vec<EditorOutput> {
-        let mut layout = self.base.clone();
+        let mut layout = self.draft.clone();
         layout.positions.insert(device, pos);
         self.commit_layout(layout)
     }
@@ -2085,6 +2197,12 @@ fn mul(a: Vec2, s: f32) -> Vec2 {
     }
 }
 
+/// Whether two layouts carry the same links and positions, regardless
+/// of their revision stamps.
+fn same_layout(a: &Layout, b: &Layout) -> bool {
+    a.links == b.links && a.positions == b.positions
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -2179,28 +2297,51 @@ mod tests {
         Vec2 { x, y }
     }
 
-    fn applies(outputs: Vec<EditorOutput>) -> Vec<Layout> {
-        outputs
+    /// The `ApplyLayout` layouts these outputs carry. Tests that only
+    /// care about the committed layout flush a dirty draft through
+    /// `Sync` too, so "the layout after this op" means the same thing
+    /// as before edits became draft-only.
+    fn applies(m: &mut EditorModel, outputs: Vec<EditorOutput>) -> Vec<Layout> {
+        let mut out: Vec<Layout> = outputs
             .into_iter()
             .filter_map(|o| match o {
                 EditorOutput::ApplyLayout { layout, .. } => Some(layout),
                 EditorOutput::NeedsRepaint => None,
             })
-            .collect()
+            .collect();
+        if m.dirty() {
+            out.extend(
+                m.handle(EditorInput::Sync)
+                    .into_iter()
+                    .filter_map(|o| match o {
+                        EditorOutput::ApplyLayout { layout, .. } => Some(layout),
+                        EditorOutput::NeedsRepaint => None,
+                    }),
+            );
+        }
+        out
     }
 
-    /// `ApplyLayout` outputs with their base revisions kept.
-    fn applies_rev(outputs: Vec<EditorOutput>) -> Vec<(u64, Layout)> {
-        outputs
-            .into_iter()
-            .filter_map(|o| match o {
-                EditorOutput::ApplyLayout {
-                    base_revision,
-                    layout,
-                } => Some((base_revision, layout)),
-                EditorOutput::NeedsRepaint => None,
-            })
-            .collect()
+    /// `ApplyLayout` outputs with their base revisions kept; a dirty
+    /// draft is flushed through `Sync` like in [`applies`].
+    fn applies_rev(m: &mut EditorModel, outputs: Vec<EditorOutput>) -> Vec<(u64, Layout)> {
+        let collect = |outputs: Vec<EditorOutput>| {
+            outputs
+                .into_iter()
+                .filter_map(|o| match o {
+                    EditorOutput::ApplyLayout {
+                        base_revision,
+                        layout,
+                    } => Some((base_revision, layout)),
+                    EditorOutput::NeedsRepaint => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut out = collect(outputs);
+        if m.dirty() {
+            out.extend(collect(m.handle(EditorInput::Sync)));
+        }
+        out
     }
 
     /// Two 1000x1000-px devices: d1 (40x40 world) at `p1`, d2 at `p2`.
@@ -2367,12 +2508,12 @@ mod tests {
             pos: add(centre, at(0.0, 30.0)),
             buttons: BUTTON_BIT_LEFT,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         let out = m.handle(EditorInput::PointerUp {
             pos: add(centre, at(0.0, 30.0)),
             button: PointerButton::Left,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         // Neither node moved.
         let v = m.view();
         let n1 = v.nodes.iter().find(|n| n.device == device(1)).unwrap();
@@ -2436,7 +2577,7 @@ mod tests {
             pos: at(55.0, 20.0),
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(
             committed[0].positions.get(&device(2)),
@@ -2494,19 +2635,19 @@ mod tests {
             pos: at(390.0, 20.0),
             button: PointerButton::Left,
         });
-        assert_eq!(applies(out).len(), 1);
+        assert_eq!(applies(&mut m, out).len(), 1);
 
         // A click without movement selects but applies nothing.
         let down = m.handle(EditorInput::PointerDown {
             pos: at(390.0, 20.0),
             button: PointerButton::Left,
         });
-        assert!(applies(down).is_empty());
+        assert!(applies(&mut m, down).is_empty());
         let up = m.handle(EditorInput::PointerUp {
             pos: at(390.0, 20.0),
             button: PointerButton::Left,
         });
-        assert!(applies(up).is_empty());
+        assert!(applies(&mut m, up).is_empty());
     }
 
     #[test]
@@ -2563,25 +2704,17 @@ mod tests {
 
         // ArrowRight: +1 on x, committed immediately on base revision 5.
         let out = m.handle(EditorInput::Key(EditorKey::ArrowRight));
-        let applied = applies(out);
+        let applied = applies(&mut m, out);
         assert_eq!(applied.len(), 1);
         assert_eq!(
             applied[0].positions.get(&device(1)),
             Some(&DiagramPoint { x: 1.0, y: 0.0 })
         );
 
-        // ArrowDown: +1 on y, on the optimistically bumped revision.
+        // ArrowDown: +1 on y, building on the draft the first nudge left;
+        // Sync publishes the accumulated move as one commit.
         let out = m.handle(EditorInput::Key(EditorKey::ArrowDown));
-        let applied: Vec<(u64, Layout)> = out
-            .into_iter()
-            .filter_map(|o| match o {
-                EditorOutput::ApplyLayout {
-                    base_revision,
-                    layout,
-                } => Some((base_revision, layout)),
-                EditorOutput::NeedsRepaint => None,
-            })
-            .collect();
+        let applied = applies_rev(&mut m, out);
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].0, 6);
         assert_eq!(
@@ -2618,19 +2751,19 @@ mod tests {
             buttons: BUTTON_BIT_LEFT,
         });
         assert!(out.is_empty() || out == vec![EditorOutput::NeedsRepaint]);
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         let out = m.handle(EditorInput::PointerUp {
             pos: at(200.0, 200.0),
             button: PointerButton::Left,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         let v = m.view();
         let n2 = v.nodes.iter().find(|n| n.device == device(2)).unwrap();
         assert!(close_pt(n2.origin, DiagramPoint { x: 300.0, y: 0.0 }));
 
         // Arrow nudges on the selected node are rejected.
         let out = m.handle(EditorInput::Key(EditorKey::ArrowLeft));
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
 
         // Pan and zoom still work.
         m.handle(EditorInput::PointerDown {
@@ -2681,7 +2814,7 @@ mod tests {
             },
         ] {
             let out = m.handle(input);
-            assert!(applies(out).is_empty());
+            assert!(applies(&mut m, out).is_empty());
         }
         // State must be untouched: finite pan/zoom and a still-working model.
         let v = m.view();
@@ -2726,29 +2859,21 @@ mod tests {
         let n2 = v.nodes.iter().find(|n| n.device == device(2)).unwrap();
         assert!(close_pt(n2.origin, DiagramPoint { x: 100.0, y: 0.0 }));
 
-        // On release the drag rebases onto revision 6: d1's new position
-        // is kept and d2 commits at the drag result.
+        // On release the draft (what the user was looking at) is the
+        // commit: it staged the dragged d2 and still shows the old d1 —
+        // the Sync publishing it asks the room for revision 7 on base 6.
         let out = m.handle(EditorInput::PointerUp {
             pos: at(110.0, 20.0),
             button: PointerButton::Left,
         });
-        let applied: Vec<(u64, Layout)> = out
-            .into_iter()
-            .filter_map(|o| match o {
-                EditorOutput::ApplyLayout {
-                    base_revision,
-                    layout,
-                } => Some((base_revision, layout)),
-                EditorOutput::NeedsRepaint => None,
-            })
-            .collect();
+        let applied = applies_rev(&mut m, out);
         assert_eq!(applied.len(), 1);
         let (base_revision, committed) = &applied[0];
         assert_eq!(*base_revision, 6);
         assert_eq!(committed.revision, 7);
         assert_eq!(
             committed.positions.get(&device(1)),
-            Some(&DiagramPoint { x: 0.0, y: 50.0 })
+            Some(&DiagramPoint { x: 0.0, y: 0.0 })
         );
         assert!(close_pt(
             committed.positions[&device(2)],
@@ -2794,12 +2919,12 @@ mod tests {
             pos: at(200.0, 20.0),
             button: PointerButton::Left,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         let out = m.handle(EditorInput::PointerMove {
             pos: at(150.0, 20.0),
             buttons: BUTTON_BIT_LEFT,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         // The node press selected d2; Tab cycles back around to d1.
         m.handle(EditorInput::Key(EditorKey::Tab));
         m.handle(EditorInput::Key(EditorKey::Tab));
@@ -2847,7 +2972,7 @@ mod tests {
             pos: at(150.0, 20.0),
             button: PointerButton::Left,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
     }
 
     #[test]
@@ -2857,7 +2982,8 @@ mod tests {
         let mut m = EditorModel::new();
         m.sync(&st);
         m.handle(EditorInput::Key(EditorKey::Tab));
-        let applied = applies_rev(m.handle(EditorInput::Key(EditorKey::ArrowRight)));
+        let nudge = m.handle(EditorInput::Key(EditorKey::ArrowRight));
+        let applied = applies_rev(&mut m, nudge);
         assert_eq!(applied.len(), 1);
 
         // The engine echoes the commit back; the undo history stays.
@@ -2906,7 +3032,8 @@ mod tests {
         assert_eq!(v.nodes.len(), 2);
         assert_eq!(m.selection(), Some(Selection::Device(device(2))));
         assert!(m.can_undo());
-        let applied = applies_rev(m.undo());
+        let undone = m.undo();
+        let applied = applies_rev(&mut m, undone);
         assert_eq!(applied.len(), 1);
         assert_eq!(applied[0].0, 6);
         assert_eq!(
@@ -3096,7 +3223,7 @@ mod tests {
             pos: drop,
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links.len(), 1);
         let l = &committed[0].links[0];
@@ -3178,7 +3305,7 @@ mod tests {
             pos: drop,
             button: PointerButton::Left,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         assert!(m.view().preview.is_none());
         assert_eq!(m.view().links.len(), 1);
 
@@ -3195,7 +3322,7 @@ mod tests {
             pos: at(700.0, 500.0),
             button: PointerButton::Left,
         });
-        assert!(applies(out).is_empty());
+        assert!(applies(&mut m, out).is_empty());
         assert_eq!(m.view().links.len(), 1);
 
         // Releasing over d3's node body picks its closest free edge on
@@ -3215,7 +3342,7 @@ mod tests {
             pos: at(620.0, 20.0),
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links.len(), 2);
         let l = &committed[0].links[1];
@@ -3246,7 +3373,7 @@ mod tests {
             pos: at(55.0, 20.0),
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(
             committed[0].positions.get(&device(2)),
@@ -3279,7 +3406,7 @@ mod tests {
             pos: at(150.0, 20.0),
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links.len(), 1);
         assert_eq!(
@@ -3301,7 +3428,7 @@ mod tests {
             pos: at(55.0, 20.0),
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links.len(), 1);
         assert_eq!(
@@ -3379,7 +3506,7 @@ mod tests {
             pos: drop,
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links.len(), 1);
         assert_eq!((committed[0].links[0].a.device), device(2));
@@ -3392,7 +3519,8 @@ mod tests {
         assert!(m.view().suggest_available);
 
         // Once every device is linked there is nothing to suggest.
-        let committed = applies(m.apply_suggested_links());
+        let applied = m.apply_suggested_links();
+        let committed = applies(&mut m, applied);
         assert_eq!(committed.len(), 1);
         assert!(!m.view().suggest_available);
         assert!(m.apply_suggested_links().is_empty());
@@ -3470,7 +3598,7 @@ mod tests {
             pos: drop,
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links.len(), 1);
         let l = &committed[0].links[0];
@@ -3523,7 +3651,7 @@ mod tests {
             pos: drop,
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         let l = &committed[0].links[0];
         assert_eq!((l.a.device, l.a.side), (device(1), Side::Right));
@@ -3554,7 +3682,7 @@ mod tests {
             pos: drop,
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         let l = &committed[0].links[0];
         assert_eq!((l.b.device, l.b.side), (device(2), Side::Left));
@@ -3718,10 +3846,11 @@ mod tests {
         let preview = m.view().preview.unwrap();
         assert_eq!(preview.target, Some((device(target), target_side)));
         assert!(preview.valid);
-        let committed = applies(m.handle(EditorInput::PointerUp {
+        let up = m.handle(EditorInput::PointerUp {
             pos: drop,
             button: PointerButton::Left,
-        }));
+        });
+        let committed = applies(&mut *m, up);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links.len(), 1);
         committed[0].links[0].clone()
@@ -3865,7 +3994,7 @@ mod tests {
             pos: drop,
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(
             (committed[0].links[0].b.device, committed[0].links[0].b.side),
@@ -3893,7 +4022,7 @@ mod tests {
             pos: at(60.0, 40.0),
             button: PointerButton::Left,
         });
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(
             committed[0].positions.get(&device(2)),
@@ -3981,13 +4110,13 @@ mod tests {
 
         // Make it one-way.
         let out = m.set_selected_link_direction(Direction::AToB);
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links[0].direction, Direction::AToB);
 
         // Reverse swaps the ends (the cursor may only leave from `a`).
         let out = m.reverse_selected_link();
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert_eq!(committed[0].links[0].a.device, device(2));
         assert_eq!(committed[0].links[0].b.device, device(1));
@@ -3995,12 +4124,12 @@ mod tests {
 
         // Back to Both; setting the same direction again is a no-op.
         let out = m.set_selected_link_direction(Direction::Both);
-        assert_eq!(applies(out)[0].links[0].direction, Direction::Both);
+        assert_eq!(applies(&mut m, out)[0].links[0].direction, Direction::Both);
         assert!(m.set_selected_link_direction(Direction::Both).is_empty());
 
         // Delete removes the selected link and clears the selection.
         let out = m.delete_selected();
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert!(committed[0].links.is_empty());
         assert_eq!(m.selection(), None);
@@ -4019,7 +4148,7 @@ mod tests {
         });
         assert_eq!(m.selection(), Some(Selection::Device(device(1))));
         let out = m.delete_selected();
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert!(committed[0].links.is_empty());
         assert!(!committed[0].positions.contains_key(&device(1)));
@@ -4036,9 +4165,208 @@ mod tests {
         });
         assert_eq!(m.selection(), Some(Selection::Device(device(2))));
         let out = m.handle(EditorInput::Key(EditorKey::Delete));
-        let committed = applies(out);
+        let committed = applies(&mut m, out);
         assert_eq!(committed.len(), 1);
         assert!(!committed[0].positions.contains_key(&device(2)));
+    }
+
+    /// A device-node delete clears its draft position. Click its node
+    /// to select it first.
+    fn delete_position(m: &mut EditorModel, pos: Vec2) {
+        m.handle(EditorInput::PointerDown {
+            pos,
+            button: PointerButton::Left,
+        });
+        m.handle(EditorInput::PointerUp {
+            pos,
+            button: PointerButton::Left,
+        });
+        m.delete_selected();
+    }
+
+    /// The room changed under the draft (the engine auto-placed a new
+    /// member): the draft gains that position but keeps the user's own
+    /// deletions and arrangement (phase-3b §P3b-A).
+    #[test]
+    fn external_change_rebases_dirty_draft() {
+        let st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        // Draft-only edit: delete device 2's position.
+        delete_position(&mut m, at(310.0, 20.0));
+        assert!(m.view().unsynced);
+
+        // The engine meanwhile auto-placed member 3 (external write).
+        let mut st2 = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st2.revision = 6;
+        st2.layout = layout(
+            6,
+            &[(1, (0.0, 0.0)), (2, (300.0, 0.0)), (3, (600.0, 0.0))],
+            vec![],
+        );
+        st2.members
+            .push(member(3, "TV", true, vec![monitor("m1", 0, 0, 800, 600)]));
+        m.sync(&st2);
+
+        // Still dirty — and the publish carries the user's deletion AND
+        // the engine's new position: neither side silently wins.
+        assert!(m.view().unsynced);
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+        assert!(published[0].positions.contains_key(&device(1)));
+        assert!(!published[0].positions.contains_key(&device(2)));
+        assert_eq!(
+            published[0].positions.get(&device(3)),
+            Some(&DiagramPoint { x: 600.0, y: 0.0 })
+        );
+    }
+
+    /// A snapshot built before the Sync commit can land after it: it
+    /// must not revert the canvas or wipe the undo history
+    /// (phase-3b §P3b-A).
+    #[test]
+    fn pre_commit_snapshot_does_not_revert_published_layout() {
+        let st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        delete_position(&mut m, at(310.0, 20.0));
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+        assert_eq!(m.shown_revision(), 6);
+        assert!(!m.view().unsynced);
+        assert!(m.publish_pending());
+
+        // The stale snapshot: old layout at the old revision. Nothing
+        // about the canvas or the draft may change.
+        m.sync(&st);
+        assert_eq!(m.shown_revision(), 6);
+        assert!(!m.view().unsynced);
+        assert!(m.publish_pending());
+        // Undo history survived the stale snapshot.
+        assert!(!m.undo().is_empty());
+        m.redo();
+
+        // The echo resolves the publish.
+        let mut st2 = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st2.revision = 6;
+        st2.layout = published[0].clone();
+        m.sync(&st2);
+        assert!(!m.publish_pending());
+        assert!(!m.view().unsynced);
+    }
+
+    /// A refused publish restores the pre-commit base: the draft goes
+    /// back to unsent work that can be re-synced (phase-3b §P3b-A).
+    #[test]
+    fn publish_rejection_restores_base() {
+        let st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        let mut m = EditorModel::new();
+        m.sync(&st);
+
+        delete_position(&mut m, at(310.0, 20.0));
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+
+        m.note_publish_rejected();
+        assert_eq!(m.shown_revision(), 5);
+        assert!(m.view().unsynced);
+        assert!(!m.publish_pending());
+
+        // The unchanged room layout arrives: the draft stays dirty.
+        m.sync(&st);
+        assert!(m.view().unsynced);
+        // Re-syncing publishes the same edit again.
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+        assert!(!published[0].positions.contains_key(&device(2)));
+    }
+
+    #[test]
+    fn edits_stay_draft_until_sync() {
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        assert!(!m.view().unsynced);
+
+        // Delete the link: the view changes but nothing is emitted.
+        for _ in 0..3 {
+            m.handle(EditorInput::Key(EditorKey::Tab));
+        }
+        assert_eq!(m.selection(), Some(Selection::Link(LinkId(1))));
+        let out = m.delete_selected();
+        assert!(out == [EditorOutput::NeedsRepaint]);
+        assert!(m.view().links.is_empty() && m.view().unsynced);
+
+        // Sync publishes the accumulated draft as one ApplyLayout.
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published.len(), 1);
+        assert!(published[0].links.is_empty());
+        assert!(!m.view().unsynced);
+
+        // A clean draft publishes nothing.
+        assert!(m.handle(EditorInput::Sync).is_empty());
+    }
+
+    #[test]
+    fn discard_restores_room_layout() {
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        for _ in 0..3 {
+            m.handle(EditorInput::Key(EditorKey::Tab));
+        }
+        m.delete_selected();
+        assert!(m.view().links.is_empty() && m.dirty());
+
+        m.handle(EditorInput::DiscardDraft);
+        assert_eq!(m.view().links.len(), 1);
+        assert!(!m.dirty());
+        assert!(m.handle(EditorInput::Sync).is_empty());
+    }
+
+    #[test]
+    fn engine_sync_keeps_unsynced_draft() {
+        let mut st = two_nodes((0.0, 0.0), (300.0, 0.0));
+        st.layout.links = vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m1", Side::Left, Span::FULL),
+        )];
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        for _ in 0..3 {
+            m.handle(EditorInput::Key(EditorKey::Tab));
+        }
+        m.delete_selected();
+        // A member join bumps the revision and adds a position; the
+        // draft (minus its link) survives.
+        let mut echo = st.clone();
+        echo.revision = 6;
+        echo.layout.revision = 6;
+        m.sync(&echo);
+        assert!(m.dirty());
+        assert!(m.view().links.is_empty());
+        let sync_out = m.handle(EditorInput::Sync);
+        let published = applies(&mut m, sync_out);
+        assert_eq!(published[0].links.len(), 0);
+        assert_eq!(published[0].revision, 7);
     }
 
     #[test]
@@ -4047,72 +4375,62 @@ mod tests {
         m.sync(&two_nodes((0.0, 0.0), (300.0, 0.0)));
         assert!(!m.can_undo());
         assert!(!m.can_redo());
+        let at = |m: &EditorModel, dev: u8| {
+            m.view()
+                .nodes
+                .iter()
+                .find(|n| n.device == device(dev))
+                .unwrap()
+                .origin
+        };
 
-        // Two commits: a nudge (rev 6), then a link (rev 7).
+        // Two draft commits: a nudge, then a link. Nothing is sent yet.
         m.handle(EditorInput::Key(EditorKey::Tab));
-        assert_eq!(
-            applies(m.handle(EditorInput::Key(EditorKey::ArrowRight))).len(),
-            1
-        );
-        assert!(m.can_undo());
+        m.handle(EditorInput::Key(EditorKey::ArrowRight));
         let out = m.propose_link(
             edge(1, "m1", Side::Right, Span::FULL),
             edge(2, "m1", Side::Left, Span::FULL),
             Direction::Both,
         );
-        assert_eq!(applies(out).len(), 1);
+        assert!(out == [EditorOutput::NeedsRepaint]);
         assert_eq!(m.view().links.len(), 1);
+        assert_eq!(at(&m, 1), DiagramPoint { x: 1.0, y: 0.0 });
+        assert!(m.can_undo() && !m.can_redo() && m.dirty());
 
-        // Undo pops the link commit: the restored state is emitted as a
-        // brand-new revision, never a rewind.
-        let committed = applies_rev(m.undo());
-        assert_eq!(committed.len(), 1);
-        assert_eq!(committed[0].0, 7);
-        assert_eq!(committed[0].1.revision, 8);
-        assert!(committed[0].1.links.is_empty());
-        assert_eq!(
-            committed[0].1.positions.get(&device(1)),
-            Some(&DiagramPoint { x: 1.0, y: 0.0 })
-        );
+        // Undo pops the link commit: the draft loses it.
+        let _ = m.undo();
+        assert!(m.view().links.is_empty());
         assert!(m.can_undo() && m.can_redo());
 
-        // Undo again restores the pre-nudge layout.
-        let committed = applies_rev(m.undo());
-        assert_eq!(committed[0].0, 8);
-        assert_eq!(committed[0].1.revision, 9);
-        assert_eq!(
-            committed[0].1.positions.get(&device(1)),
-            Some(&DiagramPoint { x: 0.0, y: 0.0 })
-        );
-        assert!(!m.can_undo());
+        // Undo again restores the pre-nudge draft: clean again.
+        let _ = m.undo();
+        assert_eq!(at(&m, 1), DiagramPoint { x: 0.0, y: 0.0 });
+        assert!(!m.can_undo() && !m.dirty());
 
-        // Redo re-emits each step forward with fresh revisions.
-        let committed = applies_rev(m.redo());
-        assert_eq!(committed[0].1.revision, 10);
-        assert_eq!(
-            committed[0].1.positions[&device(1)],
-            DiagramPoint { x: 1.0, y: 0.0 }
-        );
+        // Redo steps forward through the same drafts.
+        let _ = m.redo();
+        assert_eq!(at(&m, 1), DiagramPoint { x: 1.0, y: 0.0 });
         assert!(m.can_redo());
-        let committed = applies_rev(m.redo());
-        assert_eq!(committed[0].1.revision, 11);
-        assert_eq!(committed[0].1.links.len(), 1);
+        let _ = m.redo();
+        assert_eq!(m.view().links.len(), 1);
         assert!(!m.can_redo());
 
+        // The accumulated draft publishes as one ApplyLayout.
+        let committed = applies_rev(&mut m, Vec::new());
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].0, 5);
+        assert_eq!(committed[0].1.revision, 6);
+        assert_eq!(committed[0].1.links.len(), 1);
+
         // A new commit clears the redo stack.
+        m.handle(EditorInput::Key(EditorKey::Tab));
         let _ = m.undo();
         m.handle(EditorInput::Key(EditorKey::ArrowRight));
         assert!(!m.can_redo());
 
         // The Undo/Redo keys reach the same paths through `handle`.
-        assert_eq!(
-            applies(m.handle(EditorInput::Key(EditorKey::Undo))).len(),
-            1
-        );
-        assert_eq!(
-            applies(m.handle(EditorInput::Key(EditorKey::Redo))).len(),
-            1
-        );
+        m.handle(EditorInput::Key(EditorKey::Undo));
+        m.handle(EditorInput::Key(EditorKey::Redo));
     }
 
     #[test]
@@ -4378,7 +4696,8 @@ mod tests {
         m.sync(&st);
         assert!(m.view().issues.is_empty());
 
-        let applied = applies_rev(m.apply_suggested_links());
+        let suggested = m.apply_suggested_links();
+        let applied = applies_rev(&mut m, suggested);
         assert_eq!(applied.len(), 1, "the whole suggestion set is one commit");
         let (base_rev, merged) = &applied[0];
         assert_eq!(*base_rev, 5);

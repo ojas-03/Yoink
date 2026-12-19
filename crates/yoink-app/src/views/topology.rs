@@ -380,6 +380,40 @@ impl YoinkView {
                     })),
             );
         }
+        // The host's draft reaches the room only through Sync (the one
+        // ReplaceLayout); Discard drops unsent edits. Members pull the
+        // newest room layout with Refresh — the hint flags when the
+        // room is ahead of what the page shows.
+        if editable {
+            toolbar = toolbar
+                .child(
+                    Button::new("layout-discard", "Discard")
+                        .variant(ButtonVariant::Secondary)
+                        .disabled(!view.unsynced)
+                        .on_press(cx.listener(|this, _: &(), _, cx| {
+                            this.dispatch_editor(EditorInput::DiscardDraft, cx);
+                        })),
+                )
+                .child(
+                    Button::new("layout-sync", "Sync")
+                        .disabled(!view.unsynced)
+                        .on_press(cx.listener(|this, _: &(), _, cx| {
+                            this.dispatch_editor(EditorInput::Sync, cx);
+                        })),
+                );
+        } else {
+            if self.editor_state.revision > self.editor.shown_revision() {
+                toolbar = toolbar.child(muted("A newer layout is available"));
+            }
+            toolbar = toolbar.child(
+                Button::new("layout-refresh", "Refresh")
+                    .variant(ButtonVariant::Secondary)
+                    .on_press(cx.listener(|this, _: &(), _, cx| {
+                        this.editor.sync(&this.editor_state);
+                        cx.notify();
+                    })),
+            );
+        }
         toolbar = toolbar.child(
             Button::new("topology-fit", "Fit to view")
                 .variant(ButtonVariant::Secondary)
