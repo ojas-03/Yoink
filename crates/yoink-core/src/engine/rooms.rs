@@ -26,8 +26,8 @@ use yoink_net::pairing::{HostPairingGate, PairingCode, PairingError};
 use yoink_net::trust::TrustedPeer;
 use yoink_platform::DisplaysError;
 use yoink_proto::{
-    CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion, RoomId,
-    WireDeviceInfo, WireMember, check_layout,
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion,
+    RoomId, WireDeviceInfo, WireMember, check_layout,
 };
 
 use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
@@ -597,9 +597,20 @@ impl Engine {
                 addrs,
                 capabilities,
             } => {
-                if self.is_current(&peer, stable_id)
-                    && let Some(room) = &mut self.room
-                {
+                if !self.is_current(&peer, stable_id) {
+                    return;
+                }
+                if let Some(session) = self.sessions.get_mut(&peer) {
+                    session.capabilities = capabilities;
+                }
+                if let Some(room) = &mut self.room {
+                    if self
+                        .host_link
+                        .as_ref()
+                        .is_some_and(|link| link.host == peer)
+                    {
+                        room.set_host_link_up(true);
+                    }
                     let actions = room.on_control_connected(peer, addrs, capabilities);
                     self.apply(actions);
                 }
@@ -799,7 +810,14 @@ impl Engine {
                     return;
                 };
                 let (writer, outbox) = mpsc::channel(net::WRITER_QUEUE);
-                self.sessions.insert(peer, Session { stable_id, writer });
+                self.sessions.insert(
+                    peer,
+                    Session {
+                        stable_id,
+                        writer,
+                        capabilities: Capabilities::default(),
+                    },
+                );
                 tokio::spawn(net::control_session(
                     conn,
                     direction,
@@ -907,6 +925,13 @@ impl Engine {
             link.redialer.resume();
         }
         if let Some(room) = &mut self.room {
+            if self
+                .host_link
+                .as_ref()
+                .is_some_and(|link| link.host == peer)
+            {
+                room.set_host_link_up(false);
+            }
             let actions = room.on_peer_disconnected(peer);
             self.apply(actions);
         }
@@ -940,6 +965,66 @@ impl Engine {
             forward,
             _addrs: addrs_tx,
         });
+    }
+
+    /// Points the host link at `host` — a succession candidate, the old
+    /// host again or a `HostIs` hint (ADR 0009 §1.6): the old redialer is
+    /// dropped, a new one pins `cert_fp`, and a link that already stands
+    /// is used at once. The member's layout machine is told the host
+    /// changed so the next `LayoutSync` wins at any revision (§1.8).
+    fn retarget_host_link(
+        &mut self,
+        host: DeviceId,
+        cert_fp: CertFingerprint,
+        addrs: Vec<SocketAddr>,
+    ) {
+        let existing = self.links.get(&host).map(|conn| {
+            (
+                conn.remote_addr,
+                self.sessions
+                    .get(&host)
+                    .map(|session| session.capabilities)
+                    .unwrap_or_default(),
+            )
+        });
+        self.start_host_link(host, cert_fp, addrs);
+        self.layout.on_host_changed();
+        if let Some((addr, caps)) = existing
+            && let Some(room) = &mut self.room
+        {
+            let actions = room.on_control_connected(host, vec![addr], caps);
+            self.apply(actions);
+        }
+    }
+
+    /// The room machine promoted this device to host (ADR 0009 §1.7): it
+    /// takes over with a fresh pairing gate and writes the layout it
+    /// already holds — the layout history carries on, nothing is
+    /// restored. Every other member starts offline on the display map
+    /// too, so a rejoining member's fresh report is always heard, and
+    /// every rejoiner gets the full catch-up again.
+    fn on_promoted(&mut self) {
+        match HostPairingGate::new(Arc::clone(&self.clock)) {
+            Ok(gate) => self.gate = Some(Arc::new(Mutex::new(gate))),
+            Err(e) => {
+                tracing::error!(error = %e, "no pairing code could be drawn");
+                self.raise(Notice::ProtocolError);
+            }
+        }
+        let own = self
+            .identity
+            .as_ref()
+            .map(yoink_net::identity::DeviceIdentity::device_id);
+        if let Some(room) = &self.room {
+            for member in room.roster() {
+                if Some(member.device_id) != own {
+                    self.layout
+                        .on_member_offline(layout_device(member.device_id));
+                }
+            }
+        }
+        self.catchup_sent.clear();
+        self.persist_layout();
     }
 
     /// Stores a paired device in the trust store (keeping an earlier
@@ -1043,6 +1128,12 @@ impl Engine {
                     fp_prefix,
                 }),
                 RoomAction::SaveRoom(saved) => self.save_room(saved),
+                RoomAction::Promoted => self.on_promoted(),
+                RoomAction::RetargetHost {
+                    host,
+                    cert_fp,
+                    addrs,
+                } => self.retarget_host_link(host, cert_fp, addrs),
             }
         }
         self.after_room_change();
@@ -1167,7 +1258,9 @@ impl Engine {
             host_name: host_name.clone(),
             member_count: advert.member_count,
             host_fp_prefix: identity.cert_fingerprint().prefix_hex(),
-            port: advert.port,
+            // A promoted member's machine does not know its listen port;
+            // the bound endpoint always does.
+            port: self.listen_port.unwrap_or(advert.port),
         };
         match &mut self.advertiser {
             Some(advertiser) => {

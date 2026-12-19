@@ -323,6 +323,18 @@ pub enum Notice {
     /// This device's monitors could not be enumerated, so other devices
     /// cannot see or link to them until enumeration succeeds again.
     DisplaysUnavailable,
+    /// The room's host went away and this device took over hosting it
+    /// (host migration, ADR 0009).
+    NowHosting,
+    /// This device created the room and is hosting it again after a
+    /// successor had taken over (host migration, ADR 0009).
+    HostingAgain,
+    /// The room's host went away and the room now stands at a different
+    /// host (host migration, ADR 0009).
+    HostChanged {
+        /// The new host's display name.
+        host_name: String,
+    },
 }
 
 impl Notice {

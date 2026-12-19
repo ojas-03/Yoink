@@ -124,6 +124,9 @@ struct Session {
     /// Messages for the peer, written by the session's writer task.
     /// Dropping it disconnects the peer gracefully.
     writer: mpsc::Sender<ControlMessage>,
+    /// The capabilities both sides negotiated in their `Hello`s, once
+    /// the session's `ControlUp` reported them.
+    capabilities: Capabilities,
 }
 
 /// A join waiting for pairing with the host to finish.
@@ -782,6 +785,9 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::FirewallBlocked { .. } => "FirewallBlocked",
         Notice::LayoutUpdateRejected => "LayoutUpdateRejected",
         Notice::DisplaysUnavailable => "DisplaysUnavailable",
+        Notice::NowHosting => "NowHosting",
+        Notice::HostingAgain => "HostingAgain",
+        Notice::HostChanged { .. } => "HostChanged",
     }
 }
 
@@ -1650,7 +1656,9 @@ mod tests {
     #[test]
     fn headless_host_drop_transitions_member_to_reconnecting_then_idle() {
         let host = host();
-        let member = Device::spawn("member");
+        // A 1.1 member never gets a succession record, so a dropped host
+        // still ends in `Idle` — phase-1 behaviour (ADR 0009 §1.6).
+        let member = Device::spawn_with_caps("member", Capabilities::LAYOUT);
         join_and_approve(&host, &member, false);
 
         let Device { core, events, .. } = host;
@@ -1665,6 +1673,180 @@ mod tests {
         let gone = member.wait(|s| s.room == RoomState::Idle);
         assert!(gone.notices.contains(&Notice::DisconnectedTimeout));
         assert!(gone.roster.is_empty());
+    }
+
+    /// This build advertises host migration: a dropped host is taken
+    /// over by the first-ranked member after the grace, and the other
+    /// member rejoins it without any approval (ADR 0009 §1.6, §1.7).
+    #[test]
+    fn headless_host_crash_successor_hosts_and_member_rejoins() {
+        let host = host();
+        let first = Device::spawn("first");
+        let second = Device::spawn("second");
+        join_and_approve(&host, &first, false);
+        join_and_approve(&host, &second, false);
+        drain(&host.events);
+
+        let Device { core, events, .. } = host;
+        drop(core);
+        wait_closed(&events);
+
+        first.wait(|s| s.room == RoomState::Reconnecting);
+        first.clock.advance(Duration::from_secs(3));
+        let hosted = first.wait(|s| s.room == RoomState::Hosting);
+        assert!(hosted.notices.contains(&Notice::NowHosting));
+        assert_eq!(hosted.active_room_name.as_deref(), Some("Desk"));
+        // A fresh pairing gate: the successor shows its own code.
+        assert!(hosted.host_pairing_code.is_some());
+        let ids = |s: &Snapshot| s.roster.iter().map(|m| m.device_id).collect::<Vec<_>>();
+        assert_eq!(ids(&hosted), [first.id(), second.id()]);
+        assert!(hosted.roster[0].is_host && hosted.roster[0].online);
+        assert!(!hosted.roster[1].online);
+        // No join request ever asked for approval.
+        assert!(!drain(&first.events).iter().any(is_join_requested));
+
+        // The other member walked to the successor and was let back in.
+        second.clock.advance(Duration::from_secs(3));
+        let rejoined = second.wait(|s| s.room == RoomState::Joined);
+        assert!(
+            rejoined
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostChanged { .. }))
+        );
+        assert_eq!(ids(&rejoined), [first.id(), second.id()]);
+        assert!(rejoined.roster[0].is_host);
+        assert!(!drain(&second.events).iter().any(is_join_requested));
+        first.wait(|s| s.roster.iter().all(|m| m.online));
+    }
+
+    /// A two-device room promotes its only member: it hosts alone and
+    /// shows a pairing code. (mDNS is off in headless tests; a fresh
+    /// joiner reaching the room exercises the advertised endpoint —
+    /// `headless_promoted_host_pairs_and_admits_new_device`.)
+    #[test]
+    fn headless_two_device_room_member_promoted_and_advertises() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        let Device { core, events, .. } = host;
+        drop(core);
+        wait_closed(&events);
+
+        member.wait(|s| s.room == RoomState::Reconnecting);
+        member.clock.advance(Duration::from_secs(3));
+        let hosted = member.wait(|s| s.room == RoomState::Hosting);
+        assert!(hosted.notices.contains(&Notice::NowHosting));
+        assert_eq!(hosted.roster.len(), 1);
+        assert!(hosted.roster[0].is_host && hosted.roster[0].online);
+        assert!(hosted.host_pairing_code.is_some());
+        assert_eq!(hosted.active_room_name.as_deref(), Some("Desk"));
+    }
+
+    /// The promoted member keeps the layout history it synced as a
+    /// member — revision and links unchanged — and `on_promoted`
+    /// persisted it, so a restart restores it from `layouts.json`.
+    #[test]
+    fn headless_successor_keeps_layout_revision_and_writes_layouts_json() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        join_and_approve(&host, &member, false);
+
+        let converged = host.wait(|s| s.layout.positions.len() == 2);
+        let mut with_link = converged.layout.clone();
+        with_link.links.push(link(
+            1,
+            host.id(),
+            "h1",
+            yoink_layout::Side::Right,
+            member.id(),
+            "m1",
+            yoink_layout::Side::Left,
+        ));
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: with_link,
+        });
+        host.wait(|s| s.layout.links.len() == 1);
+        let synced = member.wait(|s| s.layout.links.len() == 1);
+        let revision = synced.layout.revision;
+
+        let Device { core, events, .. } = host;
+        drop(core);
+        wait_closed(&events);
+
+        member.wait(|s| s.room == RoomState::Reconnecting);
+        member.clock.advance(Duration::from_secs(3));
+        let hosted = member.wait(|s| s.room == RoomState::Hosting);
+        assert_eq!(hosted.layout.revision, revision);
+        assert_eq!(hosted.layout.links[0].id, yoink_layout::LinkId(1));
+        assert_eq!(hosted.layout.positions.len(), 2);
+
+        // The member never wrote `layouts.json` before promoting, so a
+        // restart restoring this layout proves `on_promoted` persisted.
+        // A restored layout starts over at revision 1 (decision 1.5).
+        let member = member.restart();
+        member.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        let restored = member.wait(|s| s.room == RoomState::Hosting && !s.layout.links.is_empty());
+        assert_eq!(restored.layout.revision, 1);
+        assert_eq!(restored.layout.links[0].id, yoink_layout::LinkId(1));
+        assert_eq!(restored.layout.positions.len(), 2);
+    }
+
+    /// A promoted successor runs the full host duties: it pairs and
+    /// admits a brand-new device with its own code and approval.
+    #[test]
+    fn headless_promoted_host_pairs_and_admits_new_device() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+
+        let Device { core, events, .. } = host;
+        drop(core);
+        wait_closed(&events);
+        member.wait(|s| s.room == RoomState::Reconnecting);
+        member.clock.advance(Duration::from_secs(3));
+        member.wait(|s| s.room == RoomState::Hosting);
+
+        let newcomer = Device::spawn("newcomer");
+        join_and_approve(&member, &newcomer, false);
+        let hosted = member.wait(|s| s.roster.len() == 2 && s.roster.iter().all(|m| m.online));
+        assert!(hosted.roster[0].is_host);
+        let joined = newcomer.snap();
+        assert_eq!(joined.room, RoomState::Joined);
+        assert_eq!(joined.active_room_name.as_deref(), Some("Desk"));
+        assert_eq!(joined.roster.len(), 2);
+    }
+
+    /// A promoted successor removes a member the same way the old
+    /// host could: the member leaves with the notice.
+    #[test]
+    fn headless_promoted_host_removes_member() {
+        let host = host();
+        let first = Device::spawn("first");
+        let second = Device::spawn("second");
+        join_and_approve(&host, &first, false);
+        join_and_approve(&host, &second, false);
+
+        let Device { core, events, .. } = host;
+        drop(core);
+        wait_closed(&events);
+        first.clock.advance(Duration::from_secs(3));
+        first.wait(|s| s.room == RoomState::Hosting);
+        second.clock.advance(Duration::from_secs(3));
+        second.wait(|s| s.room == RoomState::Joined);
+
+        first.send(Command::RemoveMember {
+            device: second.id(),
+        });
+        let removed = second.wait(|s| s.room == RoomState::Idle);
+        assert!(removed.notices.contains(&Notice::RemovedByHost));
+        assert!(removed.roster.is_empty());
+        let hosted = first.wait(|s| s.roster.len() == 1);
+        assert_eq!(hosted.room, RoomState::Hosting);
     }
 
     /// Link loss is simulated with the test-only `SimulateLinkLoss`
@@ -2087,7 +2269,10 @@ mod tests {
     #[test]
     fn layout_survives_host_restart_via_layouts_json() {
         let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        // A 1.1 member gets no succession record, so a restarted host
+        // means reconnect-then-Idle rather than a takeover (ADR 0009).
         let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
+        member.send(Command::SetCapabilities(Capabilities::LAYOUT));
         join_and_approve(&host, &member, false);
 
         // The host writes a link; the change persists.

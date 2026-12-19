@@ -8,6 +8,13 @@
 //! Reconnecting --30 s--> Idle
 //! ```
 //!
+//! With a succession record (host migration, ADR 0009 §1.6) a lost host
+//! starts a walk instead of a plain 30 s wait: after
+//! [`SUCCESSION_GRACE_MS`] the member promotes itself when next in line,
+//! retargets to the next candidate giving it [`CANDIDATE_WINDOW_MS`], or
+//! goes `Idle` when no candidate is left. A `HostIs` answer redirects
+//! the walk, capped at [`MAX_HOST_IS_HOPS`] hops.
+//!
 //! [`RoomMachine`] is pure and deterministic: it performs no I/O, reads
 //! time only through a [`Clock`], and answers every input with a list of
 //! [`RoomAction`]s for the engine to carry out. The state is one enum, so
@@ -23,12 +30,12 @@ use yoink_platform::Clock;
 use yoink_proto::{
     Capabilities, CertFingerprint, ControlMessage, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME,
     DeviceId, JoinDecision, MAX_MEMBER_ADDRS, MAX_ROOM_DEVICES, RoomId, WireDeviceInfo,
-    WireErrorCode, WireMember, sanitize_name_or_default,
+    WireErrorCode, WireMember, WireRememberedDevice, sanitize_name_or_default,
 };
 
 use crate::contract::{Notice, RoomState};
 use crate::persistence::{MAX_SAVED_ADDRS, SavedRoom};
-use crate::succession::{Succession, rank_order};
+use crate::succession::{Succession, next_host, rank_order};
 
 /// A member gives up reconnecting after this long (spec 3.7): long enough
 /// to ride out a Wi-Fi roam or a short sleep, short enough that a dead
@@ -47,6 +54,20 @@ pub const JOIN_APPROVAL_TIMEOUT_MS: u64 = 60_000;
 /// The room id a joiner sends when it joins by address and does not know
 /// the room's id yet. Never used as a real room id.
 pub const ANY_ROOM: RoomId = RoomId([0; 16]);
+
+/// The grace a member gives the old host to return before it walks the
+/// succession candidates (ADR 0009 §1.6). Covers the spread of
+/// idle-timeout detection across the room, so the first-ranked member
+/// usually wins the promotion.
+pub const SUCCESSION_GRACE_MS: u64 = 2_000;
+
+/// How long one succession candidate gets to answer a knocked member
+/// before the walk moves to the next (ADR 0009 §1.6).
+pub const CANDIDATE_WINDOW_MS: u64 = 8_000;
+
+/// The most `HostIs` redirects one walk follows (ADR 0009 §1.6): beyond
+/// that a hint counts as "not hosting" for its sender.
+pub const MAX_HOST_IS_HOPS: usize = 4;
 
 /// One device in the roster, as the UI shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -88,6 +109,9 @@ pub struct PendingJoin {
 /// What the host advertises on the local network. The engine maps it to
 /// the mDNS advert, adding the host name and fingerprint prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
+/// Port note: the room machine never learns its listen port, so a
+/// self-promoted host advertises `port: 0`; the engine patches in the
+/// real `listen_port` before broadcasting.
 pub struct RoomAdvert {
     /// The room.
     pub room_id: RoomId,
@@ -136,6 +160,44 @@ pub enum RoomAction {
     },
     /// Persist the room so it can be rejoined later.
     SaveRoom(SavedRoom),
+    /// The machine promoted this device to host (ADR 0009 §1.7): the
+    /// engine opens a host pairing gate, keeps the layout machine's
+    /// history and writes the layout it already holds.
+    Promoted,
+    /// Point the host link at `host` — the old host again, a succession
+    /// candidate or a `HostIs` hint (ADR 0009 §1.6). The redialer pins
+    /// `cert_fp` and dials `addrs`.
+    RetargetHost {
+        /// The device to dial.
+        host: DeviceId,
+        /// The certificate it must prove, taken from the roster or the
+        /// succession record — never from a message.
+        cert_fp: CertFingerprint,
+        /// Where it was last reachable.
+        addrs: Vec<SocketAddr>,
+    },
+}
+
+/// Member: a walk down the succession candidates after losing the host
+/// (ADR 0009 §1.6). While a walk runs the 30 s give-up does not apply;
+/// the current target — `host` — gets its own window.
+struct Walk {
+    /// The host that was lost, the walk's first target; it is also the
+    /// first entry of `tried`.
+    origin: DeviceId,
+    /// The dead host plus every candidate already tried: unreachable,
+    /// refused, or answered "not hosting".
+    tried: BTreeSet<DeviceId>,
+    /// `HostIs` redirects followed so far; capped at [`MAX_HOST_IS_HOPS`].
+    hops: usize,
+    /// When the current target's window ends, in [`Clock::now_ms`] time:
+    /// [`SUCCESSION_GRACE_MS`] while still targeting `origin`, then a
+    /// fresh [`CANDIDATE_WINDOW_MS`] per retarget.
+    deadline_ms: u64,
+    /// Whether the walk follows a graceful `HostHandover`, where the
+    /// named successor gets retries instead of being skipped (HM-T3).
+    #[allow(dead_code)]
+    graceful: bool,
 }
 
 /// The room lifecycle of this device, for both the host and member roles.
@@ -172,14 +234,27 @@ pub struct RoomMachine {
     host_addrs: Vec<SocketAddr>,
     /// Member: the room id sent in `JoinRequest`; [`ANY_ROOM`] if unknown.
     expected_room: RoomId,
-    /// Member: when the join started or the connection was lost.
+    /// Member: when the join started or the connection was lost. While a
+    /// walk runs, `Walk::deadline_ms` is the clock instead.
     since_ms: u64,
+    /// Member: the succession walk after losing a host that left a
+    /// record; `None` on the plain redial path.
+    walk: Option<Walk>,
+    /// Member: whether the engine holds a live control link to `host`,
+    /// as its link registry reports it. The early-promotion rule (ADR
+    /// 0009 §1.6.5) counts only a link that is really down.
+    host_link_up: bool,
     /// The capabilities negotiated with each connected peer, kept while
     /// the peer is in the roster so an offline member keeps its rank.
     peer_caps: BTreeMap<DeviceId, Capabilities>,
     /// Host: the record last sent. Member: the host's record for the
     /// current roster revision, if one arrived and checked out.
     succession: Option<Succession>,
+    /// Host: the remembered-device set the previous host handed on (ADR
+    /// 0009 §1.10), pinned for sessions while this device hosts.
+    /// Admitting them without a prompt arrives with the graceful-leave
+    /// work (HM-T3).
+    inherited_remembered: Vec<WireRememberedDevice>,
 }
 
 /// At most `max` addresses, without duplicates, in order.
@@ -248,8 +323,11 @@ impl RoomMachine {
             host_addrs: Vec::new(),
             expected_room: ANY_ROOM,
             since_ms: 0,
+            walk: None,
+            host_link_up: false,
             peer_caps: BTreeMap::new(),
             succession: None,
+            inherited_remembered: Vec::new(),
         }
     }
 
@@ -290,6 +368,13 @@ impl RoomMachine {
     /// "remember for rooms" list). Kept across rooms.
     pub fn set_remembered(&mut self, devices: BTreeSet<DeviceId>) {
         self.remembered = devices;
+    }
+
+    /// Whether the engine currently holds a control link to `host`. Only
+    /// the link registry knows for sure — a timer alone never counts —
+    /// and the early-promotion rule (ADR 0009 §1.6.5) relies on it.
+    pub fn set_host_link_up(&mut self, up: bool) {
+        self.host_link_up = up;
     }
 
     /// Creates a room hosted by this device. Refused unless `Idle`.
@@ -358,18 +443,20 @@ impl RoomMachine {
         addrs: Vec<SocketAddr>,
         caps: Capabilities,
     ) -> Vec<RoomAction> {
-        if peer != self.me.id {
+        if peer != self.me.id && self.has_room {
             self.peer_caps.insert(peer, caps);
+            // Applied to the roster when the peer's JoinRequest is
+            // accepted. Recorded outside the Hosting arm too: a member
+            // may knock while the future successor is still
+            // Reconnecting and promote on that knock.
+            self.peer_addrs
+                .insert(peer, cap_addrs(&addrs, MAX_MEMBER_ADDRS));
         }
         match self.state {
-            RoomState::Hosting if peer != self.me.id => {
-                // Applied to the roster when the peer's JoinRequest is accepted.
-                self.peer_addrs
-                    .insert(peer, cap_addrs(&addrs, MAX_MEMBER_ADDRS));
-                Vec::new()
-            }
+            RoomState::Hosting if peer != self.me.id => Vec::new(),
             RoomState::Joining | RoomState::Reconnecting if self.host == Some(peer) => {
                 self.host_addrs = cap_addrs(&addrs, MAX_MEMBER_ADDRS);
+                self.host_link_up = true;
                 vec![RoomAction::SendControl {
                     to: peer,
                     msg: ControlMessage::JoinRequest {
@@ -387,12 +474,14 @@ impl RoomMachine {
     pub fn on_control_message(&mut self, from: DeviceId, msg: ControlMessage) -> Vec<RoomAction> {
         match self.state {
             RoomState::Hosting => self.host_message(from, msg),
-            // Not hosting: covers a host that restarted after a crash.
+            // Not hosting: a roster member that lost its host may knock
+            // here (ADR 0009 §1.6.5); a `JoinRequest` from the current
+            // target covers a host that restarted after a crash.
             _ if matches!(msg, ControlMessage::JoinRequest { .. }) => {
                 if self.host == Some(from) {
                     Vec::new()
                 } else {
-                    deny(from, WireErrorCode::RoomClosedByHost)
+                    self.member_join_request(from, msg)
                 }
             }
             RoomState::Idle => Vec::new(),
@@ -496,9 +585,34 @@ impl RoomMachine {
             RoomState::Hosting => self.host_peer_lost(peer),
             _ if self.host != Some(peer) => Vec::new(),
             RoomState::Joined => {
+                let now = self.clock.now_ms();
                 self.state = RoomState::Reconnecting;
-                self.since_ms = self.clock.now_ms();
+                self.since_ms = now;
+                self.host_link_up = false;
+                // A host that left a record gets a grace period, then the
+                // member walks the candidates (ADR 0009 §1.6). Without a
+                // record the plain 30 s redial path runs.
+                if self.succession.is_some() {
+                    self.walk = Some(Walk {
+                        origin: peer,
+                        tried: BTreeSet::from([peer]),
+                        hops: 0,
+                        deadline_ms: now + SUCCESSION_GRACE_MS,
+                        graceful: false,
+                    });
+                }
                 vec![RoomAction::EmitNotice(Notice::ConnectionLostReconnecting)]
+            }
+            // While walking, a dropped link to the current target ends
+            // its window early; any other peer's link is irrelevant.
+            RoomState::Reconnecting if self.walk.is_some() && self.host == Some(peer) => {
+                self.host_link_up = false;
+                if let Some(walk) = &mut self.walk
+                    && walk.tried.insert(peer)
+                {
+                    return self.walk_step();
+                }
+                Vec::new()
             }
             // The host went away before answering: report it as a lost
             // connection rather than a refusal.
@@ -515,8 +629,24 @@ impl RoomMachine {
             RoomState::Joining if elapsed >= JOIN_APPROVAL_TIMEOUT_MS => {
                 self.fail(Notice::JoinTimedOut, true)
             }
-            RoomState::Reconnecting if elapsed >= RECONNECT_GIVE_UP_MS => {
-                self.fail(Notice::DisconnectedTimeout, false)
+            RoomState::Reconnecting => {
+                if let Some(walk) = &self.walk {
+                    if self.clock.now_ms() >= walk.deadline_ms {
+                        // The target's window — grace or candidate — ran
+                        // out; it counts as tried and the walk moves on.
+                        if let Some(target) = self.host {
+                            self.walk_target_failed(target)
+                        } else {
+                            self.walk_step()
+                        }
+                    } else {
+                        Vec::new()
+                    }
+                } else if elapsed >= RECONNECT_GIVE_UP_MS {
+                    self.fail(Notice::DisconnectedTimeout, false)
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         }
@@ -548,15 +678,20 @@ impl RoomMachine {
         self.roster.iter().position(|m| m.device_id == device)
     }
 
-    /// Certificates of every roster member but this device.
+    /// Certificates of every roster member but this device, plus — while
+    /// hosting — the remembered devices the previous host handed on (ADR
+    /// 0009 §1.10). The transport pins sessions to exactly this set.
     fn allow_fingerprints(&self) -> RoomAction {
-        RoomAction::AllowSessionFingerprints(
-            self.roster
-                .iter()
-                .filter(|m| m.device_id != self.me.id)
-                .map(|m| m.cert_fp)
-                .collect(),
-        )
+        let mut fps: BTreeSet<CertFingerprint> = self
+            .roster
+            .iter()
+            .filter(|m| m.device_id != self.me.id)
+            .map(|m| m.cert_fp)
+            .collect();
+        if self.state == RoomState::Hosting {
+            fps.extend(self.inherited_remembered.iter().map(|r| r.cert_fp));
+        }
+        RoomAction::AllowSessionFingerprints(fps)
     }
 
     // ----- host side -----
@@ -888,7 +1023,16 @@ impl RoomMachine {
             | ControlMessage::Error { code }
                 if waiting =>
             {
-                self.fail(Notice::from_wire_error(code), true)
+                // A walk target that refuses to host is a dead end: mark
+                // it tried and move on (ADR 0009 §1.6).
+                if self.walk.is_some() {
+                    self.walk_target_failed(from)
+                } else {
+                    self.fail(Notice::from_wire_error(code), true)
+                }
+            }
+            ControlMessage::HostIs { room_id, host } if self.walk.is_some() => {
+                self.host_is(from, room_id, host)
             }
             ControlMessage::RosterSync {
                 revision,
@@ -955,16 +1099,292 @@ impl RoomMachine {
         self.roster = roster;
         self.expected_room = room_id;
         self.succession = None;
+        self.host_link_up = true;
+        // A walk that landed under a different host is announced; landing
+        // back on the lost host is just the plain reconnect it was.
+        let walk = self.walk.take();
         let saved = SavedRoom {
             room_id,
             room_name: self.room_name.clone(),
             host_device_id: host.device_id,
             host_cert_fp: host.cert_fp,
-            host_name: host.name,
+            host_name: host.name.clone(),
             last_addrs: cap_addrs(&host.addrs, MAX_SAVED_ADDRS),
             auto_rejoin: remembered,
         };
-        vec![self.allow_fingerprints(), RoomAction::SaveRoom(saved)]
+        let mut actions = vec![self.allow_fingerprints(), RoomAction::SaveRoom(saved)];
+        if let Some(walk) = walk
+            && host.device_id != walk.origin
+        {
+            actions.push(RoomAction::EmitNotice(Notice::HostChanged {
+                host_name: host.name,
+            }));
+        }
+        actions
+    }
+
+    // ----- succession walk and promotion (ADR 0009 §1.6, §1.7) -----
+
+    /// A `JoinRequest` while this device is not the host (ADR 0009
+    /// §1.6.5): a room member that lost its host knocks here. A member
+    /// that is next in line and really lost its host link promotes early
+    /// and answers the request; a member holding a live link to the host
+    /// names it to a migration asker; everything else is denied as before.
+    fn member_join_request(&mut self, from: DeviceId, msg: ControlMessage) -> Vec<RoomAction> {
+        let ControlMessage::JoinRequest { room_id, device } = msg else {
+            return Vec::new();
+        };
+        if device.id != from || from == self.me.id {
+            return Vec::new();
+        }
+        let known = self
+            .roster
+            .iter()
+            .any(|m| m.device_id == from && m.cert_fp == device.cert_fp);
+        if !self.has_room || !known || (room_id != self.room_id && room_id != ANY_ROOM) {
+            return deny(from, WireErrorCode::RoomClosedByHost);
+        }
+        // Next in line with its own host link really down: promote at
+        // once, then answer the request as the new host.
+        if self.state == RoomState::Reconnecting
+            && !self.host_link_up
+            && let (Some(record), Some(walk)) = (&self.succession, &self.walk)
+            && next_host(record, &self.roster, &walk.tried) == Some(self.me.id)
+        {
+            let mut actions = self.promote_self();
+            actions.extend(self.host_join_request(from, room_id, device));
+            return actions;
+        }
+        // Joined under a live host: a migration asker is told who hosts,
+        // then the link closes as it would after a deny.
+        if self.state == RoomState::Joined
+            && self.host_link_up
+            && let Some(host) = self.host
+            && self
+                .peer_caps
+                .get(&from)
+                .is_some_and(|caps| caps.contains(Capabilities::MIGRATION))
+        {
+            return vec![
+                RoomAction::SendControl {
+                    to: from,
+                    msg: ControlMessage::HostIs {
+                        room_id: self.room_id,
+                        host,
+                    },
+                },
+                RoomAction::DisconnectPeer { peer: from },
+            ];
+        }
+        deny(from, WireErrorCode::RoomClosedByHost)
+    }
+
+    /// A `HostIs` hint from the walk's current target (ADR 0009 §1.6.3).
+    /// The named host's certificate is looked up in the roster or the
+    /// succession record, never taken from the message (§1.4).
+    fn host_is(&mut self, from: DeviceId, room_id: RoomId, hinted: DeviceId) -> Vec<RoomAction> {
+        let Some(walk) = &self.walk else {
+            return Vec::new();
+        };
+        let (origin, hops_spent, dead_end) = (
+            walk.origin,
+            walk.hops >= MAX_HOST_IS_HOPS,
+            walk.tried.contains(&hinted),
+        );
+        // The room must be the one being joined, and the hint must not
+        // name this device or the sender.
+        if room_id != self.expected_room || hinted == self.me.id || hinted == from {
+            return self.walk_target_failed(from);
+        }
+        // Checked before the hop cap on purpose: a live origin is a
+        // success outcome (§1.6.3), not a spent hop.
+        if hinted == origin {
+            // The old host is alive; only this member lost it. Back to
+            // the plain redial path with a fresh 30 s budget (§1.6.3).
+            self.walk = None;
+            self.since_ms = self.clock.now_ms();
+            let Some((cert_fp, addrs)) = self.known_device(hinted) else {
+                // The origin is a roster member; always known.
+                return Vec::new();
+            };
+            self.host = Some(hinted);
+            self.host_addrs = cap_addrs(&addrs, MAX_MEMBER_ADDRS);
+            return vec![RoomAction::RetargetHost {
+                host: hinted,
+                cert_fp,
+                addrs: self.host_addrs.clone(),
+            }];
+        }
+        // The hop cap is spent, or the hint points back into the dead:
+        // "not hosting" counts against the sender.
+        if hops_spent || dead_end {
+            return self.walk_target_failed(from);
+        }
+        let Some((cert_fp, addrs)) = self.known_device(hinted) else {
+            return self.walk_target_failed(from);
+        };
+        if let Some(walk) = &mut self.walk {
+            walk.hops += 1;
+        }
+        self.retarget(hinted, cert_fp, addrs)
+    }
+
+    /// The walk's current target `peer` answered "not hosting", dropped
+    /// its link or let its window end: it joins `tried` and the walk
+    /// moves on.
+    fn walk_target_failed(&mut self, peer: DeviceId) -> Vec<RoomAction> {
+        if let Some(walk) = &mut self.walk {
+            walk.tried.insert(peer);
+        }
+        self.walk_step()
+    }
+
+    /// Picks the next walk target (ADR 0009 §1.6): this device promotes
+    /// when it is next in line, retargets to the next candidate, or gives
+    /// up when nobody is left.
+    fn walk_step(&mut self) -> Vec<RoomAction> {
+        if self.state != RoomState::Reconnecting || self.walk.is_none() {
+            return Vec::new();
+        }
+        let Some(record) = self.succession.clone() else {
+            return self.fail(Notice::DisconnectedTimeout, false);
+        };
+        loop {
+            let next = {
+                let Some(walk) = &mut self.walk else {
+                    return Vec::new();
+                };
+                match next_host(&record, &self.roster, &walk.tried) {
+                    Some(next) => next,
+                    None => return self.fail(Notice::DisconnectedTimeout, false),
+                }
+            };
+            if next == self.me.id {
+                return self.promote_self();
+            }
+            if self.host == Some(next) {
+                // Already knocking here; its window keeps running.
+                return Vec::new();
+            }
+            match self.known_device(next) {
+                Some((cert_fp, addrs)) => return self.retarget(next, cert_fp, addrs),
+                // The record is checked against the roster, so every
+                // candidate is known; skip it just in case.
+                None => {
+                    if let Some(walk) = &mut self.walk {
+                        walk.tried.insert(next);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Member: points the host link at `host` — a succession candidate
+    /// or a `HostIs` hint — giving it a fresh [`CANDIDATE_WINDOW_MS`]
+    /// (ADR 0009 §1.6).
+    fn retarget(
+        &mut self,
+        host: DeviceId,
+        cert_fp: CertFingerprint,
+        addrs: Vec<SocketAddr>,
+    ) -> Vec<RoomAction> {
+        self.host = Some(host);
+        self.host_addrs = cap_addrs(&addrs, MAX_MEMBER_ADDRS);
+        if let Some(walk) = &mut self.walk {
+            walk.deadline_ms = self.clock.now_ms() + CANDIDATE_WINDOW_MS;
+        }
+        vec![RoomAction::RetargetHost {
+            host,
+            cert_fp,
+            addrs: self.host_addrs.clone(),
+        }]
+    }
+
+    /// The certificate and addresses this room knows `host` by: its
+    /// roster entry, or the succession record's original host (ADR 0009
+    /// §1.4). Never taken from a message.
+    fn known_device(&self, host: DeviceId) -> Option<(CertFingerprint, Vec<SocketAddr>)> {
+        if let Some(member) = self.roster.iter().find(|m| m.device_id == host) {
+            return Some((member.cert_fp, member.addrs.clone()));
+        }
+        let record = self.succession.as_ref()?;
+        (record.original_host.id == host).then(|| {
+            (
+                record.original_host.cert_fp,
+                record.original_host_addrs.clone(),
+            )
+        })
+    }
+
+    /// Member: this device is next in line and takes over the room (ADR
+    /// 0009 §1.7). The lost host is removed from the roster, every other
+    /// member is marked offline with [`MEMBER_UNREACHABLE_EVICT_MS`] to
+    /// rejoin, the roster revision rises by one and the succession record
+    /// is rebuilt for the new reign — the original host stays the
+    /// original host. The layout keeps its history; the engine persists
+    /// what it already holds.
+    fn promote_self(&mut self) -> Vec<RoomAction> {
+        let now = self.clock.now_ms();
+        let record = self.succession.clone();
+        let origin = self.walk.as_ref().map(|w| w.origin);
+        if let Some(origin) = origin {
+            if let Some(index) = self.member_index(origin) {
+                self.roster.remove(index);
+                disambiguate(&mut self.roster);
+            }
+            self.peer_addrs.remove(&origin);
+            self.peer_caps.remove(&origin);
+        }
+        if let Some(record) = &record {
+            // The candidates spoke migration with the old host; the
+            // links they make to this device restate their capabilities.
+            for candidate in &record.candidates {
+                self.peer_caps
+                    .entry(*candidate)
+                    .or_insert(Capabilities::MIGRATION);
+            }
+            // The acting host inherits the original host's remembered
+            // devices as session pins (§1.10).
+            self.inherited_remembered = record.remembered.clone();
+            // §1.7: remembered = local ∪ inherited, so `Approved`
+            // keeps the remembered flag for devices the old host knew.
+            self.remembered
+                .extend(record.remembered.iter().map(|r| r.id));
+        }
+        let hosting_again = record
+            .as_ref()
+            .is_some_and(|r| r.original_host.id == self.me.id);
+        for member in &mut self.roster {
+            if member.device_id == self.me.id {
+                member.is_host = true;
+                member.online = true;
+                member.addrs = Vec::new();
+            } else {
+                member.is_host = false;
+                member.online = false;
+                self.offline_since.insert(member.device_id, now);
+            }
+        }
+        self.state = RoomState::Hosting;
+        self.host = None;
+        self.host_addrs = Vec::new();
+        self.host_link_up = false;
+        self.walk = None;
+        self.since_ms = now;
+        self.revision += 1;
+        // `roster_sync` rebuilds the record for the new reign; it reaches
+        // nobody yet — every other member was just marked offline and
+        // gets its copy when it rejoins.
+        let mut actions = self.roster_sync(None);
+        actions.push(self.allow_fingerprints());
+        actions.push(self.advert());
+        actions.push(RoomAction::EmitNotice(if hosting_again {
+            Notice::HostingAgain
+        } else {
+            Notice::NowHosting
+        }));
+        actions.push(RoomAction::Promoted);
+        actions
     }
 
     /// Builds the roster from the host's list, or `None` if the list is
@@ -1068,6 +1488,9 @@ mod tests {
         nodes: BTreeMap<DeviceId, Node>,
         conns: BTreeSet<(DeviceId, DeviceId)>,
         closing: VecDeque<(DeviceId, DeviceId)>,
+        /// Redialer targets the machines asked for, delivered by `pump`
+        /// when the link is up — a dead or cut candidate never connects.
+        dials: VecDeque<(DeviceId, DeviceId)>,
         /// What each device advertises in its `Hello`.
         caps: BTreeMap<DeviceId, Capabilities>,
     }
@@ -1083,6 +1506,7 @@ mod tests {
                 nodes: BTreeMap::new(),
                 conns: BTreeSet::new(),
                 closing: VecDeque::new(),
+                dials: VecDeque::new(),
                 caps: BTreeMap::new(),
             }
         }
@@ -1175,12 +1599,15 @@ mod tests {
                     RoomAction::AllowSessionFingerprints(f) => obs.allowed = Some(f),
                     RoomAction::StartAdvertising(a) => obs.advert = Some(a),
                     RoomAction::StopAdvertising => obs.advert = None,
+                    RoomAction::Promoted => {}
+                    RoomAction::RetargetHost { host, .. } => self.dials.push_back((id, host)),
                 }
             }
         }
 
         /// Delivers queued packets, then closes requested connections
-        /// (a transport flushes before it closes).
+        /// (a transport flushes before it closes), then answers the
+        /// redialers' dials where the link is up.
         fn pump(&mut self) {
             loop {
                 if let Some(p) = self.net.drain_next() {
@@ -1196,6 +1623,8 @@ mod tests {
                     if self.conns.remove(&key(a, b)) {
                         self.notify_lost(b, a);
                     }
+                } else if let Some((a, b)) = self.dials.pop_front() {
+                    self.connect(a, b);
                 } else {
                     break;
                 }
@@ -1678,8 +2107,11 @@ mod tests {
         assert_eq!(h.ids(b), vec![host, b]);
     }
 
+    /// Members of a host that does not speak migration hold no record,
+    /// so a dropped host keeps the phase-1 path: `Reconnecting`, a 30 s
+    /// redial, then `Idle` (ADR 0009 §1.6).
     #[test]
-    fn host_killed_causes_members_to_return_to_idle_with_notice() {
+    fn member_without_record_keeps_phase1_behaviour() {
         let (mut h, host, ms) = room_with(2);
         h.kill(host);
         for &m in &ms {
@@ -2284,13 +2716,440 @@ mod tests {
         h.join_approved(a, host);
         agree(&h, &[host, b, c, a]);
 
-        // So does a member evicted after 30 s away.
+        // A member out of reach for 30 s is evicted — and under host
+        // migration a partitioned member promotes itself meanwhile: it
+        // is next in line with its host link down (ADR 0009; merging the
+        // two rooms is HM-T4 work). It leaves its own room to rejoin.
         h.partition(b);
         h.advance(MEMBER_UNREACHABLE_EVICT_MS);
-        assert_eq!(h.state(b), RoomState::Idle);
+        assert_eq!(h.state(b), RoomState::Hosting);
         agree(&h, &[host, c, a]);
         h.net.heal_partition(b);
+        h.call(b, RoomMachine::leave_room);
         h.join_approved(b, host);
         agree(&h, &[host, c, a, b]);
+    }
+
+    // ----- crash succession (host migration, HM-T2; ADR 0009 §1.6) -----
+
+    /// The `RetargetHost` targets `on` asked for, in order.
+    fn retargets(h: &Harness, on: DeviceId) -> Vec<DeviceId> {
+        h.obs(on)
+            .log
+            .iter()
+            .filter_map(|a| match a {
+                RoomAction::RetargetHost { host, .. } => Some(*host),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A `JoinRequest` as `n` would send it to the room's host.
+    fn join_request(n: u8, room_id: RoomId) -> ControlMessage {
+        ControlMessage::JoinRequest {
+            room_id,
+            device: dev(n, &format!("PC-{n}")),
+        }
+    }
+
+    #[test]
+    fn host_crash_first_candidate_promotes_after_grace() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        h.kill(host);
+        // Inside the grace window nobody acts.
+        h.advance(SUCCESSION_GRACE_MS - 1);
+        assert_eq!(h.state(b), RoomState::Reconnecting);
+        assert!(!h.logged(b, &RoomAction::Promoted));
+
+        h.advance(1);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert!(h.logged(b, &RoomAction::Promoted));
+        assert!(h.obs(b).notices.contains(&Notice::NowHosting));
+        assert_eq!(h.obs(b).advert.as_ref().unwrap().member_count, 2);
+        // The lost host is out of the roster; b heads it.
+        assert_eq!(h.ids(b), vec![b, c]);
+        assert!(h.member(b, b).is_host);
+        // The new record keeps the same original host; c is the only
+        // candidate now.
+        let record = h.m(b).succession().unwrap();
+        assert_eq!(record.original_host.id, host);
+        assert_eq!(record.candidates, vec![c]);
+    }
+
+    #[test]
+    fn host_crash_other_members_retarget_and_rejoin_successor() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        h.kill(host);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(b), RoomState::Hosting);
+
+        // c walked to the first candidate — roster cert and addrs —
+        // and its knock was answered as a rejoin.
+        assert!(h.logged(
+            c,
+            &RoomAction::RetargetHost {
+                host: b,
+                cert_fp: fp(2),
+                addrs: vec![addr(2, 1)],
+            }
+        ));
+        assert_eq!(h.state(c), RoomState::Joined);
+        assert_eq!(h.ids(c), vec![b, c]);
+        assert!(h.member(c, b).is_host);
+        assert_eq!(
+            h.obs(c).notices.last(),
+            Some(&Notice::HostChanged {
+                host_name: "PC-2".into()
+            })
+        );
+        // The saved room points at the successor now.
+        assert_eq!(h.obs(c).saved.last().unwrap().host_device_id, b);
+        // c got the successor's record: it keeps walking if b dies.
+        assert_eq!(record_of(&h, c).unwrap().0, vec![c]);
+        assert!(h.sent(b, c).iter().any(is_migration_variant));
+    }
+
+    #[test]
+    fn host_back_within_grace_cancels_succession() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let a = ms[0];
+        h.cut(a, host);
+        assert_eq!(h.state(a), RoomState::Reconnecting);
+        h.advance(SUCCESSION_GRACE_MS - 1);
+        h.reconnect(a, host);
+        assert_eq!(h.state(a), RoomState::Joined);
+        // Past the grace end nothing promotes and nothing retargets:
+        // the walk died with the approval.
+        h.advance(SUCCESSION_GRACE_MS * 2);
+        assert_eq!(h.state(a), RoomState::Joined);
+        assert!(!h.logged(a, &RoomAction::Promoted));
+        assert!(retargets(&h, a).is_empty());
+        assert!(
+            !h.obs(a)
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostChanged { .. } | Notice::NowHosting)),
+            "{:?}",
+            h.obs(a).notices
+        );
+    }
+
+    #[test]
+    fn two_device_room_lone_member_becomes_host() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let a = ms[0];
+        h.kill(host);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(a), RoomState::Hosting);
+        assert_eq!(h.ids(a), vec![a]);
+        assert!(h.obs(a).notices.contains(&Notice::NowHosting));
+        assert_eq!(h.obs(a).advert.as_ref().unwrap().member_count, 1);
+        assert!(h.m(a).succession().unwrap().candidates.is_empty());
+        assert_eq!(h.obs(a).saved.len(), 1); // only the join-time save
+    }
+
+    #[test]
+    fn unreachable_candidate_skipped_after_window() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (b, c, a) = (ms[0], ms[1], ms[2]);
+        h.kill(host);
+        h.kill(b);
+        h.advance(SUCCESSION_GRACE_MS);
+        // a knocks at the dead first candidate; the window holds.
+        assert!(h.logged(
+            a,
+            &RoomAction::RetargetHost {
+                host: b,
+                cert_fp: fp(2),
+                addrs: vec![addr(2, 1)],
+            }
+        ));
+        h.advance(CANDIDATE_WINDOW_MS - 1);
+        assert_eq!(h.state(a), RoomState::Reconnecting);
+        assert_eq!(retargets(&h, a), vec![b]);
+        // The window ends: b is tried and the walk moves to c — which
+        // promoted itself in the meantime and lets a back in.
+        h.advance(1);
+        assert_eq!(h.state(c), RoomState::Hosting);
+        assert_eq!(h.state(a), RoomState::Joined);
+        assert_eq!(retargets(&h, a), vec![b, c]);
+        assert!(h.member(a, c).is_host);
+    }
+
+    #[test]
+    fn last_ranked_member_promotes_after_all_candidates_dead() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING; 4]);
+        let (m1, m2, m3, a) = (ms[0], ms[1], ms[2], ms[3]);
+        h.kill(host);
+        for &m in &[m1, m2, m3] {
+            h.kill(m);
+        }
+        h.advance(SUCCESSION_GRACE_MS);
+        // Each dead candidate holds exactly its own window: the give-up
+        // clock is per walk target, never across the walk.
+        for (i, target) in [m1, m2, m3].iter().enumerate() {
+            let n = (i + 2) as u8;
+            assert_eq!(h.state(a), RoomState::Reconnecting);
+            assert!(h.logged(
+                a,
+                &RoomAction::RetargetHost {
+                    host: *target,
+                    cert_fp: fp(n),
+                    addrs: vec![addr(n, 1)],
+                }
+            ));
+            h.advance(CANDIDATE_WINDOW_MS - 1);
+            assert_eq!(h.state(a), RoomState::Reconnecting);
+            h.advance(1);
+        }
+        // 26 s after the loss in pure time (the plan's 31 s adds 5 s of
+        // QUIC idle detection the harness does not model) — and never
+        // an `Idle` on the way.
+        assert_eq!(h.state(a), RoomState::Hosting);
+        assert!(h.obs(a).notices.contains(&Notice::NowHosting));
+        assert!(!h.obs(a).notices.contains(&Notice::DisconnectedTimeout));
+        // The dead members keep their slots, offline, for 30 s.
+        assert_eq!(h.ids(a), vec![m1, m2, m3, a]);
+        assert!(h.member(a, a).is_host);
+    }
+
+    #[test]
+    fn candidate_promotes_early_only_when_own_host_link_down() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (b, _x, a) = (ms[0], ms[1], ms[2]);
+        h.kill(host);
+        // a's grace ends and it knocks on b — still inside b's grace
+        // window, as when b's clock runs a little behind. b is next in
+        // line and its host link is down, so it promotes at once and
+        // answers the request as the new host.
+        assert_eq!(h.state(b), RoomState::Reconnecting);
+        h.call(a, RoomMachine::walk_step);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        assert!(h.logged(b, &RoomAction::Promoted));
+        assert_eq!(h.state(a), RoomState::Joined);
+        assert!(h.sent(b, a).iter().any(|m| matches!(
+            m,
+            ControlMessage::JoinDecision(JoinDecision::Approved { .. })
+        )));
+    }
+
+    #[test]
+    fn candidate_with_live_host_link_never_promotes_early() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (b, _x, a) = (ms[0], ms[1], ms[2]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.cut(b, host);
+        assert_eq!(h.state(b), RoomState::Reconnecting);
+        assert!(h.connect(a, b));
+        // The engine reports b's host link back up (a reconnected link
+        // still waiting for its approval): b must not promote — it
+        // cannot vouch for the old host, so it denies.
+        h.mm(b).set_host_link_up(true);
+        h.call(b, |m| m.on_control_message(a, join_request(4, room_id)));
+        assert_eq!(h.state(b), RoomState::Reconnecting);
+        assert!(!h.logged(b, &RoomAction::Promoted));
+        assert_eq!(
+            h.sent(b, a).last(),
+            Some(&denied(WireErrorCode::RoomClosedByHost))
+        );
+    }
+
+    #[test]
+    fn member_retargets_to_host_named_by_host_is() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (b, x, a) = (ms[0], ms[1], ms[2]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.kill(host);
+        h.kill(b);
+        h.kill(x);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(retargets(&h, a), vec![b]);
+        // b's answer names another member: a follows the hint, taking
+        // the certificate and addresses from its roster — never from
+        // the message (§1.4).
+        h.call(a, |m| {
+            m.on_control_message(b, ControlMessage::HostIs { room_id, host: x })
+        });
+        assert_eq!(retargets(&h, a), vec![b, x]);
+        assert!(h.logged(
+            a,
+            &RoomAction::RetargetHost {
+                host: x,
+                cert_fp: fp(3),
+                addrs: vec![addr(3, 1)],
+            }
+        ));
+        // The redirect spent no candidate budget — b was never marked
+        // tried, it only hinted. Once x's window ends a knocks at b
+        // again, and only when that window too ends does a promote.
+        h.advance(CANDIDATE_WINDOW_MS);
+        assert_eq!(h.state(a), RoomState::Reconnecting);
+        assert_eq!(retargets(&h, a), vec![b, x, b]);
+        h.advance(CANDIDATE_WINDOW_MS);
+        assert_eq!(h.state(a), RoomState::Hosting);
+    }
+
+    #[test]
+    fn host_is_naming_old_host_returns_to_redial_with_fresh_budget() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, a) = (ms[0], ms[1]);
+        let room_id = h.m(host).room_id().unwrap();
+        // Only a loses the host; b stays in the room.
+        h.cut(a, host);
+        h.advance(SUCCESSION_GRACE_MS);
+        // a knocked at the first candidate; b still holds a live host
+        // link and named the old host, sending a back to it.
+        assert_eq!(retargets(&h, a), vec![b, host]);
+        assert!(h.sent(b, a).iter().any(|m| matches!(
+            m,
+            ControlMessage::HostIs { room_id: r, host: h }
+                if *r == room_id && *h == host
+        )));
+        // a is back on the plain redial path — a fresh 30 s budget,
+        // not a candidate window — and survives it to rejoin.
+        assert!(h.logged(
+            a,
+            &RoomAction::RetargetHost {
+                host,
+                cert_fp: fp(1),
+                addrs: vec![addr(1, 1)],
+            }
+        ));
+        h.advance(CANDIDATE_WINDOW_MS);
+        assert_eq!(h.state(a), RoomState::Reconnecting);
+        h.reconnect(a, host);
+        assert_eq!(h.state(a), RoomState::Joined);
+        assert!(
+            !h.obs(a)
+                .notices
+                .iter()
+                .any(|n| matches!(n, Notice::HostChanged { .. } | Notice::NowHosting)),
+            "{:?}",
+            h.obs(a).notices
+        );
+    }
+
+    #[test]
+    fn host_is_with_unknown_host_or_wrong_room_ignored() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (b, x, a) = (ms[0], ms[1], ms[2]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.kill(host);
+        h.kill(b);
+        h.kill(x);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(retargets(&h, a), vec![b]);
+        // A hint for another room counts as "not hosting" for the
+        // sender; the walk moves to the next candidate.
+        h.call(a, |m| {
+            m.on_control_message(
+                b,
+                ControlMessage::HostIs {
+                    room_id: ANY_ROOM,
+                    host: x,
+                },
+            )
+        });
+        assert_eq!(retargets(&h, a), vec![b, x]);
+        // A hint naming the sender is no better: nobody is left and a
+        // promotes rather than looping.
+        h.call(a, |m| {
+            m.on_control_message(x, ControlMessage::HostIs { room_id, host: x })
+        });
+        assert_eq!(h.state(a), RoomState::Hosting);
+
+        // The same for a hint naming this device or one nobody knows.
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING, MIGRATING]);
+        let (b, x, a) = (ms[0], ms[1], ms[2]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.kill(host);
+        h.kill(b);
+        h.kill(x);
+        h.advance(SUCCESSION_GRACE_MS);
+        h.call(a, |m| {
+            m.on_control_message(b, ControlMessage::HostIs { room_id, host: a })
+        });
+        assert_eq!(retargets(&h, a), vec![b, x]);
+        h.call(a, |m| {
+            m.on_control_message(
+                x,
+                ControlMessage::HostIs {
+                    room_id,
+                    host: id(9),
+                },
+            )
+        });
+        assert_eq!(h.state(a), RoomState::Hosting);
+        assert!(!retargets(&h, a).contains(&id(9)));
+    }
+
+    #[test]
+    fn host_is_hops_capped() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING; 4]);
+        let (m1, m2, m3, a) = (ms[0], ms[1], ms[2], ms[3]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.kill(host);
+        for &m in &ms[..3] {
+            h.kill(m);
+        }
+        h.advance(SUCCESSION_GRACE_MS);
+        let hint = |_from: DeviceId, to: DeviceId| ControlMessage::HostIs { room_id, host: to };
+        // Four redirects are followed...
+        for (from, to) in [(m1, m2), (m2, m3), (m3, m1), (m1, m2)] {
+            h.call(a, |m| m.on_control_message(from, hint(from, to)));
+        }
+        assert_eq!(retargets(&h, a), vec![m1, m2, m3, m1, m2]);
+        // ...then the cap is spent and every hint counts as "not
+        // hosting" for its sender instead of being followed.
+        for from in [m2, m1, m3] {
+            h.call(a, |m| m.on_control_message(from, hint(from, m3)));
+        }
+        assert_eq!(retargets(&h, a), vec![m1, m2, m3, m1, m2, m1, m3]);
+        assert_eq!(h.state(a), RoomState::Hosting);
+        assert!(h.obs(a).notices.contains(&Notice::NowHosting));
+    }
+
+    #[test]
+    fn member_sends_host_is_only_to_migration_asker() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, Capabilities::LAYOUT, MIGRATING]);
+        let (a, old, b) = (ms[0], ms[1], ms[2]);
+        let room_id = h.m(host).room_id().unwrap();
+        // b is joined under a live host. Its answers go over links the
+        // askers opened to it.
+        assert!(h.connect(a, b));
+        assert!(h.connect(old, b));
+        h.call(b, |m| m.on_control_message(a, join_request(2, room_id)));
+        assert_eq!(
+            h.sent(b, a).last(),
+            Some(&ControlMessage::HostIs { room_id, host })
+        );
+        // A 1.1 asker is denied as before and never learns the host.
+        h.call(b, |m| m.on_control_message(old, join_request(3, room_id)));
+        assert_eq!(
+            h.sent(b, old).last(),
+            Some(&denied(WireErrorCode::RoomClosedByHost))
+        );
+        assert!(!h.sent(b, old).iter().any(is_migration_variant));
+    }
+
+    #[test]
+    fn promoted_host_evicts_members_absent_30s() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (b, c) = (ms[0], ms[1]);
+        h.partition(c);
+        h.kill(host);
+        h.advance(SUCCESSION_GRACE_MS);
+        assert_eq!(h.state(b), RoomState::Hosting);
+        // Every other member starts offline and gets the same 30 s to
+        // rejoin that any unreachable member gets.
+        assert_eq!(h.ids(b), vec![b, c]);
+        h.advance(MEMBER_UNREACHABLE_EVICT_MS - 1);
+        assert_eq!(h.ids(b), vec![b, c]);
+        h.advance(1);
+        assert_eq!(h.ids(b), vec![b]);
+        assert_eq!(h.obs(b).advert.as_ref().unwrap().member_count, 1);
+        assert!(h.m(b).succession().unwrap().candidates.is_empty());
     }
 }

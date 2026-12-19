@@ -83,6 +83,10 @@ pub struct LayoutMachine {
     displays: DisplayMap,
     /// The newest display-report generation seen per device.
     generations: BTreeMap<DeviceId, u64>,
+    /// Member: the host changed and the next `LayoutSync` is accepted
+    /// whatever its revision — revisions order writes within one host's
+    /// reign and are never compared across hosts (ADR 0009 §1.8).
+    accept_next_sync: bool,
 }
 
 impl Default for LayoutMachine {
@@ -98,6 +102,7 @@ impl LayoutMachine {
             layout: Layout::default(),
             displays: DisplayMap::new(),
             generations: BTreeMap::new(),
+            accept_next_sync: false,
         }
     }
 
@@ -221,14 +226,23 @@ impl LayoutMachine {
             .collect()
     }
 
+    /// Member: the room's host changed (succession or merge, ADR 0009).
+    /// The next `LayoutSync` is accepted whatever its revision, then the
+    /// strictly-increasing rule applies again.
+    pub fn on_host_changed(&mut self) {
+        self.accept_next_sync = true;
+    }
+
     /// Member: the host sent a `LayoutSync`, a full replacement. Ignored
     /// unless `layout.revision` strictly increases; the wire revision is
-    /// authoritative, so there is no private counter to drift.
+    /// authoritative, so there is no private counter to drift. After a
+    /// host change the next sync wins at any revision (ADR 0009 §1.8).
     /// Returns no actions.
     pub fn on_layout_sync(&mut self, layout: Layout) -> Vec<LayoutAction> {
-        if layout.revision <= self.layout.revision {
+        if !self.accept_next_sync && layout.revision <= self.layout.revision {
             return Vec::new();
         }
+        self.accept_next_sync = false;
         self.layout = layout;
         Vec::new()
     }
@@ -275,6 +289,7 @@ impl LayoutMachine {
         self.layout = Layout::default();
         self.displays = DisplayMap::new();
         self.generations.clear();
+        self.accept_next_sync = false;
     }
 }
 
@@ -627,6 +642,47 @@ mod tests {
         assert_eq!(machine.revision(), 4);
         // The display map is untouched: broken links compute empty.
         assert!(machine.broken_links().is_empty());
+    }
+
+    #[test]
+    fn host_change_accepts_next_sync_at_any_revision() {
+        // A member at revision 5 that retargets to a new host adopts
+        // that host's layout even at a lower revision: revisions order
+        // writes within one reign only (ADR 0009 §1.8).
+        let mut machine = LayoutMachine::new();
+        let mut positions = BTreeMap::new();
+        positions.insert(device(1), DiagramPoint { x: 5.0, y: 6.0 });
+        machine.on_layout_sync(Layout {
+            revision: 5,
+            links: Vec::new(),
+            positions,
+        });
+        assert_eq!(machine.revision(), 5);
+
+        // Without a host change the stale check still holds.
+        let stale = Layout {
+            revision: 2,
+            links: Vec::new(),
+            positions: BTreeMap::new(),
+        };
+        assert_eq!(machine.on_layout_sync(stale.clone()), Vec::new());
+        assert_eq!(machine.revision(), 5);
+
+        // After it, the next sync wins at any revision — only the next.
+        machine.on_host_changed();
+        let other = Layout {
+            revision: 2,
+            links: vec![link(
+                1,
+                edge(2, "m1", Side::Right),
+                edge(3, "m1", Side::Left),
+            )],
+            positions: BTreeMap::new(),
+        };
+        assert_eq!(machine.on_layout_sync(other.clone()), Vec::new());
+        assert_eq!(machine.layout(), &other);
+        assert_eq!(machine.on_layout_sync(stale), Vec::new());
+        assert_eq!(machine.layout(), &other);
     }
 
     #[test]
