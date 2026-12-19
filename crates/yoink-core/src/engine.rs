@@ -160,7 +160,7 @@ struct HostLink {
 }
 
 /// Test builds: see `Command::TamperControl`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 struct Tamper {
     /// The receiver whose messages are tampered with.
     to: DeviceId,
@@ -171,7 +171,7 @@ struct Tamper {
 }
 
 /// Test builds: see `Command::JamControlQueue`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-hooks"))]
 struct JammedQueue {
     /// The session's real writer queue; dropping it would close the link.
     _writer: mpsc::Sender<ControlMessage>,
@@ -306,15 +306,15 @@ struct Engine {
     /// [`LOCAL_CAPABILITIES`] outside tests.
     local_caps: Capabilities,
     /// Test builds: a lie to tell in outgoing control messages.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     tamper: Option<Tamper>,
     /// Test builds: what keeps jammed control queues full and their
     /// sessions' real writers open. See `Command::JamControlQueue`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     jammed: Vec<JammedQueue>,
     /// Test builds: peers this device refuses links to. See
     /// `Command::SimulateBlock`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     blocked: BTreeSet<DeviceId>,
 }
 
@@ -464,11 +464,11 @@ impl Engine {
             outbox: Vec::new(),
             dirty: true,
             local_caps: LOCAL_CAPABILITIES,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             tamper: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             jammed: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             blocked: BTreeSet::new(),
         };
         // One notice per kind of startup problem is enough.
@@ -583,9 +583,9 @@ impl Engine {
                 base_revision,
                 layout,
             } => self.replace_layout(base_revision, layout),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Command::SimulateLinkLoss => self.simulate_link_loss(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Command::TamperControl {
                 to,
                 fake_fp,
@@ -597,11 +597,11 @@ impl Engine {
                     persistent,
                 });
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Command::JamControlQueue { to } => self.jam_control_queue(to),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Command::SetCapabilities(caps) => self.local_caps = caps,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             Command::SimulateBlock { peer, blocked } => self.simulate_block(peer, blocked),
         }
     }
@@ -831,15 +831,15 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetCursorLocked(_) => "SetCursorLocked",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         Command::ReplaceLayout { .. } => "ReplaceLayout",
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         Command::SimulateLinkLoss => "SimulateLinkLoss",
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         Command::TamperControl { .. } => "TamperControl",
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         Command::JamControlQueue { .. } => "JamControlQueue",
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         Command::SetCapabilities(_) => "SetCapabilities",
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         Command::SimulateBlock { .. } => "SimulateBlock",
     }
 }
