@@ -425,8 +425,8 @@ impl Engine {
     /// Executes the machine's actions against the platform input stack
     /// and the peers' input channels (§1.6). `SendInputMsg` for a
     /// channel still opening queues until `InputUp`; `OpenInput` spawns
-    /// `input_opener` on the canonical conn — a target with no link
-    /// fails like a refused open.
+    /// `input_opener` on the canonical conn, waits for a member link
+    /// still dialing (§1.13), and otherwise fails like a refused open.
     fn apply_control(&mut self, actions: Vec<ControlAction>) {
         let mut pending: VecDeque<ControlAction> = actions.into();
         while let Some(action) = pending.pop_front() {
@@ -462,9 +462,7 @@ impl Engine {
                         }
                     }
                 }
-                // T7 dials member↔member links; until then the
-                // canonical connection is the only one input uses.
-                ControlAction::EnsurePeerLink(_) => {}
+                ControlAction::EnsurePeerLink(target) => self.ensure_peer_link(target),
                 ControlAction::OpenInput(target) => {
                     let attempt = self
                         .control
@@ -496,6 +494,18 @@ impl Engine {
                                 if let Some(s) = self.sessions.get_mut(&target) {
                                     s.out_session = Some(session);
                                 }
+                            }
+                        }
+                        // A member link is still coming up: the open waits
+                        // for its control channel, under the attempt's
+                        // deadline (§1.13).
+                        (None, Some(session)) if self.peer_links.contains_key(&target) => {
+                            if let Some(link) = self.peer_links.get_mut(&target) {
+                                // A replaced attempt's queue is stale.
+                                if link.awaiting != Some(session) {
+                                    link.pending.clear();
+                                }
+                                link.awaiting = Some(session);
                             }
                         }
                         (None, _) => {
@@ -561,7 +571,16 @@ impl Engine {
     /// queues until its `InputUp` while the channel is still opening.
     fn send_input(&mut self, to: DeviceId, msg: InputMessage) {
         let Some(session) = self.sessions.get_mut(&to) else {
-            tracing::trace!(peer = %to.short_hex(), "input message for a peer with no link; dropped");
+            // An attempt waiting for its member link: the messages
+            // follow the deferred open.
+            match self.peer_links.get_mut(&to) {
+                Some(link) if link.awaiting.is_some() && link.pending.len() < INPUT_PENDING_MAX => {
+                    link.pending.push_back(msg);
+                }
+                _ => {
+                    tracing::trace!(peer = %to.short_hex(), "input message for a peer with no link; dropped");
+                }
+            }
             return;
         };
         let inbound = match &msg {
@@ -661,6 +680,39 @@ impl Engine {
                 session.input_pending.clear();
             }
         }
+        // A deferred open whose attempt ended (deadline, refusal) is
+        // dropped; the link itself stays (§1.13).
+        for (peer, link) in &mut self.peer_links {
+            if link.awaiting.is_some() && attempt_session(phase, *peer) != link.awaiting {
+                link.awaiting = None;
+                link.pending.clear();
+            }
+        }
+    }
+
+    /// The control channel of a member link came up: an `Enter` attempt
+    /// that waited for it opens its input channel now, its queued
+    /// messages ahead of anything newer. An attempt that already ended
+    /// leaves the link idle.
+    pub(super) fn open_awaited_input(&mut self, peer: DeviceId) {
+        let Some(link) = self.peer_links.get_mut(&peer) else {
+            return;
+        };
+        let (awaiting, queued) = (link.awaiting.take(), std::mem::take(&mut link.pending));
+        let live = self
+            .control
+            .as_ref()
+            .and_then(|machine| attempt_session(machine.phase(), peer));
+        if awaiting.is_none() || awaiting != live {
+            return;
+        }
+        if let Some(session) = self.sessions.get_mut(&peer) {
+            // The attempt's `Enter` goes first: anything routed to the
+            // session between adoption and `ControlUp` is newer.
+            let newer = std::mem::replace(&mut session.input_pending, queued);
+            session.input_pending.extend(newer);
+        }
+        self.apply_control(vec![ControlAction::OpenInput(peer)]);
     }
 
     /// Test builds: feeds `Command::SimulateCrossing` to the machine —

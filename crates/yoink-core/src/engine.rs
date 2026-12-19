@@ -12,6 +12,7 @@
 //! run loop selects over commands, network events and a one-second tick.
 
 mod input;
+mod mesh;
 mod net;
 mod rooms;
 
@@ -300,6 +301,9 @@ struct Engine {
     next_attempt: u64,
     /// Member: the redialer to the host.
     host_link: Option<HostLink>,
+    /// Member: links to other members, dialed or accepted for control
+    /// sessions (phase-3 §1.13); roster-scoped.
+    peer_links: HashMap<DeviceId, mesh::PeerLink>,
     /// Acting host: the higher-ranked devices the current probe targets
     /// (ADR 0009 §1.8), so a probe's dialed connection is adopted.
     probe_peers: BTreeSet<DeviceId>,
@@ -507,6 +511,7 @@ impl Engine {
             pending_pairing: None,
             next_attempt: 0,
             host_link: None,
+            peer_links: HashMap::new(),
             probe_peers: BTreeSet::new(),
             next_probe_ms: 0,
             endpoint: None,
@@ -4240,6 +4245,274 @@ mod tests {
         engine.input_channel_down(peer, stable_id, 20, false, Some(3));
         assert_eq!(ids(&engine), (None, None));
         assert_eq!(engine.sessions[&peer].in_session, None);
+    }
+
+    // ----- member-to-member links (phase-3 §1.13) -----
+
+    /// Joins every member into `host`'s room, then waits until every
+    /// device's display map carries every member's monitor — what a
+    /// layout link needs on both ends.
+    fn join_all(host: &Device, members: &[&Device]) {
+        for member in members {
+            join_and_approve(host, member, false);
+        }
+        for device in members.iter().copied().chain([host]) {
+            for member in members {
+                if member.id() != device.id() {
+                    device.wait(|s| !reported_monitors(s, member.id()).is_empty());
+                }
+            }
+        }
+    }
+
+    /// The host lays `links` and every device adopts them unbroken.
+    fn lay_links(host: &Device, members: &[&Device], links: Vec<yoink_layout::Link>) {
+        let count = links.len();
+        let current = host.snap();
+        let mut layout = current.layout.clone();
+        layout.links = links;
+        host.send(Command::ReplaceLayout {
+            base_revision: current.layout.revision,
+            layout,
+        });
+        for device in members.iter().copied().chain([host]) {
+            device.wait(|s| s.layout.links.len() == count && s.broken_links.is_empty());
+        }
+    }
+
+    /// A displays-only host with two input-capable members, `a` on the
+    /// left and `c` on the right, linked `m0 ↔ m1` — a crossing between
+    /// them needs a link neither has with the host.
+    fn member_pair(label: &str) -> (Device, Device, Device) {
+        use yoink_layout::Side;
+
+        let host = host_with(vec![monitor("h1", 0, 2000, 1920, 3080)]);
+        let a =
+            Device::spawn_with_input(&format!("{label}-a"), vec![monitor("m0", 0, 0, 1920, 1080)]);
+        let c = Device::spawn_with_input(
+            &format!("{label}-c"),
+            vec![monitor("m1", 1920, 0, 3840, 1080)],
+        );
+        join_all(&host, &[&a, &c]);
+        let ac = link(1, a.id(), "m0", Side::Right, c.id(), "m1", Side::Left);
+        lay_links(&host, &[&a, &c], vec![ac]);
+        (host, a, c)
+    }
+
+    /// Roster-scoped lifetime (§1.13, §1.12): every room change runs the
+    /// prune, and a device that is not a joined member — here it starts
+    /// hosting, as a promotion would make it — keeps no member link.
+    #[test]
+    fn peer_links_dropped_when_no_longer_a_joined_member() {
+        let dir = TestDir::new("mesh-prune");
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut engine = local_engine(&dir);
+        let peer = trusted(5);
+        engine
+            .peer_links
+            .insert(peer.device_id, super::mesh::PeerLink::new(peer.cert_fp));
+
+        engine.create_room("Desk");
+
+        assert_eq!(engine.room_state(), RoomState::Hosting);
+        assert!(engine.peer_links.is_empty());
+    }
+
+    /// §1.13: two members share no connection until a crossing between
+    /// them dials one from the roster's addresses; the session then
+    /// runs over it like any other — grant, swallow, motion injected.
+    #[test]
+    fn headless_member_to_member_enter_dials_peer() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (_host, a, c) = member_pair("m2m");
+
+        start_session(&a, &c);
+
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Swallow)
+        );
+        assert!(c.input().badge.is_visible());
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| {
+            c.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
+                .then_some(())
+        });
+    }
+
+    /// Spec accept for T7: A → B → C keeps A the controller and A
+    /// reaches C over its own link, not through B; B is released only
+    /// once C granted (§1.7 hop ordering). B hosts, so A → B rides the
+    /// host link and A → C needs a member-to-member link.
+    #[test]
+    fn headless_hop_a_to_b_to_c_keeps_single_controller() {
+        use yoink_layout::Side;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let b = Device::spawn_with_input("hop-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+        b.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        b.wait(|s| s.room == RoomState::Hosting);
+        let a = Device::spawn_with_input("hop-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        let c = Device::spawn_with_input("hop-c", vec![monitor("c1", 3840, 0, 5760, 1080)]);
+        join_all(&b, &[&a, &c]);
+        let (a_id, b_id, c_id) = (a.id(), b.id(), c.id());
+        // A pure A–B–C chain: C grants A over B's link alone (ADR 0010).
+        lay_links(
+            &b,
+            &[&a, &c],
+            vec![
+                link(1, a_id, "a1", Side::Right, b_id, "b1", Side::Left),
+                link(2, b_id, "b1", Side::Right, c_id, "c1", Side::Left),
+            ],
+        );
+        start_session(&a, &b);
+
+        a.send(Command::SimulateCrossing {
+            target: c_id,
+            entry: PxPoint { x: 3842, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+
+        a.wait(|s| s.control == ControlState::Controlling(c_id));
+        c.wait(|s| s.control == ControlState::ControlledBy(a_id));
+        b.wait(|s| s.control == ControlState::Local);
+        assert!(!b.input().badge.is_visible());
+        assert!(b.input().injector.releases() > 0);
+        // A never gave control up: still swallowing, cursor still hidden.
+        assert_eq!(
+            a.input().capture.modes().last(),
+            Some(&CaptureMode::Swallow)
+        );
+        assert!(
+            !a.input()
+                .cursor
+                .calls()
+                .iter()
+                .any(|call| matches!(call, CursorCall::ShownAt(_)))
+        );
+        // A's motion reaches C directly: B is out of the session.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| {
+            c.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 3847, y: 100 })
+                .then_some(())
+        });
+        assert_eq!(b.snap().control, ControlState::Local);
+    }
+
+    /// Both members cross toward each other at once, so both dial: the
+    /// two connections resolve to one canonical link both sides agree
+    /// on — a session then works in each direction, which needs the
+    /// controller's channel on the very conn the target holds.
+    #[test]
+    fn headless_peer_link_dual_dial_single_canonical() {
+        let (_host, a, c) = member_pair("dual");
+        let (a_id, c_id) = (a.id(), c.id());
+        let settled = |s: &Snapshot| {
+            matches!(
+                s.control,
+                ControlState::Controlling(_) | ControlState::ControlledBy(_)
+            ) || s.notices.iter().any(|n| {
+                matches!(
+                    n,
+                    Notice::ControlRefused { .. } | Notice::ControlBusy { .. }
+                )
+            })
+        };
+
+        a.send(Command::SimulateCrossing {
+            target: c_id,
+            entry: PxPoint { x: 2000, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+        c.send(Command::SimulateCrossing {
+            target: a_id,
+            entry: PxPoint { x: 1800, y: 100 },
+            at: PxPoint { x: 2000, y: 100 },
+        });
+        a.wait(settled);
+        c.wait(settled);
+        // Whatever the race left — two refusals or one session — ends:
+        // a controller crosses home.
+        for (device, id) in [(&a, a_id), (&c, c_id)] {
+            if matches!(device.snap().control, ControlState::Controlling(_)) {
+                device.send(Command::SimulateCrossing {
+                    target: id,
+                    entry: PxPoint { x: 100, y: 100 },
+                    at: PxPoint { x: 100, y: 100 },
+                });
+            }
+        }
+        a.wait(|s| s.control == ControlState::Local);
+        c.wait(|s| s.control == ControlState::Local);
+
+        start_session(&a, &c);
+        a.send(Command::SimulateCrossing {
+            target: a_id,
+            entry: PxPoint { x: 1900, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+        a.wait(|s| s.control == ControlState::Local);
+        c.wait(|s| s.control == ControlState::Local);
+        c.send(Command::SimulateCrossing {
+            target: a_id,
+            entry: PxPoint { x: 1800, y: 100 },
+            at: PxPoint { x: 2000, y: 100 },
+        });
+        c.wait(|s| s.control == ControlState::Controlling(a_id));
+        a.wait(|s| s.control == ControlState::ControlledBy(c_id));
+    }
+
+    /// A member that cannot be reached: the dial never lands, and the
+    /// `ENTER_DEADLINE_MS` budget ends the attempt on `Local` with a
+    /// notice — capture observed throughout, the cursor never hidden.
+    #[test]
+    fn headless_unreachable_peer_enter_times_out() {
+        let (_host, a, c) = member_pair("unreach");
+        let c_id = c.id();
+        // a refuses every link to c, so its dials never stand up while
+        // the host still lists c online.
+        a.send(Command::SimulateBlock {
+            peer: c_id,
+            blocked: true,
+        });
+
+        a.send(Command::SimulateCrossing {
+            target: c_id,
+            entry: PxPoint { x: 2000, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+        a.wait(|s| s.control == ControlState::Entering(c_id));
+        // Short of the deadline the attempt still waits, unswallowed.
+        a.clock
+            .advance(Duration::from_millis(crate::control::ENTER_DEADLINE_MS - 1));
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(a.snap().control, ControlState::Entering(c_id));
+
+        a.clock.advance(Duration::from_millis(1));
+        let ended = a.wait(|s| {
+            s.control == ControlState::Local
+                && s.notices
+                    .iter()
+                    .any(|n| matches!(n, Notice::ControlRefused { .. }))
+        });
+        assert_eq!(ended.control, ControlState::Local);
+        assert_eq!(a.input().capture.modes(), [CaptureMode::Observe]);
+        assert!(a.input().cursor.calls().is_empty());
+        assert_eq!(c.snap().control, ControlState::Local);
     }
 
     // ----- graceful handover (host migration, HM-T3; ADR 0009 §1.11) -----

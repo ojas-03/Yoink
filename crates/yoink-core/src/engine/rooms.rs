@@ -9,6 +9,7 @@
 //! run that could not be saved. Redialing: a member keeps one
 //! [`Redialer`] to the host while joining or in a room; it is paused
 //! while the host's canonical link is incoming and dropped on leaving.
+//! Member-to-member links (phase-3 §1.13) live in `mesh`.
 
 use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
@@ -183,6 +184,7 @@ impl Engine {
     /// Closes the endpoint and every connection on it.
     pub(super) fn stop_endpoint(&mut self) {
         self.host_link = None;
+        self.peer_links.clear();
         if let Some(pairing) = self.pending_pairing.take() {
             pairing.task.abort();
         }
@@ -636,15 +638,17 @@ impl Engine {
                 Alpn::Yoink => self.adopt_link(conn, Direction::Incoming),
             },
             NetEvent::Outgoing(conn) => {
-                // Adopted when the host-link redialer asked for it, or
-                // when this engine's latest rank-probe beat dialed the
-                // peer (ADR 0009 §1.8); anything else is stale work from
-                // a dead task.
+                // Adopted when the host-link redialer asked for it, when
+                // this engine's latest rank-probe beat dialed the peer
+                // (ADR 0009 §1.8), or when a member link is dialing it
+                // (phase-3 §1.13); anything else is stale work from a
+                // dead task.
                 let wanted = self
                     .host_link
                     .as_ref()
                     .is_some_and(|link| link.host == conn.peer_device_id)
-                    || self.probe_peers.contains(&conn.peer_device_id);
+                    || self.probe_peers.contains(&conn.peer_device_id)
+                    || self.dials_peer(&conn.peer_device_id);
                 if wanted {
                     self.adopt_link(conn, Direction::Outgoing);
                 } else {
@@ -712,6 +716,7 @@ impl Engine {
                 // (started now that the control stream is consumed) and
                 // the datagram reader live for the connection's life.
                 if capabilities.contains(Capabilities::INPUT)
+                    && self.admit_input_peer(peer)
                     && let Some(conn) = self.links.get(&peer).cloned()
                     && let Some(hello) = self.local_hello()
                 {
@@ -722,6 +727,8 @@ impl Engine {
                     ));
                     tokio::spawn(net::motion_reader(conn, self.net_tx.clone()));
                 }
+                // A crossing that dialed this member link waited for it.
+                self.open_awaited_input(peer);
                 if let Some(room) = &mut self.room {
                     if self
                         .host_link
@@ -982,7 +989,10 @@ impl Engine {
         let peer = conn.peer_device_id;
         let stable_id = conn.stable_id();
         match self.links.offer(conn.clone(), direction) {
-            Offer::Rejected => conn.close(ERR_DUPLICATE, b"duplicate"),
+            Offer::Rejected => {
+                conn.close(ERR_DUPLICATE, b"duplicate");
+                self.sync_peer_dialer(&peer);
+            }
             Offer::Accepted { replaced } => {
                 if let Some(old) = replaced {
                     old.close(ERR_DUPLICATE, b"replaced");
@@ -990,6 +1000,7 @@ impl Engine {
                     // be ignored, so report it here.
                     self.on_link_replaced(peer);
                 }
+                self.sync_peer_dialer(&peer);
                 if self.sessions.get(&peer).map(|s| s.stable_id) == Some(stable_id) {
                     return;
                 }
@@ -1040,7 +1051,11 @@ impl Engine {
     fn on_link_replaced(&mut self, peer: DeviceId) {
         // The replaced conn's `InputDown`s are filtered by `stable_id`,
         // so the leg it carried is ended here rather than by the lease.
-        self.drive_control_ctx(|machine, ctx| machine.on_link_down(peer, ctx));
+        // An attempt still waiting for its member link had nothing on
+        // the old conn: it opens on the new one (a dual dial, §1.13).
+        if !self.awaits_peer_link(&peer) {
+            self.drive_control_ctx(|machine, ctx| machine.on_link_down(peer, ctx));
+        }
         let is_host = self
             .host_link
             .as_ref()
@@ -1122,6 +1137,7 @@ impl Engine {
         {
             link.redialer.resume();
         }
+        self.peer_link_down(&peer);
         if let Some(room) = &mut self.room {
             if self
                 .host_link
@@ -1437,6 +1453,7 @@ impl Engine {
                     // A host change ends every input session (§1.12).
                     self.end_control_sessions();
                     self.on_promoted();
+                    self.drop_peer_links();
                 }
                 RoomAction::RetargetHost {
                     host,
@@ -1445,6 +1462,8 @@ impl Engine {
                 } => {
                     self.end_control_sessions();
                     self.retarget_host_link(host, cert_fp, addrs);
+                    // After the retarget: a link to the new host stays.
+                    self.drop_peer_links();
                 }
             }
         }
@@ -1472,6 +1491,9 @@ impl Engine {
         ) {
             self.host_link = None;
         }
+        // Member links live as long as the roster vouches for both ends
+        // (§1.13).
+        self.prune_peer_links();
         if state != RoomState::Hosting {
             self.gate = None;
             self.advertiser = None;
