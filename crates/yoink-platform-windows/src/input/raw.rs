@@ -283,10 +283,7 @@ fn handle_input(lparam: LPARAM) {
 /// apart by their extra-info tag; other injectors count as real input,
 /// as the spec asks (only Yoink's events are skipped).
 fn is_own_injection(null_device: bool, extra: u32) -> bool {
-    null_device
-        && [INJECT_MAGIC, PROBE_MAGIC, PROBE_KEY_MAGIC]
-            .iter()
-            .any(|magic| *magic == extra as usize)
+    null_device && [INJECT_MAGIC, PROBE_MAGIC, PROBE_KEY_MAGIC].contains(&(extra as usize))
 }
 
 #[cfg(test)]
