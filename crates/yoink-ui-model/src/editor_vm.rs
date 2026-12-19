@@ -2017,24 +2017,33 @@ fn outer_segments(monitors: &[Monitor], idx: usize, side: Side) -> Vec<(i32, i32
         .collect();
     covered.sort_unstable();
     // Sweep covered half-open intervals off [lo, hi).
-    let mut out = Vec::new();
+    let mut runs = Vec::new();
     let mut cur = lo;
     for (cl, ch) in covered {
         if ch <= cur {
             continue;
         }
         if cl > cur {
-            out.push((cur, cl.min(hi)));
+            runs.push((cur, cl.min(hi)));
         }
         cur = cur.max(ch);
         if cur >= hi {
-            return out;
+            break;
         }
     }
     if cur < hi {
-        out.push((cur, hi));
+        runs.push((cur, hi));
     }
-    out
+    // Rebase onto the edge start in i64 (peer-supplied coordinates can
+    // span more than i32), saturating like `PxRect::width`/`height`.
+    let offset = |v: i32| {
+        let d = i64::from(v) - i64::from(lo);
+        i32::try_from(d).unwrap_or(i32::MAX)
+    };
+    runs.into_iter()
+        .map(|(a, b)| (offset(a), offset(b)))
+        .filter(|(a, b)| a < b)
+        .collect()
 }
 
 fn add(a: Vec2, b: Vec2) -> Vec2 {
@@ -3310,6 +3319,270 @@ mod tests {
         assert_eq!((l.b.device, l.b.side), (device(2), Side::Left));
         assert_eq!(l.a.span, Span::FULL);
         assert_eq!(l.b.span, Span::FULL);
+    }
+
+    /// Asserts every handle of `dev` is a full-edge strip flush against
+    /// its own monitor's `side` edge in the diagram, with `span_px`
+    /// offsets from that edge's start, and that exactly `expected`
+    /// monitor edges carry one.
+    fn assert_handles_on_own_edges(
+        m: &EditorModel,
+        dev: u8,
+        monitors: &[Monitor],
+        expected: &[(&str, Side)],
+    ) {
+        let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+        let v = m.view();
+        let node = v.nodes.iter().find(|n| n.device == device(dev)).unwrap();
+        let handles: Vec<&HandleView> = v
+            .handles
+            .iter()
+            .filter(|h| h.device == device(dev))
+            .collect();
+        let mut got: Vec<(String, Side)> = handles
+            .iter()
+            .map(|h| (h.monitor.0.clone(), h.side))
+            .collect();
+        got.sort();
+        let mut want: Vec<(String, Side)> = expected
+            .iter()
+            .map(|(id, side)| (id.to_string(), *side))
+            .collect();
+        want.sort();
+        assert_eq!(got, want);
+        for h in handles {
+            let mon = monitors.iter().find(|mo| mo.id == h.monitor).unwrap();
+            let (_, mr) = node
+                .monitors
+                .iter()
+                .find(|(id, _)| *id == h.monitor)
+                .unwrap();
+            let edge_len = match h.side {
+                Side::Left | Side::Right => mon.rect.height(),
+                Side::Top | Side::Bottom => mon.rect.width(),
+            };
+            assert_eq!(h.span_px, (0, edge_len), "{h:?}");
+            let s = h.strip;
+            let (axis0, axis_len, strip_axis0, strip_axis_len) = match h.side {
+                Side::Left | Side::Right => (mr.origin.y, mr.size.h, s.origin.y, s.size.h),
+                Side::Top | Side::Bottom => (mr.origin.x, mr.size.w, s.origin.x, s.size.w),
+            };
+            assert!(near(strip_axis0, axis0), "{h:?} vs {mr:?}");
+            assert!(near(strip_axis_len, axis_len), "{h:?} vs {mr:?}");
+            let flush = match h.side {
+                Side::Left => near(s.origin.x + s.size.w, mr.origin.x),
+                Side::Right => near(s.origin.x, mr.origin.x + mr.size.w),
+                Side::Top => near(s.origin.y + s.size.h, mr.origin.y),
+                Side::Bottom => near(s.origin.y, mr.origin.y + mr.size.h),
+            };
+            assert!(flush, "{h:?} vs {mr:?}");
+            let (n0, n_len) = match h.side {
+                Side::Left | Side::Right => (node.origin.y, node.size.h),
+                Side::Top | Side::Bottom => (node.origin.x, node.size.w),
+            };
+            assert!(strip_axis0 >= n0 - 1e-3, "{h:?} vs {node:?}");
+            assert!(strip_axis0 + strip_axis_len <= n0 + n_len + 1e-3, "{h:?}");
+        }
+    }
+
+    #[test]
+    fn offset_monitor_handles_lie_on_their_own_edges() {
+        // Side by side: m2 starts at x 1920, so its top and bottom
+        // edges start 1920 px into the desktop.
+        let side_by_side = vec![
+            monitor("m1", 0, 0, 1920, 1080),
+            monitor("m2", 1920, 0, 3840, 1080),
+        ];
+        // Stacked: m2 starts at y 1080, offsetting its left and right
+        // edges.
+        let stacked = vec![
+            monitor("m1", 0, 0, 1920, 1080),
+            monitor("m2", 0, 1080, 1920, 2160),
+        ];
+        let cases = [
+            (
+                side_by_side,
+                vec![
+                    ("m1", Side::Left),
+                    ("m1", Side::Top),
+                    ("m1", Side::Bottom),
+                    ("m2", Side::Right),
+                    ("m2", Side::Top),
+                    ("m2", Side::Bottom),
+                ],
+            ),
+            (
+                stacked,
+                vec![
+                    ("m1", Side::Left),
+                    ("m1", Side::Right),
+                    ("m1", Side::Top),
+                    ("m2", Side::Left),
+                    ("m2", Side::Right),
+                    ("m2", Side::Bottom),
+                ],
+            ),
+        ];
+        for (monitors, expected) in cases {
+            let members = vec![
+                member(1, "Desk PC", true, monitors.clone()),
+                member(2, "Laptop", true, vec![monitor("p", 0, 0, 1000, 1000)]),
+            ];
+            let st = state(
+                3,
+                layout(3, &[(1, (100.0, 200.0)), (2, (500.0, 0.0))], vec![]),
+                members,
+            );
+            let mut m = EditorModel::new();
+            m.sync(&st);
+            assert_handles_on_own_edges(&m, 1, &monitors, &expected);
+        }
+    }
+
+    /// Drags a link from `dev`'s `monitor`/`side` handle onto `target`'s
+    /// `target_side` handle at `along` world units on the edge axis and
+    /// returns the single committed link.
+    fn drag_link_between_handles(
+        m: &mut EditorModel,
+        (dev, monitor, side): (u8, &str, Side),
+        (target, target_side): (u8, Side),
+        along: f32,
+    ) -> yoink_layout::Link {
+        let find = |m: &EditorModel, dev: u8, mon: Option<&str>, side: Side| {
+            m.view()
+                .handles
+                .iter()
+                .find(|h| {
+                    h.device == device(dev)
+                        && h.side == side
+                        && mon.is_none_or(|id| h.monitor.0 == id)
+                })
+                .map(|h| h.strip)
+                .unwrap()
+        };
+        let grab = strip_centre(find(m, dev, Some(monitor), side));
+        m.handle(EditorInput::PointerDown {
+            pos: at(grab.x, grab.y),
+            button: PointerButton::Left,
+        });
+        let c = strip_centre(find(m, target, None, target_side));
+        let drop = match target_side {
+            Side::Left | Side::Right => at(c.x, along),
+            Side::Top | Side::Bottom => at(along, c.y),
+        };
+        m.handle(EditorInput::PointerMove {
+            pos: drop,
+            buttons: BUTTON_BIT_LEFT,
+        });
+        let preview = m.view().preview.unwrap();
+        assert_eq!(preview.target, Some((device(target), target_side)));
+        assert!(preview.valid);
+        let committed = applies(m.handle(EditorInput::PointerUp {
+            pos: drop,
+            button: PointerButton::Left,
+        }));
+        assert_eq!(committed.len(), 1);
+        assert_eq!(committed[0].links.len(), 1);
+        committed[0].links[0].clone()
+    }
+
+    #[test]
+    fn link_from_offset_monitor_edge_covers_that_edge() {
+        // Stacked: m2 (y 1080..2160) is world y 43.2..86.4 at node
+        // y 0. d2's 2160-px-tall left edge spans world y 0..86.4, so
+        // m2's whole right edge faces d2's lower half.
+        let members = vec![
+            member(
+                1,
+                "Desk PC",
+                true,
+                vec![
+                    monitor("m1", 0, 0, 1920, 1080),
+                    monitor("m2", 0, 1080, 1920, 2160),
+                ],
+            ),
+            member(2, "Laptop", true, vec![monitor("p", 0, 0, 1000, 2160)]),
+        ];
+        let st = state(
+            3,
+            layout(3, &[(1, (0.0, 0.0)), (2, (300.0, 0.0))], vec![]),
+            members,
+        );
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        let l = drag_link_between_handles(&mut m, (1, "m2", Side::Right), (2, Side::Left), 70.0);
+        assert_eq!(l.a, edge(1, "m2", Side::Right, Span::FULL));
+        let lower_half = Span {
+            start: 32768,
+            end: 65535,
+        };
+        assert_eq!(l.b, edge(2, "p", Side::Left, lower_half));
+
+        // Side by side: m2 (x 1920..3840) is world x 76.8..153.6 at
+        // node x 0. d2's 3840-px-wide bottom edge above spans world
+        // x 0..153.6, so m2's top edge faces d2's right half only.
+        let members = vec![
+            member(
+                1,
+                "Desk PC",
+                true,
+                vec![
+                    monitor("m1", 0, 0, 1920, 1080),
+                    monitor("m2", 1920, 0, 3840, 1080),
+                ],
+            ),
+            member(2, "Laptop", true, vec![monitor("p", 0, 0, 3840, 1080)]),
+        ];
+        let st = state(
+            3,
+            layout(3, &[(1, (0.0, 100.0)), (2, (0.0, 0.0))], vec![]),
+            members,
+        );
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        let l = drag_link_between_handles(&mut m, (1, "m2", Side::Top), (2, Side::Bottom), 120.0);
+        assert_eq!(l.a, edge(1, "m2", Side::Top, Span::FULL));
+        assert_eq!(l.b, edge(2, "p", Side::Bottom, lower_half));
+    }
+
+    #[test]
+    fn outer_segments_are_offsets_from_each_edge_start() {
+        // m2 sits beside m1, shifted down by half its height: m1's
+        // right edge is exposed above m2 and m2's left edge below m1.
+        let mons = vec![
+            monitor("m1", 0, 0, 1920, 1080),
+            monitor("m2", 1920, 540, 3840, 1620),
+        ];
+        assert_eq!(outer_segments(&mons, 0, Side::Right), vec![(0, 540)]);
+        assert_eq!(outer_segments(&mons, 1, Side::Left), vec![(540, 1080)]);
+        assert_eq!(outer_segments(&mons, 1, Side::Top), vec![(0, 1920)]);
+        assert_eq!(outer_segments(&mons, 1, Side::Right), vec![(0, 1080)]);
+
+        // The handles report the same offsets.
+        let members = vec![member(1, "Desk PC", true, mons)];
+        let st = state(3, layout(3, &[(1, (0.0, 0.0))], vec![]), members);
+        let mut m = EditorModel::new();
+        m.sync(&st);
+        let span = |mon: &str, side: Side| {
+            m.view()
+                .handles
+                .iter()
+                .find(|h| h.monitor.0 == mon && h.side == side)
+                .map(|h| h.span_px)
+                .unwrap()
+        };
+        assert_eq!(span("m1", Side::Right), (0, 540));
+        assert_eq!(span("m2", Side::Left), (540, 1080));
+
+        // Extreme peer coordinates saturate like `PxRect::width`
+        // instead of overflowing.
+        let wide = vec![
+            monitor("a", i32::MIN, 0, i32::MAX, 10),
+            monitor("b", 0, 10, 10, 20),
+        ];
+        assert_eq!(outer_segments(&wide, 0, Side::Bottom), vec![(0, i32::MAX)]);
+        assert_eq!(outer_segments(&wide, 0, Side::Top), vec![(0, i32::MAX)]);
+        assert_eq!(outer_segments(&wide, 1, Side::Top), Vec::new());
     }
 
     #[test]
