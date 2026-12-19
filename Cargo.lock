@@ -6453,6 +6453,7 @@ dependencies = [
  "windows 0.62.2",
  "yoink-layout",
  "yoink-platform",
+ "yoink-testkit",
 ]
 
 [[package]]

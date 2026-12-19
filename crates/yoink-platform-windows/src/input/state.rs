@@ -1,0 +1,391 @@
+//! Shared lock-free state for the input callbacks.
+//!
+//! The `WH_KEYBOARD_LL` / `WH_MOUSE_LL` procs are plain `extern "system"`
+//! functions with no context pointer, so the state they read is
+//! process-global — atomics only, no locks, no allocation, no I/O (I4).
+//! [`SharedState`] holds the swallow flag, the engine heartbeat the
+//! watchdog checks (I1), the configured hotkeys, the held-modifier
+//! counters used for hotkey matching, and the liveness-probe flags.
+//!
+//! Low-level hooks are process-global by nature, so at most one
+//! [`crate::WinInputCapture`] may be active at a time; [`STATE`] is the
+//! instance the real callbacks use while tests construct their own
+//! `SharedState`s.
+
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::time::Instant;
+
+use yoink_platform::{CaptureEvent, CaptureMode, Hotkey};
+
+use super::hotkey;
+use super::ringbuf::Ring;
+
+/// `dwExtraInfo` marker on every event this process injects (probes
+/// excepted): the callbacks drop events carrying it — but only when the
+/// `LLMHF_INJECTED`/`LLKHF_INJECTED` flag is also set, so an unrelated
+/// injector that happens to set the same `dwExtraInfo` still counts as
+/// real input (the macro-tool edge case).
+///
+/// Must fit in 31 positive bits: `win32k` truncates `dwExtraInfo`
+/// through 32-bit `ULONG` `ExtraInformation` in kernel
+/// `MOUSE_INPUT_DATA`/`KEYBOARD_INPUT_DATA`, and the sign bit must stay
+/// clear (ADR 0001 decision 2).
+pub const INJECT_MAGIC: usize = 0x594E_4B31; // "YNK1"
+
+/// `dwExtraInfo` marker for the mouse-hook liveness probe (31-bit safe).
+pub const PROBE_MAGIC: usize = 0x594E_4B32; // "YNK2"
+
+/// `dwExtraInfo` marker for the keyboard-hook liveness probe (31-bit
+/// safe). The probe covers both hooks: a removed `WH_KEYBOARD_LL` while
+/// the mouse hook lives would silently kill the panic hotkey (I2).
+pub const PROBE_KEY_MAGIC: usize = 0x594E_4B33; // "YNK3"
+
+/// Fail-open bound (I1): swallowing stops when the heartbeat is this
+/// stale.
+pub const WATCHDOG_MS: u64 = 2_000;
+/// How often the input thread injects the two liveness probes.
+pub const PROBE_INTERVAL_MS: u64 = 1_000;
+/// Missed probes on either hook that trigger a reinstall of both.
+pub const PROBE_MISSES_MAX: u32 = 3;
+/// How long a probe round stays open for the callbacks to consume it.
+pub const PROBE_WINDOW_MS: u64 = 250;
+/// Gap between pump-loop iterations that counts as a pump stall — the
+/// same probe path runs afterwards.
+pub const PUMP_STALL_MS: u64 = 1_500;
+
+/// Consecutive `ProbeVerdict::Rehook` rounds after which probing stops:
+/// a probe an absent hook cannot consume leaks into the foreground
+/// app, so a capture whose hooks refuse to reinstall fails open and
+/// stays quiet until an explicit `MSG_REHOOK` retry.
+pub const REHOOK_GIVE_UP: u32 = 10;
+
+/// Packs a [`Hotkey`] into one `u64` so the callback can load it as a
+/// single atomic: vk in the low 16 bits, then one bit per modifier.
+pub const fn pack_hotkey(hotkey: Hotkey) -> u64 {
+    let mut packed = hotkey.vk as u64;
+    if hotkey.ctrl {
+        packed |= 1 << 16;
+    }
+    if hotkey.alt {
+        packed |= 1 << 17;
+    }
+    if hotkey.shift {
+        packed |= 1 << 18;
+    }
+    if hotkey.win {
+        packed |= 1 << 19;
+    }
+    packed
+}
+
+/// The inverse of [`pack_hotkey`].
+pub const fn unpack_hotkey(packed: u64) -> Hotkey {
+    Hotkey {
+        ctrl: packed & (1 << 16) != 0,
+        alt: packed & (1 << 17) != 0,
+        shift: packed & (1 << 18) != 0,
+        win: packed & (1 << 19) != 0,
+        vk: (packed & 0xffff) as u16,
+    }
+}
+
+/// True only when the event was flagged injected *and* carries our
+/// [`INJECT_MAGIC`]: both conditions are required to skip an event as
+/// self-injection — either alone is someone else's input (I-spec edge
+/// case: a macro tool reusing the magic without the flag, or any other
+/// injector's events, pass through as real input).
+#[inline]
+pub const fn is_self_injection(injected: bool, extra_info: usize) -> bool {
+    injected && extra_info == INJECT_MAGIC
+}
+
+/// The state the callbacks read and the owner writes. All fields are
+/// atomics; methods never lock, allocate or block.
+#[derive(Debug)]
+pub struct SharedState {
+    /// When set, the hook callbacks swallow events (return nonzero).
+    swallow: AtomicBool,
+    /// Last engine heartbeat in [`now_ms`] units (I1).
+    heartbeat_ms: AtomicU64,
+    /// Set by [`SharedState::fail_open`]; the drain thread emits
+    /// [`CaptureEvent::WatchdogTripped`] on its rising edge.
+    watchdog_tripped: AtomicBool,
+    /// The configured panic hotkey, packed by [`pack_hotkey`].
+    panic_hotkey: AtomicU64,
+    /// The configured lock-cursor hotkey, packed.
+    lock_hotkey: AtomicU64,
+    /// One held flag per modifier vk (`hotkey::modifier_index`) —
+    /// tracked by the keyboard callback so hotkey chords match even
+    /// while the engine is unreachable. Set semantics: a repeated
+    /// key-down writes `true` again rather than bumping a count, so
+    /// auto-repeat can never wedge a modifier.
+    mod_held: [AtomicBool; hotkey::MOD_HELD_LEN],
+    /// The vk whose hotkey chord last fired, or `0` — a repeated down
+    /// of that vk is swallowed without re-firing, so key auto-repeat
+    /// cannot queue duplicate `PanicHotkey`/`LockCursorToggled` events.
+    hotkey_latch: AtomicU16,
+    /// The mouse callback consumed its probe event.
+    probe_mouse_seen: AtomicBool,
+    /// The keyboard callback consumed its probe event.
+    probe_key_seen: AtomicBool,
+}
+
+impl SharedState {
+    /// A state block with both hotkeys at their defaults.
+    pub const fn new() -> Self {
+        Self {
+            swallow: AtomicBool::new(false),
+            heartbeat_ms: AtomicU64::new(0),
+            watchdog_tripped: AtomicBool::new(false),
+            panic_hotkey: AtomicU64::new(pack_hotkey(Hotkey::DEFAULT_PANIC)),
+            lock_hotkey: AtomicU64::new(pack_hotkey(Hotkey::DEFAULT_LOCK_CURSOR)),
+            mod_held: [const { AtomicBool::new(false) }; hotkey::MOD_HELD_LEN],
+            hotkey_latch: AtomicU16::new(0),
+            probe_mouse_seen: AtomicBool::new(false),
+            probe_key_seen: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the callbacks currently swallow (I1 checks freshness on
+    /// top of this via [`super::watchdog::gate_swallow`]).
+    pub fn swallowing(&self) -> bool {
+        self.swallow.load(Ordering::SeqCst)
+    }
+
+    /// Applies a [`CaptureMode`].
+    pub fn set_mode(&self, mode: CaptureMode) {
+        self.swallow
+            .store(mode == CaptureMode::Swallow, Ordering::SeqCst);
+    }
+
+    /// Clears `SWALLOW` only — what the panic hotkey does in-callback
+    /// (I2): local control returns at once without flagging a watchdog
+    /// trip.
+    pub fn clear_swallow(&self) {
+        self.swallow.store(false, Ordering::SeqCst);
+    }
+
+    /// Fail open (I1/I4): stop swallowing and flag the watchdog so the
+    /// drain thread emits [`CaptureEvent::WatchdogTripped`]. Called when
+    /// the heartbeat is stale and when a non-droppable event cannot be
+    /// queued — a session must never silently lose a key or button.
+    pub fn fail_open(&self) {
+        self.swallow.store(false, Ordering::SeqCst);
+        self.watchdog_tripped.store(true, Ordering::SeqCst);
+    }
+
+    /// The vk whose hotkey chord is currently latched (`0` = none).
+    pub fn hotkey_latch(&self) -> u16 {
+        self.hotkey_latch.load(Ordering::SeqCst)
+    }
+
+    /// Latches/unlatches the fired hotkey's vk. Called by the keyboard
+    /// callback on the first chord-down and on that vk's key-up.
+    pub fn latch_hotkey(&self, vk: u16) {
+        self.hotkey_latch.store(vk, Ordering::SeqCst);
+    }
+
+    /// Whether the watchdog has flagged a trip since the last
+    /// [`SharedState::reset`].
+    pub fn watchdog_tripped(&self) -> bool {
+        self.watchdog_tripped.load(Ordering::SeqCst)
+    }
+
+    /// Writes one engine-liveness beat (I1).
+    pub fn beat(&self, now_ms: u64) {
+        self.heartbeat_ms.store(now_ms, Ordering::SeqCst);
+    }
+
+    /// The last heartbeat timestamp in [`now_ms`] units.
+    pub fn heartbeat_ms(&self) -> u64 {
+        self.heartbeat_ms.load(Ordering::SeqCst)
+    }
+
+    /// The currently configured panic hotkey.
+    pub fn panic_hotkey(&self) -> Hotkey {
+        unpack_hotkey(self.panic_hotkey.load(Ordering::SeqCst))
+    }
+
+    /// The currently configured lock-cursor hotkey.
+    pub fn lock_hotkey(&self) -> Hotkey {
+        unpack_hotkey(self.lock_hotkey.load(Ordering::SeqCst))
+    }
+
+    /// Replaces the matched hotkeys; callable while capture runs.
+    pub fn set_hotkeys(&self, panic: Hotkey, lock_cursor: Hotkey) {
+        self.panic_hotkey
+            .store(pack_hotkey(panic), Ordering::SeqCst);
+        self.lock_hotkey
+            .store(pack_hotkey(lock_cursor), Ordering::SeqCst);
+    }
+
+    /// Tracks a key transition's effect on the held-modifier set — the
+    /// callback's half of hotkey matching. Writes are idempotent: a held
+    /// key's auto-repeated downs stay one "held", and a missed down at
+    /// worst leaves a modifier held until its next press.
+    pub fn note_key(&self, vk: u16, down: bool) {
+        if let Some(index) = hotkey::modifier_index(vk) {
+            self.mod_held[index].store(down, Ordering::Relaxed);
+        }
+    }
+
+    /// The held-modifier bitmask [`hotkey::classify`] matches against.
+    /// A group's bit is set while *any* of its vks is held (see
+    /// [`hotkey::modifier_index`] for the slot ranges).
+    pub fn held_mask(&self) -> u8 {
+        let held = &self.mod_held;
+        let any_held = |from: usize, to: usize| (from..to).any(|i| held[i].load(Ordering::Relaxed));
+        let mut mask = 0u8;
+        if any_held(0, 3) {
+            mask |= hotkey::HELD_CTRL;
+        }
+        if any_held(3, 6) {
+            mask |= hotkey::HELD_ALT;
+        }
+        if any_held(6, 9) {
+            mask |= hotkey::HELD_SHIFT;
+        }
+        if any_held(9, hotkey::MOD_HELD_LEN) {
+            mask |= hotkey::HELD_WIN;
+        }
+        mask
+    }
+
+    /// The probe-seen flag the mouse callback sets.
+    pub fn probe_mouse_seen(&self) -> &AtomicBool {
+        &self.probe_mouse_seen
+    }
+
+    /// The probe-seen flag the keyboard callback sets.
+    pub fn probe_key_seen(&self) -> &AtomicBool {
+        &self.probe_key_seen
+    }
+
+    /// Returns capture to a clean `Observe` baseline; runs on `stop` so
+    /// a later `start` never inherits a stuck swallow or trip. The
+    /// heartbeat is deliberately *not* cleared: `start()` re-seeds it
+    /// with a fresh beat before hooks come up.
+    pub fn reset(&self) {
+        self.swallow.store(false, Ordering::SeqCst);
+        self.watchdog_tripped.store(false, Ordering::SeqCst);
+        self.probe_mouse_seen.store(false, Ordering::SeqCst);
+        self.probe_key_seen.store(false, Ordering::SeqCst);
+        self.hotkey_latch.store(0, Ordering::SeqCst);
+        for cell in &self.mod_held {
+            cell.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+/// The instance the real callbacks use; see the module docs.
+pub static STATE: SharedState = SharedState::new();
+
+/// Droppable absolute positions from the mouse hook (latest-wins).
+/// Producer: the hook thread; consumer: the drain thread.
+pub static MOTION_RING: Ring<CaptureEvent> = Ring::new();
+
+/// Droppable relative deltas from the raw-input sink (latest-wins).
+/// Producer: the raw thread; consumer: the drain thread.
+pub static RAW_MOTION_RING: Ring<CaptureEvent> = Ring::new();
+
+/// Non-droppable keys, buttons, wheel and control events. Producer:
+/// the hook thread (callbacks and control events alike); consumer: the
+/// drain thread. Overflow fails open via [`SharedState::fail_open`].
+pub static EVENT_RING: Ring<CaptureEvent> = Ring::new();
+
+/// Queues `event` on the non-droppable `ring`; on overflow fails open —
+/// clears `SWALLOW` and flags the watchdog — rather than silently losing
+/// a key, button or control event. Returns whether the event landed.
+pub fn queue_event(ring: &Ring<CaptureEvent>, state: &SharedState, event: CaptureEvent) -> bool {
+    if ring.try_push(event) {
+        true
+    } else {
+        state.fail_open();
+        false
+    }
+}
+
+static START: OnceLock<Instant> = OnceLock::new();
+
+/// Milliseconds on a monotonic clock anchored at the first call — the
+/// unit of `HEARTBEAT_MS` and the pump's stall timings (one QPC read;
+/// callable from inside the callbacks).
+pub fn now_ms() -> u64 {
+    START
+        .get_or_init(Instant::now)
+        .elapsed()
+        .as_millis()
+        .try_into()
+        .unwrap_or(u64::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn self_magic_and_injected_flag_both_required_to_skip() {
+        // Our own injection: injected flag AND magic — skipped.
+        assert!(is_self_injection(true, INJECT_MAGIC));
+        // Another injector's event (flagged, different magic): real input.
+        assert!(!is_self_injection(true, 0xDEAD));
+        assert!(!is_self_injection(true, 0));
+        // A macro tool reusing our magic but not flagged injected:
+        // real input (the spec's edge case).
+        assert!(!is_self_injection(false, INJECT_MAGIC));
+        assert!(!is_self_injection(false, 0));
+        // The probe magics are never self-injections on this check —
+        // they get their own handling.
+        assert!(!is_self_injection(false, PROBE_MAGIC));
+        assert!(!is_self_injection(false, PROBE_KEY_MAGIC));
+    }
+
+    #[test]
+    fn thirty_one_bit_magics() {
+        for magic in [INJECT_MAGIC, PROBE_MAGIC, PROBE_KEY_MAGIC] {
+            assert_ne!(magic, 0);
+            // win32k truncates dwExtraInfo through a 32-bit ULONG: the
+            // value must survive both zero-extension (ULONG -> ULONG_PTR)
+            // and sign-extension (LONG -> LONG_PTR) — so all magics are
+            // positive 31-bit values.
+            assert!(magic <= 0x7FFF_FFFF);
+            assert_eq!((magic as u32) as usize, magic);
+            assert_eq!((magic as i32 as isize) as usize, magic);
+        }
+        assert_ne!(INJECT_MAGIC, PROBE_MAGIC);
+        assert_ne!(INJECT_MAGIC, PROBE_KEY_MAGIC);
+        assert_ne!(PROBE_MAGIC, PROBE_KEY_MAGIC);
+    }
+
+    #[test]
+    fn hotkey_pack_roundtrip() {
+        for hotkey in [Hotkey::DEFAULT_PANIC, Hotkey::DEFAULT_LOCK_CURSOR] {
+            assert_eq!(unpack_hotkey(pack_hotkey(hotkey)), hotkey);
+        }
+        let packed = pack_hotkey(Hotkey {
+            ctrl: false,
+            alt: true,
+            shift: false,
+            win: true,
+            vk: 0x2E,
+        });
+        assert_eq!(unpack_hotkey(packed).vk, 0x2E);
+        assert!(!unpack_hotkey(packed).ctrl);
+        assert!(unpack_hotkey(packed).alt);
+        assert!(unpack_hotkey(packed).win);
+    }
+
+    #[test]
+    fn fail_open_clears_swallow_and_flags_trip() {
+        let state = SharedState::new();
+        state.set_mode(CaptureMode::Swallow);
+        state.fail_open();
+        assert!(!state.swallowing());
+        assert!(state.watchdog_tripped());
+        state.reset();
+        assert!(!state.watchdog_tripped());
+    }
+}

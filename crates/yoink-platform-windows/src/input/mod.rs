@@ -1,0 +1,27 @@
+//! Input capture (phase-3 P3-T2, §1.2–§1.4).
+//!
+//! The capture path is three threads plus shared atomic state:
+//!
+//! * [`hooks`] — the input thread: `WH_KEYBOARD_LL` + `WH_MOUSE_LL`,
+//!   the message pump, the two-hook liveness probes and the stall watch.
+//! * [`raw`] — the raw-input thread: a message-only `RIDEV_INPUTSINK`
+//!   window delivering mouse deltas the clamped hook position cannot
+//!   express (T8's `sys_events` reuses this window and pump, §1.14).
+//! * [`capture`] — [`WinInputCapture`], the [`InputCapture`] impl wiring
+//!   both threads plus the ring drain into a [`CaptureSink`].
+//!
+//! Pure, separately testable pieces: [`state`] (the shared atomics the
+//! callbacks read), [`ringbuf`] (the two SPSC rings by drop policy),
+//! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
+//! [`probe`] (per-hook miss counting).
+
+mod capture;
+mod hooks;
+mod hotkey;
+mod probe;
+mod raw;
+mod ringbuf;
+mod state;
+mod watchdog;
+
+pub use capture::{WinInputCapture, WinInputHeartbeat};
