@@ -11,6 +11,12 @@ description = "The engine: rooms, control sessions, clipboard, transfers, stream
 [lints]
 workspace = true
 
+[features]
+# Exposes the test-only Command variants (SimulateBlock,
+# SimulateLinkLoss, TamperControl, JamControlQueue, SetCapabilities)
+# outside cfg(test) — used by the local-only headless test driver.
+test-hooks = []
+
 [dependencies]
 yoink-proto = { path = "../yoink-proto", version = "0.0.0" }
 yoink-layout = { path = "../yoink-layout", version = "0.0.0" }

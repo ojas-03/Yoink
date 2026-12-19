@@ -605,7 +605,7 @@ impl Engine {
     pub(super) fn on_net(&mut self, event: NetEvent) {
         // Test builds: a peer `Command::SimulateBlock` has cut off may
         // not stand a link up again until it is unblocked.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         {
             let conn = match &event {
                 NetEvent::Incoming(conn) | NetEvent::Outgoing(conn) => Some(conn),
@@ -729,7 +729,7 @@ impl Engine {
                 // `Command::SetCapabilities`) cannot decode the host
                 // migration messages. A real one fails the decode and its
                 // control session ends, so this one closes the link.
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-hooks"))]
                 if !self
                     .local_caps
                     .contains(yoink_proto::Capabilities::MIGRATION)
@@ -1382,7 +1382,7 @@ impl Engine {
     /// disconnect; the member reconnects and the rejoin resends the
     /// current state.
     fn send_control(&mut self, to: DeviceId, msg: ControlMessage) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-hooks"))]
         let msg = self.tamper_outgoing(to, msg);
         let Some(session) = self.sessions.get(&to) else {
             tracing::debug!(peer = %to.short_hex(), "no session; message dropped");
@@ -1777,7 +1777,7 @@ impl Engine {
 
     /// Test builds: rewrites our own certificate in a message to the
     /// tampered receiver, as a lying peer would.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn tamper_outgoing(&mut self, to: DeviceId, mut msg: ControlMessage) -> ControlMessage {
         let (Some(tamper), Some(identity)) = (&self.tamper, &self.identity) else {
             return msg;
@@ -1828,7 +1828,7 @@ impl Engine {
             return;
         };
         for target in room.probe_targets() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-hooks"))]
             if self.peer_blocked(&target.device) {
                 continue;
             }
@@ -1843,7 +1843,7 @@ impl Engine {
     }
 
     /// Test builds: whether `Command::SimulateBlock` has cut `peer` off.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     fn peer_blocked(&self, peer: &DeviceId) -> bool {
         self.blocked.contains(peer)
     }
@@ -1851,7 +1851,7 @@ impl Engine {
     /// Test builds: while blocking, drops the peer's standing link; new
     /// ones are refused in `on_net` until `Command::SimulateBlock`
     /// unblocks it again.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn simulate_block(&mut self, peer: DeviceId, blocked: bool) {
         if blocked {
             self.blocked.insert(peer);
@@ -1864,7 +1864,7 @@ impl Engine {
     }
 
     /// Test builds: closes every control connection abruptly.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn simulate_link_loss(&mut self) {
         let peers: Vec<DeviceId> = self.sessions.keys().copied().collect();
         for peer in peers {
@@ -1876,7 +1876,7 @@ impl Engine {
 
     /// Test builds: swaps the peer's writer queue for a full one nobody
     /// reads, keeping the real queue open so the link stays up.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     pub(super) fn jam_control_queue(&mut self, to: DeviceId) {
         let Some(session) = self.sessions.get_mut(&to) else {
             return;

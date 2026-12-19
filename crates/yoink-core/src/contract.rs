@@ -264,12 +264,12 @@ pub enum Command {
     /// Test builds only: abruptly closes every control connection, as if
     /// the network dropped, so tests can exercise reconnecting
     /// deterministically.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     SimulateLinkLoss,
     /// Test builds only: makes this device lie about its own certificate
     /// in the next `JoinRequest`, `Approved` or `RosterSync` it sends to
     /// `to` (every one if `persistent`), as a malicious peer would.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     TamperControl {
         /// The receiver whose messages are tampered with.
         to: DeviceId,
@@ -281,21 +281,21 @@ pub enum Command {
     /// Test builds only: fills the queue of control messages waiting to be
     /// written to `to` and keeps it full, as a peer that stopped reading
     /// would, so the next message sent to it overflows.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     JamControlQueue {
         /// The peer whose queue is jammed.
         to: DeviceId,
     },
     /// Test builds only: what this device advertises in the `Hello` of
     /// every later connection, so a test can stand in for an older build.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     SetCapabilities(yoink_proto::Capabilities),
     /// Test builds only: while `blocked`, every link to `peer` is
     /// refused and the current one dropped, as a one-way network
     /// partition for host-migration tests. Unblocking lets the
     /// redialers and rank probes reconnect; each side blocks
     /// independently, so one blocked direction already kills the link.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-hooks"))]
     SimulateBlock {
         /// The peer to block or unblock.
         peer: DeviceId,
