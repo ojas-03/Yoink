@@ -35,11 +35,13 @@ use crate::persistence::{DevicePermissions, PersistedSettings};
 /// deadline cleans up anyway.
 const INPUT_PENDING_MAX: usize = 8;
 
-/// Guest sprites track a moving cursor — they need near-display rate
-/// (~60 fps) or the named sprite visibly lags the real one. Motion
-/// datagrams arrive far faster, and every `set_guests` crosses to the
-/// overlay's window thread.
-const GUEST_SPRITE_MS: u64 = 16;
+/// Guest sprites track a moving cursor — they need display rate or
+/// the named sprite visibly lags the real one, and a 144–240 Hz screen
+/// shows a 60 Hz label stutter (alpha build 18). 4 ms covers 250 Hz;
+/// motion datagrams can still arrive faster, and every `set_guests`
+/// crosses to the overlay's window thread, which coalesces to the
+/// newest set.
+const GUEST_SPRITE_MS: u64 = 4;
 
 /// The state behind the strip mini-map while it is up: `Some` exactly
 /// while the control machine is `Entering`, `Remote` or `ControlledBy`
@@ -502,6 +504,21 @@ impl Engine {
     /// `input_opener` on the canonical conn, waits for a member link
     /// still dialing (§1.13), and otherwise fails like a refused open.
     fn apply_control(&mut self, actions: Vec<ControlAction>) {
+        // Motion is the hot path (hundreds of batches a second while a
+        // cursor crosses): a batch of nothing but motion, injection,
+        // sprites and RTT samples leaves the snapshot as it was, so it
+        // must not republish it — every publish clones the whole view
+        // and re-renders the window, which stole frames from the cursor
+        // under load (alpha build 18: 20–30 fps while controlled).
+        let quiet = actions.iter().all(|a| {
+            matches!(
+                a,
+                ControlAction::SendMotion(_)
+                    | ControlAction::Inject(InputEvent::MouseMove { .. })
+                    | ControlAction::SyncGuests(_)
+                    | ControlAction::RttSample { .. }
+            )
+        });
         let mut pending: VecDeque<ControlAction> = actions.into();
         while let Some(action) = pending.pop_front() {
             match action {
@@ -722,7 +739,9 @@ impl Engine {
         }
         self.sync_strip();
         self.reap_input_channels();
-        self.dirty = true;
+        if !quiet || self.control_view() != (self.view.control, self.view.floor) {
+            self.dirty = true;
+        }
     }
 
     /// Keeps the strip aligned with the control session: shown while

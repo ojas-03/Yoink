@@ -1021,6 +1021,12 @@ impl Engine {
             NetEvent::DiscoveryChanged => self.refresh_discovered(),
             NetEvent::ClipboardChanged(change) => self.on_clipboard_change(change),
             NetEvent::ClipboardRender(ask) => self.on_clipboard_render(ask),
+            NetEvent::ClipboardRead {
+                peer,
+                session,
+                result,
+            } => self.on_clipboard_read(peer, session, result),
+            NetEvent::ClipboardApplied(done) => self.on_clipboard_applied(*done),
             NetEvent::ClipboardFetchDone {
                 peer,
                 stable_id,
