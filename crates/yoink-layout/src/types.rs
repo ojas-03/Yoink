@@ -163,8 +163,8 @@ pub enum Side {
 }
 
 impl Side {
-    /// The edge opposite this one: a link always joins opposite sides
-    /// (left with right, top with bottom).
+    /// The edge opposite this one (left with right, top with bottom).
+    /// Links may join any pair of sides; this only describes geometry.
     pub const fn opposite(self) -> Side {
         match self {
             Side::Left => Side::Right,
@@ -174,7 +174,8 @@ impl Side {
         }
     }
 
-    /// Whether `other` is the side opposite this one.
+    /// Whether `other` is the side opposite this one. Geometric only —
+    /// validation no longer requires opposite sides.
     pub const fn is_opposite(self, other: Side) -> bool {
         matches!(
             (self, other),

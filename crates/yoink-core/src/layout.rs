@@ -496,17 +496,6 @@ mod tests {
             Err(LayoutReject::InvalidLayout)
         );
 
-        // Fatal: ends that are not on opposite sides.
-        let wrong_sides = draft(vec![link(
-            2,
-            edge(1, "m1", Side::Right),
-            edge(2, "m1", Side::Right),
-        )]);
-        assert_eq!(
-            machine.replace_layout(2, wrong_sides),
-            Err(LayoutReject::InvalidLayout)
-        );
-
         // Fatal: two links sharing an id.
         let dupe = draft(vec![
             link(3, edge(1, "m1", Side::Right), edge(2, "m1", Side::Left)),
@@ -517,6 +506,16 @@ mod tests {
             Err(LayoutReject::InvalidLayout)
         );
 
+        // No longer fatal: ends on non-opposite sides. The linear
+        // editor lets the host pair any edge with any edge.
+        let any_sides = draft(vec![link(
+            2,
+            edge(1, "m1", Side::Right),
+            edge(2, "m1", Side::Right),
+        )]);
+        assert!(machine.replace_layout(2, any_sides).is_ok());
+        assert_eq!(machine.revision(), 3);
+
         // Broken-but-allowed: a link naming a device that never
         // reported stays in the layout and shows as broken.
         let missing = draft(vec![link(
@@ -524,8 +523,8 @@ mod tests {
             edge(1, "m1", Side::Right),
             edge(9, "ghost", Side::Left),
         )]);
-        let actions = machine.replace_layout(2, missing).unwrap();
-        assert_eq!(machine.revision(), 3);
+        let actions = machine.replace_layout(3, missing).unwrap();
+        assert_eq!(machine.revision(), 4);
         assert_eq!(machine.layout().links[0].id, LinkId(4));
         assert!(machine.broken_links().contains(&LinkId(4)));
         assert!(!actions.is_empty());

@@ -703,6 +703,44 @@ mod tests {
     }
 
     #[test]
+    fn link_into_secondary_monitor_lands_in_that_monitor() {
+        // dev2 has two side-by-side monitors; the link's b end names m2,
+        // so entry lands inside m2's rect, not m1's.
+        // dev2's monitors: m2 sits below and half under m1, so m2's left
+        // edge is fully outer (m1 only touches part of m2's top edge).
+        let displays = displays(&[
+            (1, vec![monitor("m1", 0, 0, 1000, 800)]),
+            (
+                2,
+                vec![
+                    monitor("m1", 5000, 0, 6000, 800),
+                    monitor("m2", 4500, 800, 5500, 1600),
+                ],
+            ),
+        ]);
+        let layout = layout_with(vec![link(
+            1,
+            edge(1, "m1", Side::Right, Span::FULL),
+            edge(2, "m2", Side::Left, Span::FULL),
+            Direction::Both,
+        )]);
+
+        let c = cross(&layout, &displays, 1, (1000, 400), (10, 0)).unwrap();
+        assert_eq!(c.link, LinkId(1));
+        assert_eq!(c.to, device(2));
+        assert_eq!(c.entry, PxPoint { x: 4502, y: 1200 });
+        assert!(
+            c.entry.x >= 4500 && c.entry.x <= 5500 && c.entry.y >= 800 && c.entry.y <= 1600,
+            "inside m2's rect"
+        );
+
+        // And back out of m2's left edge onto dev1's right edge.
+        let c = cross(&layout, &displays, 2, (4500, 1200), (-10, 0)).unwrap();
+        assert_eq!(c.to, device(1));
+        assert_eq!(c.entry, PxPoint { x: 998, y: 400 });
+    }
+
+    #[test]
     fn one_way_link_resolves_only_a_to_b() {
         let displays = two_devices();
         let layout = layout_with(vec![link(

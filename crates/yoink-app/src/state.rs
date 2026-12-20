@@ -10,7 +10,7 @@
 use std::time::Duration;
 
 use yoink_core::{Notice, RoomState, RoomTarget};
-use yoink_ui_model::{ActiveModal, prompts_for_pairing_code};
+use yoink_ui_model::{ActiveModal, PairEnd, prompts_for_pairing_code};
 
 /// How long quitting waits for the engine to leave the room (members then
 /// see "room closed" at once) before quitting anyway.
@@ -224,6 +224,28 @@ impl ModalKey {
             ActiveModal::ConfirmCorruptIdentityReset { .. } => Self::Reset,
         }
     }
+}
+
+/// Which picker pop-up the linear topology editor has open, if any.
+/// Kept in window state: the model only stores what the user picked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TopologyPopup {
+    /// Choosing the device for a slot.
+    Slot(usize),
+    /// Choosing a link end's side.
+    Side {
+        /// The pair's left slot index.
+        pair: usize,
+        /// Which end of the pair.
+        end: PairEnd,
+    },
+    /// Choosing a link end's monitor.
+    Monitor {
+        /// The pair's left slot index.
+        pair: usize,
+        /// Which end of the pair.
+        end: PairEnd,
+    },
 }
 
 /// What the tray menu reflects, so the root view tells the tray only

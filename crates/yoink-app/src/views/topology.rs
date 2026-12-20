@@ -1,6 +1,11 @@
-//! The topology page (spec §1.10, P2-T6): the screen layout diagram.
+//! The topology page (spec §1.10, P2-T6): the screen layout editor.
 //!
-//! A `gpui::canvas` paints the [`EditorModel`]'s view data — grid, each
+//! The host sees the linear editor: five fixed slots in a row rendered
+//! from [`LinearEditor`]'s [`LinearView`]; each slot's device and each
+//! link end's side and monitor are chosen in small modal pickers built
+//! from [`Modal`] plus rows of buttons (there is no dropdown widget).
+//! Members see the read-only canvas: a `gpui::canvas` paints the
+//! [`EditorModel`]'s view data — grid, each
 //! device node as its real monitor arrangement to scale, links as
 //! edge-to-edge lines (dashed when broken), edge handles on the selected
 //! device and the in-flight link preview. Names, badges and the
@@ -19,21 +24,25 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, Context, DispatchPhase, Div, Entity, HitboxBehavior, HitboxId, IntoElement,
-    KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, Window, canvas, div, fill, point,
-    prelude::*, px, size, transparent_black,
+    AnyElement, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, HitboxBehavior, HitboxId,
+    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window, canvas,
+    div, fill, point, prelude::*, px, size, transparent_black,
 };
 use yoink_core::{Command, Snapshot};
 use yoink_ui_model::{
-    DeviceId, DiagramPoint, DiagramRect, Direction, EditorInput, EditorKey, EditorOutput,
-    EditorView, MonitorId, PointerButton, Selection, Vec2, layout_error_text, notice_banners,
+    ConnectorView, DeviceId, DiagramPoint, DiagramRect, Direction, EditorInput, EditorKey,
+    EditorOutput, EditorView, EndView, LinearView, MonitorId, PairEnd, PointerButton, Selection,
+    Side, SlotChoice, SlotView, Vec2, active_modal_from_snapshot, layout_error_text,
+    notice_banners,
 };
 
-use super::{badge, muted};
+use super::{badge, error_text, muted};
 use crate::app::YoinkView;
+use crate::state::TopologyPopup;
+use crate::ui::keys::{Activate, Confirm, PRESSABLE_CONTEXT};
 use crate::ui::theme::{self, color, space};
-use crate::ui::{self, Button, ButtonVariant};
+use crate::ui::{self, Button, ButtonVariant, Modal};
 
 /// Wheel "line" -> px factor for `ScrollDelta::Lines` (spike S5's
 /// convention).
@@ -287,10 +296,23 @@ impl YoinkView {
         view.links.iter().find(|l| l.id == id).map(|l| l.direction)
     }
 
-    /// The topology page: toolbar over a full-window canvas scene. The
-    /// page keeps its own column (no scroll container — the canvas must
-    /// get exact bounds, not content size).
+    /// The topology page: the host edits in the linear slot editor;
+    /// members get the read-only canvas scene below.
     pub(crate) fn render_topology(
+        &mut self,
+        snapshot: &Snapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.editor_state.editable {
+            return self.render_linear_topology(snapshot, cx);
+        }
+        self.render_member_topology(snapshot, cx)
+    }
+
+    /// The member's read-only topology page: toolbar over a full-window
+    /// canvas scene. The page keeps its own column (no scroll container —
+    /// the canvas must get exact bounds, not content size).
+    fn render_member_topology(
         &mut self,
         snapshot: &Snapshot,
         cx: &mut Context<Self>,
@@ -616,6 +638,554 @@ impl YoinkView {
             }
         }
         out
+    }
+
+    /// The host's linear editor: a toolbar (Discard/Sync like the old
+    /// canvas) over a centred row of five slot cards with a connector
+    /// between neighbours. Pickers are small modals.
+    fn render_linear_topology(
+        &mut self,
+        snapshot: &Snapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = self.linear.view();
+        if self.topology_popup_stale(&view) {
+            self.topology_popup = None;
+        }
+        // A real dialog (join request, reset, …) pre-empts the picker:
+        // it renders over the page and takes focus, so the picker would
+        // sit open but unreachable underneath.
+        if self.topology_popup.is_some()
+            && active_modal_from_snapshot(snapshot, self.code_prompt.visible_target()).is_some()
+        {
+            self.topology_popup = None;
+        }
+        let banners = notice_banners(snapshot);
+        // The draft's validation issues in words — broken links flag
+        // warning-yellow, fatal violations red (same row the canvas used).
+        let issues: Vec<(bool, String)> = view
+            .issues
+            .iter()
+            .map(|e| (e.is_broken(), layout_error_text(e)))
+            .collect();
+
+        let toolbar = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(space(theme::SPACE_3))
+            .px(space(theme::SPACE_6))
+            .py(space(theme::SPACE_3))
+            .border_b_1()
+            .border_color(color(theme::BORDER))
+            .child(div().text_lg().child("Screen layout"))
+            .child(muted("Pick a PC for each slot — neighbours share a link"))
+            .child(div().flex_1())
+            // The host's draft reaches the room only through Sync (the
+            // one ReplaceLayout); Discard drops unsent edits. Sync is
+            // disabled while a link end has no usable edge.
+            .child(
+                Button::new("layout-discard", "Discard")
+                    .variant(ButtonVariant::Secondary)
+                    .disabled(!view.unsynced)
+                    .on_press(cx.listener(|this, _: &(), _, cx| {
+                        let outputs = this.linear.discard();
+                        this.apply_editor_outputs(outputs, cx);
+                    })),
+            )
+            .child(
+                Button::new("layout-sync", "Sync")
+                    .disabled(!view.unsynced || view.sync_blocked)
+                    .on_press(cx.listener(|this, _: &(), _, cx| {
+                        let outputs = this.linear.publish();
+                        this.apply_editor_outputs(outputs, cx);
+                    })),
+            );
+
+        // Five slots with a connector between each adjacent pair.
+        let mut row = div().flex().items_start().gap(space(theme::SPACE_3));
+        for (i, slot) in view.slots.iter().enumerate() {
+            if i > 0 {
+                row = row.child(self.linear_connector(&view, &view.connectors[i - 1], cx));
+            }
+            row = row.child(self.linear_slot(slot, cx));
+        }
+
+        let scene = div()
+            .id("linear-scene")
+            .flex_1()
+            .min_h_0()
+            .overflow_x_scroll()
+            .track_focus(&self.topology_focus)
+            .child(
+                div()
+                    .min_w_full()
+                    .min_h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(space(theme::SPACE_6))
+                    .child(row),
+            );
+
+        let mut page = div()
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .child(toolbar)
+            .when_some(view.empty_hint.clone(), |col, hint| {
+                col.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(space(theme::SPACE_6))
+                        .pt(space(theme::SPACE_2))
+                        .child(muted(hint)),
+                )
+            });
+        if !issues.is_empty() {
+            let mut list = div().flex().flex_col().gap(space(theme::SPACE_2));
+            for (broken, text) in &issues {
+                list = list.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(space(theme::SPACE_3))
+                        .px(space(theme::SPACE_4))
+                        .py(space(theme::SPACE_2))
+                        .rounded(space(theme::RADIUS))
+                        .border_l_4()
+                        .border_color(color(if *broken {
+                            theme::FOCUS_RING
+                        } else {
+                            theme::DANGER
+                        }))
+                        .bg(color(theme::SURFACE_RAISED))
+                        .child(div().flex_1().text_sm().child(text.clone())),
+                );
+            }
+            page = page.child(
+                div()
+                    .flex_shrink_0()
+                    .px(space(theme::SPACE_6))
+                    .pt(space(theme::SPACE_2))
+                    .child(list),
+            );
+        }
+        page = page
+            .when(!banners.is_empty(), |col| {
+                col.child(
+                    div()
+                        .flex_shrink_0()
+                        .px(space(theme::SPACE_6))
+                        .pt(space(theme::SPACE_2))
+                        .child(self.render_banners(&banners, cx)),
+                )
+            })
+            .child(scene);
+        if let Some(picker) = self.render_topology_picker(&view, cx) {
+            page = page.child(picker);
+        }
+        page.into_any_element()
+    }
+
+    /// One slot card: the device's name and badges, or "Empty". Click,
+    /// Enter or Space opens the device picker.
+    fn linear_slot(&self, slot: &SlotView, cx: &mut Context<Self>) -> Stateful<Div> {
+        let index = slot.index;
+        let taken = slot.device.is_some();
+        let mut card = div()
+            .id(("linear-slot", index))
+            .w(px(170.0))
+            .min_h(px(84.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap(space(theme::SPACE_1))
+            .p(space(theme::SPACE_3))
+            .rounded(space(theme::RADIUS * 2.0))
+            .border_2()
+            .border_color(color(if taken { theme::ACCENT } else { theme::BORDER }))
+            .bg(color(theme::SURFACE))
+            .cursor_pointer()
+            .hover(|style| style.bg(color(theme::SURFACE_RAISED)))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(color(if !taken || slot.online {
+                        theme::TEXT
+                    } else {
+                        theme::TEXT_MUTED
+                    }))
+                    .child(slot.name.clone().unwrap_or_else(|| "Empty".to_owned())),
+            );
+        let mut badges = div().flex().gap(space(theme::SPACE_1));
+        let mut has_badge = false;
+        if slot.is_self {
+            badges = badges.child(badge("This PC", true));
+            has_badge = true;
+        }
+        if slot.is_host {
+            badges = badges.child(badge("Host", true));
+            has_badge = true;
+        }
+        if taken && !slot.online {
+            badges = badges.child(badge("Offline", false));
+            has_badge = true;
+        }
+        if has_badge {
+            card = card.child(badges);
+        }
+        card = card.child(muted(if taken {
+            "Click to change"
+        } else {
+            "Click to pick a PC"
+        }));
+        card.tab_index(0)
+            .key_context(PRESSABLE_CONTEXT)
+            .focus(theme::focus_ring)
+            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.open_topology_popup(TopologyPopup::Slot(index), window, cx);
+            }))
+            .on_action(cx.listener(move |this, _: &Confirm, window, cx| {
+                this.open_topology_popup(TopologyPopup::Slot(index), window, cx);
+            }))
+            .on_action(cx.listener(move |this, _: &Activate, window, cx| {
+                this.open_topology_popup(TopologyPopup::Slot(index), window, cx);
+            }))
+    }
+
+    /// The connector between two adjacent slots: a rule plus, while the
+    /// pair is occupied, the two ends' side and monitor pickers and any
+    /// warnings.
+    fn linear_connector(
+        &self,
+        view: &LinearView,
+        conn: &ConnectorView,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let pair = conn.pair;
+        let mut col = div()
+            .w(px(200.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(space(theme::SPACE_2))
+            .pt(space(theme::SPACE_4))
+            .child(div().h(px(2.0)).w_full().bg(color(if conn.active {
+                theme::ACCENT
+            } else {
+                theme::BORDER
+            })));
+        if let Some((left, right)) = &conn.ends {
+            let left_name = view.slots[pair]
+                .name
+                .clone()
+                .unwrap_or_else(|| "This PC".to_owned());
+            let right_name = view.slots[pair + 1]
+                .name
+                .clone()
+                .unwrap_or_else(|| "PC".to_owned());
+            col = col
+                .child(self.linear_end(pair, PairEnd::Left, &left_name, left, cx))
+                .child(self.linear_end(pair, PairEnd::Right, &right_name, right, cx));
+        }
+        col
+    }
+
+    /// One link end's controls under the connector: "name exits/enters",
+    /// the side picker, the monitor picker (only when the device reports
+    /// more than one monitor) and the warning when the end is unusable.
+    fn linear_end(
+        &self,
+        pair: usize,
+        end: PairEnd,
+        name: &str,
+        ev: &EndView,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let verb = match end {
+            PairEnd::Left => "exits",
+            PairEnd::Right => "enters",
+        };
+        let end_idx = match end {
+            PairEnd::Left => 0usize,
+            PairEnd::Right => 1usize,
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(space(theme::SPACE_1))
+            .child(muted(format!("{name} {verb}")))
+            .child(
+                Button::new(
+                    ("end-side", pair * 2 + end_idx),
+                    format!("{} ▾", side_label(ev.side)),
+                )
+                .variant(ButtonVariant::Secondary)
+                .on_press(cx.listener(move |this, _: &(), window, cx| {
+                    this.open_topology_popup(TopologyPopup::Side { pair, end }, window, cx);
+                })),
+            );
+        if !ev.monitors.is_empty() {
+            let label = match &ev.monitor_choice {
+                Some(id) => ev
+                    .monitors
+                    .iter()
+                    .find(|(m, _)| m == id)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| "Monitor".to_owned()),
+                None => "Auto".to_owned(),
+            };
+            col = col.child(
+                Button::new(("end-monitor", pair * 2 + end_idx), format!("{label} ▾"))
+                    .variant(ButtonVariant::Secondary)
+                    .on_press(cx.listener(move |this, _: &(), window, cx| {
+                        this.open_topology_popup(TopologyPopup::Monitor { pair, end }, window, cx);
+                    })),
+            );
+        }
+        if let Some(warning) = &ev.warning {
+            col = col.child(error_text(format!("{name}: {warning}")));
+        }
+        col
+    }
+
+    /// Whether the open picker no longer matches the draft (the pair
+    /// broke, or the device dropped to one monitor).
+    fn topology_popup_stale(&self, view: &LinearView) -> bool {
+        match self.topology_popup {
+            None => false,
+            Some(TopologyPopup::Slot(index)) => index >= view.slots.len(),
+            Some(TopologyPopup::Side { pair, .. }) => view
+                .connectors
+                .get(pair)
+                .and_then(|c| c.ends.as_ref())
+                .is_none(),
+            Some(TopologyPopup::Monitor { pair, end }) => {
+                match view.connectors.get(pair).and_then(|c| c.ends.as_ref()) {
+                    Some((left, right)) => match end {
+                        PairEnd::Left => left.monitors.is_empty(),
+                        PairEnd::Right => right.monitors.is_empty(),
+                    },
+                    None => true,
+                }
+            }
+        }
+    }
+
+    /// Opens a picker pop-up and moves focus into it.
+    fn open_topology_popup(
+        &mut self,
+        popup: TopologyPopup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.topology_popup = Some(popup);
+        let focus = self.modal_focus.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// Closes the picker pop-up and hands focus back to the scene.
+    fn close_topology_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.topology_popup = None;
+        let focus = self.topology_focus.clone();
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    /// The open picker's modal: rows of buttons for the devices, sides
+    /// or monitors on offer. `None` when no picker is open.
+    fn render_topology_picker(
+        &mut self,
+        view: &LinearView,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let cancel = |id: &'static str| {
+            Button::new(id, "Cancel")
+                .variant(ButtonVariant::Secondary)
+                .on_press(cx.listener(|this, _: &(), window, cx| {
+                    this.close_topology_popup(window, cx);
+                }))
+        };
+        let on_cancel = cx.listener(|this, _: &(), window, cx| {
+            this.close_topology_popup(window, cx);
+        });
+        match self.topology_popup? {
+            TopologyPopup::Slot(index) => {
+                let mut list = div().flex().flex_col().gap(space(theme::SPACE_2));
+                let empty_now = view.slots.get(index).is_some_and(|s| s.device.is_none());
+                list = list.child(
+                    Button::new("pick-empty", "Empty")
+                        .variant(if empty_now {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .on_press(cx.listener(move |this, _: &(), window, cx| {
+                            let out = this.linear.set_slot(index, SlotChoice::Empty);
+                            this.apply_editor_outputs(out, cx);
+                            this.close_topology_popup(window, cx);
+                        })),
+                );
+                for (i, dev) in view.devices.iter().enumerate() {
+                    let device = dev.device;
+                    let current = view.slots[index].device == Some(device);
+                    let mut label = dev.name.clone();
+                    if dev.is_self {
+                        label.push_str(" · this PC");
+                    }
+                    if dev.is_host {
+                        label.push_str(" · host");
+                    }
+                    if !dev.online {
+                        label.push_str(" · offline");
+                    }
+                    if self.linear.slots().contains(&Some(device)) && !current {
+                        label.push_str(" · moves here");
+                    }
+                    list = list.child(
+                        Button::new(("pick-device", i), label)
+                            .variant(if current {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_press(cx.listener(move |this, _: &(), window, cx| {
+                                let out = this.linear.set_slot(index, SlotChoice::Device(device));
+                                this.apply_editor_outputs(out, cx);
+                                this.close_topology_popup(window, cx);
+                            })),
+                    );
+                }
+                Some(
+                    Modal::new(
+                        "slot-picker",
+                        format!("Device for slot {}", index + 1),
+                        &self.modal_focus,
+                    )
+                    .child(list)
+                    .button(cancel("slot-picker-cancel"))
+                    .on_cancel(on_cancel)
+                    .into_any_element(),
+                )
+            }
+            TopologyPopup::Side { pair, end } => {
+                let (left, right) = view.connectors.get(pair)?.ends.clone()?;
+                let ev = match end {
+                    PairEnd::Left => left,
+                    PairEnd::Right => right,
+                };
+                let mut list = div().flex().flex_col().gap(space(theme::SPACE_2));
+                for (i, side) in [Side::Left, Side::Right, Side::Top, Side::Bottom]
+                    .iter()
+                    .enumerate()
+                {
+                    let side = *side;
+                    list = list.child(
+                        Button::new(("pick-side", i), side_label(side))
+                            .variant(if ev.side == side {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_press(cx.listener(move |this, _: &(), window, cx| {
+                                let out = this.linear.set_end_side(pair, end, side);
+                                this.apply_editor_outputs(out, cx);
+                                this.close_topology_popup(window, cx);
+                            })),
+                    );
+                }
+                let which = match end {
+                    PairEnd::Left => "Left",
+                    PairEnd::Right => "Right",
+                };
+                Some(
+                    Modal::new(
+                        "side-picker",
+                        format!("{which} end's edge"),
+                        &self.modal_focus,
+                    )
+                    .child(list)
+                    .child(muted(
+                        "A physical monitor on that side shows a warning and blocks Sync.",
+                    ))
+                    .button(cancel("side-picker-cancel"))
+                    .on_cancel(on_cancel)
+                    .into_any_element(),
+                )
+            }
+            TopologyPopup::Monitor { pair, end } => {
+                let (left, right) = view.connectors.get(pair)?.ends.clone()?;
+                let ev = match end {
+                    PairEnd::Left => left,
+                    PairEnd::Right => right,
+                };
+                let mut list = div().flex().flex_col().gap(space(theme::SPACE_2));
+                list = list.child(
+                    Button::new("pick-auto", "Automatic")
+                        .variant(if ev.monitor_choice.is_none() {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        })
+                        .on_press(cx.listener(move |this, _: &(), window, cx| {
+                            let out = this.linear.set_end_monitor(pair, end, None);
+                            this.apply_editor_outputs(out, cx);
+                            this.close_topology_popup(window, cx);
+                        })),
+                );
+                for (i, (id, label)) in ev.monitors.iter().enumerate() {
+                    let id = id.clone();
+                    let current = ev.monitor_choice.as_ref() == Some(&id);
+                    list = list.child(
+                        Button::new(("pick-monitor", i), label.clone())
+                            .variant(if current {
+                                ButtonVariant::Primary
+                            } else {
+                                ButtonVariant::Secondary
+                            })
+                            .on_press(cx.listener(move |this, _: &(), window, cx| {
+                                let out = this.linear.set_end_monitor(pair, end, Some(id.clone()));
+                                this.apply_editor_outputs(out, cx);
+                                this.close_topology_popup(window, cx);
+                            })),
+                    );
+                }
+                let which = match end {
+                    PairEnd::Left => "Left",
+                    PairEnd::Right => "Right",
+                };
+                Some(
+                    Modal::new(
+                        "monitor-picker",
+                        format!("{which} end's monitor"),
+                        &self.modal_focus,
+                    )
+                    .child(list)
+                    .child(muted(
+                        "Automatic prefers the primary monitor with a free edge.",
+                    ))
+                    .button(cancel("monitor-picker-cancel"))
+                    .on_cancel(on_cancel)
+                    .into_any_element(),
+                )
+            }
+        }
+    }
+}
+
+/// A side's picker label.
+fn side_label(side: Side) -> &'static str {
+    match side {
+        Side::Left => "Left",
+        Side::Right => "Right",
+        Side::Top => "Top",
+        Side::Bottom => "Bottom",
     }
 }
 
