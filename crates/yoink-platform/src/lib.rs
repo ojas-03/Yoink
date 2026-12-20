@@ -18,7 +18,7 @@ pub use input::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     GuestSprite, HeldKey, HeldState, Hotkey, InputCapture, InputDevices, InputError, InputEvent,
     InputHeartbeat, InputInjector, MapDevice, MapLink, MapPlacement, MapRect, MapScene,
-    MouseButton, SessionBadge, SessionEvent, SessionEvents, TopologyOverlay, guest_color,
+    MouseButton, SessionBadge, SessionEvent, SessionEvents, StripDot, TopologyOverlay, guest_color,
 };
 pub use persistence::{
     AppPaths, MAX_QUARANTINE_SUFFIX, PersistenceError, atomic_write, quarantine_corrupt_file,

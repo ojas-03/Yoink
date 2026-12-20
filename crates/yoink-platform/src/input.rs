@@ -648,7 +648,6 @@ pub struct MapDevice {
     /// The device's monitors, inside `rect`.
     pub monitors: Vec<MapRect>,
     /// The device currently holding the cursor — drawn highlighted.
-    /// While this overlay is shown that is always this device.
     pub held: bool,
 }
 
@@ -679,8 +678,23 @@ pub struct MapScene {
     pub links: Vec<MapLink>,
 }
 
-/// Where the topology mini-map sits while shown (phase-3b §P3b-B): a
-/// persisted user preference.
+/// One circle in the strip mini-map (which replaces the phase-3b box
+/// map): a room member device, drawn filled with `color` while `lit` —
+/// while its screen holds the real cursor — and as a muted outline
+/// otherwise. `color` is a 0xRRGGBB value from [`guest_color`], the
+/// same device-identity colour the guest sprites use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StripDot {
+    /// The device the circle stands for; also how a test recognises it.
+    pub device: yoink_layout::DeviceId,
+    /// The fill colour while lit, 0xRRGGBB.
+    pub color: u32,
+    /// Whether this device's screen currently holds the real cursor.
+    pub lit: bool,
+}
+
+/// Where the strip mini-map sits while shown: a persisted user
+/// preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MapPlacement {
     /// Top centre of the primary monitor, under the "controlled by"
@@ -739,28 +753,27 @@ pub fn guest_color(device: &yoink_layout::DeviceId) -> u32 {
     GUEST_PALETTE[(hash % GUEST_PALETTE.len() as u64) as usize]
 }
 
-/// The topology mini-map shown while this device is `ControlledBy`
-/// (phase-3b §P3b-B): a small overlay drawing the room layout and a dot
-/// for the injected cursor. Same rules as [`SessionBadge`]: a utility
-/// window on its own thread, topmost, click-through, never focused —
-/// and purely cosmetic, so none of the calls fail and a window that
-/// cannot be created degrades to "no map".
+/// The strip mini-map shown on every member's screen while it shares
+/// input — while `Entering`, `Remote` (controlling) or `ControlledBy`,
+/// on controller and target alike: a thin row of circles, one per room
+/// member device, the cursor-holding device lit. Same rules as
+/// [`SessionBadge`]: a utility window on its own thread, topmost,
+/// click-through, never focused — and purely cosmetic, so none of the
+/// calls fail and a window that cannot be created degrades to
+/// "no strip".
 pub trait TopologyOverlay: Send {
-    /// Shows the map. Idempotent.
+    /// Shows the strip. Idempotent.
     fn show(&mut self);
 
-    /// Removes the map. Idempotent.
+    /// Removes the strip. Idempotent.
     fn hide(&mut self);
 
-    /// Replaces the scene the map draws — the engine rebuilds it once
-    /// per layout revision while the map is up.
-    fn set_scene(&mut self, scene: MapScene);
+    /// Replaces the dots the strip draws — one per room member device,
+    /// left to right in layout order. The engine pushes them on every
+    /// phase and layout change while the strip is up.
+    fn set_strip(&mut self, dots: Vec<StripDot>);
 
-    /// Moves the cursor dot; `x`/`y` are in the same `0..1` scene space
-    /// as the [`MapScene`]. The engine throttles these to ~30/s.
-    fn set_cursor(&mut self, x: f32, y: f32);
-
-    /// Where on screen the map sits; may change while it is shown.
+    /// Where on screen the strip sits; may change while it is shown.
     fn set_placement(&mut self, placement: MapPlacement);
 
     /// Replaces the whole set of drawn guest cursors (phase-3b §P3b-C):

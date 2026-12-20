@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 
 use yoink_platform::{
-    InputDevices, InputError, MapPlacement, MapScene, SessionBadge, TopologyOverlay,
+    InputDevices, InputError, MapPlacement, SessionBadge, StripDot, TopologyOverlay,
 };
 
 use super::{
@@ -23,8 +23,8 @@ impl SessionBadge for NoBadge {
     fn hide(&mut self) {}
 }
 
-/// Stands in for the topology mini-map when its window cannot start.
-/// The map is cosmetic (phase-3b §P3b-B); nothing else depends on it.
+/// Stands in for the strip mini-map when its window cannot start. The
+/// strip is cosmetic; nothing else depends on it.
 #[derive(Debug, Default)]
 struct NoOverlay;
 
@@ -33,9 +33,7 @@ impl TopologyOverlay for NoOverlay {
 
     fn hide(&mut self) {}
 
-    fn set_scene(&mut self, _scene: MapScene) {}
-
-    fn set_cursor(&mut self, _x: f32, _y: f32) {}
+    fn set_strip(&mut self, _dots: Vec<StripDot>) {}
 
     fn set_placement(&mut self, _placement: MapPlacement) {}
 }
