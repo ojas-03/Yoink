@@ -1315,6 +1315,9 @@ impl Engine {
                 }
             }
         } else {
+            // A replaced channel has no learned tag yet: the stale
+            // `in_session` belongs to the dead one.
+            session.in_session = None;
             session.input_in = Some(input);
         }
     }

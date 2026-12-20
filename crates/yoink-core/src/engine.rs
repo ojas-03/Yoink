@@ -4257,6 +4257,58 @@ mod tests {
         });
     }
 
+    /// ADR 0013 end to end: `a` controls `b` while `b` controls `a` —
+    /// two independent sessions, each side's delta landing on the
+    /// other's screen.
+    #[test]
+    fn mutual_sessions_run_both_directions() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        // `b` crosses back into `a`: both directions settle `Mutual`.
+        b.send(Command::SimulateCrossing {
+            target: a.id(),
+            entry: PxPoint { x: 100, y: 100 },
+            at: PxPoint { x: 2000, y: 100 },
+        });
+        a.wait(|s| matches!(s.control, ControlState::Mutual { .. }));
+        b.wait(|s| matches!(s.control, ControlState::Mutual { .. }));
+
+        // Each side's delta lands on the other: a's cursor on b moves
+        // right of its entry anchor, b's on a moves left of its own.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        b.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: -5,
+                dy: 0,
+            }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
+                .then_some(())
+        });
+        // b's input channel to a may still be opening after the grant;
+        // motion is latest-wins, so a stillborn first datagram is lost.
+        // Zero deltas keep landing vpos at 95 until the channel is up.
+        wait_for(|| {
+            b.input()
+                .capture
+                .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 0, dy: 0 }));
+            a.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 95, y: 100 })
+                .then_some(())
+        });
+    }
+
     /// ADR 0011 end to end: a second controller joins the same target
     /// as a guest — its `Enter` is granted under the leg cap, its
     /// motion draws a labelled sprite instead of injecting, its keys
