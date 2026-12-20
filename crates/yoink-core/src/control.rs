@@ -1446,9 +1446,14 @@ impl ControlMachine {
         // for the grant's round trip — the alpha's "wall then
         // drag". Already hidden for a hop; idempotent there. ADR
         // 0013: while an in-leg lives the cursor belongs to its
-        // sprite — the outgoing `Enter` leaves it alone.
+        // sprite — the outgoing `Enter` leaves it alone. It swallows
+        // the hand instead: the OS cursor it would drag to the edge is
+        // the peer's sprite, and physical movement would fight the
+        // remote's injections for the handshake window.
         if self.controlled.is_empty() {
             actions.push(ControlAction::HideCursor);
+        } else {
+            actions.push(ControlAction::SetCapture(CaptureMode::Swallow));
         }
         actions.extend([
             ControlAction::EnsurePeerLink(target),
@@ -1764,13 +1769,17 @@ impl ControlMachine {
                 // ADR 0013: while our own side hides the cursor
                 // (`Entering`/`Remote`), the first in-leg needs it back
                 // — the guest's sprite anchors on the real OS cursor.
-                if self.controlled.len() == 1
-                    && matches!(
-                        self.phase,
-                        ControlPhase::Entering { .. } | ControlPhase::Remote { .. }
-                    )
-                {
-                    actions.push(ControlAction::ShowCursorAt(PxPoint { x, y }));
+                if self.controlled.len() == 1 {
+                    match self.phase {
+                        ControlPhase::Entering { .. } => actions.extend([
+                            ControlAction::ShowCursorAt(PxPoint { x, y }),
+                            ControlAction::SetCapture(CaptureMode::Swallow),
+                        ]),
+                        ControlPhase::Remote { .. } => {
+                            actions.push(ControlAction::ShowCursorAt(PxPoint { x, y }))
+                        }
+                        ControlPhase::Local => {}
+                    }
                 }
                 actions.extend([
                     Self::send_in(
@@ -2065,9 +2074,12 @@ impl ControlMachine {
                 self.enter_sum = PxVector::default();
                 // The restore above re-showed the cursor; the hop's own
                 // handshake keeps it hidden like any `Entering` — unless
-                // an in-leg owns it now (ADR 0013: then it stays up).
+                // an in-leg owns it now (ADR 0013: then it stays up and
+                // the hand swallows instead of dragging it).
                 if self.controlled.is_empty() {
                     actions.push(ControlAction::HideCursor);
+                } else {
+                    actions.push(ControlAction::SetCapture(CaptureMode::Swallow));
                 }
             }
             None => self.phase = ControlPhase::Local,
@@ -2078,16 +2090,16 @@ impl ControlMachine {
     /// Ends an unanswered `Enter`: the buffered hand-motion is dropped
     /// and the hidden cursor reappears where it actually is — the
     /// capture kept tracking it under `Observe` while it was hidden.
-    /// `None` while an in-leg lives: the cursor is already shown
-    /// (ADR 0013).
-    fn cancel_entering(&mut self) -> Option<ControlAction> {
+    /// While an in-leg lives the cursor was never hidden and the
+    /// `Enter`'s swallow releases instead (ADR 0013).
+    fn cancel_entering(&mut self) -> Vec<ControlAction> {
         self.enter_sum = PxVector::default();
         if !self.controlled.is_empty() {
-            return None;
+            return vec![ControlAction::SetCapture(CaptureMode::Observe)];
         }
-        Some(ControlAction::ShowCursorAt(
+        vec![ControlAction::ShowCursorAt(
             self.local_pos.unwrap_or(self.home),
-        ))
+        )]
     }
 
     /// The local cursor's home position after the last `ControlledBy`
@@ -2099,18 +2111,19 @@ impl ControlMachine {
             .map(|at| ControlAction::Inject(InputEvent::MouseMove { x: at.x, y: at.y }))
     }
 
-    /// What the cursor does when the last in-leg ends (ADR 0013): while
-    /// our own side hides it (`Entering`/`Remote`) ownership returns
-    /// hidden; otherwise the OS cursor is injected back to the physical
-    /// point the capture last saw.
-    fn cursor_after_in_legs(&self) -> Option<ControlAction> {
-        if matches!(
-            self.phase,
-            ControlPhase::Entering { .. } | ControlPhase::Remote { .. }
-        ) {
-            Some(ControlAction::HideCursor)
-        } else {
-            self.restore_cursor_action()
+    /// What the cursor and capture do when the last in-leg ends (ADR
+    /// 0013): `Remote` keeps the swallow and ownership returns hidden;
+    /// `Entering` re-hides but releases the swallow — no in-leg is left
+    /// to fight the hand for the shared cursor; `Local` injects the OS
+    /// cursor back to the physical point the capture last saw.
+    fn cursor_after_in_legs(&self) -> Vec<ControlAction> {
+        match self.phase {
+            ControlPhase::Remote { .. } => vec![ControlAction::HideCursor],
+            ControlPhase::Entering { .. } => vec![
+                ControlAction::HideCursor,
+                ControlAction::SetCapture(CaptureMode::Observe),
+            ],
+            ControlPhase::Local => self.restore_cursor_action().into_iter().collect(),
         }
     }
 
@@ -2936,6 +2949,13 @@ mod tests {
             a,
             ControlAction::HideCursor | ControlAction::ShowCursorAt(_)
         )));
+        // But the hand is swallowed: it must not drag the shared OS
+        // cursor (the in-leg's sprite) to the edge mid-handshake.
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Swallow)))
+        );
         let (session, ..) = enter_sent(&actions);
         assert!(matches!(
             m.phase(),
@@ -2967,6 +2987,12 @@ mod tests {
             a,
             ControlAction::HideCursor | ControlAction::ShowCursorAt(_)
         )));
+        // The swallow releases: the in-leg's Observe floor mode resumes.
+        assert!(
+            actions
+                .iter()
+                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
+        );
         assert_eq!(m.phase(), ControlPhase::Local);
         assert_eq!(m.control_state(), ControlState::ControlledBy(device(2)));
     }
