@@ -69,6 +69,10 @@ struct AppliedOffer {
     /// `(wire format id, byte size)` pairs it advertised; renders for
     /// formats outside this set fail without a fetch.
     formats: Vec<(u8, u64)>,
+    /// The clipboard sequence our apply write got. A session-start
+    /// offer that reads this seq back is the peer's own content coming
+    /// home — an echo, not a copy — and must not be offered back.
+    seq: u64,
     /// The inlined text payload, kept so a deferred `Text` render
     /// answers locally without a fetch.
     text: Option<Vec<u8>>,
@@ -181,6 +185,12 @@ impl Engine {
             self.expire_applied();
         }
         self.clipboard_sync.peer = now;
+        // The cursor arrived (session start, or a floor/peer change):
+        // offer the clipboard as it stands — what was copied before
+        // crossing is part of what the user carries (A3).
+        if let Some((peer, session)) = now {
+            self.offer_current(peer, session);
+        }
     }
 
     /// A local clipboard change: offer it to the session peer unless it
@@ -198,6 +208,14 @@ impl Engine {
         let Some((peer, session)) = self.clipboard_peer() else {
             return;
         };
+        self.offer_current(peer, session);
+    }
+
+    /// Offers the local clipboard's current contents to `peer` under
+    /// `session`: the shared body of a change-driven offer and the
+    /// session-start "carry it with you" offer. Privacy-flagged,
+    /// over-cap or empty contents are never offered.
+    fn offer_current(&mut self, peer: DeviceId, session: u32) {
         let Some(clip) = self.clipboard() else {
             return;
         };
@@ -205,6 +223,14 @@ impl Engine {
             Ok(read) => read,
             Err(_) => return,
         };
+        // The clipboard still holds exactly what `peer` offered and we
+        // applied — a transition (or delayed event) trying to hand it
+        // straight back is an echo, not a copy.
+        if self.clipboard_sync.applied.as_ref().is_some_and(|applied| {
+            applied.peer == peer && applied.session == session && applied.seq == read.seq
+        }) {
+            return;
+        }
         // Privacy flags (password managers): never synced (phase-4).
         if read.excluded {
             return;
@@ -326,27 +352,25 @@ impl Engine {
         if local == [ClipboardFormat::Text]
             && let Some(text) = text.clone()
         {
-            if clip
-                .write(ClipboardWrite {
-                    formats: vec![(ClipboardFormat::Text, text.into_bytes())],
-                })
-                .is_err()
-            {
+            let Ok(seq) = clip.write(ClipboardWrite {
+                formats: vec![(ClipboardFormat::Text, text.into_bytes())],
+            }) else {
                 return;
-            }
+            };
             self.drop_applied();
             self.clipboard_sync.applied = Some(AppliedOffer {
                 peer,
                 session,
                 id: offer_id,
                 formats,
+                seq,
                 text: None,
                 _pump: None,
             });
             self.record_share(ShareDirection::In, peer, &self.applied_formats());
             return;
         }
-        let Ok((ticket, _seq)) = clip.write_deferred(local.clone()) else {
+        let Ok((ticket, seq)) = clip.write_deferred(local.clone()) else {
             return;
         };
         self.drop_applied();
@@ -356,6 +380,7 @@ impl Engine {
             session,
             id: offer_id,
             formats: formats.clone(),
+            seq,
             text: text.map(|t| t.into_bytes()),
             _pump: Some(pump),
         });
