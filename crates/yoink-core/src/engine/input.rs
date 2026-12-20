@@ -35,14 +35,6 @@ use crate::persistence::{DevicePermissions, PersistedSettings};
 /// deadline cleans up anyway.
 const INPUT_PENDING_MAX: usize = 8;
 
-/// Guest sprites track a moving cursor — they need display rate or
-/// the named sprite visibly lags the real one, and a 144–240 Hz screen
-/// shows a 60 Hz label stutter (alpha build 18). 4 ms covers 250 Hz;
-/// motion datagrams can still arrive faster, and every `set_guests`
-/// crosses to the overlay's window thread, which coalesces to the
-/// newest set.
-const GUEST_SPRITE_MS: u64 = 4;
-
 /// The state behind the strip mini-map while it is up: `Some` exactly
 /// while the control machine is `Entering`, `Remote` or `ControlledBy`
 /// — on the controlled PC and on the controller alike, so a user sees
@@ -291,14 +283,6 @@ impl Engine {
         let now = self.clock.now_ms();
         self.drive_control_ctx(|machine, ctx| machine.tick(now, ctx));
         self.clipboard_tick();
-        // Tail-flush the guest sprites (ADR 0011): a burst's last
-        // positions always draw.
-        if let Some(guests) = self.pending_guests.take() {
-            self.last_guests_ms = Some(now);
-            if let Some(input) = &mut self.input {
-                input.overlay.set_guests(guests);
-            }
-        }
     }
 
     /// A capture event from the input thread: input events feed the
@@ -696,21 +680,15 @@ impl Engine {
                         }
                     }
                 }
-                // ADR 0011: guest-cursor sprites land at motion rate —
-                // throttle the overlay calls and flush a held-back set
-                // on the next control tick.
+                // ADR 0011: guest-cursor sprites land at motion rate.
+                // Every set goes straight to the overlay, which wakes
+                // its window once per burst and draws the newest — a
+                // throttle here held the resting position back until
+                // the next 250 ms tick, so a sprite paused stale and
+                // then jumped (alpha build 19).
                 ControlAction::SyncGuests(guests) => {
-                    let now = self.clock.now_ms();
-                    if self
-                        .last_guests_ms
-                        .is_none_or(|last| now.saturating_sub(last) >= GUEST_SPRITE_MS)
-                    {
-                        self.last_guests_ms = Some(now);
-                        if let Some(input) = &mut self.input {
-                            input.overlay.set_guests(guests);
-                        }
-                    } else {
-                        self.pending_guests = Some(guests);
+                    if let Some(input) = &mut self.input {
+                        input.overlay.set_guests(guests);
                     }
                 }
                 ControlAction::EmitNotice(notice) => {

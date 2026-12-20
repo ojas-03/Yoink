@@ -30,14 +30,12 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DC_BRUSH, DC_PEN, DEFAULT_GUI_FONT, DEVMODEW,
-    DISPLAY_DEVICEW, DeleteObject, ENUM_CURRENT_SETTINGS, Ellipse, EndPaint, EnumDisplayDevicesW,
-    EnumDisplaySettingsW, FillRect, GetMonitorInfoW, GetStockObject, HDC, HGDIOBJ, InvalidateRect,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, NULL_BRUSH, NULL_PEN, PAINTSTRUCT,
-    Polygon, SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor, SetWindowRgn,
-    TextOutW,
+    BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DC_BRUSH, DC_PEN, DEFAULT_GUI_FONT,
+    DeleteObject, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HDC, HGDIOBJ,
+    InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, NULL_BRUSH, NULL_PEN,
+    PAINTSTRUCT, Polygon, SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor,
+    SetWindowRgn, TextOutW,
 };
-use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -86,57 +84,6 @@ const WM_OVERLAY_UPDATE: u32 = WM_APP + 2;
 /// topmost window cannot settle above the strip for long.
 const TOPMOST_TIMER: usize = 1;
 const TOPMOST_MS: u32 = 1_000;
-/// Steps the guest sprites toward their newest positions while any of
-/// them is still chasing — a sprite eases instead of snapping, so the
-/// per-datagram updates read as continuous motion.
-const GUEST_SMOOTH_TIMER: usize = 2;
-const GUEST_SMOOTH_MS: u32 = 8;
-/// Tween steps below this would outpace any shipping display (250 Hz)
-/// and just burn timer wakeups.
-const GUEST_SMOOTH_FLOOR_MS: u32 = 4;
-
-/// The highest refresh rate across the session's displays, via each
-/// adapter's current mode (`EnumDisplaySettings`). 60 on any failure:
-/// the clamp keeps the classic pacing.
-fn max_refresh_hz() -> u32 {
-    let mut hz = 60u32;
-    for i in 0..32u32 {
-        let mut dd = DISPLAY_DEVICEW {
-            cb: size_of::<DISPLAY_DEVICEW>() as u32,
-            ..Default::default()
-        };
-        // SAFETY: `dd` is sized and cleared for the call.
-        if !unsafe { EnumDisplayDevicesW(None, i, &mut dd, 0) }.as_bool() {
-            break;
-        }
-        let mut dm = DEVMODEW {
-            dmSize: size_of::<DEVMODEW>() as u16,
-            ..Default::default()
-        };
-        // SAFETY: `dd.DeviceName` is a fixed array, NUL-terminated by
-        // the API; `dm` is live and sized.
-        if unsafe {
-            EnumDisplaySettingsW(
-                PCWSTR::from_raw(dd.DeviceName.as_ptr()),
-                ENUM_CURRENT_SETTINGS,
-                &mut dm,
-            )
-        }
-        .as_bool()
-        {
-            hz = hz.max(dm.dmDisplayFrequency);
-        }
-    }
-    hz
-}
-
-/// The guest-tween step for this session's displays: one step per
-/// frame of the fastest panel, never quicker than the floor and never
-/// slower than the classic 8 ms (125 Hz - already above 60 Hz pacing,
-/// which is why low-refresh setups keep it).
-fn smooth_step_ms() -> u32 {
-    (1000 / max_refresh_hz().max(1)).clamp(GUEST_SMOOTH_FLOOR_MS, GUEST_SMOOTH_MS)
-}
 /// A guest sprite's size in 96-dpi px: a small arrow plus the device
 /// name beside it (phase-3b §P3b-C).
 const GUEST_W: i32 = 132;
@@ -316,6 +263,8 @@ struct OverlayThread {
     /// `handle`.
     tid: u32,
     wanted: Wanted,
+    /// Shared with the painter: an update message is already queued.
+    posted: Arc<AtomicBool>,
     /// Disconnects once the thread has destroyed its window.
     exited: mpsc::Receiver<Result<(u32, isize), u32>>,
     handle: Option<JoinHandle<()>>,
@@ -328,15 +277,18 @@ impl OverlayThread {
         let wanted: Wanted = Arc::default();
         let (tx, rx) = mpsc::channel();
         let shared = Arc::clone(&wanted);
+        let posted = Arc::new(AtomicBool::new(false));
+        let painter_posted = Arc::clone(&posted);
         let handle = thread::Builder::new()
             .name("yoink-topology-overlay".to_string())
-            .spawn(move || run(tx, shared))
+            .spawn(move || run(tx, shared, painter_posted))
             .map_err(|e| e.raw_os_error().map_or(ERROR_TIMEOUT.0, |c| c as u32))?;
         match rx.recv_timeout(THREAD_TIMEOUT) {
             Ok(Ok((tid, hwnd))) => Ok(Self {
                 hwnd,
                 tid,
                 wanted,
+                posted,
                 exited: rx,
                 handle: Some(handle),
             }),
@@ -351,14 +303,18 @@ impl OverlayThread {
         }
     }
 
-    /// Writes `update` into the wanted state and wakes the thread.
-    /// `false` when the window is gone; the write still stands, so a
-    /// later call sees it.
+    /// Writes `update` into the wanted state and wakes the thread —
+    /// once per burst: while an update is already queued the window
+    /// will read this write anyway. `false` when the window is gone;
+    /// the write still stands, so a later call sees it.
     fn request(&self, update: impl FnOnce(&mut WantedState)) -> bool {
         update(&mut self.wanted.lock().unwrap_or_else(PoisonError::into_inner));
+        if self.posted.swap(true, Ordering::SeqCst) {
+            return true;
+        }
         // SAFETY: posting to the window the overlay thread owns; if it
         // is already gone the post fails harmlessly.
-        unsafe {
+        let posted = unsafe {
             PostMessageW(
                 Some(HWND(self.hwnd as _)),
                 WM_OVERLAY_UPDATE,
@@ -366,7 +322,11 @@ impl OverlayThread {
                 LPARAM(0),
             )
         }
-        .is_ok()
+        .is_ok();
+        if !posted {
+            self.posted.store(false, Ordering::SeqCst);
+        }
+        posted
     }
 }
 
@@ -422,9 +382,7 @@ impl Drop for OverlayThread {
 struct GuestWin {
     /// The window, as an integer.
     hwnd: isize,
-    /// What it draws — colour, label, position. `sprite.x/y` is the
-    /// newest target: the window eases toward it on
-    /// [`GUEST_SMOOTH_TIMER`] instead of snapping every datagram.
+    /// What it draws — colour, label, position.
     sprite: GuestSprite,
     /// The window's last applied position.
     x: i32,
@@ -439,9 +397,10 @@ struct Painter {
     applied: WantedState,
     /// The live guest-sprite windows, one per drawn guest.
     guests: Vec<GuestWin>,
-    /// Guest-tween step: the fastest display's frame period, clamped
-    /// to [`GUEST_SMOOTH_MS`] so 60 Hz setups keep today's pacing.
-    smooth_ms: u32,
+    /// Set while a `WM_OVERLAY_UPDATE` is queued: callers post only
+    /// when it is clear, so a burst of updates costs one message and
+    /// the window always applies the newest wanted state.
+    posted: Arc<AtomicBool>,
 }
 
 thread_local! {
@@ -540,7 +499,7 @@ fn create_window() -> Result<HWND, u32> {
 
 /// The overlay thread: create, report, pump until `WM_QUIT`, tear down.
 /// `ready` is held to the end so its disconnect marks the exit.
-fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
+fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted, posted: Arc<AtomicBool>) {
     let mut msg = MSG::default();
     // SAFETY: `msg` is live and writable; the peek creates the queue
     // before the tid goes out.
@@ -557,15 +516,12 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
             wanted,
             applied: WantedState::default(),
             guests: Vec::new(),
-            smooth_ms: smooth_step_ms(),
+            posted,
         });
     });
     // SAFETY: `GetCurrentThreadId` has no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
     // A failed send means `spawn` gave up waiting: tear down unseen.
-    // SAFETY: raises the system timer resolution for the loop's life
-    // so the guest-tween interval is honoured; paired below.
-    let _ = unsafe { timeBeginPeriod(1) };
     if ready.send(Ok((tid, hwnd.0 as isize))).is_ok() {
         // GetMessageW returns 0 on WM_QUIT and -1 on error; both end it.
         // SAFETY: `msg` is live and writable; a `None` window retrieves
@@ -578,8 +534,6 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
             }
         }
     }
-    // SAFETY: balances the `timeBeginPeriod` above.
-    let _ = unsafe { timeEndPeriod(1) };
     // The guest windows go with the strip: created on this thread,
     // destroyed once each here.
     let guest_hwnds = with_painter(|p| p.guests.drain(..).map(|g| g.hwnd).collect::<Vec<_>>())
@@ -600,17 +554,6 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
 /// whenever sessions say so).
 fn update(hwnd: HWND) {
     sync_guest_windows();
-    let unsettled = with_painter(|p| {
-        p.guests
-            .iter()
-            .any(|g| g.x != g.sprite.x || g.y != g.sprite.y)
-    })
-    .unwrap_or_default();
-    if unsettled {
-        let step = with_painter(|p| p.smooth_ms).unwrap_or(GUEST_SMOOTH_MS);
-        // SAFETY: `hwnd` is live; a repeated id replaces the timer.
-        let _ = unsafe { SetTimer(Some(hwnd), GUEST_SMOOTH_TIMER, step, None) };
-    }
     let change = with_painter(|p| {
         let wanted = p
             .wanted
@@ -826,39 +769,30 @@ fn sync_guest_windows() {
     }
 
     for sprite in &wanted {
-        // Same device: refresh the sprite the window draws. The window
-        // does NOT jump here — `sprite.x/y` becomes the easing target
-        // and the smooth timer glides the window there.
+        // Same device: the window moves straight to the newest
+        // position. Updates arrive at motion rate and are coalesced to
+        // the newest set, so a direct move tracks at display rate — a
+        // tween clamped to Windows' 10 ms timer floor trailed the real
+        // motion (alpha build 19: the invading cursor "slow and laggy").
         let found = with_painter(|p| {
             p.guests
                 .iter_mut()
                 .find(|g| g.sprite.device == sprite.device)
                 .map(|g| {
-                    // Position rides the easing target; repaint only
-                    // when the drawn content (name/colour/kind) changed.
+                    // Repaint only when the drawn content changed.
                     let same_ink = g.sprite.name == sprite.name
                         && g.sprite.color == sprite.color
                         && g.sprite.floor == sprite.floor;
                     g.sprite = sprite.clone();
-                    // The floor holder's label rides the REAL cursor —
-                    // easing it would trail visibly behind; it snaps,
-                    // and its window moves here rather than through
-                    // `smooth_guests` (snapped sprites are never
-                    // unsettled, so the timer never reaches them).
-                    if g.sprite.floor {
-                        g.x = g.sprite.x;
-                        g.y = g.sprite.y;
-                    }
-                    (g.hwnd, same_ink, g.sprite.floor)
+                    g.x = g.sprite.x;
+                    g.y = g.sprite.y;
+                    (g.hwnd, same_ink)
                 })
         })
         .flatten();
         match found {
-            Some((hwnd, same_ink, floor)) => {
+            Some((hwnd, same_ink)) => {
                 // SAFETY: `hwnd` is a live window owned by this thread.
-                // Positions glide on the smooth timer, but the window
-                // must be (re)asserted shown — a sprite born settled
-                // never passes through `smooth_guests`.
                 unsafe {
                     let _ = SetWindowPos(
                         HWND(hwnd as _),
@@ -867,13 +801,7 @@ fn sync_guest_windows() {
                         sprite.y,
                         0,
                         0,
-                        (if floor {
-                            Default::default()
-                        } else {
-                            SWP_NOMOVE
-                        }) | SWP_NOSIZE
-                            | SWP_NOACTIVATE
-                            | SWP_SHOWWINDOW,
+                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
                     );
                     if !same_ink {
                         // No erase — the sprite paints opaque.
@@ -887,53 +815,6 @@ fn sync_guest_windows() {
                 }
             }
         }
-    }
-}
-
-/// One [`GUEST_SMOOTH_TIMER`] pass: every unsettled sprite steps a
-/// third of its remaining distance (snapping the last couple of px),
-/// then the timer dies once nothing is chasing.
-fn smooth_guests(hwnd: HWND) {
-    let steps = with_painter(|p| {
-        p.guests
-            .iter_mut()
-            .filter_map(|g| {
-                let dx = g.sprite.x - g.x;
-                let dy = g.sprite.y - g.y;
-                if dx == 0 && dy == 0 {
-                    return None;
-                }
-                let step = |d: i32| if d.abs() <= 2 { d } else { d / 3 };
-                g.x += step(dx);
-                g.y += step(dy);
-                Some((g.hwnd, g.x, g.y))
-            })
-            .collect::<Vec<_>>()
-    })
-    .unwrap_or_default();
-    for (guest, x, y) in steps {
-        // SAFETY: `guest` is a live window owned by this thread.
-        let _ = unsafe {
-            SetWindowPos(
-                HWND(guest as _),
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            )
-        };
-    }
-    let settled = with_painter(|p| {
-        p.guests
-            .iter()
-            .all(|g| g.x == g.sprite.x && g.y == g.sprite.y)
-    })
-    .unwrap_or(true);
-    if settled {
-        // SAFETY: killing a live timer on our own window.
-        let _ = unsafe { KillTimer(Some(hwnd), GUEST_SMOOTH_TIMER) };
     }
 }
 
@@ -1071,7 +952,12 @@ unsafe extern "system" fn overlay_wnd_proc(
         // SAFETY: `hwnd` is this proc's own live window.
         let visible = || unsafe { IsWindowVisible(hwnd) }.as_bool();
         match msg {
-            WM_OVERLAY_UPDATE => update(hwnd),
+            WM_OVERLAY_UPDATE => {
+                // Clear first: a request landing after this re-posts,
+                // and `update` reads the newest state either way.
+                with_painter(|p| p.posted.store(false, Ordering::SeqCst));
+                update(hwnd);
+            }
             WM_PAINT => paint(hwnd),
             // `paint` fills the whole window; erasing first only
             // flickers.
@@ -1090,7 +976,6 @@ unsafe extern "system" fn overlay_wnd_proc(
                     )
                 };
             }
-            WM_TIMER if wparam.0 == GUEST_SMOOTH_TIMER => smooth_guests(hwnd),
             // Monitors, DPI or the taskbar changed: re-place it.
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE if visible() => {
                 let relayout_to = with_painter(|p| (p.applied.placement, p.applied.dots.len()));
