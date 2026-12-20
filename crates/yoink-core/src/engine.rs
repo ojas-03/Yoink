@@ -4633,6 +4633,88 @@ mod tests {
         assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
     }
 
+    /// Render-or-clear on leg end: a deferred offer that inlined its
+    /// text keeps that text (rendered from cache — no peer needed);
+    /// formats only the peer could fetch are dropped instead of
+    /// hanging each paste for the render timeout.
+    #[test]
+    fn leg_end_renders_cached_text_and_clears_the_rest() {
+        use yoink_platform::clipboard::ClipboardFormat;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        a.input().clipboard.copy(vec![
+            (ClipboardFormat::Text, b"keep me".to_vec()),
+            (ClipboardFormat::Image, vec![0xAA; 64]),
+        ]);
+        b.wait(|s| {
+            s.activity
+                .first()
+                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
+        });
+        let seq = b.input().clipboard.seq();
+
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: -200,
+                dy: 0,
+            }));
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        // Reconcile runs on the 250 ms control tick.
+        std::thread::sleep(Duration::from_millis(600));
+
+        // The settle write bumped the sequence: text rendered from
+        // cache, the unanswerable image dropped.
+        assert!(b.input().clipboard.seq() > seq);
+        assert_eq!(
+            b.input().clipboard.paste(ClipboardFormat::Text),
+            Some(b"keep me".to_vec())
+        );
+        assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
+    }
+
+    /// A paste parked on its fetch when the leg ends resolves `None`
+    /// promptly — the fake's 5 s wait and any hang are out of play.
+    #[test]
+    fn parked_paste_resolves_none_when_the_leg_ends() {
+        use yoink_platform::clipboard::ClipboardFormat;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, vec![0xAA; 64])]);
+        b.wait(|s| {
+            s.activity
+                .first()
+                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
+        });
+
+        // `b`'s fetch never reaches `a` — the paste stays parked.
+        b.send(Command::SilenceControlTo { to: a.id() });
+        std::thread::sleep(Duration::from_millis(300));
+        let clip = b.input().clipboard.clone();
+        let paste = std::thread::spawn(move || clip.paste(ClipboardFormat::Image));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!paste.is_finished());
+
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: -200,
+                dy: 0,
+            }));
+        b.wait(|s| s.control == ControlState::Local);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(paste.join().unwrap(), None);
+    }
+
     /// ADR 0011 end to end: a second controller joins the same target
     /// as a guest — its `Enter` is granted under the leg cap, its
     /// motion draws a labelled sprite instead of injecting, its keys

@@ -61,6 +61,9 @@ pub(super) struct LiveOffer {
 struct AppliedOffer {
     /// Who offered it.
     peer: DeviceId,
+    /// The session it was offered under — a new leg to the same peer
+    /// makes this offer's fetches unanswerable too.
+    session: u32,
     /// Its id — fetches name it.
     id: u64,
     /// `(wire format id, byte size)` pairs it advertised; renders for
@@ -149,19 +152,34 @@ impl Engine {
     /// no transition can be missed.
     fn reconcile_clipboard(&mut self) {
         let now = self.clipboard_peer();
-        if self.clipboard_sync.peer == now {
+        // `peer` alone can miss a leg that both started and ended
+        // between two ticks — a transition too short to ever have
+        // been observed. The pieces are checked on their own instead:
+        // a live offer or applied write whose peer+session no longer
+        // matches the current sync peer is stale however briefly it
+        // lived.
+        let live_stale = self
+            .clipboard_sync
+            .live
+            .as_ref()
+            .is_some_and(|live| Some((live.peer, live.session)) != now);
+        let applied_stale = self
+            .clipboard_sync
+            .applied
+            .as_ref()
+            .is_some_and(|applied| Some((applied.peer, applied.session)) != now);
+        if self.clipboard_sync.peer == now && !live_stale && !applied_stale {
             return;
         }
-        if let Some(live) = self.clipboard_sync.live.take() {
+        if live_stale && let Some(live) = self.clipboard_sync.live.take() {
             self.send_control(
                 live.peer,
                 ControlMessage::ClipboardRevoke { offer_id: live.id },
             );
         }
-        for (_, wait) in self.clipboard_sync.outstanding.drain() {
-            wait.ask.reply(None);
+        if applied_stale {
+            self.expire_applied();
         }
-        self.clipboard_sync.applied = None;
         self.clipboard_sync.peer = now;
     }
 
@@ -235,7 +253,7 @@ impl Engine {
                     .as_ref()
                     .is_some_and(|a| a.id == offer_id)
                 {
-                    self.drop_applied();
+                    self.expire_applied();
                 }
             }
             ControlMessage::ClipboardFetch { offer_id, format } => {
@@ -301,6 +319,7 @@ impl Engine {
             self.drop_applied();
             self.clipboard_sync.applied = Some(AppliedOffer {
                 peer,
+                session,
                 id: offer_id,
                 formats,
                 text: None,
@@ -316,6 +335,7 @@ impl Engine {
         let pump = net::spawn_render_pump(ticket, self.net_tx.clone());
         self.clipboard_sync.applied = Some(AppliedOffer {
             peer,
+            session,
             id: offer_id,
             formats: formats.clone(),
             text: text.map(|t| t.into_bytes()),
@@ -342,6 +362,30 @@ impl Engine {
             if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
                 wait.ask.reply(None);
             }
+        }
+    }
+
+    /// [`drop_applied`] plus settling the OS clipboard (phase-4
+    /// render-or-clear): a deferred write whose offerer can no longer
+    /// answer renders would leave each later paste parked for the
+    /// platform's render timeout, so it is rendered from the cached
+    /// inline text when there is one and cleared outright otherwise.
+    /// An immediate write holds real bytes — it survives the peer.
+    fn expire_applied(&mut self) {
+        let applied = self.clipboard_sync.applied.take();
+        self.drop_applied();
+        let Some(applied) = applied else {
+            return;
+        };
+        if applied._pump.is_none() {
+            return;
+        }
+        if let Some(clip) = self.clipboard() {
+            let formats = applied
+                .text
+                .map(|text| vec![(ClipboardFormat::Text, text)])
+                .unwrap_or_default();
+            let _ = clip.write(ClipboardWrite { formats });
         }
     }
 
