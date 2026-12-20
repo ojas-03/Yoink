@@ -39,6 +39,12 @@ use crate::persistence::DevicePermissions;
 /// all under `Observe`.
 pub const ENTER_DEADLINE_MS: u64 = 2_000;
 
+/// How long `Enter`s are refused after an inject-blocked fault ended
+/// the leg set: the elevated foreground that ate the input may still
+/// be up, and a granted-but-eaten leg oscillates between screens
+/// (alpha build 4).
+pub const INJECT_BLOCK_COOLDOWN_MS: u64 = 2_500;
+
 /// Silence after which a live session ends, fail open (§1.7). Well inside
 /// QUIC's idle timeout; the input writer's pings keep a healthy session
 /// far from this bound.
@@ -461,6 +467,9 @@ pub struct ControlMachine {
     /// the cursor truly is when it has to reappear (a refused `Enter`)
     /// or when the last `ControlledBy` leg ends.
     local_pos: Option<PxPoint>,
+    /// `Enter`s get `Refused` until this time after an inject-blocked
+    /// fault — see [`INJECT_BLOCK_COOLDOWN_MS`].
+    inject_blocked_until_ms: u64,
 }
 
 impl ControlMachine {
@@ -482,6 +491,7 @@ impl ControlMachine {
             probe: SessionProbe::default(),
             enter_sum: PxVector::default(),
             local_pos: None,
+            inject_blocked_until_ms: 0,
         }
     }
 
@@ -1182,10 +1192,14 @@ impl ControlMachine {
     /// `ControlledBy` side EVERY leg ends — a session set is no good
     /// where nothing can be injected. Each controller is told with
     /// `Fault{InjectionBlocked}` (§1.7).
-    pub fn on_inject_blocked(&mut self) -> Vec<ControlAction> {
+    pub fn on_inject_blocked(&mut self, now_ms: u64) -> Vec<ControlAction> {
         if !matches!(self.phase, ControlPhase::ControlledBy { .. }) {
             return Vec::new();
         }
+        // Refuse `Enter`s for a window: whatever ate the input (an
+        // elevated foreground, a secure desktop) is likely still up,
+        // and a granted-but-eaten leg is what stutters.
+        self.inject_blocked_until_ms = now_ms.saturating_add(INJECT_BLOCK_COOLDOWN_MS);
         let mut actions: Vec<ControlAction> = self
             .controlled
             .iter()
@@ -1616,6 +1630,11 @@ impl ControlMachine {
             // (1) we are the controller ourselves — Busy. (A Local
             // phase with leftover legs can't happen; belt and braces.)
             Some(EnterAnswer::Busy)
+        } else if now_ms < self.inject_blocked_until_ms {
+            // (1c) injected input was eaten very recently — whatever
+            // blocked it is likely still in front; a granted leg would
+            // fault straight back (the alpha's Task-Manager stutter).
+            Some(EnterAnswer::Refused(Refusal::NotPermitted))
         } else if !re_enter && self.controlled.len() >= MAX_CONTROLLERS {
             // (1b) the room's controller cap is reached (ADR 0011).
             Some(EnterAnswer::Busy)
@@ -4126,7 +4145,7 @@ mod tests {
         // the fault upstream.
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
-        let actions = m.on_inject_blocked();
+        let actions = m.on_inject_blocked(200);
         assert_eq!(
             actions,
             vec![
@@ -5468,7 +5487,7 @@ mod tests {
         enter_controlled(&mut m, &env, 3, 77, 0);
         // Blocked injection is device-level: every session ends, each
         // controller hears the fault (ADR 0011 fail-open).
-        let actions = m.on_inject_blocked();
+        let actions = m.on_inject_blocked(200);
         let faults: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -5485,6 +5504,70 @@ mod tests {
             actions
                 .iter()
                 .any(|a| matches!(a, ControlAction::SyncGuests(g) if g.is_empty()))
+        );
+    }
+
+    /// An eaten-injection fault refuses re-entry for
+    /// [`INJECT_BLOCK_COOLDOWN_MS`] — the elevated window that ate the
+    /// input is likely still up, and granted-but-eaten legs are the
+    /// oscillation the alpha saw. Once the window lapses an `Enter`
+    /// answers `Granted` again.
+    #[test]
+    fn inject_blocked_refuses_reentry_for_a_window() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        m.on_inject_blocked(200);
+
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 56,
+                x: 10,
+                y: 10,
+                held_mods: 0,
+            },
+            200 + INJECT_BLOCK_COOLDOWN_MS - 1,
+            &env.inputs(),
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::SendInputMsg {
+                    msg: InputMessage::EnterAnswer {
+                        answer: EnterAnswer::Refused(_),
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "{actions:?}"
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 57,
+                x: 10,
+                y: 10,
+                held_mods: 0,
+            },
+            200 + INJECT_BLOCK_COOLDOWN_MS,
+            &env.inputs(),
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::SendInputMsg {
+                    msg: InputMessage::EnterAnswer {
+                        answer: EnterAnswer::Granted,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "{actions:?}"
         );
     }
 
