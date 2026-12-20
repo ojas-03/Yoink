@@ -4908,16 +4908,26 @@ mod tests {
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
 
         // The strip is up on the guest controller too — its cursor sits
-        // on b's screen — and b's strip stays lit on b.
+        // on b's screen — and b's strip counts the invaders: two lit
+        // dots, one per in-leg (a's and c's colours).
         wait_for(|| c.input().overlay.is_visible().then_some(()));
         assert!(c.input().overlay.strips().last().is_some_and(|dots| {
             dots.iter()
                 .any(|d| d.lit && d.device == layout_device(b_id))
         }));
-        assert!(b.input().overlay.strips().last().is_some_and(|dots| {
-            dots.iter()
-                .any(|d| d.lit && d.device == layout_device(b_id))
-        }));
+        wait_for(|| {
+            b.input()
+                .overlay
+                .strips()
+                .last()
+                .is_some_and(|dots| {
+                    dots.len() == 2
+                        && dots.iter().all(|d| d.lit)
+                        && dots.iter().any(|d| d.device == layout_device(a_id))
+                        && dots.iter().any(|d| d.device == layout_device(c.id()))
+                })
+                .then_some(())
+        });
 
         // `c`'s motion injects nothing and draws nothing (alpha-11:
         // controlled screens show no remote-cursor sprites — the badge
@@ -5242,8 +5252,7 @@ mod tests {
 
         // a's first push predates the grant: while `Entering` the lit
         // circle is still a itself (the cursor is home); once `Remote`,
-        // it moves to b — the screen holding the real cursor. b saw a
-        // single push, already lit on b.
+        // it moves to b — the screen holding the real cursor.
         let a_strips = a.input().overlay.strips();
         assert_eq!(a_strips.len(), 2);
         assert!(
@@ -5251,19 +5260,29 @@ mod tests {
                 .iter()
                 .any(|d| d.lit && d.device == layout_device(a.id()))
         );
+        // b's strip is the invader headcount — a single lit dot in a's
+        // colour (who is inside b's screen), not the room's monitor
+        // map.
         let b_strips = b.input().overlay.strips();
         assert_eq!(b_strips.len(), 1);
-        for dots in [a_strips.last().unwrap(), &b_strips[0]] {
-            assert_eq!(dots.len(), 2);
-            let lit: Vec<_> = dots.iter().filter(|d| d.lit).collect();
-            assert_eq!(lit.len(), 1);
-            assert_eq!(lit[0].device, layout_device(b.id()));
-            assert_eq!(
-                lit[0].color,
-                yoink_platform::guest_color(&layout_device(b.id()))
-            );
-        }
-        // The circles follow the room's left-to-right diagram order.
+        assert_eq!(b_strips[0].len(), 1);
+        assert_eq!(b_strips[0][0].device, layout_device(a.id()));
+        assert!(b_strips[0][0].lit);
+        assert_eq!(
+            b_strips[0][0].color,
+            yoink_platform::guest_color(&layout_device(a.id()))
+        );
+        // a's strip keeps the member row — lit on b, in the room's
+        // left-to-right diagram order.
+        let a_last = a_strips.last().unwrap();
+        assert_eq!(a_last.len(), 2);
+        let lit: Vec<_> = a_last.iter().filter(|d| d.lit).collect();
+        assert_eq!(lit.len(), 1);
+        assert_eq!(lit[0].device, layout_device(b.id()));
+        assert_eq!(
+            lit[0].color,
+            yoink_platform::guest_color(&layout_device(b.id()))
+        );
         let layout = b.snap().layout.clone();
         let mut order: Vec<_> = layout.positions.keys().copied().collect();
         order.sort_by(|x, y| {
@@ -5272,10 +5291,7 @@ mod tests {
                 .total_cmp(&layout.positions[y].x)
                 .then(x.cmp(y))
         });
-        assert_eq!(
-            b_strips[0].iter().map(|d| d.device).collect::<Vec<_>>(),
-            order
-        );
+        assert_eq!(a_last.iter().map(|d| d.device).collect::<Vec<_>>(), order);
 
         // Home: inward to re-arm, then back over b1's left edge. The
         // session ends on both sides and the strip drops with the badge.
@@ -5296,14 +5312,16 @@ mod tests {
         assert!(!b.input().badge.is_visible());
     }
 
-    /// A `ReplaceLayout` under a live session rebuilds the strip on
-    /// both ends — the re-ordered circles reach each overlay.
+    /// A `ReplaceLayout` under a live session rebuilds the
+    /// controller's member-row strip — the re-ordered circles reach
+    /// its overlay. The target's headcount strip (one dot per in-leg)
+    /// is untouched: positions don't apply to it.
     #[test]
     fn strip_rebuilds_on_layout_change() {
         let (a, b) = input_room();
         start_session(&a, &b);
-        wait_for(|| b.input().overlay.is_visible().then_some(()));
-        let before = b.input().overlay.strips().last().unwrap().clone();
+        wait_for(|| a.input().overlay.is_visible().then_some(()));
+        let before = a.input().overlay.strips().last().unwrap().clone();
 
         // Move a's node far past b: the circles swap order.
         let converged = a.snap();
@@ -5315,7 +5333,7 @@ mod tests {
         });
         b.wait(|s| s.layout.revision > converged.layout.revision);
         let after = wait_for(|| {
-            let strips = b.input().overlay.strips();
+            let strips = a.input().overlay.strips();
             let last = strips.last().unwrap();
             (*last != before).then(|| last.clone())
         });
