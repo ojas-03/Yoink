@@ -13,10 +13,13 @@
 //! - [`editor_vm`]: the topology editor model — a pure state machine over
 //!   a `yoink_layout::Layout` draft (nodes, viewport, hit testing,
 //!   dragging, snapping).
+//! - [`linear_editor`]: the fixed five-slot topology editor — the
+//!   drafting role's replacement for the freeform canvas.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod editor_vm;
+pub mod linear_editor;
 pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
@@ -26,6 +29,10 @@ pub use editor_vm::{
     EditorModel, EditorOutput, EditorState, EditorView, HandleView, LinkPreview, LinkView,
     NODE_SCALE, NodeView, PointerButton, SNAP_DISTANCE, Selection, Vec2, ZOOM_MAX, ZOOM_MIN,
     layout_error_text,
+};
+pub use linear_editor::{
+    ConnectorView, DeviceRow, EndView, LinearEditor, LinearView, PairEnd, SLOT_COUNT, SlotChoice,
+    SlotView,
 };
 pub use rooms_vm::{
     ActiveModal, DiscoveredRoomRow, HomeViewModel, JOIN_CONSENT_WARNING, SavedRoomRow, ScreenKind,
@@ -41,7 +48,9 @@ pub use roster_vm::{
 pub use settings_vm::{
     HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
 };
-pub use yoink_layout::{DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId};
+pub use yoink_layout::{
+    DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId, Side,
+};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-ui-model";

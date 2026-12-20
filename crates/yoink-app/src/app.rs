@@ -37,13 +37,13 @@ use yoink_platform_windows::{
     SingleInstance, TrayEvent, TrayIcon, hide_own_window, show_own_window,
 };
 use yoink_ui_model::{
-    EditorModel, EditorState, HomeViewModel, HotkeyField, ScreenKind, active_modal_from_snapshot,
-    validate_pairing_code,
+    EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, ScreenKind,
+    active_modal_from_snapshot, validate_pairing_code,
 };
 
 use crate::state::{
-    CodePrompt, ModalKey, Nav, Page, QUIT_LEAVE_TIMEOUT, QuitFlow, QuitStep, TrayMenu,
-    default_room_name, lockout_remaining, pairing_notice_indices_desc,
+    CodePrompt, ModalKey, Nav, Page, QUIT_LEAVE_TIMEOUT, QuitFlow, QuitStep, TopologyPopup,
+    TrayMenu, default_room_name, lockout_remaining, pairing_notice_indices_desc,
 };
 use crate::ui::keys::Cancel;
 use crate::ui::{self, CharFilter, TextInput, TextInputEvent, gallery::Gallery, theme};
@@ -211,8 +211,13 @@ pub(crate) struct YoinkView {
     /// The topology scene: focused while the page is open so editor keys
     /// (Tab, arrows, Space) reach it.
     pub(crate) topology_focus: FocusHandle,
-    /// The topology editor's state machine (spec P2-T5).
+    /// The topology editor's state machine (spec P2-T5); still feeds the
+    /// members' read-only canvas.
     pub(crate) editor: EditorModel,
+    /// The five-slot editor the host drafts layouts in.
+    pub(crate) linear: LinearEditor,
+    /// Which picker pop-up the linear editor has open.
+    pub(crate) topology_popup: Option<TopologyPopup>,
     /// The state the editor last synced from, kept for the monitor data
     /// the paint needs (scale, primary) that `EditorView` omits.
     pub(crate) editor_state: EditorState,
@@ -396,6 +401,8 @@ impl YoinkView {
             focus_handle,
             topology_focus: cx.focus_handle(),
             editor: EditorModel::new(),
+            linear: LinearEditor::new(),
+            topology_popup: None,
             editor_state,
             editor_seeded: false,
             scene_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
@@ -470,13 +477,15 @@ impl YoinkView {
         let snapshot = self.core.snapshot();
         let editor_state = EditorModel::state_from_snapshot(&snapshot);
         // A refused publish puts the draft back into "unsent work".
-        if self.editor.publish_pending()
-            && snapshot
-                .notices
-                .iter()
-                .any(|n| matches!(n, Notice::LayoutUpdateRejected))
-        {
+        let layout_rejected = snapshot
+            .notices
+            .iter()
+            .any(|n| matches!(n, Notice::LayoutUpdateRejected));
+        if self.editor.publish_pending() && layout_rejected {
             self.editor.note_publish_rejected();
+        }
+        if self.linear.publish_pending() && layout_rejected {
+            self.linear.note_publish_rejected();
         }
         // Host edits stay in the draft until Sync; members see the room
         // layout at join and on Refresh (or when the roster or their
@@ -489,7 +498,13 @@ impl YoinkView {
         let role_changed = self.editor_state.editable != editor_state.editable;
         if editor_state.editable || role_changed || roster_changed || !self.editor_seeded {
             self.editor.sync(&editor_state);
+            self.linear.sync(&editor_state);
             self.editor_seeded = true;
+        }
+        if role_changed && !editor_state.editable {
+            // Stepped down to member: a picker open against the old
+            // linear editor must not resurface on the read-only page.
+            self.topology_popup = None;
         }
         self.editor_state = editor_state;
         if self.code_prompt.on_room_state(snapshot.room) {
@@ -602,6 +617,9 @@ impl YoinkView {
     /// Opens settings or goes back.
     pub(crate) fn navigate(&mut self, nav: Nav, cx: &mut Context<Self>) {
         let page = self.page.navigate(nav);
+        if page != Page::Topology {
+            self.topology_popup = None;
+        }
         if page == Page::Settings && self.page != Page::Settings {
             let settings = self.core.snapshot().settings.clone();
             self.device_name_input

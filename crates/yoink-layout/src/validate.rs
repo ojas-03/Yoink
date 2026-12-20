@@ -18,7 +18,9 @@ use crate::types::{
 pub enum ErrorKind {
     /// A link joins a device to itself (fatal).
     SameDevice,
-    /// The two ends are not on opposite sides (fatal).
+    /// The two ends are not on opposite sides. Reserved: never produced
+    /// since the linear editor allowed any pair of sides (ADR-approved);
+    /// kept so existing wire values still decode.
     WrongSides,
     /// `start >= end`, or the span does not lie on an outer edge of the
     /// monitor: another monitor of the same device is adjacent to part
@@ -67,8 +69,9 @@ impl LayoutError {
 /// `links` order. A link can produce several errors of different kinds;
 /// each kind is reported at most once per link even when both ends break
 /// the same rule. Within one link, kinds are reported in a fixed order:
-/// missing ends, then `SameDevice`, `WrongSides`, `InvalidSpan`,
-/// `OverlappingSpans`, `DuplicateLinkId`.
+/// missing ends, then `SameDevice`, `InvalidSpan`, `OverlappingSpans`,
+/// `DuplicateLinkId`. Any pair of sides is allowed (ADR-approved), so
+/// `WrongSides` is never emitted.
 pub fn validate(layout: &Layout, displays: &DisplayMap) -> Vec<LayoutError> {
     let mut issues = Vec::new();
     let overlap_offenders = overlapping_outgoing(layout);
@@ -108,9 +111,6 @@ pub fn validate(layout: &Layout, displays: &DisplayMap) -> Vec<LayoutError> {
         }
         if link.a.device == link.b.device {
             issues.push(err(ErrorKind::SameDevice));
-        }
-        if !link.a.side.is_opposite(link.b.side) {
-            issues.push(err(ErrorKind::WrongSides));
         }
         if !link.a.span.is_valid() || !link.b.span.is_valid() || span_not_outer {
             issues.push(err(ErrorKind::InvalidSpan));
@@ -343,24 +343,34 @@ mod tests {
     }
 
     #[test]
-    fn wrong_sides() {
+    fn non_opposite_and_same_side_links_validate() {
+        // Any pair of sides is allowed (ADR-approved for the linear
+        // editor): `WrongSides` is never produced.
         let displays = two_device_displays();
-        // Right-to-right is not an opposite pair.
-        let layout = layout_with(vec![link(
-            1,
-            edge(1, "m1", Side::Right, Span::FULL),
-            edge(2, "m1", Side::Right, Span::FULL),
-            Direction::Both,
-        )]);
-        let issues = validate(&layout, &displays);
-        assert_eq!(
-            issues,
-            vec![LayoutError {
-                link: Some(LinkId(1)),
-                kind: ErrorKind::WrongSides,
-            }]
-        );
-        assert!(!is_valid(&issues));
+        for (a_side, b_side) in [
+            (Side::Right, Side::Top),
+            (Side::Right, Side::Right),
+            (Side::Bottom, Side::Bottom),
+            (Side::Left, Side::Left),
+        ] {
+            let layout = layout_with(vec![link(
+                1,
+                edge(1, "m1", a_side, Span::FULL),
+                edge(2, "m1", b_side, Span::FULL),
+                Direction::Both,
+            )]);
+            assert_eq!(
+                validate(&layout, &displays),
+                vec![],
+                "{a_side:?} -> {b_side:?}"
+            );
+        }
+        // The variant stays in the enum for wire compat but nothing
+        // emits it.
+        assert!(!is_valid(&[LayoutError {
+            link: Some(LinkId(1)),
+            kind: ErrorKind::WrongSides,
+        }]));
     }
 
     #[test]

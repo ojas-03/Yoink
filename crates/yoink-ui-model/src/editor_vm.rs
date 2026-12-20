@@ -1765,9 +1765,9 @@ impl EditorModel {
 pub fn layout_error_text(err: &LayoutError) -> String {
     let text = match err.kind {
         ErrorKind::SameDevice => "links a PC to itself; a link must run between two different PCs",
-        ErrorKind::WrongSides => {
-            "does not join opposite edges; screens link left-to-right or top-to-bottom"
-        }
+        // Never emitted: any pair of sides is allowed now (ADR 0012).
+        // The arm stays so `layout_error_text` covers every variant.
+        ErrorKind::WrongSides => "does not join opposite edges",
         ErrorKind::InvalidSpan => {
             "has an empty span or covers a screen edge another monitor already touches"
         }
@@ -3199,16 +3199,18 @@ mod tests {
                 .filter(|h| h.device == device(1))
                 .all(|h| !h.compatible)
         );
-        // d2's left edge faces the drag: the only compatible target.
+        // Every edge of d2 is a compatible target — any pair of sides
+        // links now (ADR-approved); only the source device's own edges
+        // stay dimmed. The facing left edge is still the natural drop.
         let compatible: Vec<&HandleView> = v.handles.iter().filter(|h| h.compatible).collect();
-        assert_eq!(compatible.len(), 1);
-        assert_eq!(compatible[0].device, device(2));
-        assert_eq!(compatible[0].side, Side::Left);
+        assert_eq!(compatible.len(), 4);
+        assert!(compatible.iter().all(|h| h.device == device(2)));
+        let facing = compatible.iter().find(|h| h.side == Side::Left).unwrap();
 
         // Dragging onto it marks the preview valid and names the target.
         let drop = at(
-            compatible[0].strip.origin.x + compatible[0].strip.size.w / 2.0,
-            compatible[0].strip.origin.y + 10.0,
+            facing.strip.origin.x + facing.strip.size.w / 2.0,
+            facing.strip.origin.y + 10.0,
         );
         m.handle(EditorInput::PointerMove {
             pos: drop,
@@ -3279,8 +3281,8 @@ mod tests {
                 .map(|h| h.compatible)
         };
         assert_eq!(flag(2, Side::Left), Some(false)); // taken by link 1
-        assert_eq!(flag(2, Side::Right), Some(false)); // same side, not opposite
-        assert_eq!(flag(2, Side::Top), Some(false)); // not opposite
+        assert_eq!(flag(2, Side::Right), Some(true)); // free — any side pair is allowed
+        assert_eq!(flag(2, Side::Top), Some(true)); // free — any side pair is allowed
         assert_eq!(flag(3, Side::Left), Some(true)); // free facing edge
         assert_eq!(flag(3, Side::Right), Some(false)); // taken by link 1
         assert_eq!(flag(1, Side::Left), Some(false)); // same device
