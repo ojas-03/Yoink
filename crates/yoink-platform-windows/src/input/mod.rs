@@ -24,9 +24,10 @@
 //!
 //! The "controlled by" badge (phase-3 P3-T9, §1.15) is [`badge`]:
 //! [`WinSessionBadge`] shows a click-through topmost pill on its own
-//! thread while a peer controls this PC. The topology mini-map
-//! (phase-3b §P3b-B) is [`minimap`]: [`WinTopologyOverlay`] draws the
-//! room's layout on the same pattern while this PC is held.
+//! thread while a peer controls this PC. The strip mini-map is
+//! [`minimap`]: [`WinTopologyOverlay`] draws the room's member
+//! devices as a row of circles on the same pattern, on either side of
+//! a session, with the cursor-holding screen lit.
 //!
 //! Session and power notifications (phase-3 P3-T8, §1.14) are
 //! [`sys_events`]: [`WinSessionEvents`] runs its own hidden window and

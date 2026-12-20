@@ -11,8 +11,8 @@ use yoink_layout::PxPoint;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     GuestSprite, HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent,
-    InputHeartbeat, InputInjector, MapPlacement, MapScene, MouseButton, SessionBadge, SessionEvent,
-    SessionEvents, TopologyOverlay,
+    InputHeartbeat, InputInjector, MapPlacement, MouseButton, SessionBadge, SessionEvent,
+    SessionEvents, StripDot, TopologyOverlay,
 };
 
 /// Locks `mutex`, recovering it if a holder panicked: the scripted
@@ -483,10 +483,8 @@ impl SessionBadge for FakeSessionBadge {
 /// The scripted state of a [`FakeOverlay`].
 #[derive(Debug, Default)]
 struct OverlayState {
-    /// Every scene `set_scene` was called with, in order.
-    scenes: Vec<MapScene>,
-    /// Every cursor position `set_cursor` was called with, in order.
-    cursors: Vec<(f32, f32)>,
+    /// Every dot set `set_strip` was called with, in order.
+    strips: Vec<Vec<StripDot>>,
     /// Every placement applied, in order.
     placements: Vec<MapPlacement>,
     /// Every guest-sprite set `set_guests` was called with, in order
@@ -500,9 +498,9 @@ struct OverlayState {
     visible: bool,
 }
 
-/// A fake [`TopologyOverlay`]: records scenes, cursor updates and
-/// placements (phase-3b §P3b-B). `Arc`-shared, so a clone kept by the
-/// test observes the fake after it is boxed into [`InputDevices`].
+/// A fake [`TopologyOverlay`]: records strip dots, placements and
+/// guest sprites. `Arc`-shared, so a clone kept by the test observes
+/// the fake after it is boxed into [`InputDevices`].
 #[derive(Debug, Default, Clone)]
 pub struct FakeOverlay {
     /// The shared record.
@@ -515,14 +513,10 @@ impl FakeOverlay {
         Self::default()
     }
 
-    /// Every scene the fake was given, in order.
-    pub fn scenes(&self) -> Vec<MapScene> {
-        lock(&self.state).scenes.clone()
-    }
-
-    /// Every scene-space cursor position the fake was given, in order.
-    pub fn cursors(&self) -> Vec<(f32, f32)> {
-        lock(&self.state).cursors.clone()
+    /// Every strip the fake was given, in order; the latest is what
+    /// would be drawn.
+    pub fn strips(&self) -> Vec<Vec<StripDot>> {
+        lock(&self.state).strips.clone()
     }
 
     /// Every placement applied, in order.
@@ -546,7 +540,7 @@ impl FakeOverlay {
         lock(&self.state).hides
     }
 
-    /// Whether the map would be on screen.
+    /// Whether the strip would be on screen.
     pub fn is_visible(&self) -> bool {
         lock(&self.state).visible
     }
@@ -565,12 +559,8 @@ impl TopologyOverlay for FakeOverlay {
         state.visible = false;
     }
 
-    fn set_scene(&mut self, scene: MapScene) {
-        lock(&self.state).scenes.push(scene);
-    }
-
-    fn set_cursor(&mut self, x: f32, y: f32) {
-        lock(&self.state).cursors.push((x, y));
+    fn set_strip(&mut self, dots: Vec<StripDot>) {
+        lock(&self.state).strips.push(dots);
     }
 
     fn set_placement(&mut self, placement: MapPlacement) {
@@ -679,7 +669,7 @@ pub struct FakeInput {
     pub cursor: FakeCursorPresenter,
     /// The "controlled by" badge window.
     pub badge: FakeSessionBadge,
-    /// The topology mini-map under the badge.
+    /// The strip mini-map overlay.
     pub overlay: FakeOverlay,
     /// Lock, suspend and remote-session notifications.
     pub session_events: FakeSessionEvents,

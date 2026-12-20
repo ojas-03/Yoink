@@ -291,9 +291,10 @@ struct Engine {
     /// The local cursor's last reported position, kept so local
     /// button-ups on a `Remote` return go where the cursor is.
     cursor_pos: yoink_layout::PxPoint,
-    /// The topology mini-map's state while it is up (phase-3b §P3b-B);
-    /// `Some` exactly while the control machine is `ControlledBy`.
-    minimap: Option<input::Minimap>,
+    /// The strip mini-map's state while it is up; `Some` exactly while
+    /// the control machine is `Entering`, `Remote` or `ControlledBy` —
+    /// on either side of a session.
+    strip: Option<input::Strip>,
     /// The §1.10 edge trigger fed by raw capture deltas; its crossings
     /// drive the control machine.
     edge: crate::edge::EdgeTrigger,
@@ -303,7 +304,7 @@ struct Engine {
     /// again.
     cross_cooldown: Option<(DeviceId, u64)>,
     /// When the last guest-sprite set went to the overlay (ADR 0011);
-    /// throttled like the minimap dot.
+    /// throttled to ~30/s.
     last_guests_ms: Option<u64>,
     /// A guest-sprite set the throttle held back; flushed on the next
     /// control tick so the resting positions draw.
@@ -544,7 +545,7 @@ impl Engine {
             control,
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
-            minimap: None,
+            strip: None,
             edge: crate::edge::EdgeTrigger::new(),
             last_crossing: None,
             cross_cooldown: None,
@@ -829,9 +830,9 @@ impl Engine {
             Ok((identity, _moved)) => {
                 self.links = LinkRegistry::new(identity.device_id());
                 self.control = Some(crate::control::ControlMachine::new(identity.device_id()));
-                // The fresh machine is `Local` again: drop the mini-map
+                // The fresh machine is `Local` again: drop the strip
                 // without waiting for the next drive to notice.
-                self.sync_minimap();
+                self.sync_strip();
                 self.identity = Some(identity);
                 self.identity_corrupted = false;
                 self.dirty = true;
@@ -4212,6 +4213,18 @@ mod tests {
         // `b`'s snapshot still names the earliest leg.
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
 
+        // The strip is up on the guest controller too — its cursor sits
+        // on b's screen — and b's strip stays lit on b.
+        wait_for(|| c.input().overlay.is_visible().then_some(()));
+        assert!(c.input().overlay.strips().last().is_some_and(|dots| {
+            dots.iter()
+                .any(|d| d.lit && d.device == layout_device(b_id))
+        }));
+        assert!(b.input().overlay.strips().last().is_some_and(|dots| {
+            dots.iter()
+                .any(|d| d.lit && d.device == layout_device(b_id))
+        }));
+
         // `c`'s motion injects nothing: it lands as a labelled sprite
         // at its position on `b`'s overlay.
         let before = b.input().injector.injected().len();
@@ -4524,32 +4537,64 @@ mod tests {
         assert!(b.input().injector.releases() > 0);
     }
 
-    /// P3b-B: the mini-map rides the badge's lifetime — the grant puts
-    /// the room's scene up at the persisted placement with this device
-    /// held, and the homeward crossing drops it with the badge.
+    /// The strip rides the session on BOTH sides — on the controlled PC
+    /// under the badge, and on the controller too (the whole point: the
+    /// user sees which screen their cursor travelled to). `b` is lit on
+    /// both ends while `a` controls it; the homeward crossing drops the
+    /// strip with the badge.
     #[test]
-    fn minimap_shown_while_controlled_hidden_on_return() {
+    fn strip_shown_on_controller_and_target_hidden_on_return() {
         use yoink_platform::{CaptureEvent, InputEvent, MapPlacement};
 
         let (a, b) = input_room();
         start_session(&a, &b);
 
-        // The grant's scene landed: both devices' boxes, this device
-        // held, shown at the persisted top-centre placement.
-        wait_for(|| b.input().overlay.is_visible().then_some(()));
+        // Both overlays are up at the persisted top-centre placement.
+        wait_for(|| {
+            (a.input().overlay.is_visible() && b.input().overlay.is_visible()).then_some(())
+        });
         assert!(b.input().badge.is_visible());
-        let scenes = b.input().overlay.scenes();
-        assert_eq!(scenes.len(), 1);
-        let scene = &scenes[0];
-        assert_eq!(scene.devices.len(), 2);
-        let held: Vec<_> = scene.devices.iter().filter(|d| d.held).collect();
-        assert_eq!(held.len(), 1);
-        assert_eq!(held[0].device, layout_device(b.id()));
-        assert_eq!(scene.links.len(), 1);
         assert_eq!(b.input().overlay.placements(), [MapPlacement::TopCentre]);
 
+        // a's first push predates the grant: while `Entering` the lit
+        // circle is still a itself (the cursor is home); once `Remote`,
+        // it moves to b — the screen holding the real cursor. b saw a
+        // single push, already lit on b.
+        let a_strips = a.input().overlay.strips();
+        assert_eq!(a_strips.len(), 2);
+        assert!(
+            a_strips[0]
+                .iter()
+                .any(|d| d.lit && d.device == layout_device(a.id()))
+        );
+        let b_strips = b.input().overlay.strips();
+        assert_eq!(b_strips.len(), 1);
+        for dots in [a_strips.last().unwrap(), &b_strips[0]] {
+            assert_eq!(dots.len(), 2);
+            let lit: Vec<_> = dots.iter().filter(|d| d.lit).collect();
+            assert_eq!(lit.len(), 1);
+            assert_eq!(lit[0].device, layout_device(b.id()));
+            assert_eq!(
+                lit[0].color,
+                yoink_platform::guest_color(&layout_device(b.id()))
+            );
+        }
+        // The circles follow the room's left-to-right diagram order.
+        let layout = b.snap().layout.clone();
+        let mut order: Vec<_> = layout.positions.keys().copied().collect();
+        order.sort_by(|x, y| {
+            layout.positions[x]
+                .x
+                .total_cmp(&layout.positions[y].x)
+                .then(x.cmp(y))
+        });
+        assert_eq!(
+            b_strips[0].iter().map(|d| d.device).collect::<Vec<_>>(),
+            order
+        );
+
         // Home: inward to re-arm, then back over b1's left edge. The
-        // session ends on both sides and the map drops with the badge.
+        // session ends on both sides and the strip drops with the badge.
         let push = |event| a.input().capture.push_event(CaptureEvent::Input(event));
         push(InputEvent::MouseDelta { dx: 30, dy: 0 });
         wait_for(|| {
@@ -4562,127 +4607,21 @@ mod tests {
         push(InputEvent::MouseDelta { dx: -200, dy: 0 });
         a.wait(|s| s.control == ControlState::Local);
         b.wait(|s| s.control == ControlState::Local);
+        assert!(!a.input().overlay.is_visible());
         assert!(!b.input().overlay.is_visible());
         assert!(!b.input().badge.is_visible());
     }
 
-    /// P3b-B: an injected `MouseMove` moves the map's dot — mapped into
-    /// the scene's `0..1` space inside this device's own box — but the
-    /// updates are throttled: two moves inside one window send once.
+    /// A `ReplaceLayout` under a live session rebuilds the strip on
+    /// both ends — the re-ordered circles reach each overlay.
     #[test]
-    fn minimap_follows_injected_motion_throttled() {
-        use yoink_platform::{CaptureEvent, InputEvent};
-
+    fn strip_rebuilds_on_layout_change() {
         let (a, b) = input_room();
         start_session(&a, &b);
         wait_for(|| b.input().overlay.is_visible().then_some(()));
+        let before = b.input().overlay.strips().last().unwrap().clone();
 
-        let push = |dx| {
-            a.input()
-                .capture
-                .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx, dy: 0 }));
-        };
-        push(5);
-        push(5);
-        // Both injections landed, inside one throttle window: one dot
-        // update, inside this device's own box.
-        wait_for(|| {
-            b.input()
-                .injector
-                .injected()
-                .contains(&InputEvent::MouseMove { x: 2010, y: 100 })
-                .then_some(())
-        });
-        let cursors = b.input().overlay.cursors();
-        assert_eq!(cursors.len(), 1);
-        let (x, y) = cursors[0];
-        let scene = &b.input().overlay.scenes()[0];
-        let this = scene
-            .devices
-            .iter()
-            .find(|d| d.device == layout_device(b.id()))
-            .unwrap();
-        assert!(
-            x >= this.rect.x
-                && x <= this.rect.x + this.rect.w
-                && y >= this.rect.y
-                && y <= this.rect.y + this.rect.h,
-            "({x},{y}) not in {:?}",
-            this.rect
-        );
-
-        // Once the throttle window passes, the next move lands.
-        b.clock.advance(Duration::from_millis(100));
-        push(5);
-        wait_for(|| (b.input().overlay.cursors().len() == 2).then_some(()));
-    }
-
-    /// A point the throttle held back still lands: the control tick
-    /// flushes it so the resting cursor position is never lost
-    /// (phase-3b §P3b-B).
-    #[test]
-    fn minimap_cursor_tail_flushes_on_tick() {
-        use yoink_platform::{CaptureEvent, InputEvent};
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-        wait_for(|| b.input().overlay.is_visible().then_some(()));
-
-        // Two moves inside one throttle window: the first goes out,
-        // the second is held as pending.
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
-        wait_for(|| (b.input().overlay.cursors().len() == 1).then_some(()));
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
-        wait_for(|| {
-            b.input()
-                .injector
-                .injected()
-                .contains(&InputEvent::MouseMove { x: 2010, y: 100 })
-                .then_some(())
-        });
-        assert_eq!(b.input().overlay.cursors().len(), 1);
-
-        // Past the throttle window, the next control tick flushes the
-        // pending point (the tick is the real 250 ms session ping).
-        b.clock.advance(Duration::from_millis(100));
-        wait_for(|| (b.input().overlay.cursors().len() == 2).then_some(()));
-    }
-
-    /// ADR 0011: while the local user holds the floor the map's dot
-    /// still tracks the real cursor — local moves feed it too, not
-    /// only the injected remote ones (alpha run: the dot looked dead).
-    #[test]
-    fn minimap_dot_tracks_the_local_cursor() {
-        use yoink_platform::{CaptureEvent, InputEvent};
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-        wait_for(|| b.input().overlay.is_visible().then_some(()));
-
-        // b's own cursor moving on its screen lands as the map's dot.
-        b.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseMove {
-                x: 2005,
-                y: 300,
-            }));
-        wait_for(|| (b.input().overlay.cursors().len() == 1).then_some(()));
-    }
-
-    /// P3b-B: a `ReplaceLayout` under a live session rebuilds the shown
-    /// scene — the moved device box reaches the overlay.
-    #[test]
-    fn minimap_scene_rebuilds_on_layout_change() {
-        let (a, b) = input_room();
-        start_session(&a, &b);
-        wait_for(|| (b.input().overlay.scenes().len() == 1).then_some(()));
-        let before = b.input().overlay.scenes()[0].clone();
-
-        // Move a's node; the revision bumps, the link stays put.
+        // Move a's node far past b: the circles swap order.
         let converged = a.snap();
         let mut moved = converged.layout.clone();
         moved.positions.get_mut(&layout_device(a.id())).unwrap().x += 2000.0;
@@ -4691,17 +4630,37 @@ mod tests {
             layout: moved,
         });
         b.wait(|s| s.layout.revision > converged.layout.revision);
-        wait_for(|| (b.input().overlay.scenes().len() == 2).then_some(()));
-        let after = &b.input().overlay.scenes()[1];
-        assert_ne!(*after, before);
-        // Still every device, still this device held.
-        assert_eq!(after.devices.len(), 2);
+        let after = wait_for(|| {
+            let strips = b.input().overlay.strips();
+            let last = strips.last().unwrap();
+            (*last != before).then(|| last.clone())
+        });
+        let layout = b.snap().layout.clone();
+        let mut order: Vec<_> = layout.positions.keys().copied().collect();
+        order.sort_by(|x, y| {
+            layout.positions[x]
+                .x
+                .total_cmp(&layout.positions[y].x)
+                .then(x.cmp(y))
+        });
+        assert_eq!(after.iter().map(|d| d.device).collect::<Vec<_>>(), order);
+        // a moved past b, so b's circle now leads; b is still lit.
+        assert_eq!(after[0].device, layout_device(b.id()));
         assert!(
             after
-                .devices
                 .iter()
-                .any(|d| d.device == layout_device(b.id()) && d.held)
+                .any(|d| d.lit && d.device == layout_device(b.id()))
         );
+
+        // The controller's strip re-ordered the same way.
+        wait_for(|| {
+            a.input()
+                .overlay
+                .strips()
+                .last()
+                .is_some_and(|dots| *dots == after)
+                .then_some(())
+        });
     }
 
     /// §1.6: the grant hides the cursor under the shim and parks it; a

@@ -1,8 +1,8 @@
-//! The topology mini-map's scene builder (phase-3b §P3b-B). Pure, like
-//! the layout machine: it turns the room [`Layout`] plus the shared
-//! [`DisplayMap`] into a normalised [`MapScene`] the platform overlay
-//! paints, and maps a cursor position in this device's pixel space into
-//! the same `0..1` scene space.
+//! The mini-map's scene builders (phase-3b §P3b-B). Pure, like the
+//! layout machine. [`StripScene`] is what the overlay now paints: a row
+//! of circles, one per room member device, the cursor-holding one lit.
+//! [`MinimapScene`] — the box-diagram map the strip replaced — stays
+//! for its tests; nothing in the engine still draws it.
 //!
 //! Coordinates mirror the topology editor's: a device node is its real
 //! monitor arrangement scaled by [`NODE_SCALE`] world units per pixel at
@@ -10,10 +10,11 @@
 //! the link endpoints, normalised to `0..1` with the aspect ratio kept
 //! (uniform scale, shorter axis centred).
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use yoink_layout::{DeviceId, DiagramPoint, DisplayMap, EdgeRef, Layout, Monitor, PxPoint, Side};
-use yoink_platform::{MapDevice, MapLink, MapRect, MapScene};
+use yoink_platform::{MapDevice, MapLink, MapRect, MapScene, StripDot, guest_color};
 
 /// World units per physical pixel — the same scale the topology editor
 /// draws nodes at (`editor_vm::NODE_SCALE` in `yoink-ui-model`; kept in
@@ -262,6 +263,53 @@ impl MinimapScene {
     }
 }
 
+/// The strip mini-map's builder: one [`StripDot`] per room member
+/// device in a row, ordered left to right by the devices' diagram
+/// positions, the dot whose screen holds the real cursor lit. The
+/// strip carries no cursor dot of its own — the lit circle is the
+/// whole story.
+pub struct StripScene;
+
+impl StripScene {
+    /// One dot per device the room knows of — a diagram position or a
+    /// display report, the same set [`MinimapScene::build`] draws.
+    /// Positioned devices order by diagram `x`, ties and unpositioned
+    /// devices by id; unpositioned devices trail. `cursor_device`'s dot
+    /// comes out `lit`; every dot carries its device's stable
+    /// [`guest_color`] so the lit fill matches the guest sprites'
+    /// identity colours.
+    pub fn build(
+        layout: &Layout,
+        displays: &DisplayMap,
+        cursor_device: &DeviceId,
+    ) -> Vec<StripDot> {
+        let devices: BTreeSet<DeviceId> = layout
+            .positions
+            .keys()
+            .copied()
+            .chain(displays.iter().map(|(device, _)| *device))
+            .collect();
+        let mut dots: Vec<StripDot> = devices
+            .iter()
+            .map(|&device| StripDot {
+                device,
+                color: guest_color(&device),
+                lit: device == *cursor_device,
+            })
+            .collect();
+        dots.sort_by(|a, b| {
+            let x_of = |dot: &StripDot| layout.positions.get(&dot.device).map(|p| p.x);
+            match (x_of(a), x_of(b)) {
+                (Some(x), Some(y)) => x.total_cmp(&y).then_with(|| a.device.cmp(&b.device)),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => a.device.cmp(&b.device),
+            }
+        });
+        dots
+    }
+}
+
 /// The middle of `end`'s span on its monitor edge, in world units.
 /// `None` when the end names a device or monitor the map has no box for
 /// — a broken link is simply not drawn.
@@ -503,5 +551,60 @@ mod tests {
         // cursor while the holder has no box gives nothing.
         let (layout, displays) = (Layout::default(), DisplayMap::new());
         assert!(MinimapScene::build(&layout, &displays, &device(1)).is_none());
+    }
+
+    #[test]
+    fn strip_orders_dots_left_to_right_by_diagram_x() {
+        let (mut layout, displays) = two_device_room();
+        // `b` sits left of `a` in the diagram: id order loses to
+        // position order.
+        layout
+            .positions
+            .insert(device(1), DiagramPoint { x: 300.0, y: 0.0 });
+        layout
+            .positions
+            .insert(device(2), DiagramPoint { x: 40.0, y: 0.0 });
+        let dots = StripScene::build(&layout, &displays, &device(2));
+        assert_eq!(dots.len(), 2);
+        assert_eq!(dots[0].device, device(2));
+        assert_eq!(dots[1].device, device(1));
+        // Equal x falls back to device-id order for stability.
+        layout
+            .positions
+            .insert(device(1), DiagramPoint { x: 40.0, y: 0.0 });
+        let dots = StripScene::build(&layout, &displays, &device(2));
+        assert_eq!(dots[0].device, device(1));
+        assert_eq!(dots[1].device, device(2));
+    }
+
+    #[test]
+    fn strip_trails_devices_without_a_diagram_position() {
+        let (layout, mut displays) = two_device_room();
+        // `3` reported monitors but holds no diagram position; it
+        // trails, and a second positionless device orders by id.
+        displays.set(device(3), vec![monitor("c1", 0, 0, 640, 480)]);
+        displays.set(device(4), vec![monitor("d1", 0, 0, 640, 480)]);
+        displays.remove(&device(2));
+        let dots = StripScene::build(&layout, &displays, &device(1));
+        assert_eq!(
+            dots.iter().map(|d| d.device).collect::<Vec<_>>(),
+            [device(1), device(2), device(3), device(4)]
+        );
+    }
+
+    #[test]
+    fn strip_lights_only_the_cursor_device() {
+        let (layout, displays) = two_device_room();
+        let dots = StripScene::build(&layout, &displays, &device(2));
+        assert_eq!(dots.iter().filter(|d| d.lit).count(), 1);
+        let lit = dots.iter().find(|d| d.lit).unwrap();
+        assert_eq!(lit.device, device(2));
+        // The lit fill is the device's stable identity colour.
+        assert_eq!(lit.color, guest_color(&device(2)));
+        // A cursor device the room does not know lights nothing.
+        let dots = StripScene::build(&layout, &displays, &device(9));
+        assert!(dots.iter().all(|d| !d.lit));
+        // An empty room draws an empty strip.
+        assert!(StripScene::build(&Layout::default(), &DisplayMap::new(), &device(1)).is_empty());
     }
 }
