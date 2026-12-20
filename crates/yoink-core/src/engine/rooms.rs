@@ -957,7 +957,7 @@ impl Engine {
                     return;
                 }
                 let now = self.clock.now_ms();
-                self.drive_control(|machine| machine.on_motion(peer, datagram, now));
+                self.drive_control_ctx(|machine, ctx| machine.on_motion(peer, datagram, now, ctx));
             }
             NetEvent::LocalInput(event) => self.on_capture_event(event),
             NetEvent::SystemEvent(event) => self.on_session_event(event),

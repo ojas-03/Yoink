@@ -972,6 +972,7 @@ pub(super) fn msg_session(msg: &InputMessage) -> Option<u32> {
         | InputMessage::Wheel { session, .. }
         | InputMessage::Ping { session, .. }
         | InputMessage::Pong { session, .. }
+        | InputMessage::Floor { session, .. }
         | InputMessage::Fault { session, .. } => Some(session),
         InputMessage::Hello(_) | InputMessage::HelloReject { .. } => None,
     }

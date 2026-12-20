@@ -166,6 +166,22 @@ pub enum ControlState {
     ControlledBy(DeviceId),
 }
 
+/// Who holds the floor of the session this device's `Remote` leg is in
+/// (phase-3b §P3b-C, ADR 0011) — the controller-side chip state.
+/// `Remote` starts `Holder`; a `Floor` ruling moves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloorState {
+    /// No guest ruling applies: no `Remote` leg, or ours is the active
+    /// one — our input is injected.
+    Holder,
+    /// Our leg is a guest: the target's own local user holds the
+    /// floor; our motion draws a labelled cursor sprite there.
+    GuestLocal,
+    /// Our leg is a guest: the named controller's session holds the
+    /// floor.
+    GuestPeer(DeviceId),
+}
+
 /// Commands the UI sends into the engine (spec 3.3).
 #[derive(Debug, Clone)]
 pub enum Command {
@@ -484,6 +500,20 @@ pub enum Notice {
     /// disabled and control sessions are refused (spec edge case,
     /// phase-3 §1.14).
     RemoteSessionUnsupported,
+    /// Another participant took the floor on the device this one
+    /// controls (ADR 0011): our input now moves a labelled cursor
+    /// sprite there instead of steering, until the holder goes idle.
+    FloorChanged {
+        /// Who holds the floor now (the target's own user, or another
+        /// controller's display name).
+        holder_name: String,
+    },
+    /// The floor came back to this controller after the holder paused
+    /// (ADR 0011): its input injects on the target again.
+    FloorRegained {
+        /// The target this device controls again.
+        target_name: String,
+    },
 }
 
 impl Notice {
@@ -585,6 +615,9 @@ pub struct Snapshot {
     pub broken_links: Vec<yoink_layout::LinkId>,
     /// Who this device's input belongs to (spec 3.3, phase-3 §1.15).
     pub control: ControlState,
+    /// The floor ruling for our `Remote` leg (phase-3b §P3b-C, ADR
+    /// 0011): `Holder` unless the target told us we are a guest.
+    pub floor: FloorState,
     /// The cursor is pinned to this device: edge crossings are
     /// suppressed until the lock-cursor hotkey or
     /// [`Command::SetCursorLocked`] releases it. A runtime toggle.
@@ -793,6 +826,7 @@ impl Snapshot {
             layout: yoink_layout::Layout::default(),
             broken_links: Vec::new(),
             control: ControlState::Local,
+            floor: FloorState::Holder,
             cursor_locked: false,
             remote_session: false,
             settings: Settings {

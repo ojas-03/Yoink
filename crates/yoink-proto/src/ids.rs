@@ -35,10 +35,11 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// The first protocol version, now 1.3: minor 1 adds layout sync
+    /// The first protocol version, now 1.4: minor 1 adds layout sync
     /// (phase 2), minor 2 host migration, minor 3 input sharing
-    /// (phase 3); minor differences stay compatible.
-    pub const V1: Self = Self { major: 1, minor: 3 };
+    /// (phase 3), minor 4 floor control (phase 3b, ADR 0011); minor
+    /// differences stay compatible.
+    pub const V1: Self = Self { major: 1, minor: 4 };
 }
 
 /// A bit set of optional protocol features a device supports (spec 3.6).
@@ -59,6 +60,10 @@ impl Capabilities {
     /// channel may be opened to it and `InputMessage`s exchanged, and
     /// only then.
     pub const INPUT: Capabilities = Capabilities(0b100);
+
+    /// The device speaks floor control (minor 4, phase 3b, ADR 0011):
+    /// it may be sent `InputMessage::Floor` updates, and only then.
+    pub const FLOOR: Capabilities = Capabilities(0b1000);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -439,13 +444,14 @@ mod tests {
     }
 
     #[test]
-    fn protocol_minor_3_advertises_input() {
+    fn protocol_minor_4_advertises_input_and_floor() {
         use crate::{Hello, WireDeviceInfo};
 
-        // Input sharing made V1 minor 3.
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 3 });
-        // The next free flag after LAYOUT and MIGRATION.
+        // Input sharing made minor 3; floor control (ADR 0011) minor 4.
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 4 });
+        // The next free flags after LAYOUT, MIGRATION and INPUT.
         assert_eq!(Capabilities::INPUT, Capabilities(0b100));
+        assert_eq!(Capabilities::FLOOR, Capabilities(0b1000));
         assert_eq!(Capabilities::LAYOUT, Capabilities(0b001));
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b010));
 
@@ -459,13 +465,16 @@ mod tests {
             },
         };
         let all = Capabilities(
-            Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0 | Capabilities::INPUT.0,
+            Capabilities::LAYOUT.0
+                | Capabilities::MIGRATION.0
+                | Capabilities::INPUT.0
+                | Capabilities::FLOOR.0,
         );
         let pre_input = Capabilities(Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0);
 
-        // Two input peers share every flag, INPUT included.
+        // Two input peers share every flag, INPUT and FLOOR included.
         assert_eq!(
-            hello(1, 3, all).check_compatible(ProtocolVersion::V1, all),
+            hello(1, 4, all).check_compatible(ProtocolVersion::V1, all),
             Ok(all)
         );
         // Gating: a 1.2 peer's Hello negotiates the common flags without
@@ -487,6 +496,14 @@ mod tests {
             .check_compatible(ProtocolVersion::V1, all)
             .unwrap();
         assert!(!shared.contains(Capabilities::INPUT));
+        // A minor-3 peer (input sharing, pre-floor) shares INPUT but not
+        // FLOOR: it must never be sent `InputMessage::Floor`.
+        let input_only = Capabilities(all.0 & !Capabilities::FLOOR.0);
+        let shared = hello(1, 3, input_only)
+            .check_compatible(ProtocolVersion::V1, all)
+            .unwrap();
+        assert!(shared.contains(Capabilities::INPUT));
+        assert!(!shared.contains(Capabilities::FLOOR));
     }
 
     proptest! {

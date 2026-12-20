@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::frame::{decode_within, encode_within, split_frame_within};
 use crate::messages::{check_name, sanitize_device};
-use crate::{CodecError, Hello, MAX_INPUT_FRAME_BYTES, ProtocolVersion, WireErrorCode};
+use crate::{CodecError, DeviceId, Hello, MAX_INPUT_FRAME_BYTES, ProtocolVersion, WireErrorCode};
 
 /// `Button.button` for the left (primary) button. The codes 0 to
 /// [`BUTTON_X2`] match `yoink_platform::MouseButton`'s order.
@@ -208,6 +208,19 @@ pub enum InputMessage {
         /// What failed.
         kind: FaultKind,
     },
+    /// Floor-control update from the target (minor 4, ADR 0011): sent to
+    /// every session on each holder change so a controller can show
+    /// "Guest — <holder> is active". `holder` names the floor-holding
+    /// controller's device; `None` means the target's own local user
+    /// holds the floor.
+    Floor {
+        /// The session this update is about.
+        session: u32,
+        /// `true` when this recipient's session holds the floor.
+        active: bool,
+        /// The floor-holding controller; `None` = the target's local user.
+        holder: Option<DeviceId>,
+    },
 }
 
 impl InputMessage {
@@ -240,7 +253,8 @@ impl InputMessage {
             | Self::Wheel { .. }
             | Self::Ping { .. }
             | Self::Pong { .. }
-            | Self::Fault { .. } => Ok(()),
+            | Self::Fault { .. }
+            | Self::Floor { .. } => Ok(()),
         }
     }
 
@@ -347,6 +361,16 @@ impl fmt::Debug for InputMessage {
                 .debug_struct("Fault")
                 .field("session", session)
                 .field("kind", kind)
+                .finish(),
+            Self::Floor {
+                session,
+                active,
+                holder,
+            } => f
+                .debug_struct("Floor")
+                .field("session", session)
+                .field("active", active)
+                .field("holder", holder)
                 .finish(),
         }
     }
@@ -577,6 +601,16 @@ mod tests {
                 session: 2,
                 seq: 7,
                 sent_ms: u64::MAX,
+            },
+            InputMessage::Floor {
+                session: 2,
+                active: true,
+                holder: Some(DeviceId([9; 32])),
+            },
+            InputMessage::Floor {
+                session: 3,
+                active: false,
+                holder: None,
             },
             InputMessage::Pong {
                 session: 2,

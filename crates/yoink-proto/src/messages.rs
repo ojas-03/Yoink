@@ -595,9 +595,9 @@ mod tests {
 
     #[test]
     fn protocol_minor_2_advertises_migration_and_1_1_compatible() {
-        // Host migration made V1 minor 2; input sharing later made it
-        // minor 3 (see ids::tests::protocol_minor_3_advertises_input).
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 3 });
+        // Host migration made V1 minor 2; input sharing made it minor 3
+        // and floor control minor 4 (see ids::tests).
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 4 });
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -847,7 +847,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 3 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 4 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");

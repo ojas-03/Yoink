@@ -71,34 +71,23 @@ struct ControlOwned {
     names: BTreeMap<DeviceId, String>,
 }
 
-/// The session tag of any leg — live or pending — the machine phase
-/// holds with `peer`, or `None` when the phase does not name it.
-fn leg_session(phase: ControlPhase, peer: DeviceId) -> Option<u32> {
-    match phase {
-        ControlPhase::Entering {
-            target, session, ..
-        } if target == peer => Some(session),
-        ControlPhase::Remote {
-            target, session, ..
-        } if target == peer => Some(session),
-        ControlPhase::Remote {
-            pending: Some(pending),
-            ..
-        } if pending.target == peer => Some(pending.session),
-        ControlPhase::ControlledBy {
-            controller,
-            session,
-        } if controller == peer => Some(session),
-        _ => None,
-    }
+/// The session tag of any leg — live or pending — the machine holds
+/// with `peer`, or `None` when the phase does not name it. Under
+/// `ControlledBy` this is any controller's leg, not only the one the
+/// phase mirror names (ADR 0011).
+fn leg_session(machine: &ControlMachine, peer: DeviceId) -> Option<u32> {
+    machine.leg_session(peer)
 }
 
 /// The session tag and direction (`true` = outbound, our channel) of
 /// the leg the machine holds with `peer`: `Entering`/`Remote`/a hop are
 /// outbound, `ControlledBy` is inbound.
-fn leg_direction(phase: ControlPhase, peer: DeviceId) -> Option<(u32, bool)> {
-    let tag = leg_session(phase, peer)?;
-    Some((tag, !matches!(phase, ControlPhase::ControlledBy { .. })))
+fn leg_direction(machine: &ControlMachine, peer: DeviceId) -> Option<(u32, bool)> {
+    let tag = leg_session(machine, peer)?;
+    Some((
+        tag,
+        !matches!(machine.phase(), ControlPhase::ControlledBy { .. }),
+    ))
 }
 
 /// The session tag of the outstanding `Enter` attempt toward `target`
@@ -304,6 +293,14 @@ impl Engine {
                 minimap.last_cursor_ms = Some(now);
             }
         }
+        // Same tail-flush for the guest sprites (ADR 0011): a burst's
+        // last positions always draw.
+        if let Some(guests) = self.pending_guests.take() {
+            self.last_guests_ms = Some(now);
+            if let Some(input) = &mut self.input {
+                input.overlay.set_guests(guests);
+            }
+        }
     }
 
     /// A capture event from the input thread: input events feed the
@@ -319,7 +316,8 @@ impl Engine {
                     }
                     _ => {}
                 }
-                self.drive_control_ctx(|machine, ctx| machine.on_local_input(input, ctx));
+                let now = self.clock.now_ms();
+                self.drive_control_ctx(|machine, ctx| machine.on_local_input(input, now, ctx));
                 // After the machine: a `Remote` delta has moved `vpos`.
                 if let InputEvent::MouseDelta { dx, dy } = input {
                     self.on_edge_push(PxVector { dx, dy });
@@ -444,7 +442,7 @@ impl Engine {
         let leg = self
             .control
             .as_ref()
-            .and_then(|machine| leg_direction(machine.phase(), peer));
+            .and_then(|machine| leg_direction(machine, peer));
         let Some(session) = self.sessions.get_mut(&peer) else {
             return;
         };
@@ -628,6 +626,23 @@ impl Engine {
                         }
                     }
                 }
+                // ADR 0011: guest-cursor sprites land at motion rate —
+                // throttle the overlay calls like the minimap dot and
+                // flush a held-back set on the next control tick.
+                ControlAction::SyncGuests(guests) => {
+                    let now = self.clock.now_ms();
+                    if self
+                        .last_guests_ms
+                        .is_none_or(|last| now.saturating_sub(last) >= MINIMAP_CURSOR_MS)
+                    {
+                        self.last_guests_ms = Some(now);
+                        if let Some(input) = &mut self.input {
+                            input.overlay.set_guests(guests);
+                        }
+                    } else {
+                        self.pending_guests = Some(guests);
+                    }
+                }
                 ControlAction::EmitNotice(notice) => {
                     // A refused or busy target is not asked again on every
                     // outward delta (the alpha saw 13 refusals a second).
@@ -769,9 +784,14 @@ impl Engine {
     fn send_input(&mut self, to: DeviceId, msg: InputMessage) {
         let Some(session) = self.sessions.get_mut(&to) else {
             // An attempt waiting for its member link: the messages
-            // follow the deferred open.
+            // follow the deferred open. A `Floor` ruling is bound to a
+            // live session's inbound channel — never queue one.
             match self.peer_links.get_mut(&to) {
-                Some(link) if link.awaiting.is_some() && link.pending.len() < INPUT_PENDING_MAX => {
+                Some(link)
+                    if link.awaiting.is_some()
+                        && link.pending.len() < INPUT_PENDING_MAX
+                        && !matches!(msg, InputMessage::Floor { .. }) =>
+                {
                     link.pending.push_back(msg);
                 }
                 _ => {
@@ -780,11 +800,24 @@ impl Engine {
             }
             return;
         };
+        // A `Floor` ruling needs `Capabilities::FLOOR` in the shared
+        // set (ADR 0011): a peer that never advertised it cannot decode
+        // the variant, and the bad frame would end its input channel.
+        if matches!(msg, InputMessage::Floor { .. })
+            && !session.capabilities.contains(Capabilities::FLOOR)
+        {
+            tracing::trace!(peer = %to.short_hex(), "floor ruling for a peer without FLOOR support; dropped");
+            return;
+        }
         let inbound = match &msg {
             InputMessage::EnterAnswer { .. }
             | InputMessage::Pong { .. }
             | InputMessage::Fault { .. } => true,
-            InputMessage::Leave { session: tag } => session.in_session == Some(*tag),
+            // `Floor` rulings answer the peer's session — they ride the
+            // channel it opened (ADR 0011).
+            InputMessage::Floor { session: tag, .. } | InputMessage::Leave { session: tag } => {
+                session.in_session == Some(*tag)
+            }
             _ => false,
         };
         let channel = if inbound {
@@ -892,11 +925,12 @@ impl Engine {
     /// its channel finishes too. The peer's channel (`input_in`) is
     /// left to its owner — the peer drops it when its own leg ends.
     fn reap_input_channels(&mut self) {
-        let Some(phase) = self.control.as_ref().map(ControlMachine::phase) else {
+        let Some(machine) = self.control.as_ref() else {
             return;
         };
+        let phase = machine.phase();
         for (peer, session) in &mut self.sessions {
-            if leg_session(phase, *peer).is_none() {
+            if leg_session(machine, *peer).is_none() {
                 session.input_out = None;
                 session.out_session = None;
                 session.input_pending.clear();
