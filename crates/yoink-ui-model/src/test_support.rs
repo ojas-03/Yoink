@@ -54,6 +54,7 @@ pub(crate) fn snapshot() -> Snapshot {
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
             clipboard_max_bytes: yoink_core::DEFAULT_CLIPBOARD_MAX_BYTES,
+            clipboard_sharing: true,
         },
     }
 }

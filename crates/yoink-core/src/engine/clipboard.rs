@@ -139,6 +139,12 @@ impl Engine {
                 (holder, control.in_leg_session(holder)?)
             }
         };
+        // Sharing is opt-in per PC: it stays off until a limit is
+        // explicitly saved in Settings, so syncing needs that save on
+        // every PC in the session.
+        if !self.settings.clipboard_sharing {
+            return None;
+        }
         if self.settings.sharing_paused || !self.allows_clipboard(peer) {
             return None;
         }

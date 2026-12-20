@@ -196,6 +196,9 @@ pub struct SettingsViewModel {
     /// The clipboard share cap in MiB (phase-4 P4-T5) — copies
     /// advertising more are never offered.
     pub clipboard_max_mib: u64,
+    /// Whether a limit was ever saved — clipboard sharing runs only
+    /// then, and needs the save on every PC in the session.
+    pub clipboard_sharing_on: bool,
     /// Paired devices, in snapshot order.
     pub trusted_devices: Vec<TrustedDeviceRow>,
 }
@@ -241,6 +244,7 @@ impl SettingsViewModel {
             lock_cursor_hotkey: s.settings.lock_cursor_hotkey.to_string(),
             remote_session: s.remote_session,
             clipboard_max_mib: s.settings.clipboard_max_bytes >> 20,
+            clipboard_sharing_on: s.settings.clipboard_sharing,
             trusted_devices,
         }
     }
@@ -294,10 +298,15 @@ mod tests {
             Hotkey::DEFAULT_LOCK_CURSOR
         );
 
-        // The clipboard cap surfaces in MiB.
+        // The clipboard cap surfaces in MiB; the sharing flag says
+        // whether a limit was ever saved.
         assert_eq!(vm.clipboard_max_mib, 32);
+        assert!(vm.clipboard_sharing_on);
         s.settings.clipboard_max_bytes = 4 << 20;
-        assert_eq!(SettingsViewModel::from_snapshot(&s).clipboard_max_mib, 4);
+        s.settings.clipboard_sharing = false;
+        let vm = SettingsViewModel::from_snapshot(&s);
+        assert_eq!(vm.clipboard_max_mib, 4);
+        assert!(!vm.clipboard_sharing_on);
 
         // Valid text parses (case and spacing forgiven) into the command
         // to send.
