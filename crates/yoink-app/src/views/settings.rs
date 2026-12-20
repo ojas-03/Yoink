@@ -113,6 +113,17 @@ impl YoinkView {
             ));
 
         let clipboard = card("Clipboard")
+            .child(div().flex().child(
+                Toggle::new(
+                    "clipboard-sharing",
+                    "Share my clipboard while I control another PC",
+                    vm.clipboard_sharing_on,
+                )
+                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                    this.core.send(Command::SetClipboardSharing(*on));
+                    cx.notify();
+                })),
+            ))
             .child(
                 div()
                     .flex()
@@ -130,7 +141,7 @@ impl YoinkView {
                         )
                     })
                     .when(self.clipboard_cap_saved && !self.clipboard_cap_dirty, |row| {
-                        row.child(muted("Saved — clipboard sharing is on"))
+                        row.child(muted("Saved"))
                     }),
             )
             .child(muted(format!(
@@ -139,7 +150,7 @@ impl YoinkView {
                 if vm.clipboard_sharing_on {
                     ""
                 } else {
-                    " Sharing is off until you save a limit — on every PC."
+                    " Sharing is off."
                 }
             )))
             .when_some(self.clipboard_cap_error.clone(), |card, error| {

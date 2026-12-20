@@ -196,8 +196,8 @@ pub struct SettingsViewModel {
     /// The clipboard share cap in MiB (phase-4 P4-T5) — copies
     /// advertising more are never offered.
     pub clipboard_max_mib: u64,
-    /// Whether a limit was ever saved — clipboard sharing runs only
-    /// then, and needs the save on every PC in the session.
+    /// The "share my clipboard" toggle's state — on by default; a
+    /// PC that switches it off neither offers nor applies.
     pub clipboard_sharing_on: bool,
     /// Paired devices, in snapshot order.
     pub trusted_devices: Vec<TrustedDeviceRow>,
