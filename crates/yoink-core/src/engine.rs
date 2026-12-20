@@ -4307,6 +4307,23 @@ mod tests {
                 .contains(&InputEvent::MouseMove { x: 95, y: 100 })
                 .then_some(())
         });
+
+        // Each strip lights only the screen holding its OWN cursor
+        // (alpha build 6 feedback): a's pill lights b, b's pill lights
+        // a — never both, so users don't confuse the cursors.
+        let lit = |e: &Device| {
+            e.input()
+                .overlay
+                .strips()
+                .last()
+                .unwrap()
+                .iter()
+                .filter(|d| d.lit)
+                .map(|d| d.device)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(lit(&a), vec![layout_device(b.id())]);
+        assert_eq!(lit(&b), vec![layout_device(a.id())]);
     }
 
     /// ADR 0011 end to end: a second controller joins the same target

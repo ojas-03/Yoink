@@ -697,10 +697,11 @@ impl Engine {
     /// while `Entering`, `Remote` or `ControlledBy` — on either side of
     /// a session — and hidden back on `Local` with no legs, so every
     /// end path (panic, lock, link loss, return) takes it down with the
-    /// session. The lit circles are the devices whose screens hold a
-    /// real cursor: this device while `Entering` or controlled, the
-    /// `Remote` target while controlling — both under mutual control
-    /// (ADR 0013). A `LayoutSync` or display report lands here too (via
+    /// session. The lit circle is the device whose screen holds this
+    /// device's own cursor — the `Remote` target while controlling,
+    /// this device otherwise (ADR 0013: under mutual control each side
+    /// lights a different member). A `LayoutSync` or display report
+    /// lands here too (via
     /// `apply_layout`): the dots are rebuilt and re-pushed only when
     /// they actually moved. Best-effort like the badge: a missing
     /// overlay window just means no strip.
@@ -742,11 +743,15 @@ impl Engine {
         }
     }
 
-    /// The devices whose screens hold a real cursor, in layout ids:
-    /// this device while `Entering` (the cursor is still home) or
-    /// controlled, the `Remote` target while controlling — under mutual
-    /// control both (ADR 0013). Empty while `Local` with no in-legs or
-    /// without an identity — the strip hides.
+    /// The device whose screen holds THIS device's own cursor, in
+    /// layout ids: the `Remote` target while controlling, this device
+    /// otherwise (`Local`, `Entering` — the cursor is still home — and
+    /// controlled: the pointer on my screen is mine however it is being
+    /// driven). Under mutual control each side's strip lights a
+    /// different member, so the two pills answer "where is my cursor"
+    /// instead of confusing both users with both lights (ADR 0013,
+    /// alpha build 6). Empty while `Local` with no in-legs or without
+    /// an identity — the strip hides.
     fn strip_lit_devices(&self) -> Vec<yoink_layout::DeviceId> {
         let Some(machine) = &self.control else {
             return Vec::new();
@@ -754,17 +759,10 @@ impl Engine {
         let Some(self_id) = self.identity.as_ref().map(|i| i.device_id()) else {
             return Vec::new();
         };
-        let controlled = machine.controlled_count() > 0;
         match machine.phase() {
-            ControlPhase::Local if !controlled => Vec::new(),
+            ControlPhase::Remote { target, .. } => vec![layout_device(target)],
+            ControlPhase::Local if machine.controlled_count() == 0 => Vec::new(),
             ControlPhase::Local | ControlPhase::Entering { .. } => vec![layout_device(self_id)],
-            ControlPhase::Remote { target, .. } => {
-                let mut lit = vec![layout_device(target)];
-                if controlled {
-                    lit.push(layout_device(self_id));
-                }
-                lit
-            }
         }
     }
 

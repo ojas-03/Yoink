@@ -18,6 +18,7 @@
 //! cursor — never input itself.
 
 use std::cell::RefCell;
+use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -29,12 +30,14 @@ use windows::Win32::Foundation::{
     LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DC_BRUSH, DC_PEN, DEFAULT_GUI_FONT,
-    DeleteObject, Ellipse, EndPaint, FillRect, GetMonitorInfoW, GetStockObject, HDC, HGDIOBJ,
-    InvalidateRect, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, NULL_BRUSH, NULL_PEN,
-    PAINTSTRUCT, Polygon, SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor,
-    SetWindowRgn, TextOutW,
+    BeginPaint, CreateRoundRectRgn, CreateSolidBrush, DC_BRUSH, DC_PEN, DEFAULT_GUI_FONT, DEVMODEW,
+    DISPLAY_DEVICEW, DeleteObject, ENUM_CURRENT_SETTINGS, Ellipse, EndPaint, EnumDisplayDevicesW,
+    EnumDisplaySettingsW, FillRect, GetMonitorInfoW, GetStockObject, HDC, HGDIOBJ, InvalidateRect,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, NULL_BRUSH, NULL_PEN, PAINTSTRUCT,
+    Polygon, SelectObject, SetBkMode, SetDCBrushColor, SetDCPenColor, SetTextColor, SetWindowRgn,
+    TextOutW,
 };
+use windows::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -88,6 +91,52 @@ const TOPMOST_MS: u32 = 1_000;
 /// per-datagram updates read as continuous motion.
 const GUEST_SMOOTH_TIMER: usize = 2;
 const GUEST_SMOOTH_MS: u32 = 8;
+/// Tween steps below this would outpace any shipping display (250 Hz)
+/// and just burn timer wakeups.
+const GUEST_SMOOTH_FLOOR_MS: u32 = 4;
+
+/// The highest refresh rate across the session's displays, via each
+/// adapter's current mode (`EnumDisplaySettings`). 60 on any failure:
+/// the clamp keeps the classic pacing.
+fn max_refresh_hz() -> u32 {
+    let mut hz = 60u32;
+    for i in 0..32u32 {
+        let mut dd = DISPLAY_DEVICEW {
+            cb: size_of::<DISPLAY_DEVICEW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `dd` is sized and cleared for the call.
+        if !unsafe { EnumDisplayDevicesW(None, i, &mut dd, 0) }.as_bool() {
+            break;
+        }
+        let mut dm = DEVMODEW {
+            dmSize: size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        // SAFETY: `dd.DeviceName` is a fixed array, NUL-terminated by
+        // the API; `dm` is live and sized.
+        if unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR::from_raw(dd.DeviceName.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+        }
+        .as_bool()
+        {
+            hz = hz.max(dm.dmDisplayFrequency);
+        }
+    }
+    hz
+}
+
+/// The guest-tween step for this session's displays: one step per
+/// frame of the fastest panel, never quicker than the floor and never
+/// slower than the classic 8 ms (125 Hz - already above 60 Hz pacing,
+/// which is why low-refresh setups keep it).
+fn smooth_step_ms() -> u32 {
+    (1000 / max_refresh_hz().max(1)).clamp(GUEST_SMOOTH_FLOOR_MS, GUEST_SMOOTH_MS)
+}
 /// A guest sprite's size in 96-dpi px: a small arrow plus the device
 /// name beside it (phase-3b §P3b-C).
 const GUEST_W: i32 = 132;
@@ -390,6 +439,9 @@ struct Painter {
     applied: WantedState,
     /// The live guest-sprite windows, one per drawn guest.
     guests: Vec<GuestWin>,
+    /// Guest-tween step: the fastest display's frame period, clamped
+    /// to [`GUEST_SMOOTH_MS`] so 60 Hz setups keep today's pacing.
+    smooth_ms: u32,
 }
 
 thread_local! {
@@ -505,11 +557,15 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
             wanted,
             applied: WantedState::default(),
             guests: Vec::new(),
+            smooth_ms: smooth_step_ms(),
         });
     });
     // SAFETY: `GetCurrentThreadId` has no preconditions.
     let tid = unsafe { GetCurrentThreadId() };
     // A failed send means `spawn` gave up waiting: tear down unseen.
+    // SAFETY: raises the system timer resolution for the loop's life
+    // so the guest-tween interval is honoured; paired below.
+    let _ = unsafe { timeBeginPeriod(1) };
     if ready.send(Ok((tid, hwnd.0 as isize))).is_ok() {
         // GetMessageW returns 0 on WM_QUIT and -1 on error; both end it.
         // SAFETY: `msg` is live and writable; a `None` window retrieves
@@ -522,6 +578,8 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
             }
         }
     }
+    // SAFETY: balances the `timeBeginPeriod` above.
+    let _ = unsafe { timeEndPeriod(1) };
     // The guest windows go with the strip: created on this thread,
     // destroyed once each here.
     let guest_hwnds = with_painter(|p| p.guests.drain(..).map(|g| g.hwnd).collect::<Vec<_>>())
@@ -549,8 +607,9 @@ fn update(hwnd: HWND) {
     })
     .unwrap_or_default();
     if unsettled {
+        let step = with_painter(|p| p.smooth_ms).unwrap_or(GUEST_SMOOTH_MS);
         // SAFETY: `hwnd` is live; a repeated id replaces the timer.
-        let _ = unsafe { SetTimer(Some(hwnd), GUEST_SMOOTH_TIMER, GUEST_SMOOTH_MS, None) };
+        let _ = unsafe { SetTimer(Some(hwnd), GUEST_SMOOTH_TIMER, step, None) };
     }
     let change = with_painter(|p| {
         let wanted = p
