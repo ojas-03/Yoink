@@ -4257,6 +4257,43 @@ mod tests {
         });
     }
 
+    /// ADR 0014 end to end: after the first leg ends the channel stays
+    /// warm, so a second crossing's `Enter` rides it straight to the
+    /// grant — no fresh open, motion landing as before.
+    #[test]
+    fn second_crossing_rides_the_warm_channel() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        // Home: inward to re-arm, then back over b1's left edge. a's
+        // leg ends but the channel stays (ADR 0014).
+        let push = |event| a.input().capture.push_event(CaptureEvent::Input(event));
+        push(InputEvent::MouseDelta { dx: 30, dy: 0 });
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2030, y: 100 })
+                .then_some(())
+        });
+        push(InputEvent::MouseDelta { dx: -200, dy: 0 });
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+
+        // Second crossing on the warm channel: grant, swallow, motion.
+        start_session(&a, &b);
+        push(InputEvent::MouseDelta { dx: 5, dy: 0 });
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
+                .then_some(())
+        });
+    }
+
     /// ADR 0013 end to end: `a` controls `b` while `b` controls `a` —
     /// two independent sessions, each side's delta landing on the
     /// other's screen.
@@ -5233,17 +5270,7 @@ mod tests {
         let mut engine = local_engine(&dir);
         let peer = trusted(9).device_id;
         let stable_id = 42;
-        let channel = |channel_id: u64, opened: bool| {
-            let (writer, _outbox) = tokio::sync::mpsc::channel(1);
-            let (motion, _rx) = tokio::sync::watch::channel(MotionDatagram::new(0, 0, 0, 0));
-            super::net::InputSession {
-                channel_id,
-                opened,
-                writer,
-                motion,
-                meter: Default::default(),
-            }
-        };
+        let channel = |channel_id: u64, opened: bool| test_input_session(channel_id, opened);
         let (writer, _outbox) = tokio::sync::mpsc::channel(1);
         engine.sessions.insert(
             peer,
@@ -5284,6 +5311,61 @@ mod tests {
         engine.input_channel_down(peer, stable_id, 20, false, Some(3));
         assert_eq!(ids(&engine), (None, None));
         assert_eq!(engine.sessions[&peer].in_session, None);
+    }
+
+    fn test_input_session(channel_id: u64, opened: bool) -> super::net::InputSession {
+        let (writer, _outbox) = tokio::sync::mpsc::channel(1);
+        let (motion, _rx) = tokio::sync::watch::channel(MotionDatagram::new(0, 0, 0, 0));
+        super::net::InputSession {
+            channel_id,
+            opened,
+            writer,
+            motion,
+            meter: Default::default(),
+        }
+    }
+
+    /// ADR 0014: a leg's end does not reap the channel — the stored
+    /// `input_out` survives `reap_input_channels` so the next `Enter`
+    /// rides the live channel instead of paying a fresh open; a dead
+    /// channel still clears on `InputDown`.
+    #[test]
+    fn warm_input_channel_survives_leg_end() {
+        let dir = TestDir::new("warm-channel");
+        let runtime = local_runtime();
+        let _context = runtime.enter();
+        let mut engine = local_engine(&dir);
+        engine.control = Some(crate::control::ControlMachine::new(trusted(1).device_id));
+        let peer = trusted(9).device_id;
+        let stable_id = 42;
+        let (writer, _outbox) = tokio::sync::mpsc::channel(1);
+        engine.sessions.insert(
+            peer,
+            super::Session {
+                stable_id,
+                writer,
+                capabilities: Capabilities::default(),
+                input_in: Some(test_input_session(20, false)),
+                input_out: Some(test_input_session(11, true)),
+                input_pending: std::collections::VecDeque::new(),
+                in_session: Some(3),
+                out_session: Some(4),
+                motion_seq: 0,
+                out_meter: None,
+            },
+        );
+
+        // No legs (the machine is `Local`): before ADR 0014 this pass
+        // dropped `input_out`.
+        engine.reap_input_channels();
+        let s = &engine.sessions[&peer];
+        assert_eq!(s.input_out.as_ref().map(|i| i.channel_id), Some(11));
+        assert_eq!(s.input_in.as_ref().map(|i| i.channel_id), Some(20));
+        assert_eq!(s.out_session, Some(4));
+
+        // And the kept channel still tears down on its own InputDown.
+        engine.input_channel_down(peer, stable_id, 11, true, Some(4));
+        assert!(engine.sessions[&peer].input_out.is_none());
     }
 
     // ----- member-to-member links (phase-3 §1.13) -----

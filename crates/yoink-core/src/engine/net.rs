@@ -123,6 +123,14 @@ impl MotionMeter {
         self.max_per_sec.load(Ordering::Relaxed)
     }
 
+    /// Zeroes the counters — a new out-leg on a warm channel starts
+    /// with a fresh tally so its session-end log is this session's
+    /// numbers, not the channel's lifetime totals (ADR 0014).
+    pub(super) fn reset(&self) {
+        self.sent.store(0, Ordering::Relaxed);
+        self.max_per_sec.store(0, Ordering::Relaxed);
+    }
+
     /// Counts one datagram sent at `now`. `recent` holds the send times
     /// inside the trailing window; the flusher's pacing bounds it to
     /// about 1000 entries.
