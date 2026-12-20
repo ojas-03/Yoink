@@ -20,9 +20,9 @@ const ENTRY_INSET_PX: i64 = 2;
 /// Half-width, in pixels, of the band in which the cursor counts as
 /// sitting on an edge line. The OS reports the last in-bounds pixel
 /// while the user keeps pushing, and some pipelines report a pixel just
-/// past the line; a 2 px band on either side keeps the trigger stable
+/// past the line; a few px on either side keeps the trigger stable
 /// without letting a mid-monitor cursor cross.
-const EDGE_HIT_TOLERANCE_PX: i64 = 2;
+const EDGE_HIT_TOLERANCE_PX: i64 = 4;
 
 /// A run of pixels on one side of one monitor that is "outer": no other
 /// monitor of the same device is adjacent to that part of the edge
@@ -577,7 +577,7 @@ mod tests {
             cross(&layout, &displays, 1, (1002, 400), (10, 0)).is_some(),
             "2 px past the line"
         );
-        assert!(cross(&layout, &displays, 1, (997, 400), (10, 0)).is_none());
+        assert!(cross(&layout, &displays, 1, (995, 400), (10, 0)).is_none());
     }
 
     #[test]
@@ -780,7 +780,7 @@ mod tests {
         // component.
         assert!(cross(&layout, &displays, 1, (1000, 400), (1, 50)).is_some());
         // A cursor mid-monitor never crosses, whatever the push.
-        for x in [0, 500, 997] {
+        for x in [0, 500, 995] {
             assert!(
                 cross(&layout, &displays, 1, (x, 400), (10, 0)).is_none(),
                 "x={x}"

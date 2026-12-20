@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
-use yoink_layout::{PxPoint, PxVector};
+use yoink_layout::{Monitor, PxPoint, PxVector};
 use yoink_net::endpoint::PeerConnection;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, HeldState, InputDevices, InputError, InputEvent,
@@ -103,6 +103,31 @@ fn attempt_session(phase: ControlPhase, target: DeviceId) -> Option<u32> {
 /// How long a target that refused or was busy is left alone before an
 /// outward push asks it again.
 const CROSS_COOLDOWN_MS: u64 = 1_500;
+
+/// `point` clamped into the union of `monitors`; `None` when the set
+/// holds no valid rect.
+fn clamp_to_union(monitors: &[Monitor], point: PxPoint) -> Option<PxPoint> {
+    if monitors
+        .iter()
+        .any(|m| m.rect.is_valid() && m.rect.contains(point))
+    {
+        return Some(point);
+    }
+    monitors
+        .iter()
+        .filter(|m| m.rect.is_valid())
+        .map(|m| {
+            let clamped = PxPoint {
+                x: point.x.clamp(m.rect.left, m.rect.right),
+                y: point.y.clamp(m.rect.top, m.rect.bottom),
+            };
+            let dx = i128::from(clamped.x - point.x);
+            let dy = i128::from(clamped.y - point.y);
+            (dx * dx + dy * dy, clamped)
+        })
+        .min_by_key(|(d, _)| *d)
+        .map(|(_, p)| p)
+}
 
 impl Engine {
     /// The `CaptureConfig` the current settings ask for (§1.2, §1.10).
@@ -287,7 +312,19 @@ impl Engine {
             CaptureEvent::Input(input) => {
                 match input {
                     InputEvent::MouseMove { x, y } => {
-                        self.cursor_pos = PxPoint { x, y };
+                        // Clamp into the local monitor union: some
+                        // pipelines report a pixel past the edge line
+                        // and the edge trigger's tolerance is narrow —
+                        // an off-union position would silently miss.
+                        let point = PxPoint { x, y };
+                        self.cursor_pos = self
+                            .identity
+                            .as_ref()
+                            .and_then(|id| {
+                                self.layout.displays().get(&layout_device(id.device_id()))
+                            })
+                            .and_then(|monitors| clamp_to_union(monitors, point))
+                            .unwrap_or(point);
                     }
                     InputEvent::MouseButton { button, down, .. } => {
                         self.edge.on_button(button, down);
