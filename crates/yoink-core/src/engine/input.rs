@@ -575,10 +575,15 @@ impl Engine {
                                 s.out_session = Some(session);
                                 if let Some(input) = &s.input_out {
                                     // A warm channel's meter restarts
-                                    // with the new leg: the session-end
-                                    // log stays per-session (ADR 0014).
+                                    // with the new leg and its pings
+                                    // carry the new tag: the session-end
+                                    // log and the lease stay per-session
+                                    // (ADR 0014).
                                     input.meter.reset();
                                     s.out_meter = Some(Arc::clone(&input.meter));
+                                    if let Some(tag) = &input.ping_tag {
+                                        tag.store(session, std::sync::atomic::Ordering::Relaxed);
+                                    }
                                 }
                             }
                         }

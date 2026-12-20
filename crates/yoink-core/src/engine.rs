@@ -4292,6 +4292,18 @@ mod tests {
                 .contains(&InputEvent::MouseMove { x: 2005, y: 100 })
                 .then_some(())
         });
+
+        // The warm-channel regression this guards: the writer's pings
+        // must carry THIS leg's tag or b drops them and a's 3s lease
+        // snaps the leg home. Step a's clock in sub-lease increments —
+        // each real pong refreshes `last_rx` to the stepped clock, so a
+        // healthy leg survives every step; a stale-tag leg gets no
+        // pongs and dies on the second step.
+        for _ in 0..6 {
+            a.clock.advance(Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(350));
+        }
+        assert!(!matches!(a.snap().control, ControlState::Local));
     }
 
     /// ADR 0013 end to end: `a` controls `b` while `b` controls `a` —
@@ -5322,6 +5334,7 @@ mod tests {
             writer,
             motion,
             meter: Default::default(),
+            ping_tag: opened.then(|| Arc::new(std::sync::atomic::AtomicU32::new(0))),
         }
     }
 

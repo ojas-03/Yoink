@@ -13,7 +13,7 @@
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -169,6 +169,10 @@ pub(super) struct InputSession {
     pub(super) motion: watch::Sender<MotionDatagram>,
     /// The flusher's counters for this channel's datagrams (P3-T10).
     pub(super) meter: Arc<MotionMeter>,
+    /// The session tag the writer's `Ping` cadence stamps — live, not
+    /// baked: on a warm channel each new out-leg re-tags it (ADR 0014).
+    /// `None` on the peer-opened channel, which never pings.
+    pub(super) ping_tag: Option<Arc<AtomicU32>>,
 }
 
 /// Ids for input channels, handed out at open time — see
@@ -914,6 +918,8 @@ async fn input_channel(
     // The watch's initial value is a sentinel: the flusher only sends
     // after `changed`, so it never reaches the wire.
     let (motion, motion_rx) = watch::channel(MotionDatagram::new(0, 0, 0, 0));
+    let ping = ping.map(|(session, clock)| (Arc::new(AtomicU32::new(session)), clock));
+    let ping_tag = ping.as_ref().map(|(tag, _)| Arc::clone(tag));
     tokio::spawn(input_writer(tx, outbox, conn.clone(), ping));
     let meter = Arc::new(MotionMeter::default());
     tokio::spawn(motion_flusher(conn.clone(), motion_rx, Arc::clone(&meter)));
@@ -928,6 +934,7 @@ async fn input_channel(
                 writer,
                 motion,
                 meter,
+                ping_tag,
             },
         },
     )
@@ -996,7 +1003,7 @@ async fn input_writer(
     mut tx: InputSender,
     mut outbox: mpsc::Receiver<InputMessage>,
     conn: PeerConnection,
-    ping: Option<(u32, Arc<dyn Clock>)>,
+    ping: Option<(Arc<AtomicU32>, Arc<dyn Clock>)>,
 ) {
     let mut ticker = ping.map(|(session, clock)| {
         // First probe after a full interval: queued messages (Enter
@@ -1016,8 +1023,11 @@ async fn input_writer(
                 },
                 _ = ticker.tick() => {
                     seq = seq.wrapping_add(1);
+                    // The tag is read per tick, not baked: on a warm
+                    // channel the current out-leg's tag is what the
+                    // target's lease recognises (ADR 0014).
                     InputMessage::Ping {
-                        session: *session,
+                        session: session.load(Ordering::Relaxed),
                         seq,
                         sent_ms: clock.now_ms(),
                     }
