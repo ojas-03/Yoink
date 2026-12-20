@@ -768,9 +768,11 @@ pub trait TopologyOverlay: Send {
     /// Removes the strip. Idempotent.
     fn hide(&mut self);
 
-    /// Replaces the dots the strip draws — one per room member device,
-    /// left to right in layout order. The engine pushes them on every
-    /// phase and layout change while the strip is up.
+    /// Replaces the dots the strip draws. The engine pushes one per
+    /// room member — left to right in layout order — while this
+    /// device controls, or one per in-leg session (who is inside this
+    /// screen) while it is controlled. Pushed on every phase and
+    /// layout change while the strip is up.
     fn set_strip(&mut self, dots: Vec<StripDot>);
 
     /// Where on screen the strip sits; may change while it is shown.

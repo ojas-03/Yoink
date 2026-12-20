@@ -15,7 +15,7 @@ use yoink_layout::{Monitor, PxPoint, PxVector};
 use yoink_net::endpoint::PeerConnection;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, HeldState, InputDevices, InputError, InputEvent,
-    SessionEvent, StripDot,
+    SessionEvent, StripDot, guest_color,
 };
 use yoink_proto::{Capabilities, DeviceId, InputMessage, MotionDatagram};
 
@@ -725,27 +725,22 @@ impl Engine {
         self.dirty = true;
     }
 
-    /// Keeps the strip mini-map aligned with the control session: shown
-    /// while `Entering`, `Remote` or `ControlledBy` — on either side of
-    /// a session — and hidden back on `Local` with no legs, so every
-    /// end path (panic, lock, link loss, return) takes it down with the
-    /// session. The lit circle is the device whose screen holds this
-    /// device's own cursor — the `Remote` target while controlling,
-    /// this device otherwise (ADR 0013: under mutual control each side
-    /// lights a different member). A `LayoutSync` or display report
-    /// lands here too (via
+    /// Keeps the strip aligned with the control session: shown while
+    /// `Entering`, `Remote` or `ControlledBy` — on either side of a
+    /// session — and hidden back on `Local` with no legs, so every
+    /// end path (panic, lock, link loss, return) takes it down with
+    /// the session. Controlled side shows the invader headcount —
+    /// one lit circle per in-leg session; controlling side keeps the
+    /// member row with the lit circle on the device whose screen
+    /// holds this device's own cursor — the `Remote` target while
+    /// controlling, this device otherwise (ADR 0013: under mutual
+    /// control each side lights a different member). A `LayoutSync`
+    /// or display report lands here too (via
     /// `apply_layout`): the dots are rebuilt and re-pushed only when
     /// they actually moved. Best-effort like the badge: a missing
     /// overlay window just means no strip.
     pub(super) fn sync_strip(&mut self) {
-        let wanted = {
-            let lit = self.strip_lit_devices();
-            if lit.is_empty() {
-                None
-            } else {
-                Some(self.build_strip_dots(&lit)).filter(|dots| !dots.is_empty())
-            }
-        };
+        let wanted = self.strip_dots();
         match (self.strip.take(), wanted) {
             // Local, or nothing left to draw: the strip is down already,
             // or comes down with the session.
@@ -802,6 +797,36 @@ impl Engine {
     /// every device in `lit`.
     fn build_strip_dots(&self, lit: &[yoink_layout::DeviceId]) -> Vec<StripDot> {
         StripScene::build(self.layout.layout(), self.layout.displays(), lit)
+    }
+
+    /// The dots the strip should show right now, or `None` when it
+    /// should be down. While this device is controlled the strip is a
+    /// headcount — one filled circle per PC whose session is inside
+    /// this screen, in each invader's identity colour; the room's
+    /// monitor map is irrelevant here (alpha ask). Otherwise the
+    /// member row, lit where this device's own cursor sits.
+    fn strip_dots(&self) -> Option<Vec<StripDot>> {
+        let machine = self.control.as_ref()?;
+        let invaders: Vec<StripDot> = machine
+            .in_leg_peers()
+            .into_iter()
+            .map(|peer| {
+                let device = layout_device(peer);
+                StripDot {
+                    device,
+                    color: guest_color(&device),
+                    lit: true,
+                }
+            })
+            .collect();
+        if !invaders.is_empty() {
+            return Some(invaders);
+        }
+        let lit = self.strip_lit_devices();
+        if lit.is_empty() {
+            return None;
+        }
+        Some(self.build_strip_dots(&lit)).filter(|dots| !dots.is_empty())
     }
 
     /// Queues `msg` on the peer's input channel (best-effort ordered

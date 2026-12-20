@@ -578,6 +578,12 @@ impl ControlMachine {
         self.controlled.len()
     }
 
+    /// The devices holding an inbound leg on us — "who is inside my
+    /// screen", in id order (the strip's controlled-side dots).
+    pub fn in_leg_peers(&self) -> Vec<DeviceId> {
+        self.controlled.keys().copied().collect()
+    }
+
     /// Who holds the floor while in-legs live (ADR 0011): the local
     /// user (`None`) or one session's device. `None`-equivalent with no
     /// in-legs — `Local` reads as the resting state.
