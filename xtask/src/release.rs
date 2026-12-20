@@ -21,6 +21,11 @@ pub const SUMS: &str = "SHA256SUMS.txt";
 /// redistributable.
 const RUSTFLAGS: &str = "-C target-feature=+crt-static";
 const BUILD_ARGS: [&str; 4] = ["build", "--release", "--package", "yoink-app"];
+/// The app manifest stamped over the linker-injected one after the build.
+/// It must carry every entry gpui's manifest does, plus
+/// `requireAdministrator` (UIPI: injected input only reaches elevated
+/// windows from an elevated process — owner decision, alpha build 5).
+const MANIFEST: &str = "crates/yoink-app/yoink-app.manifest";
 
 /// Why `release` stopped.
 #[derive(Debug, thiserror::Error)]
@@ -39,6 +44,9 @@ pub enum ReleaseError {
     /// The release build could not start or reported failure.
     #[error("release build failed: {0}")]
     Build(String),
+    /// `mt.exe` was not found or failed to stamp the manifest.
+    #[error("manifest stamping failed: {0}")]
+    Manifest(String),
     /// Reading an input or writing an output failed.
     #[error("{}: {source}", path.display())]
     Io {
@@ -74,14 +82,80 @@ pub fn run_release(args: impl IntoIterator<Item = String>) -> Result<(), Release
     check_status(status)?;
     let target =
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
-    let zip = package(
-        &version,
-        &target.join("release").join(EXE),
-        root,
-        &root.join("dist"),
-    )?;
+    let exe = target.join("release").join(EXE);
+    stamp_manifest(&exe, root)?;
+    let zip = package(&version, &exe, root, &root.join("dist"))?;
     println!("=== wrote {} and {SUMS}", zip.display());
     Ok(())
+}
+
+/// Replaces the exe's embedded manifest with [`MANIFEST`] via `mt.exe`,
+/// then verifies the elevated execution level landed. The linker's own
+/// manifest (gpui's `windows-manifest` feature) stays asInvoker, so
+/// shipping without this stamp silently loses UIPI coverage.
+fn stamp_manifest(exe: &Path, root: &Path) -> Result<(), ReleaseError> {
+    let mt = find_mt().ok_or_else(|| {
+        ReleaseError::Manifest("mt.exe not found (install a Windows SDK)".to_string())
+    })?;
+    println!("=== manifest: {} {}", mt.display(), MANIFEST);
+    let status = Command::new(&mt)
+        .arg("-nologo")
+        .arg("-manifest")
+        .arg(root.join(MANIFEST))
+        .arg(format!("-outputresource:{};#1", exe.display()))
+        .status()
+        .map_err(|e| ReleaseError::Manifest(e.to_string()))?;
+    if !status.success() {
+        return Err(ReleaseError::Manifest(status.to_string()));
+    }
+    let bytes = std::fs::read(exe).map_err(io_at(exe))?;
+    if !bytes
+        .windows(b"requireAdministrator".len())
+        .any(|w| w == b"requireAdministrator")
+    {
+        return Err(ReleaseError::Manifest(
+            "stamped exe lacks requireAdministrator".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Finds `mt.exe`: on `PATH` first, then the newest Windows SDK under
+/// `Program Files (x86)/Windows Kits/10/bin/<ver>/x64/`.
+fn find_mt() -> Option<PathBuf> {
+    if Command::new("mt.exe")
+        .arg("-?")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return Some(PathBuf::from("mt.exe"));
+    }
+    let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+    let mut hits: Vec<PathBuf> = std::fs::read_dir(&kits)
+        .ok()?
+        .flatten()
+        .map(|e| e.path().join("x64").join("mt.exe"))
+        .filter(|p| p.exists())
+        .collect();
+    hits.sort_unstable_by_key(|a| std::cmp::Reverse(sdk_key(a)));
+    hits.into_iter().next()
+}
+
+/// Sort key for an SDK path: the `10.0.x.y` components of its grandparent
+/// dir, highest first.
+fn sdk_key(path: &Path) -> [u64; 4] {
+    let mut key = [0u64; 4];
+    if let Some(name) = path
+        .parent()
+        .and_then(Path::parent)
+        .and_then(Path::file_name)
+        .and_then(|n| n.to_str())
+    {
+        for (slot, part) in key.iter_mut().zip(name.split('.')) {
+            *slot = part.parse().unwrap_or(0);
+        }
+    }
+    key
 }
 
 fn check_status(status: ExitStatus) -> Result<(), ReleaseError> {

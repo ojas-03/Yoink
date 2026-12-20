@@ -28,8 +28,8 @@ use yoink_net::pairing::{HostPairingGate, PairingCode, PairingError};
 use yoink_net::trust::TrustedPeer;
 use yoink_platform::DisplaysError;
 use yoink_proto::{
-    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, JoinDecision, ProtocolVersion,
-    RoomId, WireDeviceInfo, WireMember, check_layout,
+    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, InputMessage, JoinDecision,
+    ProtocolVersion, RoomId, WireDeviceInfo, WireMember, check_layout,
 };
 
 use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
@@ -938,6 +938,23 @@ impl Engine {
                     {
                         session.out_session = Some(tag);
                     }
+                }
+                // Session-lifecycle messages are rare and exactly what
+                // a bug report needs — log them, not the chatter.
+                match &msg {
+                    InputMessage::Enter { session, .. } => {
+                        tracing::info!(peer = %peer.short_hex(), session, "enter received");
+                    }
+                    InputMessage::EnterAnswer { session, answer } => {
+                        tracing::info!(peer = %peer.short_hex(), session, ?answer, "enter answered");
+                    }
+                    InputMessage::Leave { session } => {
+                        tracing::info!(peer = %peer.short_hex(), session, "leave received");
+                    }
+                    InputMessage::Fault { session, kind } => {
+                        tracing::info!(peer = %peer.short_hex(), session, ?kind, "fault received");
+                    }
+                    _ => {}
                 }
                 let now = self.clock.now_ms();
                 self.drive_control_ctx(|machine, ctx| machine.on_input(peer, &msg, now, ctx));

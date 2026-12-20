@@ -782,17 +782,20 @@ fn sync_guest_windows() {
                         && g.sprite.floor == sprite.floor;
                     g.sprite = sprite.clone();
                     // The floor holder's label rides the REAL cursor —
-                    // easing it would trail visibly behind; it snaps.
+                    // easing it would trail visibly behind; it snaps,
+                    // and its window moves here rather than through
+                    // `smooth_guests` (snapped sprites are never
+                    // unsettled, so the timer never reaches them).
                     if g.sprite.floor {
                         g.x = g.sprite.x;
                         g.y = g.sprite.y;
                     }
-                    (g.hwnd, same_ink)
+                    (g.hwnd, same_ink, g.sprite.floor)
                 })
         })
         .flatten();
         match found {
-            Some((hwnd, same_ink)) => {
+            Some((hwnd, same_ink, floor)) => {
                 // SAFETY: `hwnd` is a live window owned by this thread.
                 // Positions glide on the smooth timer, but the window
                 // must be (re)asserted shown — a sprite born settled
@@ -801,11 +804,17 @@ fn sync_guest_windows() {
                     let _ = SetWindowPos(
                         HWND(hwnd as _),
                         Some(HWND_TOPMOST),
+                        sprite.x,
+                        sprite.y,
                         0,
                         0,
-                        0,
-                        0,
-                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        (if floor {
+                            Default::default()
+                        } else {
+                            SWP_NOMOVE
+                        }) | SWP_NOSIZE
+                            | SWP_NOACTIVATE
+                            | SWP_SHOWWINDOW,
                     );
                     if !same_ink {
                         // No erase — the sprite paints opaque.
