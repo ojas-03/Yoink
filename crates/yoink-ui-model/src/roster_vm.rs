@@ -40,6 +40,10 @@ pub struct NoticeBanner {
     pub text: String,
     /// How prominently to show it.
     pub severity: Severity,
+    /// Whether the Dismiss button shows: only blocking notices — the
+    /// ones [`Notice::auto_dismiss_ms`] leaves up — keep it; the rest
+    /// clear themselves (alpha finding).
+    pub dismissable: bool,
 }
 
 /// One chip beside the room's status: who has the mouse and keyboard,
@@ -283,6 +287,7 @@ pub fn notice_banners(s: &Snapshot) -> Vec<NoticeBanner> {
             index,
             text: render_notice_text(notice),
             severity: notice_severity(notice),
+            dismissable: notice.auto_dismiss_ms().is_none(),
         })
         .collect()
 }

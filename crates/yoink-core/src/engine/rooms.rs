@@ -1455,6 +1455,7 @@ impl Engine {
             self.refresh_discovered();
         }
         self.check_sync_watch();
+        self.expire_notices();
     }
 
     /// Drives the Sync watch: drops gone members and reports the result

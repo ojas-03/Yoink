@@ -256,6 +256,10 @@ struct Engine {
     /// Devices paired this run whose trust entry could not be saved; kept
     /// pinned until exit.
     unsaved_pins: BTreeSet<CertFingerprint>,
+    /// When each entry of `view.notices` was raised (clock ms), kept
+    /// index-parallel so `expire_notices` can age them out (alpha
+    /// finding: banners stayed up until manually dismissed).
+    notice_raised_ms: Vec<u64>,
     /// Settings as stored in `config.toml`.
     settings: PersistedSettings,
     /// The computer name, used when the user has not chosen a name.
@@ -533,6 +537,7 @@ impl Engine {
             identity_corrupted,
             trust,
             unsaved_pins: BTreeSet::new(),
+            notice_raised_ms: Vec::new(),
             settings,
             computer_name: default_device_name(),
             room: None,
@@ -672,6 +677,7 @@ impl Engine {
             Command::DismissNotice { index } => {
                 if index < self.view.notices.len() {
                     self.view.notices.remove(index);
+                    self.notice_raised_ms.remove(index);
                     self.dirty = true;
                 }
             }
@@ -865,9 +871,36 @@ impl Engine {
         if notices.len() >= MAX_NOTICES {
             let excess = notices.len() + 1 - MAX_NOTICES;
             notices.drain(..excess);
+            self.notice_raised_ms.drain(..excess);
         }
         notices.push(notice.clone());
+        self.notice_raised_ms.push(self.clock.now_ms());
         self.outbox.push(Event::Notice(notice));
+        self.dirty = true;
+    }
+
+    /// Drops notices past their [`Notice::auto_dismiss_ms`], oldest
+    /// indices first so `notice_raised_ms` stays index-parallel.
+    /// Blocking notices (`None`) never expire — only they keep the
+    /// Dismiss button.
+    fn expire_notices(&mut self) {
+        let now = self.clock.now_ms();
+        let mut expired = Vec::new();
+        for (index, notice) in self.view.notices.iter().enumerate() {
+            if notice
+                .auto_dismiss_ms()
+                .is_some_and(|ttl| now.saturating_sub(self.notice_raised_ms[index]) >= ttl)
+            {
+                expired.push(index);
+            }
+        }
+        if expired.is_empty() {
+            return;
+        }
+        for index in expired.into_iter().rev() {
+            self.view.notices.remove(index);
+            self.notice_raised_ms.remove(index);
+        }
         self.dirty = true;
     }
 
@@ -1629,6 +1662,62 @@ mod tests {
         core.send(Command::SetSharingPaused(false));
         let settled = wait_until(&core, &events, |s| !s.settings.sharing_paused);
         assert_eq!(settled.notices.len(), MAX_NOTICES - 1);
+    }
+
+    /// Alpha finding: banners used to stay until manually dismissed.
+    /// An informational notice ages out on its own — the fake clock
+    /// crosses its TTL and the next tick sweeps it.
+    #[test]
+    fn an_informational_notice_dismisses_itself() {
+        let d = Device::spawn("info-expiry");
+        d.send(Command::CreateRoom { name: "a".into() });
+        wait_until(&d.core, &d.events, |s| s.room == RoomState::Hosting);
+        d.send(Command::CreateRoom { name: "b".into() });
+        wait_until(&d.core, &d.events, |s| {
+            s.notices.contains(&Notice::AlreadyInRoom)
+        });
+
+        // Just under the TTL a tick leaves it up.
+        d.clock
+            .advance(Duration::from_millis(crate::contract::NOTICE_INFO_MS - 1));
+        std::thread::sleep(Duration::from_millis(1_300));
+        assert!(d.core.snapshot().notices.contains(&Notice::AlreadyInRoom));
+
+        // Past it, the next sweep clears it without a Dismiss.
+        d.clock.advance(Duration::from_millis(2));
+        wait_until(&d.core, &d.events, |s| s.notices.is_empty());
+    }
+
+    /// A warning ages out on its longer TTL while a blocking notice —
+    /// the only kind still showing a Dismiss button — stays up.
+    #[test]
+    fn a_blocking_notice_never_dismisses_itself() {
+        let dir = TestDir::new("sticky-notice");
+        let paths = dir.app_paths();
+        plant(&paths.identity_bin(), b"definitely not an identity file");
+        plant(&paths.config_toml(), b"not = [valid");
+        let d = Device::spawn_parts(dir, Arc::new(FakeClock::new(NOW)), None, None);
+        let raised = wait_until(&d.core, &d.events, |s| s.notices.len() == 2);
+        assert!(raised.notices.contains(&Notice::IdentityCorrupted));
+        assert!(
+            raised
+                .notices
+                .contains(&Notice::SettingsRecoveredFromCorruption)
+        );
+
+        // Past the warning's TTL only the blocking notice remains.
+        d.clock.advance(Duration::from_millis(
+            crate::contract::NOTICE_WARNING_MS + 1,
+        ));
+        let settled = wait_until(&d.core, &d.events, |s| {
+            s.notices == [Notice::IdentityCorrupted]
+        });
+        assert_eq!(settled.notices.len(), 1);
+
+        // And no amount of time shifts it — the user must act.
+        d.clock.advance(Duration::from_secs(3_600));
+        std::thread::sleep(Duration::from_millis(1_300));
+        assert_eq!(d.core.snapshot().notices, [Notice::IdentityCorrupted]);
     }
 
     #[test]

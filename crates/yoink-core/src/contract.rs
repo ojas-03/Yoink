@@ -542,7 +542,58 @@ impl Notice {
             WireErrorCode::ProtocolViolation => Self::ProtocolError,
         }
     }
+
+    /// How long the banner stays up before it dismisses itself, `None`
+    /// when it needs the user (alpha finding): informational notices
+    /// leave after [`NOTICE_INFO_MS`], warnings after
+    /// [`NOTICE_WARNING_MS`], and only the blocking ones — the
+    /// `Severity::Error` group in `yoink-ui-model`'s
+    /// `notice_severity`, which this list mirrors — wait for the
+    /// Dismiss button. The two classifiers stay exhaustive over the
+    /// same variants, so a new notice lands in both at once.
+    pub fn auto_dismiss_ms(&self) -> Option<u64> {
+        match self {
+            Self::IdentityCorrupted
+            | Self::NetworkUnavailable
+            | Self::ProtocolError
+            | Self::IncompatibleVersion { .. }
+            | Self::DisconnectedTimeout
+            | Self::FirewallBlocked { .. } => None,
+            Self::SettingsRecoveredFromCorruption
+            | Self::StorageUnavailable
+            | Self::DuplicateDeviceSession
+            | Self::InvalidAddress(_)
+            | Self::PairingFailed
+            | Self::PairingLockedOut { .. }
+            | Self::RemovedByHost
+            | Self::ConnectionLostReconnecting
+            | Self::LayoutUpdateRejected
+            | Self::DisplaysUnavailable
+            | Self::InputBlocked { .. }
+            | Self::RemoteSessionUnsupported => Some(NOTICE_WARNING_MS),
+            Self::AlreadyInRoom
+            | Self::AuthenticationRequired
+            | Self::JoinDenied
+            | Self::JoinTimedOut
+            | Self::RoomFull
+            | Self::RoomClosedByHost
+            | Self::NowHosting
+            | Self::HostingAgain
+            | Self::HostChanged { .. }
+            | Self::HostReclaimed { .. }
+            | Self::ControlRefused { .. }
+            | Self::ControlBusy { .. }
+            | Self::FloorChanged { .. }
+            | Self::FloorRegained { .. }
+            | Self::LayoutSynced { .. } => Some(NOTICE_INFO_MS),
+        }
+    }
 }
+
+/// An informational notice's time on screen (alpha finding).
+pub const NOTICE_INFO_MS: u64 = 3_000;
+/// A warning notice's time on screen (alpha finding).
+pub const NOTICE_WARNING_MS: u64 = 6_000;
 
 /// Events the engine raises for the UI (spec 3.3). Every event is also
 /// reflected in the [`Snapshot`], so a UI that misses one loses nothing.
