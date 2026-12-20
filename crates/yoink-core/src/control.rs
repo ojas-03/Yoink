@@ -914,8 +914,8 @@ impl ControlMachine {
         };
         if self.floor.holder == FloorHolder::Leg(from) {
             // The holder's name label tracks the real cursor, so the
-            // sprite set follows every injected move (the engine
-            // throttles SyncGuests at the sprite rate).
+            // sprite set follows every injected move (the overlay
+            // coalesces bursts to the newest set).
             return vec![
                 ControlAction::Inject(InputEvent::MouseMove {
                     x: motion.x,

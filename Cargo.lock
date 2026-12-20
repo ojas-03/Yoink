@@ -6466,6 +6466,7 @@ dependencies = [
  "yoink-media",
  "yoink-net",
  "yoink-platform",
+ "yoink-platform-windows",
  "yoink-proto",
  "yoink-testkit",
 ]

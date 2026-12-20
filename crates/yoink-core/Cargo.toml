@@ -36,3 +36,6 @@ tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macr
 yoink-testkit = { path = "../yoink-testkit", version = "0.1.0" }
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+yoink-platform-windows = { path = "../yoink-platform-windows", version = "0.1.0" }

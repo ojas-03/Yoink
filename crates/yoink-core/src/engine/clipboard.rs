@@ -141,16 +141,23 @@ struct AppliedOffer {
     /// The inlined text payload, kept so a deferred `Text` render
     /// answers locally without a fetch.
     text: Option<Vec<u8>>,
+    /// Payloads already fetched, by wire format id — renders answer
+    /// from here and the materialising write carries them.
+    cache: HashMap<u8, Vec<u8>>,
+    /// Wire format ids still being prefetched.
+    pending: Vec<u8>,
     /// The deferred write's render pump; `None` after an immediate
-    /// write (a text-only offer). Dropping it ends the pump.
+    /// write (a text-only offer, or once materialised). Dropping it
+    /// ends the pump.
     _pump: Option<net::RenderPump>,
 }
 
 /// A `ClipboardFetch` we sent, waiting for the peer's channel answer.
 struct FetchWait {
-    /// The render ask whose paste is parked.
-    ask: yoink_platform::clipboard::RenderRequest,
-    /// When the ask gives up (engine clock ms).
+    /// Render asks parked on these bytes — none for a prefetch nobody
+    /// has pasted yet.
+    asks: Vec<yoink_platform::clipboard::RenderRequest>,
+    /// When the fetch gives up (engine clock ms).
     deadline_ms: u64,
 }
 
@@ -173,7 +180,14 @@ pub(super) struct ClipboardSync {
     live: Option<LiveOffer>,
     /// `peer`'s offer applied locally.
     applied: Option<AppliedOffer>,
-    /// `(offer_id, format)` → the render ask parked on its bytes.
+    /// An applied offer whose session ended while its prefetch was
+    /// still in flight: it finishes and materialises anyway, so a copy
+    /// carried home outlives the leg it arrived on.
+    settling: Option<AppliedOffer>,
+    /// The newest offer id queued for apply — a materialising write
+    /// for anything older would clobber it.
+    latest_offer: Option<u64>,
+    /// `(offer_id, format)` → the fetch in flight and its parked asks.
     outstanding: HashMap<(u64, u8), FetchWait>,
 }
 
@@ -406,6 +420,7 @@ impl Engine {
                 text,
             },
         );
+        tracing::info!(peer = %peer.short_hex(), formats = ?formats, "clipboard offer sent");
         self.clipboard_sync.live = Some(LiveOffer {
             peer,
             session,
@@ -438,17 +453,15 @@ impl Engine {
                 self.serve_fetch(peer, offer_id, format);
             }
             ControlMessage::ClipboardGone { offer_id } => {
-                let dead: Vec<(u64, u8)> = self
+                let dead: Vec<u8> = self
                     .clipboard_sync
                     .outstanding
                     .keys()
                     .filter(|(id, _)| *id == offer_id)
-                    .copied()
+                    .map(|(_, format)| *format)
                     .collect();
-                for key in dead {
-                    if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
-                        wait.ask.reply(None);
-                    }
+                for format in dead {
+                    self.fetch_result(offer_id, format, None);
                 }
             }
             _ => {}
@@ -514,6 +527,7 @@ impl Engine {
                 result,
             })));
         });
+        self.clipboard_sync.latest_offer = Some(offer_id);
     }
 
     /// An apply write finished on the worker: the applied offer takes
@@ -549,6 +563,8 @@ impl Engine {
                     formats,
                     seq,
                     text: None,
+                    cache: HashMap::new(),
+                    pending: Vec::new(),
                     _pump: None,
                 });
                 tracing::info!(peer = %peer.short_hex(), "clipboard offer applied (text)");
@@ -558,17 +574,46 @@ impl Engine {
             AppliedWrite::Deferred(ticket, seq) => {
                 self.drop_applied();
                 let pump = net::spawn_render_pump(ticket, self.net_tx.clone());
+                let text = text.map(String::into_bytes);
+                // Everything the inline text does not already cover is
+                // fetched now, not at paste time: the bytes then land
+                // as a real write that outlives the session — copy,
+                // cross home, paste (alpha build 19: images never
+                // pasted because the leg ended first and its deferred
+                // promise was cleared).
+                let pending: Vec<u8> = formats
+                    .iter()
+                    .map(|(id, _)| *id)
+                    .filter(|id| !(*id == ClipboardFormat::Text.wire_id() && text.is_some()))
+                    .collect();
                 self.clipboard_sync.applied = Some(AppliedOffer {
                     peer,
                     session,
                     id: offer_id,
                     formats: formats.clone(),
                     seq,
-                    text: text.map(String::into_bytes),
+                    text,
+                    cache: HashMap::new(),
+                    pending: pending.clone(),
                     _pump: Some(pump),
                 });
-                tracing::info!(peer = %peer.short_hex(), "clipboard offer applied (deferred)");
+                tracing::info!(
+                    peer = %peer.short_hex(),
+                    formats = ?formats,
+                    "clipboard offer applied (deferred); prefetching"
+                );
                 self.record_share(ShareDirection::In, peer, &formats);
+                let deadline = self.clock.now_ms() + FETCH_TIMEOUT_MS;
+                for format in pending {
+                    self.send_control(peer, ControlMessage::ClipboardFetch { offer_id, format });
+                    self.clipboard_sync.outstanding.insert(
+                        (offer_id, format),
+                        FetchWait {
+                            asks: Vec::new(),
+                            deadline_ms: deadline,
+                        },
+                    );
+                }
             }
         }
     }
@@ -583,33 +628,91 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// Clears the applied offer: the pump ends, parked asks fail.
+    /// Clears the applied offer: the pump ends, its fetches and parked
+    /// asks fail. A settling offer's fetches are left alone.
     fn drop_applied(&mut self) {
-        self.clipboard_sync.applied = None;
-        let dead: Vec<(u64, u8)> = self.clipboard_sync.outstanding.keys().copied().collect();
+        if let Some(applied) = self.clipboard_sync.applied.take() {
+            self.fail_fetches(applied.id);
+        }
+    }
+
+    /// Resolves every fetch of `offer_id` `None` and forgets it.
+    fn fail_fetches(&mut self, offer_id: u64) {
+        let dead: Vec<(u64, u8)> = self
+            .clipboard_sync
+            .outstanding
+            .keys()
+            .filter(|(id, _)| *id == offer_id)
+            .copied()
+            .collect();
         for key in dead {
             if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
-                wait.ask.reply(None);
+                for ask in wait.asks {
+                    ask.reply(None);
+                }
             }
         }
     }
 
-    /// [`drop_applied`] plus settling the OS clipboard (phase-4
-    /// render-or-clear): a deferred write whose offerer can no longer
-    /// answer renders would leave each later paste parked for the
-    /// platform's render timeout, so it is rendered from the cached
-    /// inline text when there is one and cleared outright otherwise.
-    /// An immediate write holds real bytes — it survives the peer.
+    /// The applied offer's session is over (phase-4 render-or-clear).
+    /// Real bytes survive. A prefetch still in flight keeps running in
+    /// the `settling` slot and materialises when it lands. Otherwise
+    /// the deferred write cannot be served any more: it is rendered
+    /// from the cached inline text and fetched bytes when there are
+    /// any, and cleared outright otherwise — no later paste may hang
+    /// for the platform's render timeout.
     fn expire_applied(&mut self) {
-        let applied = self.clipboard_sync.applied.take();
-        self.drop_applied();
-        let Some(applied) = applied else {
+        let Some(applied) = self.clipboard_sync.applied.take() else {
             return;
         };
         if applied._pump.is_none() {
+            self.fail_fetches(applied.id);
             return;
         }
-        self.settle(applied.text);
+        if !applied.pending.is_empty() {
+            if let Some(old) = self.clipboard_sync.settling.take() {
+                self.fail_fetches(old.id);
+            }
+            self.clipboard_sync.settling = Some(applied);
+            return;
+        }
+        self.fail_fetches(applied.id);
+        self.materialize(applied);
+    }
+
+    /// Writes `offer`'s inline text and fetched payloads as one real
+    /// write — unless a newer offer is queued or applied, which must
+    /// not be clobbered. With nothing to write the clipboard is
+    /// cleared (an unservable promise must not linger). Returns the
+    /// offer, now without its pump, when the write was queued.
+    fn materialize(&mut self, mut offer: AppliedOffer) -> Option<AppliedOffer> {
+        if self.clipboard_sync.latest_offer != Some(offer.id) {
+            return None;
+        }
+        let mut formats: Vec<(ClipboardFormat, Vec<u8>)> = offer
+            .text
+            .clone()
+            .map(|text| vec![(ClipboardFormat::Text, text)])
+            .unwrap_or_default();
+        for (id, bytes) in &offer.cache {
+            if let Some(format) = ClipboardFormat::from_wire_id(*id)
+                && !(format == ClipboardFormat::Text && offer.text.is_some())
+            {
+                formats.push((format, bytes.clone()));
+            }
+        }
+        tracing::info!(
+            formats = formats.len(),
+            "clipboard offer materialised as a real write"
+        );
+        let worker = self.clipboard()?;
+        worker.run(move |clip| {
+            if let Err(e) = clip.write(ClipboardWrite { formats }) {
+                tracing::warn!(error = %e, "clipboard materialising write failed");
+            }
+        });
+        offer._pump = None;
+        Some(offer)
     }
 
     /// Replaces an unservable deferred write: the cached inline text
@@ -636,6 +739,7 @@ impl Engine {
                 && live.formats.iter().any(|(id, _)| *id == format)
                 && self.clipboard_peer() == Some((peer, live.session))
         });
+        tracing::info!(peer = %peer.short_hex(), format, served = serve, "clipboard fetch asked");
         let Some(fmt) = ClipboardFormat::from_wire_id(format) else {
             self.send_control(peer, ControlMessage::ClipboardGone { offer_id });
             return;
@@ -668,35 +772,48 @@ impl Engine {
         });
     }
 
-    /// A paste of a deferred format asked for its bytes: `Text` answers
-    /// from the inlined payload; anything else fetches from the
+    /// A paste of a deferred format asked for its bytes: fetched bytes
+    /// and inline `Text` answer at once; a format still prefetching
+    /// parks the ask on that fetch; anything else fetches from the
     /// offering peer, parked until the answer or [`FETCH_TIMEOUT_MS`].
     pub(super) fn on_clipboard_render(&mut self, ask: yoink_platform::clipboard::RenderRequest) {
         let format = ask.format;
-        let Some(applied) = self.clipboard_sync.applied.as_ref() else {
+        let wire = format.wire_id();
+        let sync = &mut self.clipboard_sync;
+        // The pump of a settling offer still feeds asks here.
+        let Some(offer) = sync.applied.as_ref().or(sync.settling.as_ref()) else {
             tracing::info!(format = ?format, "clipboard render declined: no applied offer");
             ask.reply(None);
             return;
         };
-        let advertised = applied
-            .formats
-            .iter()
-            .any(|(id, _)| ClipboardFormat::from_wire_id(*id) == Some(format));
-        if !advertised {
+        if !offer.formats.iter().any(|(id, _)| *id == wire) {
             tracing::info!(format = ?format, "clipboard render declined: format not advertised");
             ask.reply(None);
             return;
         }
+        if let Some(bytes) = offer.cache.get(&wire) {
+            ask.reply(Some(bytes.clone()));
+            return;
+        }
         if format == ClipboardFormat::Text
-            && let Some(text) = &applied.text
+            && let Some(text) = &offer.text
         {
             ask.reply(Some(text.clone()));
             return;
         }
-        // The session peer is still the sync peer — reconcile runs on
-        // the same tick cadence, so a torn-down leg has no applied
-        // offer left.
-        let (peer, offer_id) = (applied.peer, applied.id);
+        let (peer, offer_id, live) = (
+            offer.peer,
+            offer.id,
+            sync.applied.as_ref().is_some_and(|a| a.id == offer.id),
+        );
+        if let Some(wait) = sync.outstanding.get_mut(&(offer_id, wire)) {
+            wait.asks.push(ask);
+            return;
+        }
+        if !live {
+            ask.reply(None);
+            return;
+        }
         tracing::info!(
             peer = %peer.short_hex(),
             format = ?format,
@@ -706,21 +823,20 @@ impl Engine {
             peer,
             ControlMessage::ClipboardFetch {
                 offer_id,
-                format: format.wire_id(),
+                format: wire,
             },
         );
         let deadline = self.clock.now_ms() + FETCH_TIMEOUT_MS;
         self.clipboard_sync.outstanding.insert(
-            (offer_id, format.wire_id()),
+            (offer_id, wire),
             FetchWait {
-                ask,
+                asks: vec![ask],
                 deadline_ms: deadline,
             },
         );
     }
 
-    /// The offerer's fetch channel answered (or failed to): the parked
-    /// render ask gets its bytes or `None`.
+    /// The offerer's fetch channel answered (or failed to).
     pub(super) fn on_clipboard_fetch_done(
         &mut self,
         peer: DeviceId,
@@ -728,22 +844,72 @@ impl Engine {
         format: u8,
         result: Option<Vec<u8>>,
     ) {
-        let Some(applied) = self.clipboard_sync.applied.as_ref() else {
+        let sync = &self.clipboard_sync;
+        let ours = [sync.applied.as_ref(), sync.settling.as_ref()]
+            .into_iter()
+            .flatten()
+            .any(|offer| offer.id == offer_id && offer.peer == peer);
+        if ours {
+            self.fetch_result(offer_id, format, result);
+        }
+    }
+
+    /// One fetch of `offer_id` finished (`None`: failed, gone or timed
+    /// out): parked asks get the answer, the bytes join the offer's
+    /// cache, and once nothing is pending the offer materialises as a
+    /// real write.
+    fn fetch_result(&mut self, offer_id: u64, format: u8, result: Option<Vec<u8>>) {
+        let Some(wait) = self.clipboard_sync.outstanding.remove(&(offer_id, format)) else {
             return;
         };
-        if applied.peer != peer {
+        match &result {
+            Some(bytes) => tracing::info!(format, bytes = bytes.len(), "clipboard fetch landed"),
+            None => tracing::info!(format, "clipboard fetch came back empty"),
+        }
+        for ask in wait.asks {
+            ask.reply(result.clone());
+        }
+        let sync = &mut self.clipboard_sync;
+        let (offer, settling) = match (&mut sync.applied, &mut sync.settling) {
+            (Some(a), _) if a.id == offer_id => (a, false),
+            (_, Some(s)) if s.id == offer_id => (s, true),
+            _ => return,
+        };
+        offer.pending.retain(|f| *f != format);
+        if let Some(bytes) = result {
+            offer.cache.insert(format, bytes);
+        }
+        if !offer.pending.is_empty() {
             return;
         }
-        if let Some(wait) = self.clipboard_sync.outstanding.remove(&(offer_id, format)) {
-            if result.is_none() {
-                tracing::info!("clipboard fetch came back empty; the paste gets nothing");
-            }
-            wait.ask.reply(result);
+        let taken = if settling {
+            sync.settling.take()
+        } else {
+            sync.applied.take()
+        };
+        let Some(taken) = taken else {
+            return;
+        };
+        let has_bytes = !taken.cache.is_empty();
+        if settling {
+            self.materialize(taken);
+            return;
+        }
+        // Live: materialise once something real arrived; with nothing
+        // fetched the deferred promise stays for paste-time retries.
+        if has_bytes {
+            let back = match self.materialize(taken) {
+                Some(done) => done,
+                None => return,
+            };
+            self.clipboard_sync.applied = Some(back);
+        } else {
+            self.clipboard_sync.applied = Some(taken);
         }
     }
 
     /// The control tick's clipboard work: recompute the sync peer, then
-    /// fail renders whose fetch outlived [`FETCH_TIMEOUT_MS`].
+    /// fail fetches that outlived [`FETCH_TIMEOUT_MS`].
     pub(super) fn clipboard_tick(&mut self) {
         self.reconcile_clipboard();
         let now = self.clock.now_ms();
@@ -754,11 +920,9 @@ impl Engine {
             .filter(|(_, wait)| wait.deadline_ms <= now)
             .map(|(key, _)| *key)
             .collect();
-        for key in due {
-            if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
-                tracing::info!("clipboard fetch timed out; the paste gets nothing");
-                wait.ask.reply(None);
-            }
+        for (offer_id, format) in due {
+            tracing::info!(format, "clipboard fetch timed out");
+            self.fetch_result(offer_id, format, None);
         }
     }
 

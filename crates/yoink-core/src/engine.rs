@@ -311,12 +311,6 @@ struct Engine {
     /// A target that just refused (or was busy) and when it may be asked
     /// again.
     cross_cooldown: Option<(DeviceId, u64)>,
-    /// When the last guest-sprite set went to the overlay (ADR 0011);
-    /// throttled to ~30/s.
-    last_guests_ms: Option<u64>,
-    /// A guest-sprite set the throttle held back; flushed on the next
-    /// control tick so the resting positions draw.
-    pending_guests: Option<Vec<yoink_platform::GuestSprite>>,
     /// The watch behind the host's Sync button: which online members the
     /// last accepted `ReplaceLayout` was sent to, and who confirmed.
     pending_sync: Option<PendingSync>,
@@ -566,8 +560,6 @@ impl Engine {
             edge: crate::edge::EdgeTrigger::new(),
             last_crossing: None,
             cross_cooldown: None,
-            last_guests_ms: None,
-            pending_guests: None,
             pending_sync: None,
             capture_sink: None,
             report_generation: 0,
@@ -1843,6 +1835,39 @@ mod tests {
             cfg.clock = clock.clone();
             cfg.displays = displays.clone().map(|d| d as Arc<dyn Displays>);
             cfg.input = input.clone().map(FakeInput::bundle);
+            let core = CoreHandle::spawn_with(cfg);
+            let events = core.events();
+            Self {
+                core,
+                events,
+                clock,
+                displays,
+                input,
+                _dir: dir,
+            }
+        }
+
+        /// Like [`Device::spawn_with_input`] with `clipboard` in place of
+        /// the fake one — the real Windows clipboard for the ignored
+        /// end-to-end tests.
+        #[cfg(windows)]
+        fn spawn_with_clipboard(
+            label: &str,
+            monitors: Vec<yoink_layout::Monitor>,
+            clipboard: Box<dyn yoink_platform::clipboard::Clipboard>,
+        ) -> Self {
+            let dir = TestDir::new(label);
+            let clock = Arc::new(FakeClock::new(NOW));
+            let displays = Some(Arc::new(FakeDisplays::new(monitors)));
+            let input = Some(FakeInput::new());
+            let mut cfg = config(&dir.app_paths());
+            cfg.clock = clock.clone();
+            cfg.displays = displays.clone().map(|d| d as Arc<dyn Displays>);
+            cfg.input = input.clone().map(|i| {
+                let mut bundle = i.bundle();
+                bundle.clipboard = Some(clipboard);
+                bundle
+            });
             let core = CoreHandle::spawn_with(cfg);
             let events = core.events();
             Self {
@@ -4259,6 +4284,56 @@ mod tests {
         b.wait(|s| s.control == ControlState::ControlledBy(a.id()));
     }
 
+    /// The offering half on the real Windows clipboard: a screenshot-
+    /// sized image copied on `a` (real clipboard) is offered on crossing
+    /// and pastes on `b` with the exact bytes `a`'s clipboard holds —
+    /// the read, the size, the fetch and the multi-MiB answer channel.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "touches the real system clipboard"]
+    fn real_clipboard_image_reaches_the_peer() {
+        use yoink_platform::clipboard::{Clipboard, ClipboardFormat};
+
+        let probe = yoink_platform_windows::WinClipboard::new().unwrap();
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-STA",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;                  $b = New-Object System.Drawing.Bitmap 2560,1600;                  [System.Windows.Forms.Clipboard]::SetImage($b)",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        std::thread::sleep(Duration::from_millis(300));
+        let expected = probe.read_format(ClipboardFormat::Image).unwrap();
+        assert!(expected.len() > 10 << 20, "a screenshot-sized DIB");
+        drop(probe);
+
+        let a = Device::spawn_with_clipboard(
+            "real-a",
+            vec![monitor("a1", 0, 0, 1920, 1080)],
+            Box::new(yoink_platform_windows::WinClipboard::new().unwrap()),
+        );
+        a.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        a.wait(|s| s.room == RoomState::Hosting);
+        let b = Device::spawn_with_input("real-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+        linked_room(&a, &b);
+        start_session(&a, &b);
+
+        // The carry-over offers the image already on `a`'s clipboard.
+        b.wait(|s| {
+            s.activity.first().is_some_and(|r| {
+                r.direction == crate::contract::ShareDirection::In
+                    && r.formats.contains(&ClipboardFormat::Image.wire_id())
+            })
+        });
+        let pasted = b.input().clipboard.paste(ClipboardFormat::Image);
+        assert_eq!(pasted.map(|p| p.len()), Some(expected.len()));
+    }
+
     /// Motion is the hot path: a burst of cursor motion through a live
     /// session must not republish the snapshot per datagram on either
     /// side — every publish clones the view and re-renders the window,
@@ -4832,7 +4907,7 @@ mod tests {
         a.input()
             .clipboard
             .copy(vec![(ClipboardFormat::Text, b"hunter2".to_vec())]);
-        wait_for(|| (b.input().clipboard.seq() == 1).then_some(()));
+        wait_for(|| (b.input().clipboard.seq() >= 1).then_some(()));
         // A flagged copy afterwards is never offered — the flag is a
         // property of the content, so the next copy cannot carry it.
         a.input()
@@ -4854,7 +4929,7 @@ mod tests {
     /// live, and ending the leg leaves the deferred paste empty (no
     /// hang, no stale bytes).
     #[test]
-    fn latest_copy_wins_and_gone_after_leg_end() {
+    fn latest_copy_wins_and_survives_leg_end() {
         use yoink_platform::clipboard::ClipboardFormat;
         use yoink_platform::{CaptureEvent, InputEvent};
 
@@ -4890,9 +4965,9 @@ mod tests {
         }
         assert!(pasted, "latest copy never landed in the paste");
 
-        // Leg ends: the applied offer's deferred formats die with it —
-        // the paste yields nothing instead of hanging or serving stale
-        // bytes.
+        // Leg ends: the fetched bytes were materialised as a real
+        // write, so the latest copy outlives the leg — never the stale
+        // one.
         a.input()
             .capture
             .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
@@ -4903,20 +4978,61 @@ mod tests {
         b.wait(|s| s.control == ControlState::Local);
         // Reconcile runs on the 250 ms control tick.
         std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
+        assert_eq!(
+            b.input().clipboard.paste(ClipboardFormat::Image),
+            Some(vec![0xBB; 8])
+        );
     }
 
-    /// Render-or-clear on leg end: a deferred offer that inlined its
-    /// text keeps that text (rendered from cache — no peer needed);
-    /// formats only the peer could fetch are dropped instead of
-    /// hanging each paste for the render timeout.
+    /// An offered image is fetched as soon as it is applied and lands
+    /// as a real write — no paste needed, and it survives the leg
+    /// ending (copy, cross home, paste: alpha build 19's image bug).
     #[test]
-    fn leg_end_renders_cached_text_and_clears_the_rest() {
+    fn image_is_prefetched_and_survives_the_leg() {
         use yoink_platform::clipboard::ClipboardFormat;
         use yoink_platform::{CaptureEvent, InputEvent};
 
         let (a, b) = input_room();
         start_session(&a, &b);
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, vec![0xCC; 4096])]);
+        // Materialised without any paste asking: the fake holds real
+        // bytes, so a paste reads them without a render.
+        wait_for(|| {
+            let snap = yoink_platform::clipboard::Clipboard::read(&b.input().clipboard).ok()?;
+            (snap.formats == vec![(ClipboardFormat::Image, 4096)]).then_some(())
+        });
+        assert!(b.input().clipboard.rendered().is_empty());
+
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: -200,
+                dy: 0,
+            }));
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            b.input().clipboard.paste(ClipboardFormat::Image),
+            Some(vec![0xCC; 4096])
+        );
+    }
+
+    /// Render-or-clear on leg end: a format whose prefetch never lands
+    /// is dropped once the fetch times out, while the inline text is
+    /// kept — no paste may hang on a promise nobody can serve.
+    #[test]
+    fn leg_end_keeps_text_and_drops_undelivered_formats() {
+        use yoink_platform::clipboard::ClipboardFormat;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        // `b`'s prefetch never reaches `a`.
+        b.send(Command::SilenceControlTo { to: a.id() });
+        std::thread::sleep(Duration::from_millis(200));
 
         a.input().clipboard.copy(vec![
             (ClipboardFormat::Text, b"keep me".to_vec()),
@@ -4937,12 +5053,10 @@ mod tests {
             }));
         a.wait(|s| s.control == ControlState::Local);
         b.wait(|s| s.control == ControlState::Local);
-        // Reconcile runs on the 250 ms control tick.
-        std::thread::sleep(Duration::from_millis(600));
+        // The settling prefetch times out on the next control tick.
+        b.clock.advance(Duration::from_secs(10));
+        wait_for(|| (b.input().clipboard.seq() > seq).then_some(()));
 
-        // The settle write bumped the sequence: text rendered from
-        // cache, the unanswerable image dropped.
-        assert!(b.input().clipboard.seq() > seq);
         assert_eq!(
             b.input().clipboard.paste(ClipboardFormat::Text),
             Some(b"keep me".to_vec())
@@ -4950,15 +5064,19 @@ mod tests {
         assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
     }
 
-    /// A paste parked on its fetch when the leg ends resolves `None`
-    /// promptly — the fake's 5 s wait and any hang are out of play.
+    /// A paste parked on a fetch that never lands stays parked across
+    /// the leg's end (the bytes may still arrive) and resolves `None`
+    /// once the fetch times out — the fake's 5 s wait is out of play.
     #[test]
-    fn parked_paste_resolves_none_when_the_leg_ends() {
+    fn parked_paste_resolves_none_once_the_fetch_times_out() {
         use yoink_platform::clipboard::ClipboardFormat;
         use yoink_platform::{CaptureEvent, InputEvent};
 
         let (a, b) = input_room();
         start_session(&a, &b);
+        // `b`'s fetches never reach `a` — the paste stays parked.
+        b.send(Command::SilenceControlTo { to: a.id() });
+        std::thread::sleep(Duration::from_millis(200));
 
         a.input()
             .clipboard
@@ -4968,10 +5086,6 @@ mod tests {
                 .first()
                 .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
         });
-
-        // `b`'s fetch never reaches `a` — the paste stays parked.
-        b.send(Command::SilenceControlTo { to: a.id() });
-        std::thread::sleep(Duration::from_millis(300));
         let clip = b.input().clipboard.clone();
         let paste = std::thread::spawn(move || clip.paste(ClipboardFormat::Image));
         std::thread::sleep(Duration::from_millis(300));
@@ -4984,7 +5098,18 @@ mod tests {
                 dy: 0,
             }));
         b.wait(|s| s.control == ControlState::Local);
-        std::thread::sleep(Duration::from_millis(600));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!paste.is_finished());
+
+        b.clock.advance(Duration::from_secs(10));
+        let started = std::time::Instant::now();
+        while !paste.is_finished() && started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            paste.is_finished(),
+            "the parked paste outlived the fetch timeout"
+        );
         assert_eq!(paste.join().unwrap(), None);
     }
 
