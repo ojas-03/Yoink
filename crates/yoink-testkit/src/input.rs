@@ -675,6 +675,8 @@ pub struct FakeInput {
     pub session_events: FakeSessionEvents,
     /// Exclusive-fullscreen detection.
     pub foreground: FakeForegroundState,
+    /// The fake clipboard (phase-4).
+    pub clipboard: crate::FakeClipboard,
 }
 
 impl FakeInput {
@@ -694,6 +696,7 @@ impl FakeInput {
             overlay: Box::new(self.overlay),
             session_events: Box::new(self.session_events),
             foreground: Box::new(self.foreground),
+            clipboard: Some(Box::new(self.clipboard)),
         }
     }
 }

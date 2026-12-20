@@ -199,6 +199,12 @@ impl RenderTicket {
     pub fn next(&self) -> Option<RenderRequest> {
         self.requests.recv().ok()
     }
+
+    /// The next render ask within `wait`; `None` on timeout or once the
+    /// backend is gone — the timeout lets a pump check a stop flag.
+    pub fn next_timeout(&self, wait: std::time::Duration) -> Option<RenderRequest> {
+        self.requests.recv_timeout(wait).ok()
+    }
 }
 
 /// The system clipboard as the engine sees it (spec §3.4, phase-4

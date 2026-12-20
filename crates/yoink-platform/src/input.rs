@@ -813,6 +813,9 @@ pub struct InputDevices {
     pub session_events: Box<dyn SessionEvents>,
     /// Exclusive-fullscreen detection for the edge trigger (T5).
     pub foreground: Box<dyn ForegroundState>,
+    /// The system clipboard (phase-4 P4-T1); `None` shares no
+    /// clipboard while everything else still works.
+    pub clipboard: Option<Box<dyn crate::clipboard::Clipboard>>,
 }
 
 impl fmt::Debug for InputDevices {

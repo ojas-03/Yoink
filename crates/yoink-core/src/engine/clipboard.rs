@@ -1,0 +1,477 @@
+//! Clipboard sync policy (phase-4 plan P4-T3): the clipboard follows
+//! the cursor — offers flow only to the one live session peer, never
+//! broadcast to the room (assumption A3).
+//!
+//! Offering: a local `ClipboardChanged` while `Remote` (or while an
+//! in-leg holds the floor) reads the clipboard and sends a bounded
+//! `ClipboardOffer` to that peer — never when the copy was privacy-
+//! flagged (`excluded`), when `sharing_paused` is on, when the peer's
+//! `allow_clipboard` is off, or when its negotiated `Hello` lacks
+//! `Capabilities::CLIPBOARD`.
+//!
+//! Echo prevention: the platform marks changes our own writes caused
+//! (`ClipboardChange::ours`); those are never offered back — an applied
+//! offer cannot loop A→B→A.
+//!
+//! Serving (I7): a `ClipboardFetch` is answered only for the offer id
+//! we currently have live; anything else gets `ClipboardGone`. The
+//! payload travels on the fetcher's acceptor channel, not the control
+//! stream (the 64 KiB frame cap).
+//!
+//! Applying: an offer with inline text writes it at once; a deferred
+//! write advertises every offered format and its pastes ask us for the
+//! bytes — `Text` answers locally from the inlined payload, other
+//! formats send `ClipboardFetch` and wait at most
+//! [`FETCH_TIMEOUT_MS`], so a paste after the peer left yields nothing
+//! without hanging.
+//!
+//! I6: no content is logged or stored beyond the session — the
+//! [`crate::contract::ShareRecord`] feed carries format ids and sizes
+//! only.
+
+use std::collections::HashMap;
+
+use yoink_platform::clipboard::{Clipboard, ClipboardFormat, ClipboardWrite};
+use yoink_proto::{Capabilities, ClipboardText, ControlMessage, DeviceId};
+
+use super::Engine;
+use super::net;
+use crate::contract::{MAX_ACTIVITY, ShareDirection, ShareRecord};
+use crate::control::ControlPhase;
+
+/// How long a paste-side render waits on the peer's fetch channel
+/// before the paste yields nothing (phase-4 edge cases).
+const FETCH_TIMEOUT_MS: u64 = 2_000;
+
+/// The offer we currently serve to the session peer: only its id is
+/// fetchable — a fetch naming anything else gets `ClipboardGone` (I7,
+/// latest-wins).
+pub(super) struct LiveOffer {
+    /// The session peer it was sent to.
+    peer: DeviceId,
+    /// The session it belongs to.
+    session: u32,
+    /// Its unguessable id.
+    id: u64,
+    /// `(wire format id, byte size)` pairs it advertised.
+    formats: Vec<(u8, u64)>,
+}
+
+/// The session peer's offer placed on the local clipboard.
+struct AppliedOffer {
+    /// Who offered it.
+    peer: DeviceId,
+    /// Its id — fetches name it.
+    id: u64,
+    /// `(wire format id, byte size)` pairs it advertised; renders for
+    /// formats outside this set fail without a fetch.
+    formats: Vec<(u8, u64)>,
+    /// The inlined text payload, kept so a deferred `Text` render
+    /// answers locally without a fetch.
+    text: Option<Vec<u8>>,
+    /// The deferred write's render pump; `None` after an immediate
+    /// write (a text-only offer). Dropping it ends the pump.
+    _pump: Option<net::RenderPump>,
+}
+
+/// A `ClipboardFetch` we sent, waiting for the peer's channel answer.
+struct FetchWait {
+    /// The render ask whose paste is parked.
+    ask: yoink_platform::clipboard::RenderRequest,
+    /// When the ask gives up (engine clock ms).
+    deadline_ms: u64,
+}
+
+/// Clipboard sharing state. The platform object itself stays in
+/// `InputDevices::clipboard`; this holds the session-scoped book-keeping.
+#[derive(Default)]
+pub(super) struct ClipboardSync {
+    /// The peer+session tag we currently sync with — recomputed by
+    /// `reconcile`, which also spots it changing (leg end, floor loss,
+    /// link down).
+    peer: Option<(DeviceId, u32)>,
+    /// Our live offer to `peer`.
+    live: Option<LiveOffer>,
+    /// `peer`'s offer applied locally.
+    applied: Option<AppliedOffer>,
+    /// `(offer_id, format)` → the render ask parked on its bytes.
+    outstanding: HashMap<(u64, u8), FetchWait>,
+}
+
+impl Engine {
+    /// The platform clipboard, or `None` (no input stack, or the
+    /// backend failed to start — sharing is simply off).
+    fn clipboard(&self) -> Option<&dyn Clipboard> {
+        self.input
+            .as_ref()
+            .and_then(|input| input.clipboard.as_deref())
+    }
+
+    /// The peer's `allow_clipboard` setting (default on, spec 4.6).
+    fn allows_clipboard(&self, peer: DeviceId) -> bool {
+        self.settings
+            .per_device
+            .get(&peer.to_hex())
+            .map(|perms| perms.allow_clipboard)
+            .unwrap_or(true)
+    }
+
+    /// Who the clipboard syncs with: the `Remote` target while we
+    /// control, else the floor-holding controller while controlled
+    /// (A3 — at most one peer). Gated on an established session whose
+    /// negotiated caps carry CLIPBOARD, the peer's toggle and
+    /// `sharing_paused`.
+    fn clipboard_peer(&self) -> Option<(DeviceId, u32)> {
+        let control = self.control.as_ref()?;
+        let (peer, session) = match control.phase() {
+            ControlPhase::Remote {
+                target, session, ..
+            } => (target, session),
+            _ => {
+                let holder = control.floor_holder()?;
+                (holder, control.in_leg_session(holder)?)
+            }
+        };
+        if self.settings.sharing_paused || !self.allows_clipboard(peer) {
+            return None;
+        }
+        let session_row = self.sessions.get(&peer)?;
+        if !session_row.capabilities.contains(Capabilities::CLIPBOARD) {
+            return None;
+        }
+        Some((peer, session))
+    }
+
+    /// Recomputes the sync peer (leg end, floor change, link down,
+    /// toggle flip, pause): on a change the old peer's live offer is
+    /// revoked, the applied write's parked asks fail, and fetches for
+    /// the torn-down peer answer `Gone`. Driven by the control tick so
+    /// no transition can be missed.
+    fn reconcile_clipboard(&mut self) {
+        let now = self.clipboard_peer();
+        if self.clipboard_sync.peer == now {
+            return;
+        }
+        if let Some(live) = self.clipboard_sync.live.take() {
+            self.send_control(
+                live.peer,
+                ControlMessage::ClipboardRevoke { offer_id: live.id },
+            );
+        }
+        for (_, wait) in self.clipboard_sync.outstanding.drain() {
+            wait.ask.reply(None);
+        }
+        self.clipboard_sync.applied = None;
+        self.clipboard_sync.peer = now;
+    }
+
+    /// A local clipboard change: offer it to the session peer unless it
+    /// is our own applied write (echo), privacy-flagged, gated, or
+    /// carrying nothing we can express.
+    pub(super) fn on_clipboard_change(
+        &mut self,
+        change: yoink_platform::clipboard::ClipboardChange,
+    ) {
+        // Echo suppression: a write we performed (applying the peer's
+        // offer, or a stale ticket's render) is never offered back.
+        if change.ours {
+            return;
+        }
+        let Some((peer, session)) = self.clipboard_peer() else {
+            return;
+        };
+        let Some(clip) = self.clipboard() else {
+            return;
+        };
+        let read = match clip.read() {
+            Ok(read) => read,
+            Err(_) => return,
+        };
+        // Privacy flags (password managers): never synced (phase-4).
+        if read.excluded {
+            return;
+        }
+        let formats: Vec<(u8, u64)> = read
+            .formats
+            .iter()
+            .map(|(format, size)| (format.wire_id(), *size))
+            .collect();
+        if formats.is_empty() {
+            return;
+        }
+        let offer_id = rand::random();
+        let text = read.text.clone().map(ClipboardText);
+        self.send_control(
+            peer,
+            ControlMessage::ClipboardOffer {
+                offer_id,
+                session,
+                formats: formats.clone(),
+                text,
+            },
+        );
+        self.clipboard_sync.live = Some(LiveOffer {
+            peer,
+            session,
+            id: offer_id,
+            formats: formats.clone(),
+        });
+        self.record_share(ShareDirection::Out, peer, &formats);
+    }
+
+    /// A `ClipboardOffer`/`Revoke`/`Fetch`/`Gone` on the control stream.
+    pub(super) fn on_clipboard_wire(&mut self, peer: DeviceId, msg: ControlMessage) {
+        match msg {
+            ControlMessage::ClipboardOffer {
+                offer_id,
+                session,
+                formats,
+                text,
+            } => self.on_offer(peer, offer_id, session, formats, text),
+            ControlMessage::ClipboardRevoke { offer_id } => {
+                if self
+                    .clipboard_sync
+                    .applied
+                    .as_ref()
+                    .is_some_and(|a| a.id == offer_id)
+                {
+                    self.drop_applied();
+                }
+            }
+            ControlMessage::ClipboardFetch { offer_id, format } => {
+                self.serve_fetch(peer, offer_id, format);
+            }
+            ControlMessage::ClipboardGone { offer_id } => {
+                let dead: Vec<(u64, u8)> = self
+                    .clipboard_sync
+                    .outstanding
+                    .keys()
+                    .filter(|(id, _)| *id == offer_id)
+                    .copied()
+                    .collect();
+                for key in dead {
+                    if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
+                        wait.ask.reply(None);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Applies a peer's offer: inline text writes at once; otherwise a
+    /// deferred write advertises the formats and pastes fetch. Replaces
+    /// the previously applied offer (latest-wins).
+    fn on_offer(
+        &mut self,
+        peer: DeviceId,
+        offer_id: u64,
+        session: u32,
+        formats: Vec<(u8, u64)>,
+        text: Option<ClipboardText>,
+    ) {
+        // Only the current sync peer, only its live session's tag.
+        if self.clipboard_peer() != Some((peer, session)) {
+            return;
+        }
+        let local: Vec<ClipboardFormat> = formats
+            .iter()
+            .filter_map(|(id, _)| ClipboardFormat::from_wire_id(*id))
+            .collect();
+        if local.is_empty() {
+            return;
+        }
+        let text = text.map(|t| t.0);
+        let Some(clip) = self.clipboard() else {
+            return;
+        };
+        // A text-only offer writes its payload at once — no deferred
+        // formats to render.
+        if local == [ClipboardFormat::Text]
+            && let Some(text) = text.clone()
+        {
+            if clip
+                .write(ClipboardWrite {
+                    formats: vec![(ClipboardFormat::Text, text.into_bytes())],
+                })
+                .is_err()
+            {
+                return;
+            }
+            self.drop_applied();
+            self.clipboard_sync.applied = Some(AppliedOffer {
+                peer,
+                id: offer_id,
+                formats,
+                text: None,
+                _pump: None,
+            });
+            self.record_share(ShareDirection::In, peer, &self.applied_formats());
+            return;
+        }
+        let Ok((ticket, _seq)) = clip.write_deferred(local.clone()) else {
+            return;
+        };
+        self.drop_applied();
+        let pump = net::spawn_render_pump(ticket, self.net_tx.clone());
+        self.clipboard_sync.applied = Some(AppliedOffer {
+            peer,
+            id: offer_id,
+            formats: formats.clone(),
+            text: text.map(|t| t.into_bytes()),
+            _pump: Some(pump),
+        });
+        self.record_share(ShareDirection::In, peer, &formats);
+    }
+
+    /// `applied`'s formats for the activity record — kept a helper so
+    /// the borrow ends before `record_share` mutates.
+    fn applied_formats(&self) -> Vec<(u8, u64)> {
+        self.clipboard_sync
+            .applied
+            .as_ref()
+            .map(|a| a.formats.clone())
+            .unwrap_or_default()
+    }
+
+    /// Clears the applied offer: the pump ends, parked asks fail.
+    fn drop_applied(&mut self) {
+        self.clipboard_sync.applied = None;
+        let dead: Vec<(u64, u8)> = self.clipboard_sync.outstanding.keys().copied().collect();
+        for key in dead {
+            if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
+                wait.ask.reply(None);
+            }
+        }
+    }
+
+    /// Answers a peer's `ClipboardFetch`: only for the live offer and
+    /// only an advertised format (I7) — the payload rides a
+    /// `clipboard` channel back to the fetcher.
+    fn serve_fetch(&mut self, peer: DeviceId, offer_id: u64, format: u8) {
+        let live = self.clipboard_sync.live.as_ref();
+        let serve = live.is_some_and(|live| {
+            live.peer == peer
+                && live.id == offer_id
+                && live.formats.iter().any(|(id, _)| *id == format)
+                && self.clipboard_peer() == Some((peer, live.session))
+        });
+        let Some(fmt) = ClipboardFormat::from_wire_id(format) else {
+            self.send_control(peer, ControlMessage::ClipboardGone { offer_id });
+            return;
+        };
+        if !serve {
+            self.send_control(peer, ControlMessage::ClipboardGone { offer_id });
+            return;
+        }
+        let payload = self.clipboard().and_then(|clip| clip.read_format(fmt).ok());
+        let Some(conn) = self.links.get(&peer).cloned() else {
+            return;
+        };
+        let Some(hello) = self.local_hello() else {
+            return;
+        };
+        tokio::spawn(net::clipboard_opener(
+            conn, hello, offer_id, format, payload,
+        ));
+    }
+
+    /// A paste of a deferred format asked for its bytes: `Text` answers
+    /// from the inlined payload; anything else fetches from the
+    /// offering peer, parked until the answer or [`FETCH_TIMEOUT_MS`].
+    pub(super) fn on_clipboard_render(&mut self, ask: yoink_platform::clipboard::RenderRequest) {
+        let format = ask.format;
+        let Some(applied) = self.clipboard_sync.applied.as_ref() else {
+            ask.reply(None);
+            return;
+        };
+        let advertised = applied
+            .formats
+            .iter()
+            .any(|(id, _)| ClipboardFormat::from_wire_id(*id) == Some(format));
+        if !advertised {
+            ask.reply(None);
+            return;
+        }
+        if format == ClipboardFormat::Text
+            && let Some(text) = &applied.text
+        {
+            ask.reply(Some(text.clone()));
+            return;
+        }
+        // The session peer is still the sync peer — reconcile runs on
+        // the same tick cadence, so a torn-down leg has no applied
+        // offer left.
+        let (peer, offer_id) = (applied.peer, applied.id);
+        self.send_control(
+            peer,
+            ControlMessage::ClipboardFetch {
+                offer_id,
+                format: format.wire_id(),
+            },
+        );
+        let deadline = self.clock.now_ms() + FETCH_TIMEOUT_MS;
+        self.clipboard_sync.outstanding.insert(
+            (offer_id, format.wire_id()),
+            FetchWait {
+                ask,
+                deadline_ms: deadline,
+            },
+        );
+    }
+
+    /// The offerer's fetch channel answered (or failed to): the parked
+    /// render ask gets its bytes or `None`.
+    pub(super) fn on_clipboard_fetch_done(
+        &mut self,
+        peer: DeviceId,
+        offer_id: u64,
+        format: u8,
+        result: Option<Vec<u8>>,
+    ) {
+        let Some(applied) = self.clipboard_sync.applied.as_ref() else {
+            return;
+        };
+        if applied.peer != peer {
+            return;
+        }
+        if let Some(wait) = self.clipboard_sync.outstanding.remove(&(offer_id, format)) {
+            wait.ask.reply(result);
+        }
+    }
+
+    /// The control tick's clipboard work: recompute the sync peer, then
+    /// fail renders whose fetch outlived [`FETCH_TIMEOUT_MS`].
+    pub(super) fn clipboard_tick(&mut self) {
+        self.reconcile_clipboard();
+        let now = self.clock.now_ms();
+        let due: Vec<(u64, u8)> = self
+            .clipboard_sync
+            .outstanding
+            .iter()
+            .filter(|(_, wait)| wait.deadline_ms <= now)
+            .map(|(key, _)| *key)
+            .collect();
+        for key in due {
+            if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
+                wait.ask.reply(None);
+            }
+        }
+    }
+
+    /// Records one share in the activity feed (I6: ids and sizes only).
+    fn record_share(&mut self, direction: ShareDirection, peer: DeviceId, formats: &[(u8, u64)]) {
+        self.view.activity.insert(
+            0,
+            ShareRecord {
+                direction,
+                peer,
+                formats: formats.iter().map(|(id, _)| *id).collect(),
+                total_bytes: formats.iter().map(|(_, size)| *size).sum(),
+                at_ms: self.clock.now_ms(),
+            },
+        );
+        self.view.activity.truncate(MAX_ACTIVITY);
+        self.dirty = true;
+    }
+}

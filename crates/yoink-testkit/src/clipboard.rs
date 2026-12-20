@@ -104,6 +104,20 @@ impl FakeClipboard {
             .excluded = true;
     }
 
+    /// A privacy-flagged copy: the flag lands atomically with the
+    /// content, so a `read` racing later copies still reports the flag
+    /// the way the OS's per-content privacy format does.
+    pub fn copy_excluded(&self, formats: Vec<(ClipboardFormat, Vec<u8>)>) {
+        let seq = {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            state.seq += 1;
+            state.excluded = true;
+            state.contents = Contents::Set { formats };
+            state.seq
+        };
+        let _ = self.changes.try_send(ClipboardChange { seq, ours: false });
+    }
+
     /// Simulates an app pasting `format`: returns the payload for an
     /// immediate write; for a deferred write it asks the live ticket
     /// and returns whatever the engine's consumer supplied (`None`

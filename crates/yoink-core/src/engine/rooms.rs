@@ -794,20 +794,26 @@ impl Engine {
                     session.capabilities = capabilities;
                 }
                 // Phase-3 §1.1: an INPUT-capable peer may open an input
-                // channel on this connection at any time; the acceptor
-                // (started now that the control stream is consumed) and
-                // the datagram reader live for the connection's life.
-                if capabilities.contains(Capabilities::INPUT)
+                // channel on this connection at any time; phase-4 adds
+                // clipboard-fetch channels on the same link. One
+                // dispatcher accepts every stream (two accept loops
+                // would race `accept_bi` and eat each other's streams);
+                // it is started now that the control stream is
+                // consumed. The datagram reader rides INPUT too.
+                if (capabilities.contains(Capabilities::INPUT)
+                    || capabilities.contains(Capabilities::CLIPBOARD))
                     && self.admit_input_peer(peer)
                     && let Some(conn) = self.links.get(&peer).cloned()
                     && let Some(hello) = self.local_hello()
                 {
-                    tokio::spawn(net::input_acceptor(
+                    tokio::spawn(net::channel_acceptor(
                         conn.clone(),
                         hello,
                         self.net_tx.clone(),
                     ));
-                    tokio::spawn(net::motion_reader(conn, self.net_tx.clone()));
+                    if capabilities.contains(Capabilities::INPUT) {
+                        tokio::spawn(net::motion_reader(conn, self.net_tx.clone()));
+                    }
                 }
                 // A crossing that dialed this member link waited for it.
                 self.open_awaited_input(peer);
@@ -881,6 +887,12 @@ impl Engine {
                     }
                     ControlMessage::LayoutAck { revision } => {
                         self.on_layout_ack(peer, revision);
+                    }
+                    msg @ (ControlMessage::ClipboardOffer { .. }
+                    | ControlMessage::ClipboardRevoke { .. }
+                    | ControlMessage::ClipboardFetch { .. }
+                    | ControlMessage::ClipboardGone { .. }) => {
+                        self.on_clipboard_wire(peer, msg);
                     }
                     msg => {
                         if let Some(room) = &mut self.room {
@@ -1007,6 +1019,20 @@ impl Engine {
             NetEvent::SystemEvent(event) => self.on_session_event(event),
             NetEvent::LocalDisplays(result) => self.on_local_displays(result),
             NetEvent::DiscoveryChanged => self.refresh_discovered(),
+            NetEvent::ClipboardChanged(change) => self.on_clipboard_change(change),
+            NetEvent::ClipboardRender(ask) => self.on_clipboard_render(ask),
+            NetEvent::ClipboardFetchDone {
+                peer,
+                stable_id,
+                offer_id,
+                format,
+                result,
+            } => {
+                if !self.is_current(&peer, stable_id) {
+                    return;
+                }
+                self.on_clipboard_fetch_done(peer, offer_id, format, result);
+            }
         }
     }
 
@@ -1020,7 +1046,7 @@ impl Engine {
     }
 
     /// Whether `stable_id` is the peer's canonical connection.
-    fn is_current(&self, peer: &DeviceId, stable_id: usize) -> bool {
+    pub(super) fn is_current(&self, peer: &DeviceId, stable_id: usize) -> bool {
         self.links.get(peer).map(PeerConnection::stable_id) == Some(stable_id)
     }
 
@@ -1717,7 +1743,7 @@ impl Engine {
     /// room. The link is closed instead, which goes through the normal
     /// disconnect; the member reconnects and the rejoin resends the
     /// current state.
-    fn send_control(&mut self, to: DeviceId, msg: ControlMessage) {
+    pub(super) fn send_control(&mut self, to: DeviceId, msg: ControlMessage) {
         #[cfg(any(test, feature = "test-hooks"))]
         {
             if self.silenced.contains(&to) {
