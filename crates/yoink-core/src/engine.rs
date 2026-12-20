@@ -756,6 +756,13 @@ impl Engine {
                     input.overlay.set_placement(placement);
                 }
             }
+            Command::SetClipboardMaxBytes(bytes) => {
+                let clamped = bytes.clamp(
+                    crate::contract::CLIPBOARD_LIMIT_MIN_MIB << 20,
+                    crate::contract::CLIPBOARD_LIMIT_MAX_MIB << 20,
+                );
+                self.update_settings(|s| s.clipboard_max_bytes = clamped);
+            }
             // A runtime toggle: §1.10 suppresses edge crossings while
             // the cursor is locked.
             Command::SetCursorLocked(locked) => {
@@ -880,6 +887,8 @@ impl Engine {
             Notice::ControlRefused { .. }
                 | Notice::ControlBusy { .. }
                 | Notice::InputBlocked { .. }
+                // An over-cap copy burst says it once per 6 s banner.
+                | Notice::ClipboardTooLarge { .. }
         );
         if control && notices.contains(&notice) {
             return;
@@ -994,6 +1003,7 @@ impl Engine {
             lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
             minimap_placement: self.settings.minimap_placement,
             per_device,
+            clipboard_max_bytes: self.settings.clipboard_max_bytes,
         };
         // Phase-3 §1.14: capture and injection are unavailable in a
         // remote session, so the flag mirrors the platform probe.
@@ -1081,6 +1091,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetPanicHotkey(_) => "SetPanicHotkey",
         Command::SetLockCursorHotkey(_) => "SetLockCursorHotkey",
         Command::SetMinimapPlacement(_) => "SetMinimapPlacement",
+        Command::SetClipboardMaxBytes(_) => "SetClipboardMaxBytes",
         Command::SetCursorLocked(_) => "SetCursorLocked",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         Command::ReplaceLayout { .. } => "ReplaceLayout",
@@ -1139,6 +1150,7 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::RemoteSessionUnsupported => "RemoteSessionUnsupported",
         Notice::FloorChanged { .. } => "FloorChanged",
         Notice::FloorRegained { .. } => "FloorRegained",
+        Notice::ClipboardTooLarge { .. } => "ClipboardTooLarge",
     }
 }
 
@@ -4713,6 +4725,63 @@ mod tests {
         b.wait(|s| s.control == ControlState::Local);
         std::thread::sleep(Duration::from_millis(600));
         assert_eq!(paste.join().unwrap(), None);
+    }
+
+    /// P4-T5: a copy advertising more than `clipboard_max_bytes` is
+    /// never offered — the controller hears `ClipboardTooLarge` once
+    /// while that banner is up, and the target's clipboard never
+    /// moves. `SetClipboardMaxBytes` clamps into 1–256 MiB.
+    #[test]
+    fn over_cap_copy_notifies_once_per_burst() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        // The command clamps: 0 lands as the 1 MiB floor.
+        a.send(Command::SetClipboardMaxBytes(0));
+        wait_for(|| (a.snap().settings.clipboard_max_bytes == (1 << 20)).then_some(()));
+
+        let big = vec![0x55; (1 << 20) + 8];
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, big.clone())]);
+        let notice = wait_for(|| {
+            drain(&a.events).into_iter().find_map(|e| match e {
+                Event::Notice(n @ Notice::ClipboardTooLarge { .. }) => Some(n),
+                _ => None,
+            })
+        });
+        match notice {
+            Notice::ClipboardTooLarge { peer_name, cap } => {
+                assert_eq!(cap, 1 << 20);
+                assert!(!peer_name.is_empty());
+            }
+            _ => unreachable!("find_map only yields ClipboardTooLarge"),
+        }
+
+        // Never offered — b's clipboard stays empty and no share was
+        // recorded on either end.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(b.input().clipboard.seq(), 0);
+        assert!(b.snap().activity.is_empty());
+        assert!(a.snap().activity.is_empty());
+
+        // An identical copy while that banner is still up raises
+        // nothing new — a burst never stacks toasts.
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, big)]);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(
+            drain(&a.events)
+                .iter()
+                .all(|e| !matches!(e, Event::Notice(Notice::ClipboardTooLarge { .. })))
+        );
+
+        // Above the limit clamps down to 256 MiB.
+        a.send(Command::SetClipboardMaxBytes(999 << 20));
+        wait_for(|| (a.snap().settings.clipboard_max_bytes == (256 << 20)).then_some(()));
     }
 
     /// ADR 0011 end to end: a second controller joins the same target

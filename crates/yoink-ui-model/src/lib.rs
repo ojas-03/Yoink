@@ -42,11 +42,12 @@ pub use rooms_vm::{
 // `yoink-app` must not name `yoink-layout` (or `yoink-proto`): the types
 // the editor's paint data exposes come through here.
 pub use roster_vm::{
-    ControlChip, MemberRow, NoticeBanner, RoomScreenViewModel, Severity, control_chips,
+    ControlChip, MemberRow, NoticeBanner, RoomScreenViewModel, Severity, ShareRow, control_chips,
     notice_banners, notice_severity, render_notice_text,
 };
 pub use settings_vm::{
     HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
+    parse_clipboard_limit_mib,
 };
 pub use yoink_layout::{
     DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId, Side,

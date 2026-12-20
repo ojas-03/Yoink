@@ -112,6 +112,30 @@ impl YoinkView {
                 "Type a combination such as ctrl+alt+shift+h, using ctrl, alt, shift or win plus one key.",
             ));
 
+        let clipboard = card("Clipboard")
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap(space(theme::SPACE_2))
+                    .child(
+                        field("Share limit (MB)", self.clipboard_cap_input.clone())
+                            .w(space(120.0)),
+                    )
+                    .child(
+                        Button::new("save-clipboard-cap", "Save").on_press(cx.listener(
+                            |this, _: &(), _, cx| this.save_clipboard_cap(cx),
+                        )),
+                    ),
+            )
+            .child(muted(format!(
+                "Copies larger than {} MB stay on this PC — a paste on another PC never waits for what cannot arrive. 1–256.",
+                vm.clipboard_max_mib
+            )))
+            .when_some(self.clipboard_cap_error.clone(), |card, error| {
+                card.child(error_text(error))
+            });
+
         let mut devices = card("Paired devices");
         if vm.trusted_devices.is_empty() {
             devices = devices.child(muted(
@@ -127,6 +151,7 @@ impl YoinkView {
             .child(name)
             .child(sharing)
             .child(input)
+            .child(clipboard)
             .child(devices)
             .into_any_element()
     }

@@ -53,6 +53,7 @@ pub(crate) fn snapshot() -> Snapshot {
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
+            clipboard_max_bytes: yoink_core::DEFAULT_CLIPBOARD_MAX_BYTES,
         },
     }
 }

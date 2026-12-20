@@ -271,6 +271,10 @@ pub(crate) struct YoinkView {
     lock_hotkey_input: Entity<TextInput>,
     /// Why the typed hotkey was refused, per [`HotkeyField::ALL`] slot.
     hotkey_errors: [Option<String>; 2],
+    /// Settings: the clipboard size cap field (MiB).
+    pub(crate) clipboard_cap_input: Entity<TextInput>,
+    /// Why the typed cap was refused.
+    pub(crate) clipboard_cap_error: Option<String>,
     /// The quit sequence.
     pub(crate) quit: QuitFlow,
     /// Quits anyway if leaving the room takes too long.
@@ -352,6 +356,7 @@ impl YoinkView {
         };
         let panic_hotkey_input = hotkey_input(Hotkey::DEFAULT_PANIC, cx);
         let lock_hotkey_input = hotkey_input(Hotkey::DEFAULT_LOCK_CURSOR, cx);
+        let clipboard_cap_input = cx.new(|cx| TextInput::new(cx, "32", 3, CharFilter::Digits));
         let subscriptions = vec![
             cx.subscribe(
                 &room_name_input,
@@ -389,6 +394,17 @@ impl YoinkView {
             }),
             Self::subscribe_hotkey(&panic_hotkey_input, HotkeyField::Panic, cx),
             Self::subscribe_hotkey(&lock_hotkey_input, HotkeyField::LockCursor, cx),
+            cx.subscribe(
+                &clipboard_cap_input,
+                |this, _, event: &TextInputEvent, cx| match event {
+                    TextInputEvent::Changed => {
+                        if this.clipboard_cap_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    TextInputEvent::Submitted => this.save_clipboard_cap(cx),
+                },
+            ),
         ];
 
         let focus_handle = cx.focus_handle();
@@ -429,6 +445,8 @@ impl YoinkView {
             panic_hotkey_input,
             lock_hotkey_input,
             hotkey_errors: [None, None],
+            clipboard_cap_input,
+            clipboard_cap_error: None,
             quit: QuitFlow::default(),
             quit_timer: None,
             tray_menu: None,
@@ -780,6 +798,24 @@ impl YoinkView {
                     .update(cx, |input, cx| input.set_text(&canonical, cx));
             }
             Err(message) => *self.hotkey_error(field) = Some(message),
+        }
+        cx.notify();
+    }
+
+    /// Settings: "Save" next to the clipboard cap field, or Enter in
+    /// it. Non-numeric text shows an error and is not sent; the number
+    /// clamps to 1–256 MiB and shows what took (phase-4 P4-T5).
+    pub(crate) fn save_clipboard_cap(&mut self, cx: &mut Context<Self>) {
+        let text = self.clipboard_cap_input.read(cx).text().to_owned();
+        match yoink_ui_model::parse_clipboard_limit_mib(&text) {
+            Ok(bytes) => {
+                self.clipboard_cap_error = None;
+                self.core.send(Command::SetClipboardMaxBytes(bytes));
+                let mib = (bytes >> 20).to_string();
+                self.clipboard_cap_input
+                    .update(cx, |input, cx| input.set_text(&mib, cx));
+            }
+            Err(message) => self.clipboard_cap_error = Some(message),
         }
         cx.notify();
     }

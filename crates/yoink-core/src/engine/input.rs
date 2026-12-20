@@ -56,13 +56,13 @@ pub(super) struct Strip {
 /// inside the room machine and `per_device` is stored hex-keyed, so a
 /// context call rebuilds them.
 #[derive(Default)]
-struct ControlOwned {
+pub(super) struct ControlOwned {
     /// Online roster members (I9 check 2).
     online: BTreeSet<DeviceId>,
     /// `Settings::per_device` keyed by device id (I9 check 4).
     per_device: BTreeMap<DeviceId, DevicePermissions>,
     /// Display names for notices and the badge.
-    names: BTreeMap<DeviceId, String>,
+    pub(super) names: BTreeMap<DeviceId, String>,
 }
 
 /// The session tag of the leg the machine holds with `peer` in channel
@@ -194,7 +194,7 @@ impl Engine {
     }
 
     /// The owned pieces of [`ControlInputs`].
-    fn control_owned(&self) -> ControlOwned {
+    pub(super) fn control_owned(&self) -> ControlOwned {
         let mut owned = ControlOwned::default();
         // Paired devices first, so a notice about one that already left
         // the room still names it; the roster's names win.
