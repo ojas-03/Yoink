@@ -35,13 +35,19 @@ fn main() -> anyhow::Result<()> {
     app::run(core, instance, launch.window_title)
 }
 
-/// Diagnostics (spec 4.4): events matching `YOINK_LOG` — `yoink=debug`
-/// plus warnings elsewhere by default — append to `logs\yoink.log`
-/// under the local data dir. A previous run's log past the cap is
-/// rolled to `yoink.prev.log` first; a log that cannot be opened leaves
+/// Diagnostics (spec 4.4): events matching `YOINK_LOG` append to
+/// `logs\yoink.log` under the local data dir. Release builds log
+/// nothing without the variable — a shipped exe leaves no files a
+/// user never asked for; dev builds default to `yoink=debug` plus
+/// warnings elsewhere. A previous run's log past the cap is rolled
+/// to `yoink.prev.log` first; a log that cannot be opened leaves
 /// logging off and the app runs regardless.
 fn init_logging(paths: &AppPaths) {
-    let filter = std::env::var("YOINK_LOG").unwrap_or_else(|_| "yoink=debug,warn".to_string());
+    let filter = match std::env::var("YOINK_LOG") {
+        Ok(f) => f,
+        Err(_) if cfg!(debug_assertions) => "yoink=debug,warn".to_string(),
+        Err(_) => return,
+    };
     let dir = paths.local_data_dir.join("logs");
     let log = dir.join("yoink.log");
     const LOG_CAP_BYTES: u64 = 8 * 1024 * 1024;

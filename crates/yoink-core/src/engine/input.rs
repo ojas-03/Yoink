@@ -524,6 +524,16 @@ impl Engine {
                 }
                 ControlAction::ShowCursorAt(at) => {
                     if let Some(input) = &mut self.input {
+                        // The machine can fold buffered pushes past the
+                        // union; a restore must land on a real monitor.
+                        let at = self
+                            .identity
+                            .as_ref()
+                            .and_then(|id| {
+                                self.layout.displays().get(&layout_device(id.device_id()))
+                            })
+                            .and_then(|monitors| clamp_to_union(monitors, at))
+                            .unwrap_or(at);
                         match input.cursor.show_at(at) {
                             // The cursor is at `at` now: the `InjectLocal`
                             // that follows must release buttons there, not

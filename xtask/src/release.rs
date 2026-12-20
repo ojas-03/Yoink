@@ -47,6 +47,10 @@ pub enum ReleaseError {
     /// `mt.exe` was not found or failed to stamp the manifest.
     #[error("manifest stamping failed: {0}")]
     Manifest(String),
+    /// `signtool.exe` was asked for (`YOINK_SIGN_*` set) but missing or
+    /// refused the signature.
+    #[error("signing failed: {0}")]
+    Sign(String),
     /// Reading an input or writing an output failed.
     #[error("{}: {source}", path.display())]
     Io {
@@ -84,6 +88,7 @@ pub fn run_release(args: impl IntoIterator<Item = String>) -> Result<(), Release
         std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from);
     let exe = target.join("release").join(EXE);
     stamp_manifest(&exe, root)?;
+    sign_exe(&exe)?;
     let zip = package(&version, &exe, root, &root.join("dist"))?;
     println!("=== wrote {} and {SUMS}", zip.display());
     Ok(())
@@ -120,21 +125,72 @@ fn stamp_manifest(exe: &Path, root: &Path) -> Result<(), ReleaseError> {
     Ok(())
 }
 
+/// Signs the exe when the owner points at a certificate —
+/// `YOINK_SIGN_CERT` (a thumbprint in the current user's cert store) or
+/// `YOINK_SIGN_PFX` (a `.pfx` path, `YOINK_SIGN_PASSWORD` if it needs
+/// one). Unsigned builds are the default: a self-signed exe gains no
+/// SmartScreen trust, so signing is opt-in until a real code-signing
+/// certificate exists. The timestamp counter-signature keeps the
+/// signature valid past the certificate's own expiry.
+fn sign_exe(exe: &Path) -> Result<(), ReleaseError> {
+    let cert = std::env::var_os("YOINK_SIGN_CERT");
+    let pfx = std::env::var_os("YOINK_SIGN_PFX");
+    if cert.is_none() && pfx.is_none() {
+        return Ok(());
+    }
+    let tool = find_sdk_tool("signtool.exe").ok_or_else(|| {
+        ReleaseError::Sign("signtool.exe not found (install a Windows SDK)".to_string())
+    })?;
+    let mut cmd = Command::new(&tool);
+    cmd.arg("sign")
+        .arg("/fd")
+        .arg("SHA256")
+        .arg("/tr")
+        .arg("http://timestamp.digicert.com")
+        .arg("/td")
+        .arg("SHA256");
+    if let Some(thumbprint) = cert {
+        cmd.arg("/sha1").arg(thumbprint);
+    }
+    if let Some(path) = pfx {
+        cmd.arg("/f").arg(path);
+        if let Ok(password) = std::env::var("YOINK_SIGN_PASSWORD") {
+            cmd.arg("/p").arg(password);
+        }
+    }
+    println!("=== sign: {}", tool.display());
+    let status = cmd
+        .arg(exe)
+        .status()
+        .map_err(|e| ReleaseError::Sign(e.to_string()))?;
+    if !status.success() {
+        return Err(ReleaseError::Sign(status.to_string()));
+    }
+    Ok(())
+}
+
 /// Finds `mt.exe`: on `PATH` first, then the newest Windows SDK under
 /// `Program Files (x86)/Windows Kits/10/bin/<ver>/x64/`.
 fn find_mt() -> Option<PathBuf> {
-    if Command::new("mt.exe")
-        .arg("-?")
+    find_sdk_tool("mt.exe")
+}
+
+/// Finds an SDK tool (`mt.exe`, `signtool.exe`): on `PATH` first, then
+/// the newest Windows SDK under `Program Files (x86)/Windows
+/// Kits/10/bin/<ver>/x64/`.
+fn find_sdk_tool(name: &str) -> Option<PathBuf> {
+    if Command::new(name)
+        .arg("/?")
         .output()
         .is_ok_and(|o| o.status.success())
     {
-        return Some(PathBuf::from("mt.exe"));
+        return Some(PathBuf::from(name));
     }
     let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
     let mut hits: Vec<PathBuf> = std::fs::read_dir(&kits)
         .ok()?
         .flatten()
-        .map(|e| e.path().join("x64").join("mt.exe"))
+        .map(|e| e.path().join("x64").join(name))
         .filter(|p| p.exists())
         .collect();
     hits.sort_unstable_by_key(|a| std::cmp::Reverse(sdk_key(a)));

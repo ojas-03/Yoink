@@ -4435,9 +4435,9 @@ mod tests {
                 .any(|d| d.lit && d.device == layout_device(b_id))
         }));
 
-        // `c`'s motion injects nothing: it lands as a labelled sprite
-        // at its position on `b`'s overlay. The holder `a` draws
-        // nothing — it drives the real cursor and the badge names it.
+        // `c`'s motion injects nothing and draws nothing (alpha-11:
+        // controlled screens show no remote-cursor sprites — the badge
+        // names the holder, the strip marks whose cursor is whose).
         let before = b.input().injector.injected().len();
         c.input()
             .capture
@@ -4445,20 +4445,8 @@ mod tests {
                 dx: 10,
                 dy: 0,
             }));
-        wait_for(|| {
-            b.input()
-                .overlay
-                .guests()
-                .last()
-                .is_some_and(|set| {
-                    let guest = set.iter().find(|g| g.device == layout_device(c.id()));
-                    set.len() == 1
-                        && guest.is_some_and(|g| {
-                            !g.floor && g.x == 2510 && g.y == 300 && !g.name.is_empty()
-                        })
-                })
-                .then_some(())
-        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(b.input().overlay.guests().iter().all(|set| set.is_empty()));
         // A guest's key never reaches the injector either.
         c.input()
             .capture
@@ -4483,8 +4471,8 @@ mod tests {
                 .then_some(())
         });
 
-        // `c` backs out: its leg and sprite end; `a` keeps driving the
-        // real cursor with no label sprite of its own.
+        // `c` backs out: its leg ends; `a` keeps driving the real
+        // cursor with no label sprite of its own.
         c.input().capture.push_event(CaptureEvent::PanicHotkey);
         c.wait(|s| s.control == ControlState::Local);
         wait_for(|| {

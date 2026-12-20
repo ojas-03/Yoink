@@ -1069,9 +1069,18 @@ impl ControlMachine {
             },
             // Absolute positions are the edge trigger's input, not the
             // machine's; `vpos` is driven by raw deltas only. The last
-            // physical position is remembered for cursor restores.
+            // physical position is remembered for cursor restores — but
+            // only while the cursor is up: `HideCursor` parks the OS
+            // cursor and its `SetCursorPos` (plus physical drift from
+            // the park point) reports real `MouseMove`s, so a hidden
+            // cursor's positions would seed a restore with the park
+            // spot instead of the hand's spot.
             InputEvent::MouseMove { x, y } => {
-                self.local_pos = Some(PxPoint { x, y });
+                let cursor_hidden =
+                    self.controlled.is_empty() && !matches!(self.phase, ControlPhase::Local);
+                if !cursor_hidden {
+                    self.local_pos = Some(PxPoint { x, y });
+                }
                 Vec::new()
             }
         }
@@ -1639,27 +1648,14 @@ impl ControlMachine {
             .collect()
     }
 
-    /// The guest-sprite set as one `SyncGuests` action: every guest leg
-    /// gets a labelled, colour-keyed sprite at its last position. The
-    /// floor holder draws nothing — it drives the real cursor and the
-    /// "Controlled by" badge already names it (alpha finding: a second
-    /// label riding the cursor read as a stray overlay on the
-    /// controlled screen). The local holder draws nothing either.
-    fn sync_guests(&self, ctx: &ControlInputs<'_>) -> ControlAction {
-        let guests = self
-            .controlled
-            .iter()
-            .filter(|(peer, _)| self.floor.holder != FloorHolder::Leg(**peer))
-            .map(|(peer, leg)| yoink_platform::GuestSprite {
-                device: layout_device(*peer),
-                name: ctx.peer_name(peer),
-                color: yoink_platform::guest_color(&layout_device(*peer)),
-                x: leg.pos.x,
-                y: leg.pos.y,
-                floor: false,
-            })
-            .collect();
-        ControlAction::SyncGuests(guests)
+    /// The guest-sprite set as one `SyncGuests` action. The controlled
+    /// screen draws no remote-cursor sprites at all (alpha-11 owner
+    /// decision): the "Controlled by" badge names the holder, a guest
+    /// leg that doesn't inject has nothing to show, and the invader's
+    /// own screen already carries the where-is-my-cursor strip. The
+    /// action still goes out — an empty set retires stale sprites.
+    fn sync_guests(&self, _ctx: &ControlInputs<'_>) -> ControlAction {
+        ControlAction::SyncGuests(Vec::new())
     }
 
     /// The badge text while in-legs live: the floor holder's name
@@ -2088,19 +2084,23 @@ impl ControlMachine {
         actions
     }
 
-    /// Ends an unanswered `Enter`: the buffered hand-motion is dropped
-    /// and the hidden cursor reappears where it actually is — the
-    /// capture kept tracking it under `Observe` while it was hidden.
-    /// While an in-leg lives the cursor was never hidden and the
-    /// `Enter`'s swallow releases instead (ADR 0013).
+    /// Ends an unanswered `Enter`: the hidden cursor reappears where
+    /// the hand went — the last physical position plus the buffered
+    /// push, the same fold the grant applies to `vpos`. A refusal while
+    /// pushing an edge drops the cursor on that edge, not at the park
+    /// point. While an in-leg lives the cursor was never hidden and
+    /// the `Enter`'s swallow releases instead (ADR 0013).
     fn cancel_entering(&mut self) -> Vec<ControlAction> {
+        let at = self.local_pos.unwrap_or(self.home);
+        let at = PxPoint {
+            x: at.x.saturating_add(self.enter_sum.dx),
+            y: at.y.saturating_add(self.enter_sum.dy),
+        };
         self.enter_sum = PxVector::default();
         if !self.controlled.is_empty() {
             return vec![ControlAction::SetCapture(CaptureMode::Observe)];
         }
-        vec![ControlAction::ShowCursorAt(
-            self.local_pos.unwrap_or(self.home),
-        )]
+        vec![ControlAction::ShowCursorAt(at)]
     }
 
     /// The local cursor's home position after the last `ControlledBy`
@@ -3859,6 +3859,53 @@ mod tests {
         assert_eq!(m.phase(), ControlPhase::Local);
     }
 
+    /// A refused `Enter` re-shows the cursor where the hand went —
+    /// the last physical position plus the push it kept making while
+    /// hidden — never the park point `HideCursor` moved the OS cursor
+    /// to (alpha-11: a refusal snapped the cursor to mid-screen
+    /// because the park's `SetCursorPos` reached the hook as a real
+    /// `MouseMove` and overwrote `local_pos`).
+    #[test]
+    fn refused_enter_restores_pushed_position_ignoring_park_move() {
+        let env = Env::new();
+        let mut m = machine();
+        // The physical cursor is at the left edge when the attempt
+        // starts; `home` is that same point.
+        m.on_local_input(InputEvent::MouseMove { x: 0, y: 400 }, 90, &env.inputs());
+        m.on_crossing(
+            device(2),
+            PxPoint { x: 2002, y: 400 },
+            PxPoint { x: 0, y: 400 },
+            100,
+        );
+        // While hidden the park's `SetCursorPos` reports a `MouseMove`
+        // mid-screen — it must not seed the restore — and the hand
+        // keeps pushing toward the refused side.
+        m.on_local_input(InputEvent::MouseMove { x: 960, y: 540 }, 110, &env.inputs());
+        m.on_local_input(
+            InputEvent::MouseDelta { dx: -80, dy: 0 },
+            120,
+            &env.inputs(),
+        );
+        let actions = feed(
+            &mut m,
+            device(2),
+            &InputMessage::EnterAnswer {
+                session: 1,
+                answer: EnterAnswer::Refused(Refusal::NotPermitted),
+            },
+            200,
+            &env.inputs(),
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(
+            actions.iter().any(
+                |a| matches!(a, ControlAction::ShowCursorAt(p) if *p == PxPoint { x: -80, y: 400 })
+            ),
+            "{actions:?}"
+        );
+    }
+
     // --- Remote: motion, keys, hops, return --------------------------
 
     #[test]
@@ -5509,13 +5556,11 @@ mod tests {
                 (device(3), false, Some(device(2))),
             ]
         );
-        // Only the guest draws a sprite: the holder drives the real
-        // cursor and the badge already names it.
+        // No sprites draw on the controlled screen (alpha-11): the
+        // badge names the holder and a guest leg has nothing to show.
         let sets = sprite_sets(&actions);
         assert_eq!(sets.len(), 1);
-        assert_eq!(sets[0].len(), 1);
-        assert_eq!(sets[0][0].device, layout_device(device(3)));
-        assert!(!sets[0][0].floor);
+        assert!(sets[0].is_empty());
     }
 
     #[test]
@@ -5773,7 +5818,7 @@ mod tests {
     }
 
     #[test]
-    fn guest_motion_moves_its_sprite_without_the_floor() {
+    fn guest_motion_moves_no_floor_no_inject() {
         let env = Env::new();
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
@@ -5785,7 +5830,8 @@ mod tests {
             &env.inputs(),
         );
         // Device 3 moves inside the hold window: no floor, no inject —
-        // just a sprite update carrying its new position and name.
+        // just a (now empty) sprite-set sync (alpha-11: controlled
+        // screens draw no remote-cursor sprites).
         let actions = m.on_motion(
             device(3),
             MotionDatagram::new(77, 1, 300, 300),
@@ -5793,19 +5839,7 @@ mod tests {
             &env.inputs(),
         );
         assert_eq!(m.floor_holder(), Some(device(2)));
-        assert_eq!(
-            actions,
-            vec![ControlAction::SyncGuests(vec![
-                yoink_platform::GuestSprite {
-                    device: layout_device(device(3)),
-                    name: "gamma".to_string(),
-                    color: yoink_platform::guest_color(&layout_device(device(3))),
-                    x: 300,
-                    y: 300,
-                    floor: false,
-                },
-            ])]
-        );
+        assert_eq!(actions, vec![ControlAction::SyncGuests(Vec::new())]);
     }
 
     #[test]
@@ -5832,7 +5866,8 @@ mod tests {
         // The holder went quiet past HANDOFF_IDLE_MS and the hold ran
         // out: the next guest to move takes the floor (ADR 0011). The
         // outgoing holder's injected set releases first, both sessions
-        // hear the ruling, and device 2 becomes a sprite.
+        // hear the ruling, and the sprite set stays empty (alpha-11:
+        // controlled screens draw no remote-cursor sprites).
         let actions = m.on_motion(
             device(3),
             MotionDatagram::new(77, 2, 300, 300),
@@ -5849,17 +5884,7 @@ mod tests {
             ]
         );
         let sets = sprite_sets(&actions);
-        assert_eq!(
-            sets,
-            vec![vec![yoink_platform::GuestSprite {
-                device: layout_device(device(2)),
-                name: "beta".to_string(),
-                color: yoink_platform::guest_color(&layout_device(device(2))),
-                x: 10,
-                y: 10,
-                floor: false,
-            },]]
-        );
+        assert_eq!(sets, vec![Vec::new()]);
         // The takeover motion itself injects at the end.
         assert_eq!(
             actions.last(),
