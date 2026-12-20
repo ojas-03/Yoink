@@ -35,6 +35,13 @@ pub const CORNER_DEAD_PX: i64 = 4;
 /// touchpad) sent it straight home (alpha finding).
 pub const REARM_PX: i32 = 20;
 
+/// The alternative re-arm: a sustained outward push against the just-
+/// arrived edge is a deliberate return, not a wobble — net-outward
+/// delta accumulated while the edge is shut.
+pub const REARM_PUSH_PX: i64 = 40;
+/// The window [`REARM_PUSH_PX`] must accumulate within.
+pub const REARM_PUSH_MS: u64 = 600;
+
 /// What one trigger call consults: the layout, the phase and every
 /// §1.10 suppression input. The engine builds one per raw delta.
 pub struct EdgeInputs<'a> {
@@ -121,6 +128,12 @@ struct Arrival {
     device: DeviceId,
     link: LinkId,
     entry: PxPoint,
+    /// The link end's side ON `device` — which way "outward" points.
+    entry_side: Side,
+    /// Net outward delta pushed against the shut edge.
+    pushed_out: i64,
+    /// When the current push run started.
+    push_since_ms: u64,
 }
 
 impl EdgeTrigger {
@@ -187,20 +200,33 @@ impl EdgeTrigger {
             {
                 self.push = None;
             }
+            // The wobble's other half: an inward-leaning move never
+            // resolves a crossing, but it still eats the shut edge's
+            // accumulated push.
+            if let Some(arrival) = &mut self.arrival
+                && arrival.device == from
+            {
+                arrival.pushed_out =
+                    (arrival.pushed_out + outward(arrival.entry_side, delta)).max(0);
+            }
             return None;
         };
         let to = proto_device(crossing.to);
         let back_too_soon = self
             .arrival
             .is_some_and(|a| a.device == from && a.link == crossing.link);
-        let blocked = back_too_soon
-            || (to != ctx.self_id && (ctx.cannot_enter)(to))
+        let blocked = (to != ctx.self_id && (ctx.cannot_enter)(to))
             // A local fullscreen app pins only the local cursor; it must
             // never keep a `Remote` pointer from coming home.
             || (from == ctx.self_id && ctx.foreground.is_some_and(|f| f.exclusive_fullscreen()));
         if blocked {
             self.push = None;
             return None;
+        }
+        let mut rearmed_run = None;
+        if back_too_soon {
+            self.push = None;
+            rearmed_run = Some(self.rearm_by_push(from, crossing.link, side, delta, now_ms)?);
         }
         let same_edge = |p: &Push| p.from == from && p.link == crossing.link;
         let mut push = match self.push {
@@ -212,13 +238,27 @@ impl EdgeTrigger {
             {
                 p
             }
-            _ => Push {
-                from,
-                link: crossing.link,
-                side,
-                since_ms: now_ms,
-                sum: 0,
-                fired: false,
+            _ => match rearmed_run {
+                // The re-arming run carries its accumulation into the
+                // fresh push — a held-button return isn't made to
+                // push the same distance twice — but gets a fresh
+                // deadline: the run's window outlives DRAG_PUSH_MS.
+                Some(sum) => Push {
+                    from,
+                    link: crossing.link,
+                    side,
+                    since_ms: now_ms,
+                    sum,
+                    fired: false,
+                },
+                None => Push {
+                    from,
+                    link: crossing.link,
+                    side,
+                    since_ms: now_ms,
+                    sum: 0,
+                    fired: false,
+                },
             },
         };
         push.sum += outward(side, delta);
@@ -229,9 +269,58 @@ impl EdgeTrigger {
                 device: to,
                 link: crossing.link,
                 entry: crossing.entry,
+                entry_side: link_side(ctx.layout, crossing.link, crossing.to).unwrap_or(side),
+                pushed_out: 0,
+                push_since_ms: now_ms,
             });
         }
         push.fired.then_some(crossing)
+    }
+
+    /// While the edge is shut by `arrival`, outward pushes accumulate
+    /// toward a second re-arm path: a deliberate return is a sustained
+    /// push ([`REARM_PUSH_PX`] within [`REARM_PUSH_MS`]); a wobble's
+    /// back-and-forth cancels itself and never gets there. Returns
+    /// `Some(sum)` when the push run just re-armed the edge — the
+    /// crossing that carried it may fire, and the run's accumulated
+    /// outward travel seeds its `Push`.
+    fn rearm_by_push(
+        &mut self,
+        from: DeviceId,
+        link: LinkId,
+        side: Side,
+        delta: PxVector,
+        now_ms: u64,
+    ) -> Option<i64> {
+        let arrival = self.arrival.as_mut()?;
+        if arrival.device != from || arrival.link != link {
+            return None;
+        }
+        if now_ms.saturating_sub(arrival.push_since_ms) > REARM_PUSH_MS {
+            arrival.pushed_out = 0;
+            arrival.push_since_ms = now_ms;
+        }
+        arrival.pushed_out = (arrival.pushed_out + outward(side, delta)).max(0);
+        if arrival.pushed_out >= REARM_PUSH_PX {
+            let sum = arrival.pushed_out;
+            self.arrival = None;
+            Some(sum)
+        } else {
+            None
+        }
+    }
+}
+
+/// The side of `link`'s end sitting on `device`, if the link and the
+/// end exist.
+fn link_side(layout: &Layout, link: LinkId, device: yoink_layout::DeviceId) -> Option<Side> {
+    let link = layout.links.iter().find(|l| l.id == link)?;
+    if link.a.device == device {
+        Some(link.a.side)
+    } else if link.b.device == device {
+        Some(link.b.side)
+    } else {
+        None
     }
 }
 
@@ -657,6 +746,40 @@ mod tests {
         env.push(&mut trigger, (1919, 540), (4, 0), 0).unwrap();
         env.phase = remote(PEER);
         assert!(env.push(&mut trigger, (1279, 360), (4, 0), 10).is_some());
+    }
+
+    /// A wobble must stay shut, but a deliberate return is a sustained
+    /// outward push: `REARM_PUSH_PX` of net-outward delta re-arms the
+    /// edge without the inward detour (alpha run: the return felt like
+    /// a wall).
+    #[test]
+    fn a_sustained_push_rearms_the_arrival_edge() {
+        let mut env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        env.push(&mut trigger, (1919, 540), (5, 0), 0).unwrap();
+        env.phase = remote(PEER);
+        // Below the accumulated threshold the edge stays shut.
+        assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 10), None);
+        assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 20), None);
+        assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 30), None);
+        // The run crosses `REARM_PUSH_PX`: this crossing fires.
+        let home = env.push(&mut trigger, (0, 360), (-15, 0), 40).unwrap();
+        assert_eq!(home.to, layout_device(ME));
+    }
+
+    /// Wobble deltas alternate sign and cancel — they never reach the
+    /// sustained-push threshold, so the wobble guard still holds.
+    #[test]
+    fn wobble_does_not_rearm_by_push() {
+        let mut env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        env.push(&mut trigger, (1919, 540), (5, 0), 0).unwrap();
+        env.phase = remote(PEER);
+        // ±few px jitter — net outward stays pinned at zero.
+        for i in 1..40 {
+            let d = if i % 2 == 0 { -3 } else { 4 };
+            assert_eq!(env.push(&mut trigger, (0, 360), (d, 0), i * 10), None);
+        }
     }
 
     #[test]
