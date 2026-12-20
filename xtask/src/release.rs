@@ -137,7 +137,7 @@ fn find_mt() -> Option<PathBuf> {
         .map(|e| e.path().join("x64").join("mt.exe"))
         .filter(|p| p.exists())
         .collect();
-    hits.sort_unstable_by(|a, b| sdk_key(b).cmp(&sdk_key(a)));
+    hits.sort_unstable_by_key(|a| std::cmp::Reverse(sdk_key(a)));
     hits.into_iter().next()
 }
 
