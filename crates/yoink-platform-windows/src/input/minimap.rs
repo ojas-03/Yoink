@@ -83,6 +83,11 @@ const WM_OVERLAY_UPDATE: u32 = WM_APP + 2;
 /// topmost window cannot settle above the strip for long.
 const TOPMOST_TIMER: usize = 1;
 const TOPMOST_MS: u32 = 1_000;
+/// Steps the guest sprites toward their newest positions while any of
+/// them is still chasing — a sprite eases instead of snapping, so the
+/// per-datagram updates read as continuous motion.
+const GUEST_SMOOTH_TIMER: usize = 2;
+const GUEST_SMOOTH_MS: u32 = 8;
 /// A guest sprite's size in 96-dpi px: a small arrow plus the device
 /// name beside it (phase-3b §P3b-C).
 const GUEST_W: i32 = 132;
@@ -368,8 +373,13 @@ impl Drop for OverlayThread {
 struct GuestWin {
     /// The window, as an integer.
     hwnd: isize,
-    /// What it draws — colour, label, position.
+    /// What it draws — colour, label, position. `sprite.x/y` is the
+    /// newest target: the window eases toward it on
+    /// [`GUEST_SMOOTH_TIMER`] instead of snapping every datagram.
     sprite: GuestSprite,
+    /// The window's last applied position.
+    x: i32,
+    y: i32,
 }
 
 /// What the window proc needs, owned by the overlay thread: the shared
@@ -532,6 +542,16 @@ fn run(ready: mpsc::Sender<Result<(u32, isize), u32>>, wanted: Wanted) {
 /// whenever sessions say so).
 fn update(hwnd: HWND) {
     sync_guest_windows();
+    let unsettled = with_painter(|p| {
+        p.guests
+            .iter()
+            .any(|g| g.x != g.sprite.x || g.y != g.sprite.y)
+    })
+    .unwrap_or_default();
+    if unsettled {
+        // SAFETY: `hwnd` is live; a repeated id replaces the timer.
+        let _ = unsafe { SetTimer(Some(hwnd), GUEST_SMOOTH_TIMER, GUEST_SMOOTH_MS, None) };
+    }
     let change = with_painter(|p| {
         let wanted = p
             .wanted
@@ -747,34 +767,30 @@ fn sync_guest_windows() {
     }
 
     for sprite in &wanted {
-        // Same device: refresh the sprite the window draws.
+        // Same device: refresh the sprite the window draws. The window
+        // does NOT jump here — `sprite.x/y` becomes the easing target
+        // and the smooth timer glides the window there.
         let found = with_painter(|p| {
             p.guests
                 .iter_mut()
                 .find(|g| g.sprite.device == sprite.device)
                 .map(|g| {
-                    let same = g.sprite == *sprite;
+                    // Position rides the easing target; repaint only
+                    // when the drawn content (name/colour/kind) changed.
+                    let same_ink = g.sprite.name == sprite.name
+                        && g.sprite.color == sprite.color
+                        && g.sprite.floor == sprite.floor;
                     g.sprite = sprite.clone();
-                    (g.hwnd, same)
+                    (g.hwnd, same_ink)
                 })
         })
         .flatten();
         match found {
-            Some((hwnd, same)) => {
-                // SAFETY: `hwnd` is a live window owned by this thread.
-                unsafe {
-                    let _ = SetWindowPos(
-                        HWND(hwnd as _),
-                        Some(HWND_TOPMOST),
-                        sprite.x,
-                        sprite.y,
-                        0,
-                        0,
-                        SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    if !same {
-                        let _ = InvalidateRect(Some(HWND(hwnd as _)), None, true);
-                    }
+            Some((hwnd, same_ink)) => {
+                if !same_ink {
+                    // SAFETY: `hwnd` is a live window owned by this
+                    // thread; no erase — the sprite paints opaque.
+                    let _ = unsafe { InvalidateRect(Some(HWND(hwnd as _)), None, false) };
                 }
             }
             None => {
@@ -783,6 +799,53 @@ fn sync_guest_windows() {
                 }
             }
         }
+    }
+}
+
+/// One [`GUEST_SMOOTH_TIMER`] pass: every unsettled sprite steps a
+/// third of its remaining distance (snapping the last couple of px),
+/// then the timer dies once nothing is chasing.
+fn smooth_guests(hwnd: HWND) {
+    let steps = with_painter(|p| {
+        p.guests
+            .iter_mut()
+            .filter_map(|g| {
+                let dx = g.sprite.x - g.x;
+                let dy = g.sprite.y - g.y;
+                if dx == 0 && dy == 0 {
+                    return None;
+                }
+                let step = |d: i32| if d.abs() <= 2 { d } else { d / 3 };
+                g.x += step(dx);
+                g.y += step(dy);
+                Some((g.hwnd, g.x, g.y))
+            })
+            .collect::<Vec<_>>()
+    })
+    .unwrap_or_default();
+    for (guest, x, y) in steps {
+        // SAFETY: `guest` is a live window owned by this thread.
+        let _ = unsafe {
+            SetWindowPos(
+                HWND(guest as _),
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        };
+    }
+    let settled = with_painter(|p| {
+        p.guests
+            .iter()
+            .all(|g| g.x == g.sprite.x && g.y == g.sprite.y)
+    })
+    .unwrap_or(true);
+    if settled {
+        // SAFETY: killing a live timer on our own window.
+        let _ = unsafe { KillTimer(Some(hwnd), GUEST_SMOOTH_TIMER) };
     }
 }
 
@@ -821,6 +884,8 @@ fn create_guest_window(sprite: &GuestSprite) -> Option<GuestWin> {
     Some(GuestWin {
         hwnd: hwnd.0 as isize,
         sprite: sprite.clone(),
+        x: sprite.x,
+        y: sprite.y,
     })
 }
 
@@ -937,6 +1002,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                     )
                 };
             }
+            WM_TIMER if wparam.0 == GUEST_SMOOTH_TIMER => smooth_guests(hwnd),
             // Monitors, DPI or the taskbar changed: re-place it.
             WM_DISPLAYCHANGE | WM_DPICHANGED | WM_SETTINGCHANGE if visible() => {
                 let relayout_to = with_painter(|p| (p.applied.placement, p.applied.dots.len()));
