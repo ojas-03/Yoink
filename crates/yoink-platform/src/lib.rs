@@ -5,12 +5,17 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clipboard;
 pub mod displays;
 pub mod input;
 pub mod persistence;
 pub mod secret_store;
 pub mod time;
 
+pub use clipboard::{
+    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardOffer, ClipboardWrite,
+    RenderRequest, RenderTicket,
+};
 pub use displays::{
     Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,
 };
