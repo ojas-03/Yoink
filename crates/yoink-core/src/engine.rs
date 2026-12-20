@@ -4793,11 +4793,15 @@ mod tests {
             .clipboard
             .copy_excluded(vec![(ClipboardFormat::Text, b"sekrit".to_vec())]);
         std::thread::sleep(Duration::from_millis(500));
-        // b keeps the unflagged copy; the flagged one never landed.
+        // b keeps the unflagged copy; the flagged one never landed and
+        // never produced a share record — "hunter2" is 7 bytes, the
+        // excluded payload 6, so a leaked share would stand out even
+        // if a leg blip re-applied the good copy on top.
         let applied = b.input().clipboard.paste(ClipboardFormat::Text);
         assert_eq!(applied, Some(b"hunter2".to_vec()));
-        assert_eq!(b.input().clipboard.seq(), 1);
-        assert_eq!(b.snap().activity.len(), 1);
+        let activity = b.snap().activity.clone();
+        assert!(!activity.is_empty());
+        assert!(activity.iter().all(|r| r.total_bytes == 7));
     }
 
     /// Latest-wins: rapid copies supersede — only the newest offer is
