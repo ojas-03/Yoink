@@ -66,7 +66,7 @@ const OPEN_BACKOFF: Duration = Duration::from_millis(50);
 const CALL_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bound on a `WM_RENDERFORMAT` wait for the engine's bytes — a paste
 /// must never hang past this (phase-4 edge case).
-const RENDER_TIMEOUT: Duration = Duration::from_secs(2);
+const RENDER_TIMEOUT: Duration = Duration::from_secs(9);
 /// Bound on thread setup and on the teardown wait in `Drop`.
 const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -117,6 +117,23 @@ struct Sink {
     asks: Option<Sender<RenderRequest>>,
     /// The listener window (kept for `OpenClipboard` ownership).
     hwnd: HWND,
+}
+
+impl Sink {
+    /// Records the sequence number our write settled at and returns it.
+    /// Read only once the clipboard is closed: `CloseClipboard`
+    /// synthesises `CF_TEXT`/`CF_OEMTEXT`/`CF_LOCALE` and each bumps the
+    /// sequence (measured: +3 past the last `SetClipboardData`), so a
+    /// seq taken while still open never matches the update that
+    /// follows — every write of ours read as a foreign copy and was
+    /// offered straight back (alpha build 18: a 441-offer ping-pong in
+    /// five seconds).
+    fn settle_seq(&mut self) -> u64 {
+        // SAFETY: read-only.
+        let seq = unsafe { GetClipboardSequenceNumber() };
+        self.last_write_seq = seq;
+        u64::from(seq)
+    }
 }
 
 /// The Win32 [`Clipboard`]: watches and edits the system clipboard
@@ -375,6 +392,18 @@ fn flag_dword(format: u32) -> Option<u32> {
     })
 }
 
+/// The byte size of a clipboard handle's block without copying it —
+/// an offer only advertises sizes, and copying a screenshot's DIB on
+/// every change cost the clipboard thread (and the engine waiting on
+/// it) tens of milliseconds. `None` on a missing or empty handle.
+fn handle_size(format: u32) -> Option<usize> {
+    // SAFETY: the clipboard is open on this thread; the handle is
+    // borrowed and only measured.
+    let mem = unsafe { GetClipboardData(format) }.ok()?;
+    let size = unsafe { GlobalSize(HGLOBAL(mem.0)) };
+    (size > 0).then_some(size)
+}
+
 /// Builds the offer snapshot: requires the clipboard open on this
 /// thread.
 fn read_offer(seq: u64, ids: &FormatIds) -> Result<ClipboardOffer, ClipboardError> {
@@ -404,16 +433,16 @@ fn read_offer(seq: u64, ids: &FormatIds) -> Result<ClipboardOffer, ClipboardErro
         let Some(os_id) = candidates_for(format, ids).into_iter().find(|f| has(*f)) else {
             continue;
         };
-        let Some(bytes) = read_handle(os_id) else {
+        let Some(size) = handle_size(os_id) else {
             continue;
         };
         if format == ClipboardFormat::Text
-            && bytes.len() <= INLINE_TEXT_MAX_BYTES
-            && let Some(s) = payload_to_text(&bytes)
+            && size <= INLINE_TEXT_MAX_BYTES
+            && let Some(s) = read_handle(os_id).and_then(|bytes| payload_to_text(&bytes))
         {
             text = Some(s);
         }
-        formats.push((format, bytes.len() as u64));
+        formats.push((format, size as u64));
     }
     if formats.is_empty() {
         return Err(ClipboardError::Empty);
@@ -464,6 +493,14 @@ fn payload_for(format: ClipboardFormat, bytes: &[u8]) -> Option<Vec<u8>> {
 fn handle(sink: &mut Sink, cmd: Cmd) {
     match cmd {
         Cmd::Read(reply) => {
+            // While we own the clipboard it holds what the engine wrote
+            // — a peer's offer or its settle — never a local copy, and
+            // reading our own delayed formats would render to
+            // ourselves. Nothing to offer.
+            if sink.we_own {
+                let _ = reply.send(Err(ClipboardError::Empty));
+                return;
+            }
             let out = open(sink.hwnd).and_then(|_open| {
                 // SAFETY: read-only; clipboard open on this thread.
                 let seq = unsafe { GetClipboardSequenceNumber() } as u64;
@@ -505,15 +542,12 @@ fn handle(sink: &mut Sink, cmd: Cmd) {
                         let _ = set_bytes(os_id, &payload);
                     }
                 }
-                // SAFETY: read-only; clipboard open on this thread.
-                let seq = unsafe { GetClipboardSequenceNumber() };
-                sink.last_write_seq = seq;
                 sink.we_own = true;
                 sink.promised.clear();
                 sink.asks = None;
-                Ok(seq as u64)
+                Ok(())
             });
-            let _ = reply.send(out);
+            let _ = reply.send(out.map(|()| sink.settle_seq()));
         }
         Cmd::WriteDeferred(formats, reply) => {
             let out = open(sink.hwnd).and_then(|_open| {
@@ -530,15 +564,13 @@ fn handle(sink: &mut Sink, cmd: Cmd) {
                         }
                     }
                 }
-                let seq = unsafe { GetClipboardSequenceNumber() };
                 let (tx, rx) = mpsc::channel::<RenderRequest>();
-                sink.last_write_seq = seq;
                 sink.we_own = true;
                 sink.promised = promised;
                 sink.asks = Some(tx);
-                Ok((rx, seq as u64))
+                Ok(rx)
             });
-            let _ = reply.send(out);
+            let _ = reply.send(out.map(|rx| (rx, sink.settle_seq())));
         }
     }
 }
@@ -704,9 +736,15 @@ unsafe extern "system" fn clipboard_wnd_proc(
                     WM_CLIPBOARDUPDATE => {
                         // SAFETY: read-only.
                         let seq = unsafe { GetClipboardSequenceNumber() };
+                        // Ours while we still own the clipboard: a
+                        // foreign copy empties it first, which sends us
+                        // WM_DESTROYCLIPBOARD (clearing `we_own`) before
+                        // this posted update arrives — so sequence bumps
+                        // from synthesised formats or render-time writes
+                        // never pass for a copy.
                         let _ = sink.tx.try_send(ClipboardChange {
                             seq: seq as u64,
-                            ours: seq == sink.last_write_seq,
+                            ours: sink.we_own || seq == sink.last_write_seq,
                         });
                     }
                     WM_RENDERFORMAT => {
@@ -775,9 +813,101 @@ mod tests {
                 Err(_) => std::thread::sleep(Duration::from_millis(20)),
             }
         }
+        // While we own the clipboard a read offers nothing: the content
+        // is the engine's own write, never a local copy.
+        assert_eq!(clip.read(), Err(ClipboardError::Empty));
+        // Another process pastes exactly what we wrote.
+        assert_eq!(powershell("Get-Clipboard"), "yoink-e2e");
+    }
+
+    /// Runs a PowerShell snippet in an STA (WinForms clipboard needs it)
+    /// and returns its trimmed stdout.
+    fn powershell(script: &str) -> String {
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Every update our own write causes reads `ours` — including the
+    /// sequence bumps `CloseClipboard`'s synthesised formats add (alpha
+    /// build 18: they made each write look foreign and ping-pong).
+    #[test]
+    #[ignore = "touches the real system clipboard"]
+    fn own_write_updates_all_read_ours() {
+        let clip = WinClipboard::new().unwrap();
+        let events = clip.events();
+        while events.try_recv().is_ok() {}
+        clip.write(ClipboardWrite {
+            formats: vec![(ClipboardFormat::Text, b"yoink-ours".to_vec())],
+        })
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_millis(800);
+        let mut seen = 0;
+        while std::time::Instant::now() < deadline {
+            match events.try_recv() {
+                Ok(change) => {
+                    seen += 1;
+                    assert!(change.ours, "our write read as foreign: {change:?}");
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+        assert!(seen > 0, "no update arrived for our write");
+    }
+
+    /// A screenshot-like image on the clipboard offers `Image` with its
+    /// size, and `read_format` returns exactly that many bytes.
+    #[test]
+    #[ignore = "touches the real system clipboard"]
+    fn foreign_image_offers_and_reads() {
+        let clip = WinClipboard::new().unwrap();
+        powershell(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;              $b = New-Object System.Drawing.Bitmap 64,32;              [System.Windows.Forms.Clipboard]::SetImage($b)",
+        );
+        std::thread::sleep(Duration::from_millis(300));
         let offer = clip.read().unwrap();
-        assert!(offer.seq >= seq);
-        assert_eq!(offer.text.as_deref(), Some("yoink-e2e"));
-        assert_eq!(offer.formats, vec![(ClipboardFormat::Text, 20)]); // 9 chars * 2 + nul
+        let size = offer
+            .formats
+            .iter()
+            .find(|(f, _)| *f == ClipboardFormat::Image)
+            .map(|(_, s)| *s)
+            .expect("an Image format");
+        let bytes = clip.read_format(ClipboardFormat::Image).unwrap();
+        assert_eq!(bytes.len() as u64, size);
+    }
+
+    /// The paste side end to end: a deferred `Image` write renders for
+    /// another process's paste from the bytes the ticket answers.
+    #[test]
+    #[ignore = "touches the real system clipboard"]
+    fn deferred_image_renders_for_another_process() {
+        let clip = WinClipboard::new().unwrap();
+        powershell(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;              $b = New-Object System.Drawing.Bitmap 64,32;              [System.Windows.Forms.Clipboard]::SetImage($b)",
+        );
+        std::thread::sleep(Duration::from_millis(300));
+        let dib = clip.read_format(ClipboardFormat::Image).unwrap();
+        let (ticket, _) = clip.write_deferred(vec![ClipboardFormat::Image]).unwrap();
+        let answered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = answered.clone();
+        let responder = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Some(ask) = ticket.next_timeout(Duration::from_millis(100)) {
+                    assert_eq!(ask.format, ClipboardFormat::Image);
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    ask.reply(Some(dib.clone()));
+                }
+            }
+        });
+        let width = powershell(
+            "Add-Type -AssemblyName System.Windows.Forms;              $i = [System.Windows.Forms.Clipboard]::GetImage();              if ($i) { $i.Width } else { 'none' }",
+        );
+        assert_eq!(width, "64");
+        assert!(answered.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        drop(clip);
+        let _ = responder.join();
     }
 }

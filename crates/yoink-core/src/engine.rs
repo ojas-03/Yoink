@@ -638,9 +638,12 @@ impl Engine {
                 input.session_events.events(),
                 engine.net_tx.clone(),
             ));
-            if let Some(clip) = &input.clipboard {
-                tokio::spawn(net::forward_clipboard(clip.events(), engine.net_tx.clone()));
-            }
+        }
+        // The clipboard moves onto its own worker thread: no clipboard
+        // call ever runs on (and stalls) the engine loop.
+        if let Some(clip) = engine.input.as_mut().and_then(|i| i.clipboard.take()) {
+            tokio::spawn(net::forward_clipboard(clip.events(), engine.net_tx.clone()));
+            engine.clipboard_sync.worker = Some(clipboard::ClipWorker::spawn(clip));
         }
         engine.start_capture();
         engine
@@ -959,6 +962,26 @@ impl Engine {
         }
     }
 
+    /// The control chip the snapshot shows: the machine's phase as the
+    /// contract's `ControlState` (`Local` without an identity) and the
+    /// floor ruling the target sent our `Remote` leg (ADR 0011).
+    pub(super) fn control_view(&self) -> (ControlState, FloorState) {
+        let control = self.control.as_ref().map_or(
+            ControlState::Local,
+            crate::control::ControlMachine::control_state,
+        );
+        let floor = self
+            .control
+            .as_ref()
+            .and_then(crate::control::ControlMachine::remote_floor)
+            .map_or(FloorState::Holder, |f| match f {
+                crate::control::RemoteFloor::Active => FloorState::Holder,
+                crate::control::RemoteFloor::GuestLocal => FloorState::GuestLocal,
+                crate::control::RemoteFloor::GuestPeer(peer) => FloorState::GuestPeer(peer),
+            });
+        (control, floor)
+    }
+
     /// The effective, sanitised device name.
     fn device_name(&self) -> String {
         self.settings
@@ -1017,20 +1040,7 @@ impl Engine {
             .is_some_and(|i| i.session_events.remote_session());
         // The control machine maps its phase to the contract's
         // `ControlState` (`Local` without an identity).
-        self.view.control = self.control.as_ref().map_or(
-            ControlState::Local,
-            crate::control::ControlMachine::control_state,
-        );
-        // ADR 0011: the floor ruling the target sent our `Remote` leg.
-        self.view.floor = self
-            .control
-            .as_ref()
-            .and_then(crate::control::ControlMachine::remote_floor)
-            .map_or(FloorState::Holder, |f| match f {
-                crate::control::RemoteFloor::Active => FloorState::Holder,
-                crate::control::RemoteFloor::GuestLocal => FloorState::GuestLocal,
-                crate::control::RemoteFloor::GuestPeer(peer) => FloorState::GuestPeer(peer),
-            });
+        (self.view.control, self.view.floor) = self.control_view();
         self.view.room = self.room_state();
         match &self.room {
             Some(room) => {
@@ -4247,6 +4257,42 @@ mod tests {
         });
         a.wait(|s| s.control == ControlState::Controlling(b.id()));
         b.wait(|s| s.control == ControlState::ControlledBy(a.id()));
+    }
+
+    /// Motion is the hot path: a burst of cursor motion through a live
+    /// session must not republish the snapshot per datagram on either
+    /// side — every publish clones the view and re-renders the window,
+    /// which stole frames from the cursor (alpha build 18: 20–30 fps).
+    #[test]
+    fn motion_does_not_republish_the_snapshot() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        std::thread::sleep(Duration::from_millis(300));
+        drain(&a.events);
+        drain(&b.events);
+        let before = b.input().injector.injected().len();
+        for _ in 0..60 {
+            a.input()
+                .capture
+                .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 1, dy: 0 }));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        wait_for(|| (b.input().injector.injected().len() > before + 5).then_some(()));
+        std::thread::sleep(Duration::from_millis(200));
+        let published = |events: &EventReceiver| {
+            drain(events)
+                .iter()
+                .filter(|e| matches!(e, Event::SnapshotChanged))
+                .count()
+        };
+        let (on_a, on_b) = (published(&a.events), published(&b.events));
+        assert!(
+            on_a < 10 && on_b < 10,
+            "snapshots republished per motion: a={on_a} b={on_b}"
+        );
+        assert_eq!(a.snap().control, ControlState::Controlling(b.id()));
     }
 
     /// §1.7 end to end: a crossing opens the input channel on the

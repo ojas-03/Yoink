@@ -29,7 +29,9 @@ use yoink_net::liveness::dial_candidates_parallel;
 use yoink_net::pairing::{
     HostPairingGate, PairingCode, PairingError, run_host_pairing, run_joiner_pairing,
 };
-use yoink_platform::clipboard::{ClipboardChange, RenderRequest, RenderTicket};
+use yoink_platform::clipboard::{
+    ClipboardChange, ClipboardError, ClipboardOffer, RenderRequest, RenderTicket,
+};
 use yoink_platform::{
     CaptureEvent, Clock, Displays, DisplaysError, InputEvent, InputHeartbeat, SessionEvent,
 };
@@ -323,6 +325,18 @@ pub(super) enum NetEvent {
     /// (phase-4): pumped off `RenderTicket::next_timeout` so the engine
     /// can answer or send a `ClipboardFetch`.
     ClipboardRender(RenderRequest),
+    /// The clipboard worker's `read` for an offer returned (phase-4):
+    /// the offer goes out if `peer`'s session is still the sync peer.
+    ClipboardRead {
+        /// The peer the read was for.
+        peer: DeviceId,
+        /// Its session tag.
+        session: u32,
+        /// The snapshot, or why there is none.
+        result: Result<ClipboardOffer, ClipboardError>,
+    },
+    /// The clipboard worker finished applying a peer's offer.
+    ClipboardApplied(Box<super::clipboard::ApplyDone>),
     /// A clipboard-fetch channel the offerer opened answered one fetch
     /// (phase-4): `Head`+`Data` became `Some(bytes)`; `Gone`, a failed
     /// open or a malformed answer became `None`.

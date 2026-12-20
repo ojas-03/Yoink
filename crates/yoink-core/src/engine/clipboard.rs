@@ -31,7 +31,9 @@
 
 use std::collections::HashMap;
 
-use yoink_platform::clipboard::{Clipboard, ClipboardFormat, ClipboardWrite};
+use yoink_platform::clipboard::{
+    Clipboard, ClipboardError, ClipboardFormat, ClipboardOffer, ClipboardWrite, RenderTicket,
+};
 use yoink_proto::{Capabilities, ClipboardText, ControlMessage, DeviceId};
 
 use super::Engine;
@@ -40,8 +42,71 @@ use crate::contract::{MAX_ACTIVITY, Notice, ShareDirection, ShareRecord};
 use crate::control::ControlPhase;
 
 /// How long a paste-side render waits on the peer's fetch channel
-/// before the paste yields nothing (phase-4 edge cases).
-const FETCH_TIMEOUT_MS: u64 = 2_000;
+/// before the paste yields nothing (phase-4 edge cases). A screenshot
+/// is several MiB — over Wi-Fi it needs seconds, not the 2 s a text
+/// fetch does; the platform's render wait sits just above this.
+const FETCH_TIMEOUT_MS: u64 = 8_000;
+
+/// One clipboard call run on the [`ClipWorker`] thread.
+type ClipJob = Box<dyn FnOnce(&dyn Clipboard) + Send>;
+
+/// Owns the platform clipboard on its own thread and runs every call
+/// there in order: a clipboard another app holds open (bounded retries)
+/// or a multi-MiB read must never park the engine loop, which also
+/// carries the cursor (alpha build 18: the cursor dropped to 20–30 fps
+/// while the clipboard was busy). Results come back as `NetEvent`s;
+/// FIFO keeps latest-wins for writes. Dropping it ends the thread,
+/// which drops the clipboard.
+pub(super) struct ClipWorker {
+    jobs: std::sync::mpsc::Sender<ClipJob>,
+}
+
+impl ClipWorker {
+    /// Moves `clip` onto a new worker thread.
+    pub(super) fn spawn(clip: Box<dyn Clipboard>) -> Self {
+        let (jobs, rx) = std::sync::mpsc::channel::<ClipJob>();
+        let spawned = std::thread::Builder::new()
+            .name("yoink-clipboard-jobs".to_string())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    job(clip.as_ref());
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "clipboard worker could not start; sharing is off");
+        }
+        Self { jobs }
+    }
+
+    /// Queues `job`; a gone worker drops it (sharing simply stops).
+    fn run(&self, job: impl FnOnce(&dyn Clipboard) + Send + 'static) {
+        let _ = self.jobs.send(Box::new(job));
+    }
+}
+
+/// What an apply's write produced on the worker.
+pub(super) enum AppliedWrite {
+    /// A text-only offer written at once; its sequence number.
+    Immediate(u64),
+    /// A deferred write: its render-ask ticket and sequence number.
+    Deferred(RenderTicket, u64),
+}
+
+/// A finished apply write, reported back to the engine.
+pub(super) struct ApplyDone {
+    /// The offerer.
+    pub(super) peer: DeviceId,
+    /// The session the offer came under.
+    pub(super) session: u32,
+    /// The offer's id.
+    pub(super) offer_id: u64,
+    /// `(wire format id, byte size)` pairs it advertised.
+    pub(super) formats: Vec<(u8, u64)>,
+    /// Its inlined text.
+    pub(super) text: Option<String>,
+    /// The write's outcome.
+    pub(super) result: Result<AppliedWrite, ClipboardError>,
+}
 
 /// The offer we currently serve to the session peer: only its id is
 /// fetchable — a fetch naming anything else gets `ClipboardGone` (I7,
@@ -89,10 +154,17 @@ struct FetchWait {
     deadline_ms: u64,
 }
 
-/// Clipboard sharing state. The platform object itself stays in
-/// `InputDevices::clipboard`; this holds the session-scoped book-keeping.
+/// Clipboard sharing state: the worker owning the platform clipboard
+/// plus the session-scoped book-keeping.
 #[derive(Default)]
 pub(super) struct ClipboardSync {
+    /// The platform clipboard's worker; `None` shares nothing.
+    pub(super) worker: Option<ClipWorker>,
+    /// A `read` for an offer is on the worker.
+    reading: bool,
+    /// A newer change landed while `reading`: re-read for this peer
+    /// once the in-flight result returns (it may be stale).
+    read_again: Option<(DeviceId, u32)>,
     /// The peer+session tag we currently sync with — recomputed by
     /// `reconcile`, which also spots it changing (leg end, floor loss,
     /// link down).
@@ -106,12 +178,10 @@ pub(super) struct ClipboardSync {
 }
 
 impl Engine {
-    /// The platform clipboard, or `None` (no input stack, or the
-    /// backend failed to start — sharing is simply off).
-    fn clipboard(&self) -> Option<&dyn Clipboard> {
-        self.input
-            .as_ref()
-            .and_then(|input| input.clipboard.as_deref())
+    /// The clipboard worker, or `None` (no input stack, or the backend
+    /// failed to start — sharing is simply off).
+    fn clipboard(&self) -> Option<&ClipWorker> {
+        self.clipboard_sync.worker.as_ref()
     }
 
     /// The peer's `allow_clipboard` setting (default on, spec 4.6).
@@ -241,11 +311,47 @@ impl Engine {
     /// session-start "carry it with you" offer. Privacy-flagged,
     /// over-cap or empty contents are never offered.
     fn offer_current(&mut self, peer: DeviceId, session: u32) {
-        let Some(clip) = self.clipboard() else {
+        let Some(worker) = self.clipboard() else {
             return;
         };
-        let read = match clip.read() {
+        if self.clipboard_sync.reading {
+            self.clipboard_sync.read_again = Some((peer, session));
+            return;
+        }
+        let net = self.net_tx.clone();
+        worker.run(move |clip| {
+            let result = clip.read();
+            let _ = net.blocking_send(net::NetEvent::ClipboardRead {
+                peer,
+                session,
+                result,
+            });
+        });
+        self.clipboard_sync.reading = true;
+    }
+
+    /// The worker's `read` for [`Engine::offer_current`] returned: offer
+    /// it if the session it was read for is still the sync peer and no
+    /// newer change superseded it.
+    pub(super) fn on_clipboard_read(
+        &mut self,
+        peer: DeviceId,
+        session: u32,
+        result: Result<ClipboardOffer, ClipboardError>,
+    ) {
+        self.clipboard_sync.reading = false;
+        if let Some((peer, session)) = self.clipboard_sync.read_again.take() {
+            self.offer_current(peer, session);
+            return;
+        }
+        if self.clipboard_peer() != Some((peer, session)) {
+            return;
+        }
+        let read = match result {
             Ok(read) => read,
+            // Our own write (or an unrecognised copy) holds the
+            // clipboard: nothing to offer, nothing wrong.
+            Err(ClipboardError::Empty) => return,
             Err(e) => {
                 tracing::info!(error = %e, "clipboard read failed; nothing offered");
                 return;
@@ -377,57 +483,94 @@ impl Engine {
             return;
         }
         let text = text.map(|t| t.0);
-        let Some(clip) = self.clipboard() else {
+        let Some(worker) = self.clipboard() else {
             tracing::info!("clipboard offer dropped: no clipboard backend");
             return;
         };
         // A text-only offer writes its payload at once — no deferred
-        // formats to render.
-        if local == [ClipboardFormat::Text]
-            && let Some(text) = text.clone()
-        {
-            let seq = match clip.write(ClipboardWrite {
-                formats: vec![(ClipboardFormat::Text, text.into_bytes())],
-            }) {
-                Ok(seq) => seq,
-                Err(e) => {
-                    tracing::warn!(error = %e, "clipboard apply failed (immediate write)");
-                    return;
-                }
+        // formats to render. Either write runs on the worker; the
+        // bookkeeping finishes in `on_clipboard_applied`.
+        let immediate = (local == [ClipboardFormat::Text])
+            .then(|| text.clone())
+            .flatten();
+        let net = self.net_tx.clone();
+        worker.run(move |clip| {
+            let result = match immediate {
+                Some(body) => clip
+                    .write(ClipboardWrite {
+                        formats: vec![(ClipboardFormat::Text, body.into_bytes())],
+                    })
+                    .map(AppliedWrite::Immediate),
+                None => clip
+                    .write_deferred(local)
+                    .map(|(ticket, seq)| AppliedWrite::Deferred(ticket, seq)),
             };
-            self.drop_applied();
-            self.clipboard_sync.applied = Some(AppliedOffer {
+            let _ = net.blocking_send(net::NetEvent::ClipboardApplied(Box::new(ApplyDone {
                 peer,
                 session,
-                id: offer_id,
+                offer_id,
                 formats,
-                seq,
-                text: None,
-                _pump: None,
-            });
-            tracing::info!(peer = %peer.short_hex(), "clipboard offer applied (text)");
-            self.record_share(ShareDirection::In, peer, &self.applied_formats());
-            return;
-        }
-        let (ticket, seq) = match clip.write_deferred(local.clone()) {
-            Ok(done) => done,
+                text,
+                result,
+            })));
+        });
+    }
+
+    /// An apply write finished on the worker: the applied offer takes
+    /// over (latest-wins) — unless its session ended meanwhile, when a
+    /// deferred write nobody can serve is settled at once.
+    pub(super) fn on_clipboard_applied(&mut self, done: ApplyDone) {
+        let ApplyDone {
+            peer,
+            session,
+            offer_id,
+            formats,
+            text,
+            result,
+        } = done;
+        let written = match result {
+            Ok(written) => written,
             Err(e) => {
-                tracing::warn!(error = %e, "clipboard apply failed (deferred write)");
+                tracing::warn!(error = %e, "clipboard apply failed");
                 return;
             }
         };
-        self.drop_applied();
-        let pump = net::spawn_render_pump(ticket, self.net_tx.clone());
-        self.clipboard_sync.applied = Some(AppliedOffer {
-            peer,
-            session,
-            id: offer_id,
-            formats: formats.clone(),
-            seq,
-            text: text.map(|t| t.into_bytes()),
-            _pump: Some(pump),
-        });
-        self.record_share(ShareDirection::In, peer, &formats);
+        let live = self.clipboard_peer() == Some((peer, session));
+        match written {
+            // Real bytes survive the peer; only a live session records
+            // the apply.
+            AppliedWrite::Immediate(_) if !live => {}
+            AppliedWrite::Immediate(seq) => {
+                self.drop_applied();
+                self.clipboard_sync.applied = Some(AppliedOffer {
+                    peer,
+                    session,
+                    id: offer_id,
+                    formats,
+                    seq,
+                    text: None,
+                    _pump: None,
+                });
+                tracing::info!(peer = %peer.short_hex(), "clipboard offer applied (text)");
+                self.record_share(ShareDirection::In, peer, &self.applied_formats());
+            }
+            AppliedWrite::Deferred(..) if !live => self.settle(text.map(String::into_bytes)),
+            AppliedWrite::Deferred(ticket, seq) => {
+                self.drop_applied();
+                let pump = net::spawn_render_pump(ticket, self.net_tx.clone());
+                self.clipboard_sync.applied = Some(AppliedOffer {
+                    peer,
+                    session,
+                    id: offer_id,
+                    formats: formats.clone(),
+                    seq,
+                    text: text.map(String::into_bytes),
+                    _pump: Some(pump),
+                });
+                tracing::info!(peer = %peer.short_hex(), "clipboard offer applied (deferred)");
+                self.record_share(ShareDirection::In, peer, &formats);
+            }
+        }
     }
 
     /// `applied`'s formats for the activity record — kept a helper so
@@ -466,12 +609,19 @@ impl Engine {
         if applied._pump.is_none() {
             return;
         }
-        if let Some(clip) = self.clipboard() {
-            let formats = applied
-                .text
+        self.settle(applied.text);
+    }
+
+    /// Replaces an unservable deferred write: the cached inline text
+    /// when there is one, an empty clipboard otherwise.
+    fn settle(&self, text: Option<Vec<u8>>) {
+        if let Some(worker) = self.clipboard() {
+            let formats = text
                 .map(|text| vec![(ClipboardFormat::Text, text)])
                 .unwrap_or_default();
-            let _ = clip.write(ClipboardWrite { formats });
+            worker.run(move |clip| {
+                let _ = clip.write(ClipboardWrite { formats });
+            });
         }
     }
 
@@ -494,23 +644,28 @@ impl Engine {
             self.send_control(peer, ControlMessage::ClipboardGone { offer_id });
             return;
         }
-        let payload = match self.clipboard().map(|clip| clip.read_format(fmt)) {
-            Some(Ok(bytes)) => Some(bytes),
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, format = ?fmt, "clipboard fetch: local read failed");
-                None
-            }
-            None => None,
-        };
-        let Some(conn) = self.links.get(&peer).cloned() else {
+        let (Some(worker), Some(conn), Some(hello)) = (
+            self.clipboard(),
+            self.links.get(&peer).cloned(),
+            self.local_hello(),
+        ) else {
             return;
         };
-        let Some(hello) = self.local_hello() else {
-            return;
-        };
-        tokio::spawn(net::clipboard_opener(
-            conn, hello, offer_id, format, payload,
-        ));
+        // The bytes are read on the worker (a screenshot is MiBs), then
+        // the answer channel opens from the runtime.
+        let runtime = tokio::runtime::Handle::current();
+        worker.run(move |clip| {
+            let payload = match clip.read_format(fmt) {
+                Ok(bytes) => Some(bytes),
+                Err(e) => {
+                    tracing::warn!(error = %e, format = ?fmt, "clipboard fetch: local read failed");
+                    None
+                }
+            };
+            runtime.spawn(net::clipboard_opener(
+                conn, hello, offer_id, format, payload,
+            ));
+        });
     }
 
     /// A paste of a deferred format asked for its bytes: `Text` answers
