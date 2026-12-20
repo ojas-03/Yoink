@@ -39,17 +39,17 @@ fn main() -> anyhow::Result<()> {
 }
 
 /// Diagnostics (spec 4.4): events matching `YOINK_LOG` append to
-/// `logs\yoink.log` under the local data dir. Release builds log
-/// nothing without the variable — a shipped exe leaves no files a
-/// user never asked for; dev builds default to `yoink=debug` plus
-/// warnings elsewhere. A previous run's log past the cap is rolled
-/// to `yoink.prev.log` first; a log that cannot be opened leaves
-/// logging off and the app runs regardless.
+/// `logs\yoink.log` under the local data dir. Without the variable a
+/// sparse `yoink=info` default runs — field-test builds must always
+/// leave a log to send back; `YOINK_LOG=off` silences it. A previous
+/// run's log past the cap is rolled to `yoink.prev.log` first; a log
+/// that cannot be opened leaves logging off and the app runs
+/// regardless.
 fn init_logging(paths: &AppPaths) {
     let filter = match std::env::var("YOINK_LOG") {
         Ok(f) => f,
         Err(_) if cfg!(debug_assertions) => "yoink=debug,warn".to_string(),
-        Err(_) => return,
+        Err(_) => "yoink=info".to_string(),
     };
     let dir = paths.local_data_dir.join("logs");
     let log = dir.join("yoink.log");

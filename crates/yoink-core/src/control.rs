@@ -1654,14 +1654,25 @@ impl ControlMachine {
             .collect()
     }
 
-    /// The guest-sprite set as one `SyncGuests` action. The controlled
-    /// screen draws no remote-cursor sprites at all (alpha-11 owner
-    /// decision): the "Controlled by" badge names the holder, a guest
-    /// leg that doesn't inject has nothing to show, and the invader's
-    /// own screen already carries the where-is-my-cursor strip. The
-    /// action still goes out — an empty set retires stale sprites.
-    fn sync_guests(&self, _ctx: &ControlInputs<'_>) -> ControlAction {
-        ControlAction::SyncGuests(Vec::new())
+    /// The guest-sprite set as one `SyncGuests` action (phase-3b
+    /// §P3b-C): every in-leg gets a labelled sprite at its position —
+    /// the floor holder's is marked so the overlay snaps it onto the
+    /// real cursor rather than easing it behind (build-18 owner ask:
+    /// the controlled screen shows who is inside it again).
+    fn sync_guests(&self, ctx: &ControlInputs<'_>) -> ControlAction {
+        let guests = self
+            .controlled
+            .iter()
+            .map(|(peer, leg)| yoink_platform::GuestSprite {
+                device: layout_device(*peer),
+                name: ctx.peer_name(peer),
+                color: yoink_platform::guest_color(&layout_device(*peer)),
+                x: leg.pos.x,
+                y: leg.pos.y,
+                floor: self.floor.holder == FloorHolder::Leg(*peer),
+            })
+            .collect();
+        ControlAction::SyncGuests(guests)
     }
 
     /// The badge text while in-legs live: the floor holder's name
@@ -3500,9 +3511,15 @@ mod tests {
                     inbound: true,
                 },
                 ControlAction::Badge(Some("beta".to_string())),
-                // The holder draws no sprite: the badge names it, and a
-                // label riding the real cursor was a redundant overlay.
-                ControlAction::SyncGuests(Vec::new()),
+                // The holder's sprite rides the real cursor, naming it.
+                ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 10,
+                    floor: true,
+                }]),
             ]
         );
         let actions = m.on_motion(
@@ -3515,7 +3532,14 @@ mod tests {
             actions,
             vec![
                 ControlAction::Inject(InputEvent::MouseMove { x: 10, y: 10 }),
-                ControlAction::SyncGuests(Vec::new()),
+                ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 10,
+                    floor: true,
+                }]),
             ]
         );
     }
@@ -3736,9 +3760,15 @@ mod tests {
                     inbound: true,
                 },
                 ControlAction::Badge(Some("beta".to_string())),
-                // The holder draws no sprite: the badge names it, and a
-                // label riding the real cursor was a redundant overlay.
-                ControlAction::SyncGuests(Vec::new()),
+                // The holder's sprite rides the real cursor, naming it.
+                ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 10,
+                    floor: true,
+                }]),
             ]
         );
         // Being controlled is the leg set, not the phase (ADR 0013):
@@ -3779,7 +3809,14 @@ mod tests {
             actions,
             vec![
                 ControlAction::Inject(InputEvent::MouseMove { x: 20, y: 20 }),
-                ControlAction::SyncGuests(Vec::new()),
+                ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 20,
+                    y: 20,
+                    floor: true,
+                }]),
             ]
         );
         let actions = feed(
@@ -4659,7 +4696,14 @@ mod tests {
             actions,
             vec![
                 ControlAction::Inject(InputEvent::MouseMove { x: 10, y: 20 }),
-                ControlAction::SyncGuests(Vec::new()),
+                ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 20,
+                    floor: true,
+                }]),
             ]
         );
         // Same or older seq is stale.
@@ -5562,11 +5606,21 @@ mod tests {
                 (device(3), false, Some(device(2))),
             ]
         );
-        // No sprites draw on the controlled screen (alpha-11): the
-        // badge names the holder and a guest leg has nothing to show.
+        // Both legs draw a sprite: the holder's rides the real cursor,
+        // the guest's sits at its own position.
         let sets = sprite_sets(&actions);
         assert_eq!(sets.len(), 1);
-        assert!(sets[0].is_empty());
+        assert_eq!(sets[0].len(), 2);
+        assert!(
+            sets[0]
+                .iter()
+                .any(|g| g.floor && g.device == layout_device(device(2)))
+        );
+        assert!(
+            sets[0]
+                .iter()
+                .any(|g| !g.floor && g.device == layout_device(device(3)))
+        );
     }
 
     #[test]
@@ -5836,8 +5890,7 @@ mod tests {
             &env.inputs(),
         );
         // Device 3 moves inside the hold window: no floor, no inject —
-        // just a (now empty) sprite-set sync (alpha-11: controlled
-        // screens draw no remote-cursor sprites).
+        // just a sprite-set sync carrying its new position and name.
         let actions = m.on_motion(
             device(3),
             MotionDatagram::new(77, 1, 300, 300),
@@ -5845,7 +5898,18 @@ mod tests {
             &env.inputs(),
         );
         assert_eq!(m.floor_holder(), Some(device(2)));
-        assert_eq!(actions, vec![ControlAction::SyncGuests(Vec::new())]);
+        let sets = sprite_sets(&actions);
+        assert_eq!(sets.len(), 1);
+        let gamma = sets[0]
+            .iter()
+            .find(|g| g.device == layout_device(device(3)))
+            .unwrap();
+        assert_eq!((gamma.x, gamma.y, gamma.floor), (300, 300, false));
+        assert!(
+            sets[0]
+                .iter()
+                .any(|g| g.floor && g.device == layout_device(device(2)))
+        );
     }
 
     #[test]
@@ -5872,8 +5936,8 @@ mod tests {
         // The holder went quiet past HANDOFF_IDLE_MS and the hold ran
         // out: the next guest to move takes the floor (ADR 0011). The
         // outgoing holder's injected set releases first, both sessions
-        // hear the ruling, and the sprite set stays empty (alpha-11:
-        // controlled screens draw no remote-cursor sprites).
+        // hear the ruling, and the floor flag moves to device 3's
+        // sprite.
         let actions = m.on_motion(
             device(3),
             MotionDatagram::new(77, 2, 300, 300),
@@ -5890,7 +5954,17 @@ mod tests {
             ]
         );
         let sets = sprite_sets(&actions);
-        assert_eq!(sets, vec![Vec::new()]);
+        assert_eq!(sets.len(), 1);
+        assert!(
+            sets[0]
+                .iter()
+                .any(|g| g.floor && g.device == layout_device(device(3)))
+        );
+        assert!(
+            sets[0]
+                .iter()
+                .any(|g| !g.floor && g.device == layout_device(device(2)))
+        );
         // The takeover motion itself injects at the end.
         assert_eq!(
             actions.last(),

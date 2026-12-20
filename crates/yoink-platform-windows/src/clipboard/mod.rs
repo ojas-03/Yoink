@@ -499,8 +499,10 @@ fn handle(sink: &mut Sink, cmd: Cmd) {
                     let Some(payload) = payload_for(*format, bytes) else {
                         continue;
                     };
+                    // A format goes under every candidate id; one id
+                    // failing loses only that form, not the write.
                     for os_id in candidates_for(*format, &sink.ids) {
-                        set_bytes(os_id, &payload)?;
+                        let _ = set_bytes(os_id, &payload);
                     }
                 }
                 // SAFETY: read-only; clipboard open on this thread.
@@ -521,9 +523,11 @@ fn handle(sink: &mut Sink, cmd: Cmd) {
                     for os_id in candidates_for(*format, &sink.ids) {
                         // SAFETY: a null handle advertises the format for
                         // delayed rendering; `WM_RENDERFORMAT` answers it.
-                        unsafe { SetClipboardData(os_id, None) }
-                            .map_err(|e| ClipboardError::Os(e.code().0 as u32))?;
-                        promised.push(os_id);
+                        // An id that refuses the promise loses only that
+                        // form — the rest of the offer still lands.
+                        if unsafe { SetClipboardData(os_id, None) }.is_ok() {
+                            promised.push(os_id);
+                        }
                     }
                 }
                 let seq = unsafe { GetClipboardSequenceNumber() };
@@ -575,9 +579,17 @@ fn render(sink: &mut Sink, os_id: u32) -> bool {
         }
     };
     let Some(bytes) = bytes else { return false };
+    // Replies carry the engine's payload convention (Text is UTF-8);
+    // `SetClipboardData` wants the OS form, so the same transcode
+    // `Cmd::Write` performs applies here too — UTF-8 dropped verbatim
+    // into `CF_UNICODETEXT` pastes as mojibake or nothing (alpha build
+    // 17: deferred text renders produced unreadable pastes).
+    let Some(payload) = payload_for(format, &bytes) else {
+        return false;
+    };
     // WM_RENDERFORMAT answers go straight to SetClipboardData — no
     // OpenClipboard, no EmptyClipboard (per the API contract).
-    let ok = set_bytes(os_id, &bytes).is_ok();
+    let ok = set_bytes(os_id, &payload).is_ok();
     if ok {
         // The render is OUR write: refresh the write seq so the
         // listener marks the coming update `ours`. Without this the

@@ -5064,9 +5064,9 @@ mod tests {
                 .then_some(())
         });
 
-        // `c`'s motion injects nothing and draws nothing (alpha-11:
-        // controlled screens show no remote-cursor sprites — the badge
-        // names the holder, the strip marks whose cursor is whose).
+        // `c`'s motion injects nothing: it lands as a labelled sprite
+        // at its position on `b`'s overlay, beside the holder `a`'s
+        // floor sprite riding the real cursor.
         let before = b.input().injector.injected().len();
         c.input()
             .capture
@@ -5074,8 +5074,22 @@ mod tests {
                 dx: 10,
                 dy: 0,
             }));
-        std::thread::sleep(Duration::from_millis(200));
-        assert!(b.input().overlay.guests().iter().all(|set| set.is_empty()));
+        wait_for(|| {
+            b.input()
+                .overlay
+                .guests()
+                .last()
+                .is_some_and(|set| {
+                    let guest = set.iter().find(|g| g.device == layout_device(c.id()));
+                    let holder = set.iter().find(|g| g.device == layout_device(a_id));
+                    set.len() == 2
+                        && guest.is_some_and(|g| {
+                            !g.floor && g.x == 2510 && g.y == 300 && !g.name.is_empty()
+                        })
+                        && holder.is_some_and(|g| g.floor && !g.name.is_empty())
+                })
+                .then_some(())
+        });
         // A guest's key never reaches the injector either.
         c.input()
             .capture
@@ -5100,8 +5114,8 @@ mod tests {
                 .then_some(())
         });
 
-        // `c` backs out: its leg ends; `a` keeps driving the real
-        // cursor with no label sprite of its own.
+        // `c` backs out: its leg and sprite end; `a`'s floor sprite
+        // stays on the real cursor.
         c.input().capture.push_event(CaptureEvent::PanicHotkey);
         c.wait(|s| s.control == ControlState::Local);
         wait_for(|| {
@@ -5109,7 +5123,9 @@ mod tests {
                 .overlay
                 .guests()
                 .last()
-                .is_some_and(|set| set.is_empty())
+                .is_some_and(|set| {
+                    set.len() == 1 && set[0].device == layout_device(a_id) && set[0].floor
+                })
                 .then_some(())
         });
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
