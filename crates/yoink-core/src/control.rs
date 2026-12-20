@@ -825,10 +825,16 @@ impl ControlMachine {
             y: motion.y,
         };
         if self.floor.holder == FloorHolder::Leg(from) {
-            return vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: motion.x,
-                y: motion.y,
-            })];
+            // The holder's name label tracks the real cursor, so the
+            // sprite set follows every injected move (the engine
+            // throttles SyncGuests at the sprite rate).
+            return vec![
+                ControlAction::Inject(InputEvent::MouseMove {
+                    x: motion.x,
+                    y: motion.y,
+                }),
+                self.sync_guests(ctx),
+            ];
         }
         let mut actions = self.take_floor(FloorHolder::Leg(from), now_ms, ctx);
         if actions.is_empty() {
@@ -2903,10 +2909,10 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: 10,
-                y: 10
-            })]
+            vec![
+                ControlAction::Inject(InputEvent::MouseMove { x: 10, y: 10 }),
+                ControlAction::SyncGuests(vec![beta_floor_sprite(10, 10)]),
+            ]
         );
     }
 
@@ -3168,10 +3174,10 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: 20,
-                y: 20
-            })]
+            vec![
+                ControlAction::Inject(InputEvent::MouseMove { x: 20, y: 20 }),
+                ControlAction::SyncGuests(vec![beta_floor_sprite(20, 20)]),
+            ]
         );
         let actions = m.on_input(
             device(2),
@@ -3947,10 +3953,10 @@ mod tests {
         let actions = m.on_motion(device(2), motion(5), 10, &env.inputs());
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: 10,
-                y: 20
-            })]
+            vec![
+                ControlAction::Inject(InputEvent::MouseMove { x: 10, y: 20 }),
+                ControlAction::SyncGuests(vec![beta_floor_sprite(10, 20)]),
+            ]
         );
         // Same or older seq is stale.
         assert!(
@@ -4776,6 +4782,19 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The expected sprite for device 2 while it holds the floor:
+    /// label-only, at the holder's last injected position.
+    fn beta_floor_sprite(x: i32, y: i32) -> yoink_platform::GuestSprite {
+        yoink_platform::GuestSprite {
+            device: layout_device(device(2)),
+            name: "beta".to_string(),
+            color: yoink_platform::guest_color(&layout_device(device(2))),
+            x,
+            y,
+            floor: true,
+        }
     }
 
     /// Like [`Env::new`] but every listed device is online, named and

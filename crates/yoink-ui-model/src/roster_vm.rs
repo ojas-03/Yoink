@@ -656,6 +656,20 @@ mod tests {
         );
     }
 
+    /// The engine's auto-dismiss classes and the banner severities are
+    /// two matches over the same variants (contract.rs keeps the TTLs,
+    /// this file keeps the colours): a drift makes a blocking notice
+    /// vanish or a transient one pin itself. For every variant,
+    /// `auto_dismiss_ms` is `None` exactly on the Error group.
+    #[test]
+    fn auto_dismiss_classes_match_severities() {
+        for notice in every_notice() {
+            let sticky = notice.auto_dismiss_ms().is_none();
+            let error = notice_severity(&notice) == Severity::Error;
+            assert_eq!(sticky, error, "{notice:?}");
+        }
+    }
+
     #[test]
     fn host_sees_remove_actions_and_pairing_code_while_member_does_not() {
         let mut host = snapshot();
