@@ -3287,7 +3287,9 @@ mod tests {
         });
         b.wait(|s| s.room == RoomState::Joined);
         b.wait(|s| reported_monitors(s, host.id()) == ["h1"]);
-        assert!(b.snap().broken_links.is_empty());
+        // The link returns via LayoutSync and re-validates once the host's
+        // display report lands — both arrive after the roster update.
+        b.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
     }
 
     // ----- engine handlers driven directly -----
