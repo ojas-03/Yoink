@@ -135,7 +135,15 @@ impl Engine {
                 target, session, ..
             } => (target, session),
             _ => {
-                let holder = control.floor_holder()?;
+                // The floor holder while controlled — or the only
+                // in-leg when our own input holds the floor: a copy
+                // made with our own hands belongs to the session just
+                // as much (alpha build 16: a local copy on the target
+                // never reached the controller).
+                let holder = control.floor_holder().or_else(|| {
+                    let legs = control.in_leg_peers();
+                    (legs.len() == 1).then(|| legs[0])
+                })?;
                 (holder, control.in_leg_session(holder)?)
             }
         };
