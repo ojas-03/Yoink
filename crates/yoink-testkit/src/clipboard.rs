@@ -146,11 +146,18 @@ impl FakeClipboard {
         asks.send(RenderRequest::new(format, reply)).ok()?;
         let data = wait.recv_timeout(PASTE_WAIT).ok().flatten();
         if data.is_some() {
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .renders
-                .push(format);
+            let seq = {
+                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                state.renders.push(format);
+                // A fulfilled render lands bytes via the OS's own
+                // SetClipboardData — the seq bumps and the update is
+                // OURS, like the real pump's last_write_seq refresh
+                // (without it the engine re-offered the peer's content
+                // — the alpha build-16 ping-pong).
+                state.seq += 1;
+                state.seq
+            };
+            let _ = self.changes.try_send(ClipboardChange { seq, ours: true });
         }
         data
     }

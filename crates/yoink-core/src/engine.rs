@@ -4505,6 +4505,38 @@ mod tests {
         );
     }
 
+    /// A copy made on the target with its OWN hands — its local input
+    /// holds the floor — still belongs to the session and reaches the
+    /// controller (alpha build 16: "copied from pc2's own screen never
+    /// reached pc1").
+    #[test]
+    fn a_local_copy_on_the_target_reaches_the_controller() {
+        use yoink_platform::clipboard::ClipboardFormat;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        // Physical input on b takes the floor from a's leg at once.
+        b.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::Key {
+                vk: 0x41,
+                scan_code: 0x1E,
+                extended: false,
+                down: true,
+            }));
+        std::thread::sleep(Duration::from_millis(200));
+
+        b.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"b typed".to_vec())]);
+        wait_for(|| {
+            (a.input().clipboard.paste(ClipboardFormat::Text) == Some(b"b typed".to_vec()))
+                .then_some(())
+        });
+    }
+
     /// Clipboard sharing is on by default at the 32 MiB cap; either
     /// side switching it off stops the sync both ways until it's
     /// back on — the flag alone gates it, no size entry required.
@@ -4633,6 +4665,54 @@ mod tests {
             }
         }
         panic!("deferred paste never fetched the offerer's bytes");
+    }
+
+    /// A fulfilled render bumps the clipboard seq as OUR write — the
+    /// change is never re-offered to the peer, or every paste (or a
+    /// clipboard viewer's poll) would bounce the content back and
+    /// forth forever (alpha build 16: shares feed spammed "text 50 B"
+    /// and clipboards thrashed).
+    #[test]
+    fn a_rendered_paste_is_not_re_offered() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        // Same retry as deferred_paste_fetches_from_the_offerer: a
+        // lease blip under parallel load can resolve the parked paste.
+        let mut rendered = false;
+        for _ in 0..4 {
+            if b.snap().control != ControlState::ControlledBy(a.id()) {
+                start_session(&a, &b);
+            }
+            let seq = b.input().clipboard.seq();
+            a.input()
+                .clipboard
+                .copy(vec![(ClipboardFormat::Image, vec![0xAA; 8])]);
+            for _ in 0..100 {
+                if b.input().clipboard.seq() != seq {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if b.input().clipboard.paste(ClipboardFormat::Image) == Some(vec![0xAA; 8]) {
+                rendered = true;
+                break;
+            }
+        }
+        assert!(rendered, "the deferred paste never fetched");
+        // Give any would-be echo a beat: a must never apply an offer
+        // back — its seq stays where its own copies left it.
+        let a_seq = a.input().clipboard.seq();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(a.input().clipboard.seq(), a_seq);
+        assert!(
+            a.snap()
+                .activity
+                .iter()
+                .all(|r| r.direction == crate::contract::ShareDirection::Out)
+        );
     }
 
     /// The per-device "share the clipboard" toggle gates offers:

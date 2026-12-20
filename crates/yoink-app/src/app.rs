@@ -33,9 +33,7 @@ use gpui::{
     div, point, prelude::*, px, size,
 };
 use yoink_core::{Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget};
-use yoink_platform_windows::{
-    SingleInstance, TrayEvent, TrayIcon, hide_own_window, show_own_window,
-};
+use yoink_platform_windows::{SingleInstance, TrayEvent, TrayIcon, show_own_window};
 use yoink_ui_model::{
     EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, ScreenKind,
     active_modal_from_snapshot, validate_pairing_code,
@@ -198,7 +196,7 @@ pub(crate) struct YoinkView {
     /// Handle into the running engine.
     pub(crate) core: CoreHandle,
     /// The window title, used to hide and show the window.
-    title: String,
+    _title: String,
     /// The tray icon; `None` if the shell refused it.
     pub(crate) tray: Option<TrayIcon>,
     /// The window is hidden to the tray.
@@ -419,7 +417,7 @@ impl YoinkView {
         let editor_state = EditorModel::state_from_snapshot(&core.snapshot());
         let mut view = Self {
             core,
-            title,
+            _title: title,
             tray,
             hidden: false,
             page: Page::Main,
@@ -597,22 +595,10 @@ impl YoinkView {
     }
 
     /// The window's close button (or Alt+F4). Returns `false` to veto the
-    /// close: the window is hidden or the quit flow quits the app.
+    /// close: the quit flow quits the app (alpha ask — closing the
+    /// window must not park Yoink in the tray).
     fn on_close_requested(&mut self, cx: &mut Context<Self>) -> bool {
-        let close_to_tray = self.core.snapshot().settings.close_to_tray;
-        if close_to_tray && self.tray.is_some() {
-            self.hidden = true;
-            let title = self.title.clone();
-            // After this update returns; see the module docs.
-            cx.spawn(async move |_, _| {
-                if let Err(error) = hide_own_window(&title) {
-                    tracing::warn!(%error, "cannot hide the main window");
-                }
-            })
-            .detach();
-        } else {
-            self.begin_quit(cx);
-        }
+        self.begin_quit(cx);
         false
     }
 

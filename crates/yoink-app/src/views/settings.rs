@@ -49,24 +49,9 @@ impl YoinkView {
             .child(muted(
                 "While paused, nothing leaves this PC: no mouse, keyboard, clipboard or screens.",
             ))
-            .child(
-                div().flex().child(
-                    Toggle::new(
-                        "close-to-tray",
-                        "Keep running in the tray when the window is closed",
-                        vm.close_to_tray,
-                    )
-                    .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                        this.core.send(Command::SetCloseToTray(*on));
-                        cx.notify();
-                    })),
-                ),
-            )
-            .when(self.tray.is_none(), |card| {
-                card.child(muted(
-                    "The notification area isn't available, so closing the window quits Yoink.",
-                ))
-            });
+            .child(muted(
+                "Closing the window quits Yoink; the tray icon offers the same controls while it runs.",
+            ));
 
         let input = card("Mouse and keyboard")
             .child(div().flex().child(

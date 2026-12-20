@@ -577,7 +577,18 @@ fn render(sink: &mut Sink, os_id: u32) -> bool {
     let Some(bytes) = bytes else { return false };
     // WM_RENDERFORMAT answers go straight to SetClipboardData — no
     // OpenClipboard, no EmptyClipboard (per the API contract).
-    set_bytes(os_id, &bytes).is_ok()
+    let ok = set_bytes(os_id, &bytes).is_ok();
+    if ok {
+        // The render is OUR write: refresh the write seq so the
+        // listener marks the coming update `ours`. Without this the
+        // render's seq bump looks like a foreign copy and the engine
+        // re-offers the peer's own content back — an offer/apply
+        // ping-pong (alpha build 16: shares feed spammed "text 50 B",
+        // clipboards thrashing, engine lagging).
+        // SAFETY: read-only.
+        sink.last_write_seq = unsafe { GetClipboardSequenceNumber() };
+    }
+    ok
 }
 
 /// Creates the class, the hidden window, the format listener and the
