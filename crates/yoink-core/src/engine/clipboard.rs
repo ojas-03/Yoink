@@ -246,7 +246,10 @@ impl Engine {
         };
         let read = match clip.read() {
             Ok(read) => read,
-            Err(_) => return,
+            Err(e) => {
+                tracing::info!(error = %e, "clipboard read failed; nothing offered");
+                return;
+            }
         };
         // The clipboard still holds exactly what `peer` offered and we
         // applied — a transition (or delayed event) trying to hand it
@@ -359,6 +362,11 @@ impl Engine {
     ) {
         // Only the current sync peer, only its live session's tag.
         if self.clipboard_peer() != Some((peer, session)) {
+            tracing::info!(
+                peer = %peer.short_hex(),
+                session,
+                "clipboard offer dropped: no live session with the offerer"
+            );
             return;
         }
         let local: Vec<ClipboardFormat> = formats
@@ -370,6 +378,7 @@ impl Engine {
         }
         let text = text.map(|t| t.0);
         let Some(clip) = self.clipboard() else {
+            tracing::info!("clipboard offer dropped: no clipboard backend");
             return;
         };
         // A text-only offer writes its payload at once — no deferred
@@ -377,10 +386,14 @@ impl Engine {
         if local == [ClipboardFormat::Text]
             && let Some(text) = text.clone()
         {
-            let Ok(seq) = clip.write(ClipboardWrite {
+            let seq = match clip.write(ClipboardWrite {
                 formats: vec![(ClipboardFormat::Text, text.into_bytes())],
-            }) else {
-                return;
+            }) {
+                Ok(seq) => seq,
+                Err(e) => {
+                    tracing::warn!(error = %e, "clipboard apply failed (immediate write)");
+                    return;
+                }
             };
             self.drop_applied();
             self.clipboard_sync.applied = Some(AppliedOffer {
@@ -392,11 +405,16 @@ impl Engine {
                 text: None,
                 _pump: None,
             });
+            tracing::info!(peer = %peer.short_hex(), "clipboard offer applied (text)");
             self.record_share(ShareDirection::In, peer, &self.applied_formats());
             return;
         }
-        let Ok((ticket, seq)) = clip.write_deferred(local.clone()) else {
-            return;
+        let (ticket, seq) = match clip.write_deferred(local.clone()) {
+            Ok(done) => done,
+            Err(e) => {
+                tracing::warn!(error = %e, "clipboard apply failed (deferred write)");
+                return;
+            }
         };
         self.drop_applied();
         let pump = net::spawn_render_pump(ticket, self.net_tx.clone());
@@ -476,7 +494,14 @@ impl Engine {
             self.send_control(peer, ControlMessage::ClipboardGone { offer_id });
             return;
         }
-        let payload = self.clipboard().and_then(|clip| clip.read_format(fmt).ok());
+        let payload = match self.clipboard().map(|clip| clip.read_format(fmt)) {
+            Some(Ok(bytes)) => Some(bytes),
+            Some(Err(e)) => {
+                tracing::warn!(error = %e, format = ?fmt, "clipboard fetch: local read failed");
+                None
+            }
+            None => None,
+        };
         let Some(conn) = self.links.get(&peer).cloned() else {
             return;
         };
@@ -494,6 +519,7 @@ impl Engine {
     pub(super) fn on_clipboard_render(&mut self, ask: yoink_platform::clipboard::RenderRequest) {
         let format = ask.format;
         let Some(applied) = self.clipboard_sync.applied.as_ref() else {
+            tracing::info!(format = ?format, "clipboard render declined: no applied offer");
             ask.reply(None);
             return;
         };
@@ -502,6 +528,7 @@ impl Engine {
             .iter()
             .any(|(id, _)| ClipboardFormat::from_wire_id(*id) == Some(format));
         if !advertised {
+            tracing::info!(format = ?format, "clipboard render declined: format not advertised");
             ask.reply(None);
             return;
         }
@@ -515,6 +542,11 @@ impl Engine {
         // the same tick cadence, so a torn-down leg has no applied
         // offer left.
         let (peer, offer_id) = (applied.peer, applied.id);
+        tracing::info!(
+            peer = %peer.short_hex(),
+            format = ?format,
+            "clipboard render: fetching from the offerer"
+        );
         self.send_control(
             peer,
             ControlMessage::ClipboardFetch {
@@ -548,6 +580,9 @@ impl Engine {
             return;
         }
         if let Some(wait) = self.clipboard_sync.outstanding.remove(&(offer_id, format)) {
+            if result.is_none() {
+                tracing::info!("clipboard fetch came back empty; the paste gets nothing");
+            }
             wait.ask.reply(result);
         }
     }
@@ -566,6 +601,7 @@ impl Engine {
             .collect();
         for key in due {
             if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
+                tracing::info!("clipboard fetch timed out; the paste gets nothing");
                 wait.ask.reply(None);
             }
         }
