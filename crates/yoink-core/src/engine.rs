@@ -4427,14 +4427,17 @@ mod tests {
         a.input()
             .clipboard
             .copy(vec![(ClipboardFormat::Text, b"hello across".to_vec())]);
-        b.wait(|s| {
-            s.activity
-                .first()
-                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
+        // The pre-session copy is carried over on session start, so
+        // wait on the paste itself: the newer offer lands after it.
+        wait_for(|| {
+            (b.input().clipboard.paste(ClipboardFormat::Text) == Some(b"hello across".to_vec()))
+                .then_some(())
         });
-        assert_eq!(
-            b.input().clipboard.paste(ClipboardFormat::Text),
-            Some(b"hello across".to_vec())
+        assert!(
+            b.snap()
+                .activity
+                .iter()
+                .any(|r| r.direction == crate::contract::ShareDirection::In)
         );
         assert!(
             a.snap()
@@ -4442,6 +4445,28 @@ mod tests {
                 .iter()
                 .any(|r| r.direction == crate::contract::ShareDirection::Out && r.peer == b.id())
         );
+    }
+
+    /// A3 end to end: a copy made before crossing rides the cursor —
+    /// when the session goes live the current clipboard is offered
+    /// without a new copy (build-11 finding: the pre-cross copy used
+    /// to stay behind).
+    #[test]
+    fn copy_made_before_crossing_arrives_on_session_start() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"packed".to_vec())]);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(b.input().clipboard.seq(), 0);
+
+        start_session(&a, &b);
+        wait_for(|| {
+            (b.input().clipboard.paste(ClipboardFormat::Text) == Some(b"packed".to_vec()))
+                .then_some(())
+        });
     }
 
     /// The target's own copy while it is controlled follows the cursor
