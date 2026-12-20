@@ -112,9 +112,7 @@ pub struct Settings {
     /// clamped [`CLIPBOARD_LIMIT_MIN_MIB`]–[`CLIPBOARD_LIMIT_MAX_MIB`].
     pub clipboard_max_bytes: u64,
     /// Whether this device shares its clipboard at all (phase-4).
-    /// Off until the user explicitly saves a limit in Settings — a
-    /// default-looking value alone never turns sharing on, so syncing
-    /// needs a save on every PC in the session.
+    /// On by default — the Settings Clipboard card can switch it off.
     pub clipboard_sharing: bool,
 }
 
@@ -331,6 +329,9 @@ pub enum Command {
     /// [`Notice::ClipboardTooLarge`]. Persisted; the engine clamps to
     /// [`CLIPBOARD_LIMIT_MIN_MIB`]–[`CLIPBOARD_LIMIT_MAX_MIB`] MiB.
     SetClipboardMaxBytes(u64),
+    /// Turns clipboard sharing on or off entirely (phase-4). On by
+    /// default; toggled from the Settings Clipboard card. Persisted.
+    SetClipboardSharing(bool),
     /// Pins or releases the cursor on this device; edge crossings are
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
@@ -972,7 +973,7 @@ impl Snapshot {
                 minimap_placement: MapPlacement::TopCentre,
                 per_device: BTreeMap::new(),
                 clipboard_max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
-                clipboard_sharing: false,
+                clipboard_sharing: true,
             },
         }
     }
