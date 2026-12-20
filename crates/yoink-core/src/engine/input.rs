@@ -433,8 +433,8 @@ impl Engine {
     /// Per-channel identity (T4b review): only the stored handle whose
     /// `channel_id` matches is dropped — a re-opened channel or the
     /// peer's cross-attempt may share the conn — and the machine hears
-    /// `on_channel_down` only when the dead channel carried the leg it
-    /// holds with `peer` in that direction (`opened` for our
+    /// `on_channel_down` when the dead channel was the stored one for
+    /// a direction in which a leg or attempt lives (`opened` for our
     /// `Entering`/`Remote` legs, accepted for `ControlledBy` — both
     /// sides allocate tags from 1, so under mutual control a tag alone
     /// collides and only the channel tells legs apart, ADR 0013), and
@@ -480,8 +480,11 @@ impl Engine {
             Some(_) => false,
         };
         tracing::debug!(peer = %peer.short_hex(), channel_id, opened, current, "input channel ended");
-        let carried_leg = matches!((expected, session_tag), (Some(tag), Some(seen)) if tag == seen);
-        if current && carried_leg {
+        // The stored channel is the leg's transport whichever session
+        // tag it last learned (ADR 0014) — a warm channel keeps its old
+        // tag while a new attempt rides it.
+        let _ = session_tag;
+        if current && expected.is_some() {
             self.drive_control_ctx(|machine, ctx| machine.on_channel_down(peer, opened, ctx));
         }
     }
@@ -553,7 +556,13 @@ impl Engine {
                             pending.extend(self.control_link_down(target));
                         }
                         (Some(conn), Some(session)) => {
-                            if let Some(hello) = self.local_hello() {
+                            // ADR 0014: a live channel from a previous
+                            // leg carries this `Enter` — no new open.
+                            let warm = self
+                                .sessions
+                                .get(&target)
+                                .is_some_and(|s| s.input_out.is_some());
+                            if !warm && let Some(hello) = self.local_hello() {
                                 tokio::spawn(net::input_opener(
                                     conn,
                                     hello,
@@ -561,8 +570,15 @@ impl Engine {
                                     Arc::clone(&self.clock),
                                     self.net_tx.clone(),
                                 ));
-                                if let Some(s) = self.sessions.get_mut(&target) {
-                                    s.out_session = Some(session);
+                            }
+                            if let Some(s) = self.sessions.get_mut(&target) {
+                                s.out_session = Some(session);
+                                if let Some(input) = &s.input_out {
+                                    // A warm channel's meter restarts
+                                    // with the new leg: the session-end
+                                    // log stays per-session (ADR 0014).
+                                    input.meter.reset();
+                                    s.out_meter = Some(Arc::clone(&input.meter));
                                 }
                             }
                         }
@@ -906,22 +922,17 @@ impl Engine {
         }
     }
 
-    /// Closes the channel we opened to a peer the machine no longer has
-    /// a leg with: a session is one channel (§1.7), so once a leg ends
-    /// its channel finishes too. The peer's channel (`input_in`) is
-    /// left to its owner — the peer drops it when its own leg ends.
-    fn reap_input_channels(&mut self) {
+    /// Channels we opened to peers stay up across leg ends (ADR 0014):
+    /// legs are told apart by direction and per-message session tags,
+    /// so a live channel carries the next `Enter` without a fresh
+    /// open — a repeated crossing costs ~1 RTT. A channel ends with the
+    /// transport (`InputDown`), the peer link, or the session row — the
+    /// peer's channel (`input_in`) is left to its owner either way.
+    pub(super) fn reap_input_channels(&mut self) {
         let Some(machine) = self.control.as_ref() else {
             return;
         };
         let phase = machine.phase();
-        for (peer, session) in &mut self.sessions {
-            if machine.out_leg_session(*peer).is_none() {
-                session.input_out = None;
-                session.out_session = None;
-                session.input_pending.clear();
-            }
-        }
         // A deferred open whose attempt ended (deadline, refusal) is
         // dropped; the link itself stays (§1.13).
         for (peer, link) in &mut self.peer_links {
