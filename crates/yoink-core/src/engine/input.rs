@@ -39,6 +39,9 @@ const INPUT_PENDING_MAX: usize = 8;
 /// second (phase-3b §P3b-B). Motion datagrams arrive far faster, and
 /// every `set_cursor` crosses to the overlay's window thread.
 const MINIMAP_CURSOR_MS: u64 = 33;
+/// Guest sprites track a moving cursor — they need near-display rate
+/// (~60 fps) or the named sprite visibly lags the real one.
+const GUEST_CURSOR_MS: u64 = 16;
 
 /// The state behind the topology mini-map while it is up (phase-3b
 /// §P3b-B): `Some` exactly while the control machine is `ControlledBy`
@@ -310,7 +313,15 @@ impl Engine {
         match event {
             CaptureEvent::Input(input) => {
                 match input {
-                    InputEvent::MouseMove { x, y } => self.cursor_pos = PxPoint { x, y },
+                    InputEvent::MouseMove { x, y } => {
+                        self.cursor_pos = PxPoint { x, y };
+                        // ADR 0011: the map's dot tracks the live
+                        // cursor — the local's too while it holds the
+                        // floor, not only injected remote moves.
+                        if self.minimap.is_some() {
+                            self.minimap_cursor(PxPoint { x, y });
+                        }
+                    }
                     InputEvent::MouseButton { button, down, .. } => {
                         self.edge.on_button(button, down);
                     }
@@ -633,7 +644,7 @@ impl Engine {
                     let now = self.clock.now_ms();
                     if self
                         .last_guests_ms
-                        .is_none_or(|last| now.saturating_sub(last) >= MINIMAP_CURSOR_MS)
+                        .is_none_or(|last| now.saturating_sub(last) >= GUEST_CURSOR_MS)
                     {
                         self.last_guests_ms = Some(now);
                         if let Some(input) = &mut self.input {

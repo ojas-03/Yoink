@@ -28,7 +28,7 @@ use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 
-use windows::Win32::Foundation::{GetLastError, LPARAM, RECT, TRUE};
+use windows::Win32::Foundation::{GetLastError, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
@@ -41,7 +41,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 use windows::core::BOOL;
 
@@ -394,6 +395,29 @@ fn send_all(outs: &[Out]) -> Result<(), InputError> {
     send_result(sent, outs.len(), code)
 }
 
+/// The real cursor position in virtual-desktop pixels — the ground
+/// truth for whether an injected move actually landed (§1.5). A
+/// failure reads as `(0, 0)`, which only ever costs one eaten-move
+/// count, never a verdict on its own.
+fn real_cursor_pos() -> (i32, i32) {
+    let mut pt = POINT::default();
+    // SAFETY: `pt` is a live, writable POINT for the synchronous call.
+    let _ = unsafe { GetCursorPos(&mut pt) };
+    (pt.x, pt.y)
+}
+
+/// Consecutive absolute moves the cursor visibly never made before the
+/// batch is declared eaten — the OS dropped injected input without
+/// `SendInput` saying so (an elevated window's UIPI block; the docs say
+/// neither the count nor `GetLastError` reports it). At the motion
+/// datagram's rate eight misses land within ~50–250 ms — a local user
+/// fighting the cursor produces *moved-elsewhere* reads, not a frozen
+/// run, so this stays a genuine-block signal only.
+const EATEN_MOVE_LIMIT: u32 = 8;
+
+/// Positions closer than this count as the same read.
+const MOVE_VERIFY_PX: i32 = 3;
+
 /// `(left, top, right, bottom)` of the virtual desktop from
 /// `GetSystemMetrics(SM_*VIRTUALSCREEN)` — the fallback when monitor
 /// enumeration yields nothing.
@@ -454,7 +478,6 @@ unsafe extern "system" fn enum_monitor_proc(
 ///
 /// `Send` but not `Sync` per the trait: the engine's input path calls
 /// it serially.
-#[derive(Debug)]
 pub struct WinInputInjector {
     /// Monitor `rcMonitor`s (right/bottom exclusive) from the latest
     /// `refresh`/`set_monitors`.
@@ -473,6 +496,29 @@ pub struct WinInputInjector {
     held_buttons: BTreeSet<MouseButton>,
     /// `state/held-keys` under the data dir (I10).
     journal: HeldKeyJournal,
+    /// Cursor-position read-back — `GetCursorPos` in production,
+    /// injected for tests.
+    cursor_pos: Box<dyn FnMut() -> (i32, i32) + Send>,
+    /// Consecutive injected absolute moves the cursor never made.
+    eaten_moves: u32,
+    /// Where the cursor sat when the frozen run started. A `before`
+    /// that differs from it means the cursor moved between sends — it
+    /// lags the injected stream (local contention), it is not eaten.
+    eaten_anchor: Option<(i32, i32)>,
+}
+
+impl std::fmt::Debug for WinInputInjector {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinInputInjector")
+            .field("monitors", &self.monitors)
+            .field("desktop", &self.desktop)
+            .field("release_on_drop", &self.release_on_drop)
+            .field("held_keys", &self.held_keys)
+            .field("held_buttons", &self.held_buttons)
+            .field("journal", &self.journal)
+            .field("eaten_moves", &self.eaten_moves)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WinInputInjector {
@@ -510,9 +556,18 @@ impl WinInputInjector {
             held_keys: BTreeSet::new(),
             held_buttons: BTreeSet::new(),
             journal,
+            cursor_pos: Box::new(real_cursor_pos),
+            eaten_moves: 0,
+            eaten_anchor: None,
         };
         this.refresh();
         this
+    }
+
+    /// Test seam: swaps the cursor-position read-back.
+    #[cfg(test)]
+    pub(crate) fn set_cursor_pos(&mut self, read: Box<dyn FnMut() -> (i32, i32) + Send>) {
+        self.cursor_pos = read;
     }
 
     /// Replaces the monitor cache from the engine's latest
@@ -579,8 +634,72 @@ impl WinInputInjector {
         if outs.is_empty() {
             return Ok(());
         }
+        // Events carrying an absolute position can be verified: read
+        // the cursor before and after the send and check it reached
+        // the clamped target.
+        let target = match *event {
+            InputEvent::MouseMove { x, y } | InputEvent::MouseButton { x, y, .. } => {
+                Some(clamp_point(x, y, &self.monitors, self.desktop))
+            }
+            _ => None,
+        };
+        let before = target.map(|_| (self.cursor_pos)());
+        // A send or verdict failure keeps any frozen run going: the
+        // next misses then trip `Blocked` sooner — fail toward the
+        // fault path on purpose.
         send(&outs)?;
+        if let (Some((tx, ty)), Some((bx, by))) = (target, before) {
+            self.verify_move(tx, ty, bx, by)?;
+        }
+        // After verify so an eaten button-down is never journaled held.
         self.note(event);
+        Ok(())
+    }
+
+    /// The `SendInput` count is not the whole story: the OS drops
+    /// injected input aimed at an elevated window without reporting it
+    /// (§1.5 — Task Manager focused, UAC, secure desktop). The give-
+    /// away is a cursor that never moved: the read-back matches the
+    /// pre-send position, not the target. `EATEN_MOVE_LIMIT` frozen
+    /// sends in a row mean the input channel is dead weight — report
+    /// [`InputError::Blocked`] so the session ends with a `Fault`
+    /// instead of looking alive while nothing works. A cursor that
+    /// moved *anywhere else* is a person using the real mouse — the
+    /// floor handles that contention, this is not a block.
+    fn verify_move(&mut self, tx: i32, ty: i32, bx: i32, by: i32) -> Result<(), InputError> {
+        let (rx, ry) = (self.cursor_pos)();
+        let near = |ax: i32, ay: i32, px: i32, py: i32| {
+            (ax - px).abs() <= MOVE_VERIFY_PX && (ay - py).abs() <= MOVE_VERIFY_PX
+        };
+        if near(rx, ry, tx, ty) {
+            // Landed.
+            self.eaten_moves = 0;
+            self.eaten_anchor = None;
+        } else if near(rx, ry, bx, by) {
+            // This send did not move the cursor. It counts only when
+            // the cursor froze at the SAME spot as the previous miss:
+            // a `before` that moved since the last event means the
+            // cursor trails the injected stream by a move — alive,
+            // just behind — which a fast motion burst otherwise
+            // mimics.
+            match self.eaten_anchor {
+                Some((ax, ay)) if near(bx, by, ax, ay) => self.eaten_moves += 1,
+                _ => {
+                    self.eaten_anchor = Some((bx, by));
+                    self.eaten_moves = 1;
+                }
+            }
+            if self.eaten_moves >= EATEN_MOVE_LIMIT {
+                self.eaten_moves = 0;
+                self.eaten_anchor = None;
+                return Err(InputError::Blocked);
+            }
+        } else {
+            // Moved somewhere else entirely — a person on the real
+            // mouse, not a block.
+            self.eaten_moves = 0;
+            self.eaten_anchor = None;
+        }
         Ok(())
     }
 
@@ -600,6 +719,8 @@ impl WinInputInjector {
             let _ = send(&[button_out(button, false)]);
         }
         self.journal.sync(&self.held_keys);
+        self.eaten_moves = 0;
+        self.eaten_anchor = None;
     }
 
     /// Updates the held sets after a successful send — a failed
@@ -675,7 +796,7 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 
     /// Distinguishes test directories created by one test process.
     static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -842,6 +963,154 @@ mod tests {
         assert_eq!(send_result(2, 2, 5), Ok(()));
         // A partial insert surfaces the OS error, not `Blocked`.
         assert_eq!(send_result(1, 2, 87), Err(InputError::Os(87)));
+    }
+
+    /// The scripted `GetCursorPos`: the test's `send` closures move it
+    /// (or not) to simulate the OS applying — or eating — an injection.
+    struct FakeCursor(std::sync::Arc<(AtomicI32, AtomicI32)>);
+
+    impl FakeCursor {
+        fn new(x: i32, y: i32) -> Self {
+            Self(std::sync::Arc::new((AtomicI32::new(x), AtomicI32::new(y))))
+        }
+        fn reader(&self) -> Box<dyn FnMut() -> (i32, i32) + Send> {
+            let pos = self.0.clone();
+            Box::new(move || (pos.0.load(Ordering::Relaxed), pos.1.load(Ordering::Relaxed)))
+        }
+        fn set(&self, x: i32, y: i32) {
+            self.0.0.store(x, Ordering::Relaxed);
+            self.0.1.store(y, Ordering::Relaxed);
+        }
+    }
+
+    /// A one-monitor injector at (100,100) with the scripted read-back.
+    fn verified_injector(dir: &TestDir) -> (WinInputInjector, FakeCursor) {
+        let mut injector = WinInputInjector::new_with(dir.path().to_path_buf(), |_| Ok(()));
+        injector.set_monitors(&[PxRect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        }]);
+        let cursor = FakeCursor::new(100, 100);
+        injector.set_cursor_pos(cursor.reader());
+        (injector, cursor)
+    }
+
+    /// `SendInput` "succeeds" while UIPI eats the events: the cursor
+    /// never moves despite absolute moves asking it to. Enough frozen
+    /// sends and the injector reports `Blocked` (§1.5, §1.7).
+    #[test]
+    fn eaten_moves_report_blocked() {
+        let dir = TestDir::new("eaten");
+        let (mut injector, _cursor) = verified_injector(&dir);
+        let mv = InputEvent::MouseMove { x: 500, y: 500 };
+        for i in 0..EATEN_MOVE_LIMIT - 1 {
+            assert!(injector.inject_with(&mv, |_| Ok(())).is_ok(), "miss {i}");
+        }
+        assert_eq!(
+            injector.inject_with(&mv, |_| Ok(())),
+            Err(InputError::Blocked)
+        );
+        // The verdict resets the run: the next send starts a fresh count.
+        assert!(injector.inject_with(&mv, |_| Ok(())).is_ok());
+    }
+
+    /// A cursor that lands on the asked position is a healthy channel:
+    /// no misses accrue no matter how many moves go out.
+    #[test]
+    fn landed_moves_never_count() {
+        let dir = TestDir::new("landed");
+        let (mut injector, cursor) = verified_injector(&dir);
+        let mv = InputEvent::MouseMove { x: 500, y: 500 };
+        for _ in 0..EATEN_MOVE_LIMIT + 4 {
+            assert!(
+                injector
+                    .inject_with(&mv, |_| {
+                        cursor.set(500, 500);
+                        Ok(())
+                    })
+                    .is_ok()
+            );
+        }
+    }
+
+    /// A cursor that moved somewhere unexpected is a person at the
+    /// real mouse fighting the injection — floor contention, not a
+    /// block: misses must not accrue.
+    #[test]
+    fn moved_elsewhere_never_counts() {
+        let dir = TestDir::new("fought");
+        let (mut injector, cursor) = verified_injector(&dir);
+        let mv = InputEvent::MouseMove { x: 500, y: 500 };
+        for i in 0..EATEN_MOVE_LIMIT + 4 {
+            let nx = 700 + (i as i32) * 10;
+            assert!(
+                injector
+                    .inject_with(&mv, |_| {
+                        cursor.set(nx, 300);
+                        Ok(())
+                    })
+                    .is_ok()
+            );
+        }
+    }
+
+    /// A cursor trailing the injected stream by one move: every send's
+    /// after-read sits at the previous target, yet the position moved
+    /// between sends — lag from a fast motion burst, not an eaten
+    /// channel. The frozen run must never accrue.
+    #[test]
+    fn lagging_cursor_never_counts() {
+        let dir = TestDir::new("lagging");
+        let (mut injector, cursor) = verified_injector(&dir);
+        let mut prev = (100, 100);
+        for i in 0..EATEN_MOVE_LIMIT * 3 {
+            let mv = InputEvent::MouseMove {
+                x: 200 + i as i32 * 30,
+                y: 400,
+            };
+            let behind = prev;
+            prev = (mv_pos(&mv), 400);
+            assert!(
+                injector
+                    .inject_with(&mv, |_| {
+                        // The OS is a move behind: it applies the
+                        // previous send's target now.
+                        cursor.set(behind.0, behind.1);
+                        Ok(())
+                    })
+                    .is_ok()
+            );
+        }
+    }
+
+    fn mv_pos(ev: &InputEvent) -> i32 {
+        match *ev {
+            InputEvent::MouseMove { x, .. } => x,
+            _ => unreachable!(),
+        }
+    }
+
+    /// `release_all` is the leg boundary: a half-finished miss run
+    /// must not leak into the next session and trip it early.
+    #[test]
+    fn release_all_resets_the_miss_run() {
+        let dir = TestDir::new("release");
+        let (mut injector, _cursor) = verified_injector(&dir);
+        let mv = InputEvent::MouseMove { x: 500, y: 500 };
+        for _ in 0..EATEN_MOVE_LIMIT - 1 {
+            assert!(injector.inject_with(&mv, |_| Ok(())).is_ok());
+        }
+        injector.release_all_with(|_| Ok(()));
+        // Without the reset this run would trip at its first miss.
+        for _ in 0..EATEN_MOVE_LIMIT - 1 {
+            assert!(injector.inject_with(&mv, |_| Ok(())).is_ok());
+        }
+        assert_eq!(
+            injector.inject_with(&mv, |_| Ok(())),
+            Err(InputError::Blocked)
+        );
     }
 
     #[test]
