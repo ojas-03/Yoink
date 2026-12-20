@@ -5,6 +5,9 @@
 //! one PC; see [`profile`]. `YOINK_LOG=<filter>` (for example `info` or
 //! `yoink_core=debug`) appends diagnostics to `logs\yoink.log` under the
 //! local data dir; logging is off without it.
+// A release exe is a GUI app: no console window is spawned alongside
+// it. Debug builds keep the console for `set YOINK_LOG=…` runs.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 #![forbid(unsafe_code)]
 
 mod app;

@@ -111,6 +111,11 @@ pub struct Settings {
     /// P4-T5). Default 32 MiB; the Settings page sets it in MiB,
     /// clamped [`CLIPBOARD_LIMIT_MIN_MIB`]–[`CLIPBOARD_LIMIT_MAX_MIB`].
     pub clipboard_max_bytes: u64,
+    /// Whether this device shares its clipboard at all (phase-4).
+    /// Off until the user explicitly saves a limit in Settings — a
+    /// default-looking value alone never turns sharing on, so syncing
+    /// needs a save on every PC in the session.
+    pub clipboard_sharing: bool,
 }
 
 /// The default clipboard share cap (phase-4): matches the wire's
@@ -967,6 +972,7 @@ impl Snapshot {
                 minimap_placement: MapPlacement::TopCentre,
                 per_device: BTreeMap::new(),
                 clipboard_max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
+                clipboard_sharing: false,
             },
         }
     }

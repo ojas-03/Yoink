@@ -122,15 +122,25 @@ impl YoinkView {
                         field("Share limit (MB)", self.clipboard_cap_input.clone())
                             .w(space(120.0)),
                     )
-                    .child(
-                        Button::new("save-clipboard-cap", "Save").on_press(cx.listener(
-                            |this, _: &(), _, cx| this.save_clipboard_cap(cx),
-                        )),
-                    ),
+                    .when(self.clipboard_cap_dirty, |row| {
+                        row.child(
+                            Button::new("save-clipboard-cap", "Save").on_press(cx.listener(
+                                |this, _: &(), _, cx| this.save_clipboard_cap(cx),
+                            )),
+                        )
+                    })
+                    .when(self.clipboard_cap_saved && !self.clipboard_cap_dirty, |row| {
+                        row.child(muted("Saved — clipboard sharing is on"))
+                    }),
             )
             .child(muted(format!(
-                "Copies larger than {} MB stay on this PC — a paste on another PC never waits for what cannot arrive. 1–256.",
-                vm.clipboard_max_mib
+                "Copies larger than {} MB stay on this PC — a paste on another PC never waits for what cannot arrive. 1–256.{}",
+                vm.clipboard_max_mib,
+                if vm.clipboard_sharing_on {
+                    ""
+                } else {
+                    " Sharing is off until you save a limit — on every PC."
+                }
             )))
             .when_some(self.clipboard_cap_error.clone(), |card, error| {
                 card.child(error_text(error))

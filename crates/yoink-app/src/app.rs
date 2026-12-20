@@ -275,6 +275,11 @@ pub(crate) struct YoinkView {
     pub(crate) clipboard_cap_input: Entity<TextInput>,
     /// Why the typed cap was refused.
     pub(crate) clipboard_cap_error: Option<String>,
+    /// The cap field was edited since its last save — shows Save.
+    pub(crate) clipboard_cap_dirty: bool,
+    /// The last save just landed — shows the "Saved" snackbar while
+    /// the Save button stays hidden (phase-4).
+    pub(crate) clipboard_cap_saved: bool,
     /// The quit sequence.
     pub(crate) quit: QuitFlow,
     /// Quits anyway if leaving the room takes too long.
@@ -398,9 +403,10 @@ impl YoinkView {
                 &clipboard_cap_input,
                 |this, _, event: &TextInputEvent, cx| match event {
                     TextInputEvent::Changed => {
-                        if this.clipboard_cap_error.take().is_some() {
-                            cx.notify();
-                        }
+                        this.clipboard_cap_dirty = true;
+                        this.clipboard_cap_saved = false;
+                        this.clipboard_cap_error = None;
+                        cx.notify();
                     }
                     TextInputEvent::Submitted => this.save_clipboard_cap(cx),
                 },
@@ -447,6 +453,8 @@ impl YoinkView {
             hotkey_errors: [None, None],
             clipboard_cap_input,
             clipboard_cap_error: None,
+            clipboard_cap_dirty: false,
+            clipboard_cap_saved: false,
             quit: QuitFlow::default(),
             quit_timer: None,
             tray_menu: None,
@@ -810,6 +818,8 @@ impl YoinkView {
         match yoink_ui_model::parse_clipboard_limit_mib(&text) {
             Ok(bytes) => {
                 self.clipboard_cap_error = None;
+                self.clipboard_cap_dirty = false;
+                self.clipboard_cap_saved = true;
                 self.core.send(Command::SetClipboardMaxBytes(bytes));
                 let mib = (bytes >> 20).to_string();
                 self.clipboard_cap_input

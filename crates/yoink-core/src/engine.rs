@@ -761,7 +761,12 @@ impl Engine {
                     crate::contract::CLIPBOARD_LIMIT_MIN_MIB << 20,
                     crate::contract::CLIPBOARD_LIMIT_MAX_MIB << 20,
                 );
-                self.update_settings(|s| s.clipboard_max_bytes = clamped);
+                // Saving a limit is the explicit opt-in: clipboard
+                // sharing runs only on PCs that picked a size.
+                self.update_settings(|s| {
+                    s.clipboard_max_bytes = clamped;
+                    s.clipboard_sharing = true;
+                });
             }
             // A runtime toggle: §1.10 suppresses edge crossings while
             // the cursor is locked.
@@ -1004,6 +1009,7 @@ impl Engine {
             minimap_placement: self.settings.minimap_placement,
             per_device,
             clipboard_max_bytes: self.settings.clipboard_max_bytes,
+            clipboard_sharing: self.settings.clipboard_sharing,
         };
         // Phase-3 §1.14: capture and injection are unavailable in a
         // remote session, so the flag mirrors the platform probe.
@@ -4202,6 +4208,12 @@ mod tests {
         a.wait(|s| s.room == RoomState::Hosting);
         let b = Device::spawn_with_input("ctl-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
         linked_room(&a, &b);
+        // Clipboard sharing is opt-in per PC — both sides save a limit.
+        for d in [&a, &b] {
+            d.send(Command::SetClipboardMaxBytes(32 << 20));
+        }
+        a.wait(|s| s.settings.clipboard_sharing);
+        b.wait(|s| s.settings.clipboard_sharing);
         (a, b)
     }
 
@@ -4465,6 +4477,52 @@ mod tests {
         start_session(&a, &b);
         wait_for(|| {
             (b.input().clipboard.paste(ClipboardFormat::Text) == Some(b"packed".to_vec()))
+                .then_some(())
+        });
+    }
+
+    /// Clipboard sharing is opt-in per PC: a default Settings (no
+    /// limit ever saved) syncs nothing either way, a save on one side
+    /// alone still syncs nothing — both PCs must pick a size.
+    #[test]
+    fn sharing_needs_a_saved_limit_on_both_pcs() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        // `input_room` opts both devices in; this room is built by
+        // hand so neither has saved a limit.
+        let a = Device::spawn_with_input("ctl-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        a.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        a.wait(|s| s.room == RoomState::Hosting);
+        let b = Device::spawn_with_input("ctl-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+        linked_room(&a, &b);
+        start_session(&a, &b);
+
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"not yet".to_vec())]);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(b.input().clipboard.seq(), 0);
+        assert!(b.snap().activity.is_empty());
+
+        // One side opting in is not enough — b still ignores offers.
+        a.send(Command::SetClipboardMaxBytes(32 << 20));
+        a.wait(|s| s.settings.clipboard_sharing);
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"still off".to_vec())]);
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(b.input().clipboard.seq(), 0);
+
+        // Both saved — now a copy crosses.
+        b.send(Command::SetClipboardMaxBytes(32 << 20));
+        b.wait(|s| s.settings.clipboard_sharing);
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"now on".to_vec())]);
+        wait_for(|| {
+            (b.input().clipboard.paste(ClipboardFormat::Text) == Some(b"now on".to_vec()))
                 .then_some(())
         });
     }

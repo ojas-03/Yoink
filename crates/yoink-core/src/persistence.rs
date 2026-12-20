@@ -108,6 +108,10 @@ pub struct PersistedSettings {
     /// Largest clipboard share offered to a peer, in bytes (phase-4
     /// P4-T5).
     pub clipboard_max_bytes: u64,
+    /// Clipboard sharing turned on by saving a limit in Settings
+    /// (phase-4). Default off — nothing syncs until the user picks a
+    /// size themselves.
+    pub clipboard_sharing: bool,
 }
 
 impl Default for PersistedSettings {
@@ -124,6 +128,7 @@ impl Default for PersistedSettings {
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
             clipboard_max_bytes: crate::contract::DEFAULT_CLIPBOARD_MAX_BYTES,
+            clipboard_sharing: false,
         }
     }
 }
