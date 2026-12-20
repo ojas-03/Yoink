@@ -35,20 +35,22 @@ fn main() -> anyhow::Result<()> {
     app::run(core, instance, launch.window_title)
 }
 
-/// Opt-in diagnostics (spec 4.4): with `YOINK_LOG` set, events matching
-/// its filter append to `logs\yoink.log` under the local data dir. A log
-/// that cannot be opened leaves logging off; the app runs regardless.
+/// Diagnostics (spec 4.4): events matching `YOINK_LOG` — `yoink=debug`
+/// plus warnings elsewhere by default — append to `logs\yoink.log`
+/// under the local data dir. A previous run's log past the cap is
+/// rolled to `yoink.prev.log` first; a log that cannot be opened leaves
+/// logging off and the app runs regardless.
 fn init_logging(paths: &AppPaths) {
-    let Ok(filter) = std::env::var("YOINK_LOG") else {
-        return;
-    };
+    let filter = std::env::var("YOINK_LOG").unwrap_or_else(|_| "yoink=debug,warn".to_string());
     let dir = paths.local_data_dir.join("logs");
-    let Ok(file) = std::fs::create_dir_all(&dir).and_then(|()| {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(dir.join("yoink.log"))
-    }) else {
+    let log = dir.join("yoink.log");
+    const LOG_CAP_BYTES: u64 = 8 * 1024 * 1024;
+    if std::fs::metadata(&log).is_ok_and(|m| m.len() > LOG_CAP_BYTES) {
+        let _ = std::fs::rename(&log, dir.join("yoink.prev.log"));
+    }
+    let Ok(file) = std::fs::create_dir_all(&dir)
+        .and_then(|()| OpenOptions::new().create(true).append(true).open(&log))
+    else {
         return;
     };
     tracing_subscriber::fmt()
