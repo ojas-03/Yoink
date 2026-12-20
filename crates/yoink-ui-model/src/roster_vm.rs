@@ -228,20 +228,34 @@ fn roster_name(s: &Snapshot, device: DeviceId) -> String {
 
 /// The control-state chips: `"Connecting to <name>…"` while an enter
 /// waits for its answer, `"Controlling <name>"`, `"Controlled by
-/// <name>"`, then `"Cursor locked"` when the cursor is pinned here.
+/// <name>"` — both under mutual control (ADR 0013) — then `"Cursor
+/// locked"` when the cursor is pinned here.
 pub fn control_chips(s: &Snapshot) -> Vec<ControlChip> {
-    let control = match s.control {
-        ControlState::Local => None,
-        ControlState::Entering(d) => Some(format!("Connecting to {}…", roster_name(s, d))),
-        ControlState::Controlling(d) => Some(format!("Controlling {}", roster_name(s, d))),
-        ControlState::ControlledBy(d) => Some(format!("Controlled by {}", roster_name(s, d))),
-    };
-    let control = control.map(|text| ControlChip { text, accent: true });
-    let locked = s.cursor_locked.then(|| ControlChip {
-        text: "Cursor locked".to_owned(),
-        accent: false,
-    });
-    control.into_iter().chain(locked).collect()
+    let mut chips = Vec::new();
+    match s.control {
+        ControlState::Local => {}
+        ControlState::Entering(d) => chips.push(format!("Connecting to {}…", roster_name(s, d))),
+        ControlState::Controlling(d) => chips.push(format!("Controlling {}", roster_name(s, d))),
+        ControlState::ControlledBy(d) => chips.push(format!("Controlled by {}", roster_name(s, d))),
+        ControlState::Mutual {
+            controlling,
+            controlled_by,
+        } => {
+            chips.push(format!("Controlling {}", roster_name(s, controlling)));
+            chips.push(format!("Controlled by {}", roster_name(s, controlled_by)));
+        }
+    }
+    let mut chips: Vec<ControlChip> = chips
+        .into_iter()
+        .map(|text| ControlChip { text, accent: true })
+        .collect();
+    if s.cursor_locked {
+        chips.push(ControlChip {
+            text: "Cursor locked".to_owned(),
+            accent: false,
+        });
+    }
+    chips
 }
 
 /// How to undo the current state: the take-back hotkey during a
@@ -249,7 +263,9 @@ pub fn control_chips(s: &Snapshot) -> Vec<ControlChip> {
 fn control_hint(s: &Snapshot) -> Option<String> {
     let panic = s.settings.panic_hotkey;
     match s.control {
-        ControlState::ControlledBy(_) => Some(format!(
+        // Mutual too (ADR 0013): the panic ends every leg, local input
+        // included.
+        ControlState::ControlledBy(_) | ControlState::Mutual { .. } => Some(format!(
             "Press {panic} to take this PC's mouse and keyboard back."
         )),
         ControlState::Controlling(_) => Some(format!(
@@ -781,6 +797,24 @@ mod tests {
         // A device the roster cannot name falls back to the default.
         s.control = ControlState::ControlledBy(device(9));
         assert_eq!(render(&s).0, vec![chip("Controlled by Yoink device", true)]);
+
+        // ADR 0013: both directions at once show both chips.
+        s.control = ControlState::Mutual {
+            controlling: device(2),
+            controlled_by: device(5),
+        };
+        assert_eq!(
+            render(&s),
+            (
+                vec![
+                    chip("Controlling Office PC", true),
+                    chip("Controlled by Laptop (#05050505)", true)
+                ],
+                Some(
+                    "Press ctrl+alt+shift+h to take this PC's mouse and keyboard back.".to_owned()
+                )
+            )
+        );
 
         // Locked while local: the lock chip and how to unlock.
         s.control = ControlState::Local;

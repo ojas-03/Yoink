@@ -5386,7 +5386,9 @@ mod tests {
     /// Both members cross toward each other at once, so both dial: the
     /// two connections resolve to one canonical link both sides agree
     /// on — a session then works in each direction, which needs the
-    /// controller's channel on the very conn the target holds.
+    /// controller's channel on the very conn the target holds. ADR
+    /// 0013: when both `Enter`s are granted the race now settles as
+    /// `Mutual` — each device controls the other.
     #[test]
     fn headless_peer_link_dual_dial_single_canonical() {
         let (_host, a, c) = member_pair("dual");
@@ -5394,7 +5396,9 @@ mod tests {
         let settled = |s: &Snapshot| {
             matches!(
                 s.control,
-                ControlState::Controlling(_) | ControlState::ControlledBy(_)
+                ControlState::Controlling(_)
+                    | ControlState::ControlledBy(_)
+                    | ControlState::Mutual { .. }
             ) || s.notices.iter().any(|n| {
                 matches!(
                     n,
@@ -5415,10 +5419,18 @@ mod tests {
         });
         a.wait(settled);
         c.wait(settled);
-        // Whatever the race left — two refusals or one session — ends:
-        // a controller crosses home.
+        // Whatever the race left — refusals, one session, a mutual
+        // pair or an `Enter` still in flight — ends: a homeward
+        // crossing tears down the outgoing side (an in-flight `Enter`
+        // included), and the peer's own homeward ends the remaining
+        // leg on this side.
         for (device, id) in [(&a, a_id), (&c, c_id)] {
-            if matches!(device.snap().control, ControlState::Controlling(_)) {
+            if matches!(
+                device.snap().control,
+                ControlState::Controlling(_)
+                    | ControlState::Entering(_)
+                    | ControlState::Mutual { .. }
+            ) {
                 device.send(Command::SimulateCrossing {
                     target: id,
                     entry: PxPoint { x: 100, y: 100 },

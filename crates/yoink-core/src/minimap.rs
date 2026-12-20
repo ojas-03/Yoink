@@ -274,15 +274,12 @@ impl StripScene {
     /// One dot per device the room knows of — a diagram position or a
     /// display report, the same set [`MinimapScene::build`] draws.
     /// Positioned devices order by diagram `x`, ties and unpositioned
-    /// devices by id; unpositioned devices trail. `cursor_device`'s dot
-    /// comes out `lit`; every dot carries its device's stable
+    /// devices by id; unpositioned devices trail. Every device in `lit`
+    /// comes out `lit` — under mutual control both ends hold a real
+    /// cursor (ADR 0013); every dot carries its device's stable
     /// [`guest_color`] so the lit fill matches the guest sprites'
     /// identity colours.
-    pub fn build(
-        layout: &Layout,
-        displays: &DisplayMap,
-        cursor_device: &DeviceId,
-    ) -> Vec<StripDot> {
+    pub fn build(layout: &Layout, displays: &DisplayMap, lit: &[DeviceId]) -> Vec<StripDot> {
         let devices: BTreeSet<DeviceId> = layout
             .positions
             .keys()
@@ -294,7 +291,7 @@ impl StripScene {
             .map(|&device| StripDot {
                 device,
                 color: guest_color(&device),
-                lit: device == *cursor_device,
+                lit: lit.contains(&device),
             })
             .collect();
         dots.sort_by(|a, b| {
@@ -564,7 +561,7 @@ mod tests {
         layout
             .positions
             .insert(device(2), DiagramPoint { x: 40.0, y: 0.0 });
-        let dots = StripScene::build(&layout, &displays, &device(2));
+        let dots = StripScene::build(&layout, &displays, &[device(2)]);
         assert_eq!(dots.len(), 2);
         assert_eq!(dots[0].device, device(2));
         assert_eq!(dots[1].device, device(1));
@@ -572,7 +569,7 @@ mod tests {
         layout
             .positions
             .insert(device(1), DiagramPoint { x: 40.0, y: 0.0 });
-        let dots = StripScene::build(&layout, &displays, &device(2));
+        let dots = StripScene::build(&layout, &displays, &[device(2)]);
         assert_eq!(dots[0].device, device(1));
         assert_eq!(dots[1].device, device(2));
     }
@@ -585,7 +582,7 @@ mod tests {
         displays.set(device(3), vec![monitor("c1", 0, 0, 640, 480)]);
         displays.set(device(4), vec![monitor("d1", 0, 0, 640, 480)]);
         displays.remove(&device(2));
-        let dots = StripScene::build(&layout, &displays, &device(1));
+        let dots = StripScene::build(&layout, &displays, &[device(1)]);
         assert_eq!(
             dots.iter().map(|d| d.device).collect::<Vec<_>>(),
             [device(1), device(2), device(3), device(4)]
@@ -595,16 +592,16 @@ mod tests {
     #[test]
     fn strip_lights_only_the_cursor_device() {
         let (layout, displays) = two_device_room();
-        let dots = StripScene::build(&layout, &displays, &device(2));
+        let dots = StripScene::build(&layout, &displays, &[device(2)]);
         assert_eq!(dots.iter().filter(|d| d.lit).count(), 1);
         let lit = dots.iter().find(|d| d.lit).unwrap();
         assert_eq!(lit.device, device(2));
         // The lit fill is the device's stable identity colour.
         assert_eq!(lit.color, guest_color(&device(2)));
         // A cursor device the room does not know lights nothing.
-        let dots = StripScene::build(&layout, &displays, &device(9));
+        let dots = StripScene::build(&layout, &displays, &[device(9)]);
         assert!(dots.iter().all(|d| !d.lit));
         // An empty room draws an empty strip.
-        assert!(StripScene::build(&Layout::default(), &DisplayMap::new(), &device(1)).is_empty());
+        assert!(StripScene::build(&Layout::default(), &DisplayMap::new(), &[device(1)]).is_empty());
     }
 }

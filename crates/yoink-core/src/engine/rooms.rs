@@ -939,6 +939,31 @@ impl Engine {
                         session.out_session = Some(tag);
                     }
                 }
+                // Which channel the message rode: ours (`opened`) or
+                // the peer's — under mutual control both legs can carry
+                // the same session tag, so the machine splits `Leave`s
+                // and keepalives by channel alone (ADR 0013). A channel
+                // id matching neither slot is a replaced channel's late
+                // message — dropped.
+                let Some(opened) = self.sessions.get(&peer).and_then(|session| {
+                    if session
+                        .input_out
+                        .as_ref()
+                        .is_some_and(|i| i.channel_id == channel_id)
+                    {
+                        Some(true)
+                    } else if session
+                        .input_in
+                        .as_ref()
+                        .is_some_and(|i| i.channel_id == channel_id)
+                    {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }) else {
+                    return;
+                };
                 // Session-lifecycle messages are rare and exactly what
                 // a bug report needs — log them, not the chatter.
                 match &msg {
@@ -957,7 +982,9 @@ impl Engine {
                     _ => {}
                 }
                 let now = self.clock.now_ms();
-                self.drive_control_ctx(|machine, ctx| machine.on_input(peer, &msg, now, ctx));
+                self.drive_control_ctx(|machine, ctx| {
+                    machine.on_input(peer, &msg, opened, now, ctx)
+                });
             }
             NetEvent::InputDown {
                 conn,
