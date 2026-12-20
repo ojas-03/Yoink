@@ -153,7 +153,15 @@ impl HomeViewModel {
             device_label,
             consent_warning: JOIN_CONSENT_WARNING,
             discovered_rows: discovered_rows(s),
-            saved_rows: s.saved_rooms.iter().map(saved_row).collect(),
+            // A rejoin row is only useful while the room is actually
+            // live on the network — a room nobody is in anymore can
+            // never be rejoined (alpha finding).
+            saved_rows: s
+                .saved_rooms
+                .iter()
+                .filter(|r| s.discovered.iter().any(|d| d.room_id == r.room_id))
+                .map(saved_row)
+                .collect(),
             listen_hint: s.listen_port.map(listen_hint),
             identity_problem: s.identity_corrupted,
             notice_banners: notice_banners(s),
@@ -426,6 +434,7 @@ mod tests {
             discovered(1, "Office", "Alice", "aaaaaaaa", 1),
             discovered(2, "office", "Bob", "bbbbbbbb", 3),
             discovered(3, "Lab", "Carol", "cccccccc", 2),
+            discovered(9, "Studio", "Dana", "dddddddd", 2),
         ];
         s.saved_rooms = vec![saved(9, "Studio", "Dana")];
         let vm = HomeViewModel::from_snapshot(&s);
@@ -440,7 +449,8 @@ mod tests {
             [
                 "Office (Alice · aaaaaaaa)",
                 "office (Bob · bbbbbbbb)",
-                "Lab"
+                "Lab",
+                "Studio"
             ]
         );
         let lab = &vm.discovered_rows[2];
@@ -464,6 +474,18 @@ mod tests {
                 target: RoomTarget::Saved(RoomId([9; 16])),
             }]
         );
+    }
+
+    /// Alpha finding: a room nobody is in can never be rejoined, so a
+    /// saved row shows only while the room advertises on the network.
+    #[test]
+    fn saved_rows_only_list_rooms_live_on_the_network() {
+        let mut s = snapshot();
+        s.discovered = vec![discovered(1, "Office", "Alice", "aaaaaaaa", 1)];
+        s.saved_rooms = vec![saved(1, "Office", "Alice"), saved(9, "Studio", "Dana")];
+        let vm = HomeViewModel::from_snapshot(&s);
+        assert_eq!(vm.saved_rows.len(), 1);
+        assert_eq!(vm.saved_rows[0].room_id, RoomId([1; 16]));
     }
 
     #[test]

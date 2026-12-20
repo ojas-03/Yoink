@@ -825,10 +825,16 @@ impl ControlMachine {
             y: motion.y,
         };
         if self.floor.holder == FloorHolder::Leg(from) {
-            return vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: motion.x,
-                y: motion.y,
-            })];
+            // The holder's name label tracks the real cursor, so the
+            // sprite set follows every injected move (the engine
+            // throttles SyncGuests at the sprite rate).
+            return vec![
+                ControlAction::Inject(InputEvent::MouseMove {
+                    x: motion.x,
+                    y: motion.y,
+                }),
+                self.sync_guests(ctx),
+            ];
         }
         let mut actions = self.take_floor(FloorHolder::Leg(from), now_ms, ctx);
         if actions.is_empty() {
@@ -1498,19 +1504,22 @@ impl ControlMachine {
     }
 
     /// The guest-sprite set as one `SyncGuests` action: every guest leg
-    /// (non-holder) gets a labelled, colour-keyed sprite at its last
-    /// position; the floor holder and the local user draw nothing.
+    /// gets a labelled, colour-keyed sprite at its last position. The
+    /// floor holder joins the set marked `floor` — it drives the real
+    /// cursor, so only its name label draws beside it (alpha finding:
+    /// a remote cursor's name only showed while it was a guest). The
+    /// local holder draws nothing.
     fn sync_guests(&self, ctx: &ControlInputs<'_>) -> ControlAction {
         let guests = self
             .controlled
             .iter()
-            .filter(|(peer, _)| self.floor.holder != FloorHolder::Leg(**peer))
             .map(|(peer, leg)| yoink_platform::GuestSprite {
                 device: layout_device(*peer),
                 name: ctx.peer_name(peer),
                 color: yoink_platform::guest_color(&layout_device(*peer)),
                 x: leg.pos.x,
                 y: leg.pos.y,
+                floor: self.floor.holder == FloorHolder::Leg(*peer),
             })
             .collect();
         ControlAction::SyncGuests(guests)
@@ -2880,7 +2889,16 @@ mod tests {
                     }
                 },
                 ControlAction::Badge(Some("beta".to_string())),
-                ControlAction::SyncGuests(Vec::new()),
+                // The holder stays identified: a label-only sprite at
+                // its last position (alpha finding).
+                ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 10,
+                    floor: true,
+                }]),
             ]
         );
         let actions = m.on_motion(
@@ -2891,10 +2909,10 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: 10,
-                y: 10
-            })]
+            vec![
+                ControlAction::Inject(InputEvent::MouseMove { x: 10, y: 10 }),
+                ControlAction::SyncGuests(vec![beta_floor_sprite(10, 10)]),
+            ]
         );
     }
 
@@ -3106,7 +3124,16 @@ mod tests {
                     }
                 },
                 ControlAction::Badge(Some("beta".to_string())),
-                ControlAction::SyncGuests(Vec::new()),
+                // The holder stays identified: a label-only sprite at
+                // its last position (alpha finding).
+                ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 10,
+                    floor: true,
+                }]),
             ]
         );
         assert!(matches!(
@@ -3147,10 +3174,10 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: 20,
-                y: 20
-            })]
+            vec![
+                ControlAction::Inject(InputEvent::MouseMove { x: 20, y: 20 }),
+                ControlAction::SyncGuests(vec![beta_floor_sprite(20, 20)]),
+            ]
         );
         let actions = m.on_input(
             device(2),
@@ -3926,10 +3953,10 @@ mod tests {
         let actions = m.on_motion(device(2), motion(5), 10, &env.inputs());
         assert_eq!(
             actions,
-            vec![ControlAction::Inject(InputEvent::MouseMove {
-                x: 10,
-                y: 20
-            })]
+            vec![
+                ControlAction::Inject(InputEvent::MouseMove { x: 10, y: 20 }),
+                ControlAction::SyncGuests(vec![beta_floor_sprite(10, 20)]),
+            ]
         );
         // Same or older seq is stale.
         assert!(
@@ -4757,6 +4784,19 @@ mod tests {
             .collect()
     }
 
+    /// The expected sprite for device 2 while it holds the floor:
+    /// label-only, at the holder's last injected position.
+    fn beta_floor_sprite(x: i32, y: i32) -> yoink_platform::GuestSprite {
+        yoink_platform::GuestSprite {
+            device: layout_device(device(2)),
+            name: "beta".to_string(),
+            color: yoink_platform::guest_color(&layout_device(device(2))),
+            x,
+            y,
+            floor: true,
+        }
+    }
+
     /// Like [`Env::new`] but every listed device is online, named and
     /// linked into device 1 — for multi-controller tests past the
     /// three-device default room.
@@ -4806,11 +4846,22 @@ mod tests {
                 (device(3), false, Some(device(2))),
             ]
         );
-        // Only the guest draws a sprite, at its Enter point.
+        // Both legs are identified: the holder's label-only sprite and
+        // the guest's arrow at its Enter point. The set orders by
+        // device id, so find each leg's sprite by device.
         let sets = sprite_sets(&actions);
         assert_eq!(sets.len(), 1);
-        assert_eq!(sets[0].len(), 1);
-        assert_eq!(sets[0][0].device, layout_device(device(3)));
+        assert_eq!(sets[0].len(), 2);
+        let holder = sets[0]
+            .iter()
+            .find(|g| g.device == layout_device(device(2)))
+            .unwrap();
+        let guest = sets[0]
+            .iter()
+            .find(|g| g.device == layout_device(device(3)))
+            .unwrap();
+        assert!(holder.floor);
+        assert!(!guest.floor);
     }
 
     #[test]
@@ -5086,12 +5137,21 @@ mod tests {
             actions,
             vec![ControlAction::SyncGuests(vec![
                 yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 10,
+                    floor: true,
+                },
+                yoink_platform::GuestSprite {
                     device: layout_device(device(3)),
                     name: "gamma".to_string(),
                     color: yoink_platform::guest_color(&layout_device(device(3))),
                     x: 300,
                     y: 300,
-                }
+                    floor: false,
+                },
             ])]
         );
     }
@@ -5139,13 +5199,24 @@ mod tests {
         let sets = sprite_sets(&actions);
         assert_eq!(
             sets,
-            vec![vec![yoink_platform::GuestSprite {
-                device: layout_device(device(2)),
-                name: "beta".to_string(),
-                color: yoink_platform::guest_color(&layout_device(device(2))),
-                x: 10,
-                y: 10,
-            }]]
+            vec![vec![
+                yoink_platform::GuestSprite {
+                    device: layout_device(device(2)),
+                    name: "beta".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(2))),
+                    x: 10,
+                    y: 10,
+                    floor: false,
+                },
+                yoink_platform::GuestSprite {
+                    device: layout_device(device(3)),
+                    name: "gamma".to_string(),
+                    color: yoink_platform::guest_color(&layout_device(device(3))),
+                    x: 300,
+                    y: 300,
+                    floor: true,
+                },
+            ]]
         );
         // The takeover motion itself injects at the end.
         assert_eq!(

@@ -897,22 +897,26 @@ fn paint_guest(hwnd: HWND) {
         let ink = palette_color(sprite.color);
 
         // Arrow: the classic cursor wedge, tip at the window origin.
-        let arrow = [
-            POINT { x: 1, y: 1 },
-            POINT { x: 1, y: 15 },
-            POINT { x: 5, y: 11 },
-            POINT { x: 8, y: 18 },
-            POINT { x: 10, y: 17 },
-            POINT { x: 7, y: 10 },
-            POINT { x: 12, y: 10 },
-        ];
-        let brush = CreateSolidBrush(ink);
-        if !brush.is_invalid() {
-            let old = SelectObject(hdc, HGDIOBJ::from(brush));
-            SelectObject(hdc, GetStockObject(NULL_PEN));
-            let _ = Polygon(hdc, &arrow);
-            SelectObject(hdc, old);
-            let _ = DeleteObject(HGDIOBJ::from(brush));
+        // The floor holder drives the REAL cursor — a second arrow on
+        // top would double-draw, so its sprite is the name label only.
+        if !sprite.floor {
+            let arrow = [
+                POINT { x: 1, y: 1 },
+                POINT { x: 1, y: 15 },
+                POINT { x: 5, y: 11 },
+                POINT { x: 8, y: 18 },
+                POINT { x: 10, y: 17 },
+                POINT { x: 7, y: 10 },
+                POINT { x: 12, y: 10 },
+            ];
+            let brush = CreateSolidBrush(ink);
+            if !brush.is_invalid() {
+                let old = SelectObject(hdc, HGDIOBJ::from(brush));
+                SelectObject(hdc, GetStockObject(NULL_PEN));
+                let _ = Polygon(hdc, &arrow);
+                SelectObject(hdc, old);
+                let _ = DeleteObject(HGDIOBJ::from(brush));
+            }
         }
 
         // The device name, vertically centred beside the arrow.

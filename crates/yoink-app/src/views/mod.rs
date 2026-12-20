@@ -187,14 +187,18 @@ impl YoinkView {
                     .border_color(color(edge))
                     .bg(color(theme::SURFACE_RAISED))
                     .child(div().flex_1().text_sm().child(banner.text.clone()))
-                    .child(
-                        Button::new(("dismiss-notice", index), "Dismiss")
-                            .variant(ButtonVariant::Secondary)
-                            .on_press(cx.listener(move |this, _: &(), _, cx| {
-                                this.core.send(Command::DismissNotice { index });
-                                cx.notify();
-                            })),
-                    ),
+                    // Only a banner that stays up needs the button; the
+                    // rest dismiss themselves (alpha finding).
+                    .when(banner.dismissable, |row| {
+                        row.child(
+                            Button::new(("dismiss-notice", index), "Dismiss")
+                                .variant(ButtonVariant::Secondary)
+                                .on_press(cx.listener(move |this, _: &(), _, cx| {
+                                    this.core.send(Command::DismissNotice { index });
+                                    cx.notify();
+                                })),
+                        )
+                    }),
             );
         }
         list
