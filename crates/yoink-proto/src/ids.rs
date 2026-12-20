@@ -35,11 +35,11 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// The first protocol version, now 1.4: minor 1 adds layout sync
+    /// The first protocol version, now 1.5: minor 1 adds layout sync
     /// (phase 2), minor 2 host migration, minor 3 input sharing
-    /// (phase 3), minor 4 floor control (phase 3b, ADR 0011); minor
-    /// differences stay compatible.
-    pub const V1: Self = Self { major: 1, minor: 4 };
+    /// (phase 3), minor 4 floor control (phase 3b, ADR 0011), minor 5
+    /// clipboard sharing (phase 4); minor differences stay compatible.
+    pub const V1: Self = Self { major: 1, minor: 5 };
 }
 
 /// A bit set of optional protocol features a device supports (spec 3.6).
@@ -64,6 +64,11 @@ impl Capabilities {
     /// The device speaks floor control (minor 4, phase 3b, ADR 0011):
     /// it may be sent `InputMessage::Floor` updates, and only then.
     pub const FLOOR: Capabilities = Capabilities(0b1000);
+
+    /// The device shares clipboards (minor 5, phase 4): it may be sent
+    /// `ClipboardOffer`/`Fetch`/`Gone` messages and asked to open a
+    /// clipboard-fetch channel, and only then.
+    pub const CLIPBOARD: Capabilities = Capabilities(0b10000);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -444,11 +449,11 @@ mod tests {
     }
 
     #[test]
-    fn protocol_minor_4_advertises_input_and_floor() {
+    fn protocol_minor_5_advertises_input_floor_and_clipboard() {
         use crate::{Hello, WireDeviceInfo};
 
-        // Input sharing made minor 3; floor control (ADR 0011) minor 4.
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 4 });
+        // Clipboard sharing (phase 4) made minor 5.
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 5 });
         // The next free flags after LAYOUT, MIGRATION and INPUT.
         assert_eq!(Capabilities::INPUT, Capabilities(0b100));
         assert_eq!(Capabilities::FLOOR, Capabilities(0b1000));

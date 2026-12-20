@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clipboard_wire;
 pub mod error;
 pub mod frame;
 pub mod ids;
@@ -20,6 +21,9 @@ pub mod layout_wire;
 pub mod messages;
 pub mod sanitize;
 
+pub use clipboard_wire::{
+    ClipboardMessage, decode_clipboard_frame, decode_clipboard_payload, encode_clipboard,
+};
 pub use error::CodecError;
 pub use frame::{
     check_frame_len, check_frame_len_within, decode_control_frame, decode_control_payload,
@@ -37,8 +41,8 @@ pub use layout_wire::{
     WireSpan, check_layout, check_monitors,
 };
 pub use messages::{
-    ControlMessage, Hello, JoinDecision, PairMessage, PairOutcome, WireDeviceInfo, WireErrorCode,
-    WireMember, WireRememberedDevice, WireSuccession,
+    ClipboardText, ControlMessage, Hello, JoinDecision, PairMessage, PairOutcome, WireDeviceInfo,
+    WireErrorCode, WireMember, WireRememberedDevice, WireSuccession,
 };
 pub use sanitize::{
     DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, sanitize_name, sanitize_name_or_default,
@@ -53,6 +57,22 @@ pub const MAX_CONTROL_FRAME_BYTES: usize = 64 * 1024;
 /// small fixed-size records; the tight bound keeps a misbehaving peer
 /// from making us buffer large frames on the input stream.
 pub const MAX_INPUT_FRAME_BYTES: usize = 1_024;
+
+/// Largest text payload a `ClipboardOffer` may inline: text beyond
+/// this is fetched over the clipboard channel on paste instead.
+pub const CLIPBOARD_TEXT_INLINE_MAX: usize = 16 * 1024;
+
+/// Most formats one `ClipboardOffer` may advertise.
+pub const CLIPBOARD_OFFER_FORMATS_MAX: usize = 8;
+
+/// Largest payload the clipboard-fetch channel serves for one format:
+/// the default sync cap (phase-4 plan P4-T2; the engine's setting may
+/// tighten it, never loosen it past this).
+pub const CLIPBOARD_FETCH_MAX: usize = 32 * 1024 * 1024;
+
+/// Largest payload a clipboard-channel frame may carry: one
+/// [`CLIPBOARD_FETCH_MAX`] blob plus postcard headroom.
+pub const MAX_CLIPBOARD_FRAME_BYTES: usize = CLIPBOARD_FETCH_MAX + 1_024;
 
 /// Longest device or room name, in characters: room for any real computer
 /// name while still fitting on one line of the UI.

@@ -31,9 +31,10 @@ use quinn::crypto::rustls::{HandshakeData, QuicClientConfig, QuicServerConfig};
 use quinn::{ReadExactError, VarInt};
 use rustls::pki_types::CertificateDer;
 use yoink_proto::{
-    Capabilities, CertFingerprint, CodecError, ControlMessage, DeviceId, Hello, InputMessage,
-    PairMessage, ProtocolVersion, WireErrorCode, check_frame_len_within, decode_control_payload,
-    decode_input_payload, decode_pair_payload, encode_control, encode_input, encode_pair,
+    Capabilities, CertFingerprint, ClipboardMessage, CodecError, ControlMessage, DeviceId, Hello,
+    InputMessage, PairMessage, ProtocolVersion, WireErrorCode, check_frame_len_within,
+    decode_clipboard_payload, decode_control_payload, decode_input_payload, decode_pair_payload,
+    encode_clipboard, encode_control, encode_input, encode_pair,
 };
 
 use crate::identity::DeviceIdentity;
@@ -621,6 +622,46 @@ impl ChannelKind for InputKind {
     }
 }
 
+/// The clipboard-fetch channel on `yoink/1` (phase-4 plan P4-T2): a
+/// short-lived stream the offerer opens to answer one `ClipboardFetch`,
+/// carrying a `Head`, then the payload frame or `Gone`.
+struct ClipboardKind;
+
+impl ChannelKind for ClipboardKind {
+    type Msg = ClipboardMessage;
+    const ALPN: Alpn = Alpn::Yoink;
+    const TAG: u8 = 4;
+    const REQUIRED_CAPS: Capabilities = Capabilities::CLIPBOARD;
+    const MAX_FRAME_PAYLOAD: usize = yoink_proto::MAX_CLIPBOARD_FRAME_BYTES;
+
+    fn encode(msg: &ClipboardMessage) -> Result<Vec<u8>, CodecError> {
+        encode_clipboard(msg)
+    }
+
+    fn decode(payload: &[u8]) -> Result<ClipboardMessage, CodecError> {
+        decode_clipboard_payload(payload)
+    }
+
+    fn hello(hello: Hello) -> ClipboardMessage {
+        ClipboardMessage::Hello(hello)
+    }
+
+    fn reject(code: WireErrorCode, local_version: ProtocolVersion) -> ClipboardMessage {
+        ClipboardMessage::HelloReject {
+            code,
+            local_version,
+        }
+    }
+
+    fn hello_step(msg: ClipboardMessage) -> HelloStep {
+        match msg {
+            ClipboardMessage::Hello(hello) => HelloStep::Hello(hello),
+            ClipboardMessage::HelloReject { code, .. } => HelloStep::Reject(code),
+            _ => HelloStep::Other,
+        }
+    }
+}
+
 /// Writes whole frames to a stream.
 struct FrameWriter {
     /// The stream.
@@ -752,6 +793,12 @@ pub struct InputSender(TypedSender<InputKind>);
 /// Receives [`InputMessage`]s on a `yoink/1` input channel.
 pub struct InputReceiver(TypedReceiver<InputKind>);
 
+/// Sends [`ClipboardMessage`]s on a `yoink/1` clipboard-fetch channel.
+pub struct ClipboardSender(TypedSender<ClipboardKind>);
+
+/// Receives [`ClipboardMessage`]s on a `yoink/1` clipboard-fetch channel.
+pub struct ClipboardReceiver(TypedReceiver<ClipboardKind>);
+
 /// Implements `Debug` without fields for a channel half.
 macro_rules! opaque_debug {
     ($($name:ident),*) => {
@@ -769,7 +816,9 @@ opaque_debug!(
     PairSender,
     PairReceiver,
     InputSender,
-    InputReceiver
+    InputReceiver,
+    ClipboardSender,
+    ClipboardReceiver
 );
 
 impl ControlSender {
@@ -828,6 +877,26 @@ impl InputReceiver {
     /// The next validated message; `None` when the peer finished the
     /// channel cleanly.
     pub async fn recv(&mut self) -> Result<Option<InputMessage>, TransportError> {
+        self.0.recv().await
+    }
+}
+
+impl ClipboardSender {
+    /// Sends one message after checking its limits.
+    pub async fn send(&mut self, msg: &ClipboardMessage) -> Result<(), TransportError> {
+        self.0.send(msg).await
+    }
+
+    /// Ends the channel; the peer's receiver then returns `None`.
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        self.0.finish()
+    }
+}
+
+impl ClipboardReceiver {
+    /// The next validated message; `None` when the peer finished the
+    /// channel cleanly.
+    pub async fn recv(&mut self) -> Result<Option<ClipboardMessage>, TransportError> {
         self.0.recv().await
     }
 }
@@ -941,6 +1010,33 @@ impl PeerConnection {
     ) -> Result<(InputSender, InputReceiver, Hello), TransportError> {
         let (tx, rx, hello) = self.accept_channel::<InputKind>(local_hello).await?;
         Ok((InputSender(tx), InputReceiver(rx), hello))
+    }
+
+    /// Opens a clipboard-fetch channel (offerer side): a short-lived
+    /// stream answering one `ClipboardFetch`, running the same `Hello`
+    /// exchange as [`open_control`](Self::open_control). `yoink/1` only.
+    ///
+    /// Both `Hello`s must advertise `Capabilities::CLIPBOARD`
+    /// (protocol 1.5): a local `Hello` without it fails before a stream
+    /// opens; a peer `Hello` without it is refused at the `Hello` with a
+    /// channel-scoped `HelloReject` — the connection stays up.
+    pub async fn open_clipboard(
+        &self,
+        local_hello: &Hello,
+    ) -> Result<(ClipboardSender, ClipboardReceiver, Hello), TransportError> {
+        let (tx, rx, hello) = self.open_channel::<ClipboardKind>(local_hello).await?;
+        Ok((ClipboardSender(tx), ClipboardReceiver(rx), hello))
+    }
+
+    /// Accepts a clipboard-fetch channel (fetcher side); see
+    /// [`accept_control`](Self::accept_control) and
+    /// [`open_clipboard`](Self::open_clipboard).
+    pub async fn accept_clipboard(
+        &self,
+        local_hello: &Hello,
+    ) -> Result<(ClipboardSender, ClipboardReceiver, Hello), TransportError> {
+        let (tx, rx, hello) = self.accept_channel::<ClipboardKind>(local_hello).await?;
+        Ok((ClipboardSender(tx), ClipboardReceiver(rx), hello))
     }
 
     /// Fails unless the connection negotiated `expected`.
@@ -1464,6 +1560,69 @@ mod tests {
         c.send_datagram(&encode_motion(&motion).unwrap()).unwrap();
         let payload = guard(s.read_datagram()).await.unwrap();
         assert_eq!(decode_motion(&payload).unwrap(), motion);
+    }
+
+    #[tokio::test]
+    async fn clipboard_channel_hello_and_roundtrip() {
+        let (client, server, c, s) = pinned_pair().await;
+        // Both hellos advertise clipboard sharing (protocol 1.5).
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::CLIPBOARD;
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = Capabilities::CLIPBOARD;
+
+        let (opened, accepted) = guard(async {
+            tokio::join!(
+                c.open_clipboard(&client_hello),
+                s.accept_clipboard(&server_hello)
+            )
+        })
+        .await;
+        let (mut ctx, _crx, peer_hello) = opened.unwrap();
+        let (_stx, mut srx, peer_hello_back) = accepted.unwrap();
+        assert_eq!(&peer_hello, &server_hello);
+        assert_eq!(&peer_hello_back, &client_hello);
+
+        // The dialer (offerer) sends the typed head, then the payload.
+        let head = ClipboardMessage::Head {
+            offer_id: 0x9E37_5B1C_D4F2_A8E0,
+            format: 4,
+        };
+        guard(ctx.send(&head)).await.unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), Some(head));
+        let data = ClipboardMessage::Data {
+            bytes: vec![0xAA; 1024],
+        };
+        guard(ctx.send(&data)).await.unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), Some(data));
+        ctx.finish().unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn clipboard_channel_requires_clipboard_capability() {
+        // A local Hello without CLIPBOARD fails before a stream opens.
+        let (client, _server, c, _s) = pinned_pair().await;
+        match c.open_clipboard(client.hello()).await {
+            Err(TransportError::MissingCapability(caps)) => {
+                assert_eq!(caps, Capabilities::CLIPBOARD);
+            }
+            other => panic!("expected MissingCapability, got {other:?}"),
+        }
+        // Same on the acceptor side.
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::CLIPBOARD;
+        let open_fut = c.open_clipboard(&client_hello);
+        tokio::pin!(open_fut);
+        match s.accept_clipboard(server.hello()).await {
+            Err(TransportError::MissingCapability(caps)) => {
+                assert_eq!(caps, Capabilities::CLIPBOARD);
+            }
+            other => panic!("expected MissingCapability, got {other:?}"),
+        }
+        s.close(ERR_NORMAL, b"test done");
+        assert!(guard(open_fut).await.is_err());
     }
 
     #[tokio::test]

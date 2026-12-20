@@ -11,7 +11,8 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Capabilities, CertFingerprint, CodecError, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId,
+    CLIPBOARD_FETCH_MAX, CLIPBOARD_OFFER_FORMATS_MAX, CLIPBOARD_TEXT_INLINE_MAX, Capabilities,
+    CertFingerprint, CodecError, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId,
     MAX_INHERITED_REMEMBERED, MAX_MEMBER_ADDRS, MAX_NAME_CHARS, MAX_ROOM_DEVICES,
     MAX_SUCCESSION_CANDIDATES, ProtocolVersion, RoomId, WireLayout, WireMonitor, check_layout,
     check_monitors, sanitize_name_or_default,
@@ -235,6 +236,20 @@ impl fmt::Debug for PairMessage {
     }
 }
 
+/// Text inlined in a `ClipboardOffer`. `Debug` is redacted (I6):
+/// clipboard contents are never logged.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardText(
+    /// The payload; at most [`CLIPBOARD_TEXT_INLINE_MAX`] bytes.
+    pub String,
+);
+
+impl fmt::Debug for ClipboardText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
 /// Messages on the control protocol, ALPN `yoink/1` only. Not `Eq`:
 /// `LayoutSync` carries `f32` diagram positions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -340,6 +355,42 @@ pub enum ControlMessage {
         /// The adopted layout revision.
         revision: u64,
     },
+    /// A clipboard change on the sender, offered to the session peer
+    /// (phase 4, spec 3.6 "offers" on control): `formats` lists wire
+    /// format ids with their byte sizes, `text` the payload when it is
+    /// small enough to inline. `offer_id` is unguessable (I7): a
+    /// `ClipboardFetch` is only served for an id the offerer has live.
+    ClipboardOffer {
+        /// The offer's unguessable id.
+        offer_id: u64,
+        /// The control session the offer belongs to.
+        session: u32,
+        /// `(wire format id, byte size)` pairs, at most
+        /// [`CLIPBOARD_OFFER_FORMATS_MAX`], each size at most
+        /// [`CLIPBOARD_FETCH_MAX`].
+        formats: Vec<(u8, u64)>,
+        /// The text payload inlined (≤ [`CLIPBOARD_TEXT_INLINE_MAX`]).
+        text: Option<ClipboardText>,
+    },
+    /// A newer local copy supersedes `offer_id`; fetches for it get
+    /// `ClipboardGone`.
+    ClipboardRevoke {
+        /// The offer revoked.
+        offer_id: u64,
+    },
+    /// The session peer asks for `format` of `offer_id`; the offerer
+    /// answers by opening a clipboard-fetch channel carrying it.
+    ClipboardFetch {
+        /// The offer asked for.
+        offer_id: u64,
+        /// The wire format id wanted.
+        format: u8,
+    },
+    /// The fetch cannot be served: the offer is stale or its data gone.
+    ClipboardGone {
+        /// The offer that failed.
+        offer_id: u64,
+    },
 }
 
 impl ControlMessage {
@@ -361,6 +412,9 @@ impl ControlMessage {
             Self::DisplayReport { monitors, .. } => check_monitors(monitors),
             Self::LayoutSync { layout, .. } => check_layout(layout),
             Self::RoomSuccession(record) => check_succession(record),
+            Self::ClipboardOffer { formats, text, .. } => {
+                check_clipboard_offer(formats, text.as_ref())
+            }
             Self::HelloReject { .. }
             | Self::JoinDecision(JoinDecision::Denied { .. })
             | Self::LeaveRoom
@@ -371,7 +425,10 @@ impl ControlMessage {
             | Self::Error { .. }
             | Self::HostHandover { .. }
             | Self::HostIs { .. }
-            | Self::LayoutAck { .. } => Ok(()),
+            | Self::LayoutAck { .. }
+            | Self::ClipboardRevoke { .. }
+            | Self::ClipboardFetch { .. }
+            | Self::ClipboardGone { .. } => Ok(()),
         }
     }
 
@@ -442,6 +499,29 @@ fn check_members(members: &[WireMember]) -> Result<(), CodecError> {
         if member.addrs.len() > MAX_MEMBER_ADDRS {
             return Err(CodecError::Invalid("too many addresses"));
         }
+    }
+    Ok(())
+}
+
+/// Checks a clipboard offer's bounds: the format list, each advertised
+/// size, and the inlined text (I8 — bounded before the engine sees it).
+/// Unknown format ids pass: a newer peer's formats are simply not
+/// fetched.
+fn check_clipboard_offer(
+    formats: &[(u8, u64)],
+    text: Option<&ClipboardText>,
+) -> Result<(), CodecError> {
+    if formats.len() > CLIPBOARD_OFFER_FORMATS_MAX {
+        return Err(CodecError::Invalid("too many clipboard formats"));
+    }
+    if formats
+        .iter()
+        .any(|(_, size)| *size > CLIPBOARD_FETCH_MAX as u64)
+    {
+        return Err(CodecError::Invalid("clipboard format too large"));
+    }
+    if text.is_some_and(|t| t.0.len() > CLIPBOARD_TEXT_INLINE_MAX) {
+        return Err(CodecError::Invalid("clipboard text too large"));
     }
     Ok(())
 }
@@ -595,9 +675,9 @@ mod tests {
 
     #[test]
     fn protocol_minor_2_advertises_migration_and_1_1_compatible() {
-        // Host migration made V1 minor 2; input sharing made it minor 3
-        // and floor control minor 4 (see ids::tests).
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 4 });
+        // Host migration made V1 minor 2; input sharing made it minor 3,
+        // floor control minor 4, clipboard sharing minor 5 (see ids::tests).
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 5 });
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -847,10 +927,67 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 4 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 5 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");
         assert!(hello.contains("OJAS_PREDATOR"), "{hello}");
+    }
+    #[test]
+    fn clipboard_offer_roundtrips_and_debug_redacts_text() {
+        let offer = ControlMessage::ClipboardOffer {
+            offer_id: 0x9E37_5B1C_D4F2_A8E0,
+            session: 3,
+            formats: vec![(1, 12), (4, 1_048_576)],
+            text: Some(ClipboardText("hunter2".to_owned())),
+        };
+        assert_roundtrips(&offer);
+        // No text is inlined for a deferred-only offer.
+        assert_roundtrips(&ControlMessage::ClipboardOffer {
+            offer_id: 1,
+            session: 0,
+            formats: vec![(4, 9_999)],
+            text: None,
+        });
+        assert_roundtrips(&ControlMessage::ClipboardRevoke { offer_id: 7 });
+        assert_roundtrips(&ControlMessage::ClipboardFetch {
+            offer_id: 7,
+            format: 4,
+        });
+        assert_roundtrips(&ControlMessage::ClipboardGone { offer_id: 7 });
+        // I6: the inlined payload never reaches Debug output.
+        let dump = format!("{offer:?}");
+        assert!(!dump.contains("hunter2"), "{dump}");
+    }
+
+    #[test]
+    fn clipboard_offer_over_limits_rejected() {
+        let offer =
+            |formats: Vec<(u8, u64)>, text: Option<String>| ControlMessage::ClipboardOffer {
+                offer_id: 1,
+                session: 0,
+                formats,
+                text: text.map(ClipboardText),
+            };
+        // Nine formats.
+        assert_rejected_everywhere(
+            &offer(vec![(1, 0); CLIPBOARD_OFFER_FORMATS_MAX + 1], None),
+            CodecError::Invalid("too many clipboard formats"),
+        );
+        // An advertised size over the fetch cap.
+        assert_rejected_everywhere(
+            &offer(vec![(4, CLIPBOARD_FETCH_MAX as u64 + 1)], None),
+            CodecError::Invalid("clipboard format too large"),
+        );
+        // Inlined text over the inline cap.
+        assert_rejected_everywhere(
+            &offer(
+                vec![(1, 8)],
+                Some("x".repeat(CLIPBOARD_TEXT_INLINE_MAX + 1)),
+            ),
+            CodecError::Invalid("clipboard text too large"),
+        );
+        // An unknown format id passes (forward-compat: not fetched).
+        assert_roundtrips(&offer(vec![(200, 16)], None));
     }
 }
