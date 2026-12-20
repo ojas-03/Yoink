@@ -115,6 +115,27 @@ pub struct RoomScreenViewModel {
     /// The cursor is locked to this PC (the "Keep the cursor on this PC"
     /// switch).
     pub cursor_locked: bool,
+    /// Recent clipboard shares, newest first (phase-4 P4-T5): the
+    /// "Recent shares" card. Format kinds and sizes only — never
+    /// content (invariant I6).
+    pub activity: Vec<ShareRow>,
+}
+
+/// One clipboard share in the room page's "Recent shares" list
+/// (phase-4 P4-T5). Carries no content: kinds, size, peer and age.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareRow {
+    /// `"→"` for a share we sent, `"←"` for one we received.
+    pub arrow: &'static str,
+    /// The session peer's display name.
+    pub peer_name: String,
+    /// Short labels for the advertised formats, e.g. `["text",
+    /// "image"]` — one badge per kind.
+    pub kinds: Vec<&'static str>,
+    /// The advertised total, e.g. `"4.0 KB"`.
+    pub size_text: String,
+    /// How long ago, e.g. `"just now"`, `"5 min ago"`.
+    pub ago_text: String,
 }
 
 impl fmt::Debug for RoomScreenViewModel {
@@ -135,6 +156,7 @@ impl fmt::Debug for RoomScreenViewModel {
             .field("control_chips", &self.control_chips)
             .field("control_hint", &self.control_hint)
             .field("cursor_locked", &self.cursor_locked)
+            .field("activity", &self.activity)
             .finish()
     }
 }
@@ -203,7 +225,83 @@ impl RoomScreenViewModel {
             control_chips: control_chips(s),
             control_hint: control_hint(s),
             cursor_locked: s.cursor_locked,
+            activity: activity_rows(s),
         }
+    }
+}
+
+/// The room page's "Recent shares" rows: every [`crate::ShareDirection`]
+/// mapped to its arrow, wire format ids to short labels (they are the
+/// protocol's stable kind ids), sizes to human units and `unix_secs` to
+/// relative age.
+fn activity_rows(s: &Snapshot) -> Vec<ShareRow> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    s.activity
+        .iter()
+        .map(|record| ShareRow {
+            arrow: match record.direction {
+                yoink_core::ShareDirection::Out => "→",
+                yoink_core::ShareDirection::In => "←",
+            },
+            peer_name: share_peer_name(s, record.peer),
+            kinds: record.formats.iter().map(|id| share_kind(*id)).collect(),
+            size_text: format_size(record.total_bytes),
+            ago_text: ago_text(now.saturating_sub(record.unix_secs)),
+        })
+        .collect()
+}
+
+/// The peer's name for an activity row: the roster first, then paired
+/// devices — a peer that left mid-list still gets its name.
+fn share_peer_name(s: &Snapshot, peer: DeviceId) -> String {
+    if let Some(member) = s.roster.iter().find(|m| m.device_id == peer) {
+        return member_display_name(member);
+    }
+    s.trusted_peers
+        .iter()
+        .find(|p| p.device_id == peer)
+        .map(|p| display_name(&p.name, DEFAULT_DEVICE_NAME))
+        .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_owned())
+}
+
+/// A clipboard wire format id as a short label (proto 1.5: 1 text,
+/// 2 HTML, 3 RTF, 4 image; anything newer shows as "data").
+fn share_kind(wire_id: u8) -> &'static str {
+    match wire_id {
+        1 => "text",
+        2 => "HTML",
+        3 => "RTF",
+        4 => "image",
+        _ => "data",
+    }
+}
+
+/// A byte count in the unit that keeps it readable ("840 B", "4.0 KB",
+/// "32.0 MB").
+fn format_size(bytes: u64) -> String {
+    const KIB: u64 = 1_024;
+    const MIB: u64 = 1_048_576;
+    if bytes >= MIB {
+        format!("{:.1} MB", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.1} KB", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// An age in seconds as a relative label: the activity list needn't be
+/// a clock.
+fn ago_text(secs: u64) -> String {
+    if secs < 60 {
+        "just now".to_owned()
+    } else if secs < 3_600 {
+        format!("{} min ago", secs / 60)
+    } else {
+        format!("{} h ago", secs / 3_600)
     }
 }
 
@@ -328,7 +426,8 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::LayoutUpdateRejected
         | Notice::DisplaysUnavailable
         | Notice::InputBlocked { .. }
-        | Notice::RemoteSessionUnsupported => Severity::Warning,
+        | Notice::RemoteSessionUnsupported
+        | Notice::ClipboardTooLarge { .. } => Severity::Warning,
         Notice::AlreadyInRoom
         | Notice::AuthenticationRequired
         | Notice::JoinDenied
@@ -442,6 +541,11 @@ pub fn render_notice_text(notice: &Notice) -> String {
             "You are controlling {} again.",
             display_name(target_name, DEFAULT_DEVICE_NAME)
         ),
+        Notice::ClipboardTooLarge { peer_name, cap } => format!(
+            "That copy is too big to share with {} (the limit is {}). It stayed on this PC.",
+            display_name(peer_name, DEFAULT_DEVICE_NAME),
+            format_size(*cap)
+        ),
     }
 }
 
@@ -531,6 +635,10 @@ mod tests {
                 total: 2,
                 unconfirmed: vec!["Office PC".to_owned()],
             },
+            Notice::ClipboardTooLarge {
+                peer_name: "Office PC".to_owned(),
+                cap: 33_554_432,
+            },
         ]
     }
 
@@ -569,6 +677,7 @@ mod tests {
             Notice::FloorChanged { .. } => 31,
             Notice::FloorRegained { .. } => 32,
             Notice::LayoutSynced { .. } => 30,
+            Notice::ClipboardTooLarge { .. } => 33,
         }
     }
 
@@ -612,7 +721,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 33);
+        assert_eq!(covered.len(), 34);
 
         let mut texts = HashSet::new();
         for notice in &notices {
@@ -1094,5 +1203,91 @@ mod tests {
                 .with(&tablet.permissions, false)
                 .allow_control
         );
+    }
+
+    /// P4-T5: the room page's "Recent shares" rows render direction,
+    /// peer (roster first, then paired devices), kind labels, size and
+    /// relative age — metadata only.
+    #[test]
+    fn activity_rows_show_direction_peer_kinds_size_and_age() {
+        use yoink_core::{ShareDirection, ShareRecord};
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let mut s = snapshot();
+        s.room = RoomState::Joined;
+        s.roster = vec![
+            member(2, "Office PC", true, true),
+            member(4, "Laptop", false, true),
+        ];
+        s.trusted_peers = vec![TrustedPeer {
+            device_id: device(5),
+            cert_fp: cert(0x55),
+            name: "Tablet".to_owned(),
+            paired_unix_secs: 0,
+            remember_for_rooms: true,
+        }];
+        s.activity = vec![
+            ShareRecord {
+                direction: ShareDirection::Out,
+                peer: device(4),
+                formats: vec![1, 4],
+                total_bytes: 4_096,
+                unix_secs: now - 120,
+            },
+            // A peer that left still keeps its paired name.
+            ShareRecord {
+                direction: ShareDirection::In,
+                peer: device(5),
+                formats: vec![1],
+                total_bytes: 840,
+                unix_secs: now - 7_200,
+            },
+        ];
+
+        let rows = RoomScreenViewModel::from_snapshot(&s).activity;
+        assert_eq!(rows.len(), 2);
+
+        assert_eq!(rows[0].arrow, "→");
+        assert_eq!(rows[0].peer_name, "Laptop");
+        assert_eq!(rows[0].kinds, ["text", "image"]);
+        assert_eq!(rows[0].size_text, "4.0 KB");
+        assert_eq!(rows[0].ago_text, "2 min ago");
+
+        assert_eq!(rows[1].arrow, "←");
+        assert_eq!(rows[1].peer_name, "Tablet");
+        assert_eq!(rows[1].kinds, ["text"]);
+        assert_eq!(rows[1].size_text, "840 B");
+        assert_eq!(rows[1].ago_text, "2 h ago");
+
+        // A fresh record reads "just now".
+        s.activity = vec![ShareRecord {
+            direction: ShareDirection::In,
+            peer: device(4),
+            formats: vec![2],
+            total_bytes: 1_048_576 + 200_000,
+            unix_secs: now,
+        }];
+        let rows = RoomScreenViewModel::from_snapshot(&s).activity;
+        assert_eq!(rows[0].kinds, ["HTML"]);
+        assert_eq!(rows[0].size_text, "1.2 MB");
+        assert_eq!(rows[0].ago_text, "just now");
+    }
+
+    /// P4-T5: the too-large notice names the peer and the cap in human
+    /// units, and lands as a dismissable warning.
+    #[test]
+    fn clipboard_too_large_notice_reads_plain_english() {
+        let notice = Notice::ClipboardTooLarge {
+            peer_name: "Laptop".to_owned(),
+            cap: 33_554_432,
+        };
+        assert_eq!(notice_severity(&notice), Severity::Warning);
+        let text = render_notice_text(&notice);
+        assert!(text.contains("Laptop"), "{text}");
+        assert!(text.contains("32.0 MB"), "{text}");
+        assert!(text.contains("too big"), "{text}");
     }
 }

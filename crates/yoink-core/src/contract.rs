@@ -59,8 +59,9 @@ pub struct ShareRecord {
     pub formats: Vec<u8>,
     /// Total advertised bytes across formats.
     pub total_bytes: u64,
-    /// When it happened, engine clock milliseconds.
-    pub at_ms: u64,
+    /// When it happened, wall-clock seconds since the UNIX epoch —
+    /// shown to the user, never used for timeouts.
+    pub unix_secs: u64,
 }
 
 /// The most notices kept in [`Snapshot::notices`]; the oldest is dropped
@@ -106,7 +107,23 @@ pub struct Settings {
     /// What each peer may do. Peers without an entry get
     /// [`DevicePermissions::default`].
     pub per_device: BTreeMap<DeviceId, DevicePermissions>,
+    /// Largest clipboard share offered to a peer, in bytes (phase-4
+    /// P4-T5). Default 32 MiB; the Settings page sets it in MiB,
+    /// clamped [`CLIPBOARD_LIMIT_MIN_MIB`]–[`CLIPBOARD_LIMIT_MAX_MIB`].
+    pub clipboard_max_bytes: u64,
 }
+
+/// The default clipboard share cap (phase-4): matches the wire's
+/// [`yoink_proto::CLIPBOARD_FETCH_MAX`], so a default setting never
+/// tightens what the protocol itself allows.
+pub const DEFAULT_CLIPBOARD_MAX_BYTES: u64 = yoink_proto::CLIPBOARD_FETCH_MAX as u64;
+
+/// Smallest clipboard cap the Settings page accepts, in MiB.
+pub const CLIPBOARD_LIMIT_MIN_MIB: u64 = 1;
+/// Largest clipboard cap the Settings page accepts, in MiB. A value
+/// above the wire's [`yoink_proto::CLIPBOARD_FETCH_MAX`] narrows
+/// nothing — the wire bound still applies.
+pub const CLIPBOARD_LIMIT_MAX_MIB: u64 = 256;
 
 /// How the engine is set up. [`EngineConfig::production`] gives the real
 /// configuration; tests swap in temporary paths, a fake clock and a fake
@@ -304,6 +321,11 @@ pub enum Command {
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B). Persisted; applies live while the map is up.
     SetMinimapPlacement(MapPlacement),
+    /// The clipboard share cap in bytes (phase-4 P4-T5): copies
+    /// advertising more than this are never offered, told once with
+    /// [`Notice::ClipboardTooLarge`]. Persisted; the engine clamps to
+    /// [`CLIPBOARD_LIMIT_MIN_MIB`]–[`CLIPBOARD_LIMIT_MAX_MIB`] MiB.
+    SetClipboardMaxBytes(u64),
     /// Pins or releases the cursor on this device; edge crossings are
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
@@ -553,6 +575,15 @@ pub enum Notice {
         /// The target this device controls again.
         target_name: String,
     },
+    /// A local copy advertised more than `clipboard_max_bytes` so it
+    /// was not shared (phase-4 P4-T5). Raised once while an identical
+    /// notice is still up — a copy burst never stacks toasts.
+    ClipboardTooLarge {
+        /// The peer the copy would have gone to.
+        peer_name: String,
+        /// The cap the copy exceeded, in bytes.
+        cap: u64,
+    },
 }
 
 impl Notice {
@@ -609,7 +640,8 @@ impl Notice {
             | Self::LayoutUpdateRejected
             | Self::DisplaysUnavailable
             | Self::InputBlocked { .. }
-            | Self::RemoteSessionUnsupported => Some(NOTICE_WARNING_MS),
+            | Self::RemoteSessionUnsupported
+            | Self::ClipboardTooLarge { .. } => Some(NOTICE_WARNING_MS),
             Self::AlreadyInRoom
             | Self::AuthenticationRequired
             | Self::JoinDenied
@@ -934,6 +966,7 @@ impl Snapshot {
                 lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
                 minimap_placement: MapPlacement::TopCentre,
                 per_device: BTreeMap::new(),
+                clipboard_max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
             },
         }
     }

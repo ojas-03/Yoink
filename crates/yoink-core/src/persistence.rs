@@ -105,6 +105,9 @@ pub struct PersistedSettings {
     /// Permissions per peer, keyed by the peer's `DeviceId` in lowercase
     /// hex.
     pub per_device: BTreeMap<String, DevicePermissions>,
+    /// Largest clipboard share offered to a peer, in bytes (phase-4
+    /// P4-T5).
+    pub clipboard_max_bytes: u64,
 }
 
 impl Default for PersistedSettings {
@@ -120,6 +123,7 @@ impl Default for PersistedSettings {
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
+            clipboard_max_bytes: crate::contract::DEFAULT_CLIPBOARD_MAX_BYTES,
         }
     }
 }

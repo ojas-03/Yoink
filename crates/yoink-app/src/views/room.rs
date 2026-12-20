@@ -116,6 +116,13 @@ impl YoinkView {
                 )
             })
             .child(body)
+            .when(!vm.activity.is_empty(), |page| {
+                let mut shares = card("Recent shares");
+                for share in &vm.activity {
+                    shares = shares.child(share_row(share));
+                }
+                page.child(shares)
+            })
             .when(vm.state != RoomState::Joining, |page| {
                 page.child(
                     div().flex().child(
@@ -176,4 +183,13 @@ impl YoinkView {
                 )
             })
     }
+}
+
+/// One "Recent shares" row: `→ DELTAX — text, image · 4.0 KB · 2 min
+/// ago` (phase-4 P4-T5; kinds and size only, never content).
+fn share_row(share: &yoink_ui_model::ShareRow) -> Div {
+    row()
+        .child(div().w(space(theme::SPACE_4)).child(share.arrow))
+        .child(row_text(share.peer_name.clone(), share.kinds.join(", ")))
+        .child(muted(format!("{} · {}", share.size_text, share.ago_text)))
 }

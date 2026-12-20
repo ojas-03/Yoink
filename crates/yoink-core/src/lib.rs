@@ -18,9 +18,10 @@ pub mod room;
 pub mod succession;
 
 pub use contract::{
-    Command, ControlState, CoreHandle, DEFAULT_PORT, DeviceInfo, EngineConfig, Event,
-    EventReceiver, FloorState, MAX_NOTICES, Notice, RecvEventError, RoomState, RoomTarget,
-    Settings, Snapshot, TryRecvEventError,
+    CLIPBOARD_LIMIT_MAX_MIB, CLIPBOARD_LIMIT_MIN_MIB, Command, ControlState, CoreHandle,
+    DEFAULT_CLIPBOARD_MAX_BYTES, DEFAULT_PORT, DeviceInfo, EngineConfig, Event, EventReceiver,
+    FloorState, MAX_ACTIVITY, MAX_NOTICES, Notice, RecvEventError, RoomState, RoomTarget, Settings,
+    ShareDirection, ShareRecord, Snapshot, TryRecvEventError,
 };
 
 /// The platform types needed to start the engine, re-exported so the

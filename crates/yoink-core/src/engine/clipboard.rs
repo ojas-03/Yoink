@@ -36,7 +36,7 @@ use yoink_proto::{Capabilities, ClipboardText, ControlMessage, DeviceId};
 
 use super::Engine;
 use super::net;
-use crate::contract::{MAX_ACTIVITY, ShareDirection, ShareRecord};
+use crate::contract::{MAX_ACTIVITY, Notice, ShareDirection, ShareRecord};
 use crate::control::ControlPhase;
 
 /// How long a paste-side render waits on the peer's fetch channel
@@ -207,6 +207,24 @@ impl Engine {
         };
         // Privacy flags (password managers): never synced (phase-4).
         if read.excluded {
+            return;
+        }
+        // The share cap (P4-T5): a copy advertising more than the
+        // setting — or the wire's hard bound, whichever is smaller —
+        // is never offered; the user hears it once per burst.
+        let cap = self
+            .settings
+            .clipboard_max_bytes
+            .min(yoink_proto::CLIPBOARD_FETCH_MAX as u64);
+        let total: u64 = read.formats.iter().map(|(_, size)| size).sum();
+        if total > cap {
+            let peer_name = self
+                .control_owned()
+                .names
+                .get(&peer)
+                .cloned()
+                .unwrap_or_else(|| peer.to_hex());
+            self.raise(Notice::ClipboardTooLarge { peer_name, cap });
             return;
         }
         let formats: Vec<(u8, u64)> = read
@@ -512,7 +530,7 @@ impl Engine {
                 peer,
                 formats: formats.iter().map(|(id, _)| *id).collect(),
                 total_bytes: formats.iter().map(|(_, size)| *size).sum(),
-                at_ms: self.clock.now_ms(),
+                unix_secs: self.clock.unix_secs(),
             },
         );
         self.view.activity.truncate(MAX_ACTIVITY);
