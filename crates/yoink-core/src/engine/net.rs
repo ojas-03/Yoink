@@ -22,19 +22,20 @@ use tokio::time::MissedTickBehavior;
 use yoink_net::Alpn;
 use yoink_net::connector::Direction;
 use yoink_net::endpoint::{
-    ControlSender, ERR_NORMAL, ERR_PROTOCOL, InputReceiver, InputSender, PeerConnection, PinSet,
-    TransportEndpoint, TransportError,
+    AcceptedChannel, ControlSender, ERR_NORMAL, ERR_PROTOCOL, InputReceiver, InputSender,
+    PeerConnection, PinSet, TransportEndpoint, TransportError,
 };
 use yoink_net::liveness::dial_candidates_parallel;
 use yoink_net::pairing::{
     HostPairingGate, PairingCode, PairingError, run_host_pairing, run_joiner_pairing,
 };
+use yoink_platform::clipboard::{ClipboardChange, RenderRequest, RenderTicket};
 use yoink_platform::{
     CaptureEvent, Clock, Displays, DisplaysError, InputEvent, InputHeartbeat, SessionEvent,
 };
 use yoink_proto::{
-    Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, InputMessage, MotionDatagram,
-    RoomId, WireErrorCode, decode_motion, encode_motion,
+    Capabilities, CertFingerprint, ClipboardMessage, ControlMessage, DeviceId, Hello, InputMessage,
+    MotionDatagram, RoomId, WireErrorCode, decode_motion, encode_motion,
 };
 
 /// Pairing connections the host serves at once; more are closed at once.
@@ -314,6 +315,29 @@ pub(super) enum NetEvent {
     LocalDisplays(Result<Vec<yoink_layout::Monitor>, DisplaysError>),
     /// The mDNS browser's room list changed.
     DiscoveryChanged,
+    /// A local clipboard change (phase-4 P4-T3): `forward_clipboard`
+    /// pumps the platform's event channel so `read` stays on the engine
+    /// thread, which the trait's serial-calls contract wants.
+    ClipboardChanged(ClipboardChange),
+    /// A paste of a deferred format we advertised asked for its bytes
+    /// (phase-4): pumped off `RenderTicket::next_timeout` so the engine
+    /// can answer or send a `ClipboardFetch`.
+    ClipboardRender(RenderRequest),
+    /// A clipboard-fetch channel the offerer opened answered one fetch
+    /// (phase-4): `Head`+`Data` became `Some(bytes)`; `Gone`, a failed
+    /// open or a malformed answer became `None`.
+    ClipboardFetchDone {
+        /// The offerer.
+        peer: DeviceId,
+        /// The connection's [`PeerConnection::stable_id`].
+        stable_id: usize,
+        /// The offer the answer names.
+        offer_id: u64,
+        /// The format it serves.
+        format: u8,
+        /// The payload; `None` means the paste yields nothing.
+        result: Option<Vec<u8>>,
+    },
 }
 
 /// Why a joiner's pairing failed.
@@ -800,61 +824,69 @@ pub(super) async fn input_opener(
     }
 }
 
-/// Target side of [`input_opener`]: accepts input channels on `conn`
-/// until the connection ends — one channel per peer `Enter` request,
-/// sequential (a session is one channel; a new one means the old ended).
-/// Spawned once a peer's `ControlUp` reports `Capabilities::INPUT`, so
-/// the canonical connection's control stream is already consumed and no
-/// `accept_bi` can cross-wire it. An accept that fails — a bad stream,
-/// a refused `Hello` — is skipped; a dead connection ends the loop.
-pub(super) async fn input_acceptor(
+/// The link's one `accept_bi` loop: accepts every peer-opened channel
+/// on `conn` until the connection ends, reading each stream's tag to
+/// sort it. `accept_bi` calls race, so kind-specific accept loops
+/// would eat each other's streams — one dispatcher instead. Input
+/// channels run one at a time behind `input_turn` (one channel per
+/// peer `Enter` request; a new one means the old ended); clipboard
+/// channels are short-lived fetch answers and run concurrently.
+/// Spawned once a peer's `ControlUp` reports INPUT or CLIPBOARD, so
+/// the canonical connection's control stream is already consumed and
+/// no `accept_bi` can cross-wire it. An accept that fails — a bad
+/// stream, a refused `Hello` — is skipped; a dead connection ends the
+/// loop.
+pub(super) async fn channel_acceptor(
     conn: PeerConnection,
     hello: Hello,
     net: mpsc::Sender<NetEvent>,
 ) {
+    let input_turn = Arc::new(tokio::sync::Mutex::new(()));
     loop {
-        match tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, conn.accept_input(&hello)).await {
-            Ok(Ok((tx, rx, _peer_hello))) => {
-                input_channel(conn.clone(), tx, rx, false, None, None, net.clone()).await;
+        match conn.accept_any_channel(&hello).await {
+            Ok(AcceptedChannel::Input(tx, rx, _peer_hello)) => {
+                let (conn, net, turn) = (conn.clone(), net.clone(), input_turn.clone());
+                tokio::spawn(async move {
+                    let _held = turn.lock().await;
+                    input_channel(conn, tx, rx, false, None, None, net).await;
+                });
+            }
+            Ok(AcceptedChannel::Clipboard(_tx, rx, _peer_hello)) => {
+                tokio::spawn(clipboard_fetch_channel(conn.clone(), rx, net.clone()));
             }
             // A malformed channel attempt does not kill the acceptor;
             // the connection dying does. But a failure before any
             // stream was accepted — wrong ALPN, missing local capability
             // — is permanent: retrying would only spin, starving the
             // runtime, so it ends the task.
-            Ok(Err(e)) => {
+            Err(e) => {
                 if conn.close_reason().is_some() {
                     return;
                 }
                 match e {
-                    // Our own `Hello` lacks INPUT: no channel can ever
-                    // be accepted, so the task ends rather than spin.
+                    // Our own `Hello` advertises no channel capability:
+                    // nothing can ever be accepted, so the task ends
+                    // rather than spin.
                     TransportError::MissingCapability(_)
-                        if !hello.capabilities.contains(Capabilities::INPUT) =>
+                        if !hello.capabilities.contains(Capabilities::INPUT)
+                            && !hello.capabilities.contains(Capabilities::CLIPBOARD) =>
                     {
-                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input accepting impossible: INPUT not advertised locally");
+                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "channel accepting impossible: no channel capability advertised locally");
                         return;
                     }
-                    // The peer's channel `Hello` lacked INPUT: a
-                    // channel-scoped refusal (the conn stays up) that
+                    // A channel-scoped refusal (the conn stays up) that
                     // signals a peer/build mismatch, so it is warned.
                     TransportError::MissingCapability(_) => {
-                        tracing::warn!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input channel refused: peer is missing the INPUT capability");
+                        tracing::warn!(peer = %conn.peer_fp.prefix_hex(), error = %e, "channel refused: a capability is missing");
                     }
                     TransportError::WrongAlpn { .. } => {
-                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input accepting impossible");
+                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "channel accepting impossible");
                         return;
                     }
                     e => {
-                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "input channel refused");
+                        tracing::debug!(peer = %conn.peer_fp.prefix_hex(), error = %e, "channel refused");
                     }
                 }
-            }
-            Err(_) => {
-                if conn.close_reason().is_some() {
-                    return;
-                }
-                tracing::debug!(peer = %conn.peer_fp.prefix_hex(), "input channel accept timed out");
             }
         }
     }
@@ -1074,6 +1106,122 @@ async fn motion_flusher(
             return;
         }
         meter.note_sent(&mut recent, tokio::time::Instant::now());
+    }
+}
+
+/// Pumps the platform's [`ClipboardChange`]s into
+/// [`NetEvent::ClipboardChanged`] (phase-4 P4-T3): one change is one
+/// event; `read` snapshots are deduplicated by `seq` on the engine
+/// side.
+pub(super) async fn forward_clipboard(
+    events: async_channel::Receiver<ClipboardChange>,
+    net: mpsc::Sender<NetEvent>,
+) {
+    while let Ok(change) = events.recv().await {
+        report(&net, NetEvent::ClipboardChanged(change)).await;
+    }
+}
+
+/// Pumps one deferred write's [`RenderRequest`]s into
+/// [`NetEvent::ClipboardRender`] (phase-4): `RenderTicket::next_timeout`
+/// blocks, so the pump is a std thread; dropping the handle ends it when
+/// the applied offer is replaced or the session peer is lost — asks
+/// after that get no reply, which the paste side reads as `None`.
+pub(super) fn spawn_render_pump(ticket: RenderTicket, net: mpsc::Sender<NetEvent>) -> RenderPump {
+    let stop = Arc::new(AtomicU32::new(0));
+    let flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while flag.load(Ordering::Relaxed) == 0 {
+            if let Some(ask) = ticket.next_timeout(Duration::from_millis(200))
+                && net.blocking_send(NetEvent::ClipboardRender(ask)).is_err()
+            {
+                return;
+            }
+        }
+    });
+    RenderPump { stop }
+}
+
+/// Ends a deferred write's render pump (phase-4): dropping it does not
+/// un-advertise the formats — unrendered pastes simply yield nothing.
+pub(super) struct RenderPump {
+    /// Set to end the pump thread.
+    stop: Arc<AtomicU32>,
+}
+
+impl Drop for RenderPump {
+    fn drop(&mut self) {
+        self.stop.store(1, Ordering::Relaxed);
+    }
+}
+
+/// Fetcher side of one accepted clipboard channel (dispatched by
+/// [`channel_acceptor`]): a `Head` naming the offer+format, then `Data`
+/// or `Gone`; the answer lands as [`NetEvent::ClipboardFetchDone`].
+/// One channel per `ClipboardFetch` we sent — the offerer opens a
+/// channel per fetch, answered concurrently.
+pub(super) async fn clipboard_fetch_channel(
+    conn: PeerConnection,
+    mut rx: yoink_net::ClipboardReceiver,
+    net: mpsc::Sender<NetEvent>,
+) {
+    let peer = conn.peer_device_id;
+    let stable_id = conn.stable_id();
+    let (offer_id, format) = match rx.recv().await {
+        Ok(Some(ClipboardMessage::Head { offer_id, format })) => (offer_id, format),
+        _ => {
+            tracing::debug!(peer = %conn.peer_fp.prefix_hex(), "clipboard channel missing its head");
+            return;
+        }
+    };
+    let result = match rx.recv().await {
+        Ok(Some(ClipboardMessage::Data { bytes })) => Some(bytes),
+        _ => None,
+    };
+    report(
+        &net,
+        NetEvent::ClipboardFetchDone {
+            peer,
+            stable_id,
+            offer_id,
+            format,
+            result,
+        },
+    )
+    .await;
+}
+
+/// Offerer side of a `ClipboardFetch`: opens a clipboard channel to the
+/// fetcher and answers it — `Head`, then `Data` or `Gone` — then
+/// finishes. Fire-and-forget: a failure means the fetcher's render ask
+/// times out, which already yields nothing (phase-4 edge cases).
+pub(super) async fn clipboard_opener(
+    conn: PeerConnection,
+    hello: Hello,
+    offer_id: u64,
+    format: u8,
+    payload: Option<Vec<u8>>,
+) {
+    let opened = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, conn.open_clipboard(&hello)).await;
+    match opened {
+        Ok(Ok((mut tx, _rx, _peer_hello))) => {
+            if tx
+                .send(&ClipboardMessage::Head { offer_id, format })
+                .await
+                .is_err()
+            {
+                return;
+            }
+            let answer = match payload {
+                Some(bytes) => ClipboardMessage::Data { bytes },
+                None => ClipboardMessage::Gone,
+            };
+            let _ = tx.send(&answer).await;
+            let _ = tx.finish();
+        }
+        _ => {
+            tracing::debug!(peer = %conn.peer_fp.prefix_hex(), "clipboard fetch channel could not open");
+        }
     }
 }
 

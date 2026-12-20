@@ -288,6 +288,7 @@ impl Engine {
     pub(super) fn on_control_tick(&mut self) {
         let now = self.clock.now_ms();
         self.drive_control_ctx(|machine, ctx| machine.tick(now, ctx));
+        self.clipboard_tick();
         // Tail-flush the guest sprites (ADR 0011): a burst's last
         // positions always draw.
         if let Some(guests) = self.pending_guests.take() {

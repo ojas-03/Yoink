@@ -231,6 +231,16 @@ fn write_error(e: quinn::WriteError) -> TransportError {
     }
 }
 
+/// Kills a stream that carries a different channel's traffic so the
+/// dialer's `open_*` fails loudly instead of the `Hello` exchange
+/// cross-wiring two protocols (channels share an ALPN and identical
+/// `Hello` encodings).
+fn wrong_tag(mut send: quinn::SendStream, mut recv: quinn::RecvStream) -> TransportError {
+    let _ = send.reset(VarInt::from_u32(ERR_PROTOCOL));
+    let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL));
+    TransportError::UnexpectedMessage("channel tag")
+}
+
 /// The certificate fingerprints accepted on `yoink/1`: paired devices and
 /// the current room roster. Clones share one set, so the engine can
 /// replace pins at runtime and new handshakes see the change.
@@ -799,6 +809,15 @@ pub struct ClipboardSender(TypedSender<ClipboardKind>);
 /// Receives [`ClipboardMessage`]s on a `yoink/1` clipboard-fetch channel.
 pub struct ClipboardReceiver(TypedReceiver<ClipboardKind>);
 
+/// One accepted stream after [`PeerConnection::accept_any_channel`]
+/// sorted it by tag — the channel halves and the peer's `Hello`.
+pub enum AcceptedChannel {
+    /// A peer-opened input channel.
+    Input(InputSender, InputReceiver, Hello),
+    /// A peer-opened clipboard-fetch channel.
+    Clipboard(ClipboardSender, ClipboardReceiver, Hello),
+}
+
 /// Implements `Debug` without fields for a channel half.
 macro_rules! opaque_debug {
     ($($name:ident),*) => {
@@ -818,7 +837,8 @@ opaque_debug!(
     InputSender,
     InputReceiver,
     ClipboardSender,
-    ClipboardReceiver
+    ClipboardReceiver,
+    AcceptedChannel
 );
 
 impl ControlSender {
@@ -1087,7 +1107,19 @@ impl PeerConnection {
     ) -> Result<(TypedSender<K>, TypedReceiver<K>, Hello), TransportError> {
         self.require_alpn(K::ALPN)?;
         self.require_caps::<K>(local_hello)?;
-        let (mut send, mut recv) = self.conn.accept_bi().await?;
+        let (send, recv, tag) = self.accept_tagged_stream().await?;
+        if tag != K::TAG {
+            return Err(wrong_tag(send, recv));
+        }
+        self.accept_typed::<K>(send, recv, local_hello).await
+    }
+
+    /// Accepts the next bidirectional stream and reads its channel
+    /// tag. Kind-agnostic: the caller picks the `ChannelKind` by tag.
+    async fn accept_tagged_stream(
+        &self,
+    ) -> Result<(quinn::SendStream, quinn::RecvStream, u8), TransportError> {
+        let (send, mut recv) = self.conn.accept_bi().await?;
         let mut tag = [0u8; 1];
         match recv.read_exact(&mut tag).await {
             Ok(()) => {}
@@ -1098,15 +1130,47 @@ impl PeerConnection {
             }
             Err(ReadExactError::ReadError(e)) => return Err(read_error(e)),
         }
-        if tag[0] != K::TAG {
-            // The stream carries a different channel's traffic: kill it
-            // so the peer's `open_*` fails loudly instead of the `Hello`
-            // exchange cross-wiring two protocols (control and input
-            // share an ALPN and identical `Hello` encodings).
-            let _ = send.reset(VarInt::from_u32(ERR_PROTOCOL));
-            let _ = recv.stop(VarInt::from_u32(ERR_PROTOCOL));
-            return Err(TransportError::UnexpectedMessage("channel tag"));
+        Ok((send, recv, tag[0]))
+    }
+
+    /// Accepts the next stream and dispatches on its channel tag —
+    /// the single entry point when one connection may receive several
+    /// channel kinds (input + clipboard share a link). `accept_bi`
+    /// calls race, so two kind-specific accept loops on one
+    /// connection can eat each other's streams; this keeps exactly one
+    /// task accepting. An unknown tag resets the stream loudly.
+    pub async fn accept_any_channel(
+        &self,
+        local_hello: &Hello,
+    ) -> Result<AcceptedChannel, TransportError> {
+        self.require_alpn(Alpn::Yoink)?;
+        let (send, recv, tag) = self.accept_tagged_stream().await?;
+        match tag {
+            InputKind::TAG => self
+                .accept_typed::<InputKind>(send, recv, local_hello)
+                .await
+                .map(|(tx, rx, peer)| {
+                    AcceptedChannel::Input(InputSender(tx), InputReceiver(rx), peer)
+                }),
+            ClipboardKind::TAG => self
+                .accept_typed::<ClipboardKind>(send, recv, local_hello)
+                .await
+                .map(|(tx, rx, peer)| {
+                    AcceptedChannel::Clipboard(ClipboardSender(tx), ClipboardReceiver(rx), peer)
+                }),
+            _ => Err(wrong_tag(send, recv)),
         }
+    }
+
+    /// The accept flow after the stream and tag are known: checks our
+    /// capabilities for `K`, exchanges `Hello`s, returns the halves.
+    async fn accept_typed<K: ChannelKind>(
+        &self,
+        send: quinn::SendStream,
+        recv: quinn::RecvStream,
+        local_hello: &Hello,
+    ) -> Result<(TypedSender<K>, TypedReceiver<K>, Hello), TransportError> {
+        self.require_caps::<K>(local_hello)?;
         let mut tx = TypedSender::<K>::new(send);
         let mut rx = TypedReceiver::<K>::new(recv);
         let peer = self.read_peer_hello(&mut tx, &mut rx, local_hello).await?;
@@ -1623,6 +1687,48 @@ mod tests {
         }
         s.close(ERR_NORMAL, b"test done");
         assert!(guard(open_fut).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn accept_any_channel_sorts_input_and_clipboard() {
+        // One acceptor task serves every channel kind on a connection:
+        // a peer that opens input and clipboard streams gets each
+        // sorted by its tag, in arrival order.
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities(Capabilities::INPUT.0 | Capabilities::CLIPBOARD.0);
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = client_hello.capabilities;
+
+        let (opened_in, accepted_in) = guard(async {
+            tokio::join!(
+                c.open_input(&client_hello),
+                s.accept_any_channel(&server_hello)
+            )
+        })
+        .await;
+        opened_in.unwrap();
+        match accepted_in.unwrap() {
+            AcceptedChannel::Input(_, _, peer_hello) => {
+                assert_eq!(&peer_hello, &client_hello);
+            }
+            other => panic!("expected the input channel, got {other:?}"),
+        }
+
+        let (opened_cb, accepted_cb) = guard(async {
+            tokio::join!(
+                c.open_clipboard(&client_hello),
+                s.accept_any_channel(&server_hello)
+            )
+        })
+        .await;
+        opened_cb.unwrap();
+        match accepted_cb.unwrap() {
+            AcceptedChannel::Clipboard(_, _, peer_hello) => {
+                assert_eq!(&peer_hello, &client_hello);
+            }
+            other => panic!("expected the clipboard channel, got {other:?}"),
+        }
     }
 
     #[tokio::test]

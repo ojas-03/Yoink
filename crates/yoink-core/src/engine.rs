@@ -11,6 +11,7 @@
 //! tasks report back only through one channel of [`net::NetEvent`]s; the
 //! run loop selects over commands, network events and a one-second tick.
 
+mod clipboard;
 mod input;
 mod mesh;
 mod net;
@@ -289,6 +290,9 @@ struct Engine {
     /// its [`crate::control::ControlAction`]s. `None` without an
     /// identity.
     control: Option<crate::control::ControlMachine>,
+    /// Clipboard sharing policy (phase-4 P4-T3): offer/serve/apply
+    /// bookkeeping; the platform object itself is `input.clipboard`.
+    clipboard_sync: clipboard::ClipboardSync,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -519,7 +523,14 @@ impl Engine {
         // build's input protocol.
         let local_caps = match &input {
             Some(devices) if !devices.session_events.remote_session() => {
-                Capabilities(LOCAL_CAPABILITIES.0 | Capabilities::INPUT.0 | Capabilities::FLOOR.0)
+                let mut caps = LOCAL_CAPABILITIES.0 | Capabilities::INPUT.0 | Capabilities::FLOOR.0;
+                // CLIPBOARD is advertised only with a backend to back it
+                // (phase-4 §P4-T3): a peer reading it may send offers and
+                // open fetch channels.
+                if devices.clipboard.is_some() {
+                    caps |= Capabilities::CLIPBOARD.0;
+                }
+                Capabilities(caps)
             }
             _ => LOCAL_CAPABILITIES,
         };
@@ -548,6 +559,7 @@ impl Engine {
             displays_task: None,
             input,
             control,
+            clipboard_sync: clipboard::ClipboardSync::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             strip: None,
@@ -626,6 +638,9 @@ impl Engine {
                 input.session_events.events(),
                 engine.net_tx.clone(),
             ));
+            if let Some(clip) = &input.clipboard {
+                tokio::spawn(net::forward_clipboard(clip.events(), engine.net_tx.clone()));
+            }
         }
         engine.start_capture();
         engine
@@ -3610,7 +3625,7 @@ mod tests {
             Arc::clone(&a.clock),
             a_tx,
         ));
-        tokio::spawn(super::net::input_acceptor(
+        tokio::spawn(super::net::channel_acceptor(
             incoming.clone(),
             b.local_hello().unwrap(),
             b_tx.clone(),
@@ -3901,7 +3916,7 @@ mod tests {
                     Arc::clone(&a.clock),
                     a_tx,
                 ));
-                tokio::spawn(super::net::input_acceptor(
+                tokio::spawn(super::net::channel_acceptor(
                     incoming,
                     b.local_hello().unwrap(),
                     b_tx,
@@ -4374,6 +4389,248 @@ mod tests {
         };
         assert_eq!(lit(&a), vec![layout_device(b.id())]);
         assert_eq!(lit(&b), vec![layout_device(a.id())]);
+    }
+
+    // ----- phase-4 clipboard sync -----
+
+    /// A copy on the controller is offered to the target, which applies
+    /// it — the activity feed records both directions' ends (I6: ids
+    /// and sizes, never content).
+    #[test]
+    fn clipboard_offer_flows_during_session() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+
+        // No session yet: a copy stays local (A3 — clipboard follows
+        // the cursor, not the room).
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"too early".to_vec())]);
+        std::thread::sleep(Duration::from_millis(400));
+        assert!(b.snap().activity.is_empty());
+        assert_eq!(b.input().clipboard.seq(), 0);
+
+        start_session(&a, &b);
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"hello across".to_vec())]);
+        b.wait(|s| {
+            s.activity
+                .first()
+                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
+        });
+        assert_eq!(
+            b.input().clipboard.paste(ClipboardFormat::Text),
+            Some(b"hello across".to_vec())
+        );
+        assert!(
+            a.snap()
+                .activity
+                .iter()
+                .any(|r| r.direction == crate::contract::ShareDirection::Out && r.peer == b.id())
+        );
+    }
+
+    /// The target's own copy while it is controlled follows the cursor
+    /// back: once the controller's input takes the floor, `b`'s copy
+    /// offers to `a` and lands on `a`'s clipboard — without re-offering
+    /// `a`'s applied write back (echo).
+    #[test]
+    fn clipboard_flows_back_from_the_target() {
+        use yoink_platform::clipboard::ClipboardFormat;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        // `a`'s first motion on `b` takes the floor, making `a` `b`'s
+        // clipboard peer.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        wait_for(|| {
+            b.input()
+                .injector
+                .injected()
+                .iter()
+                .any(|e| matches!(e, InputEvent::MouseMove { .. }))
+                .then_some(())
+        });
+        b.wait(|s| matches!(s.control, ControlState::ControlledBy(peer) if peer == a.id()));
+
+        b.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"back to a".to_vec())]);
+        a.wait(|s| {
+            s.activity
+                .first()
+                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
+        });
+        assert_eq!(
+            a.input().clipboard.paste(ClipboardFormat::Text),
+            Some(b"back to a".to_vec())
+        );
+
+        // Echo suppression: `a`'s applied write fired a change marked
+        // ours — it must never return to `b` as a new offer. Give the
+        // pump a beat, then assert `b` applied nothing further.
+        let b_seq = b.input().clipboard.seq();
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(b.input().clipboard.seq(), b_seq);
+    }
+
+    /// A deferred (non-text) format pastes through a real fetch channel
+    /// back to the offerer — the `Head`+`Data` answer on loopback.
+    #[test]
+    fn deferred_paste_fetches_from_the_offerer() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        let image = vec![0xAAu8; 4_096];
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, image.clone())]);
+        b.wait(|s| {
+            s.activity
+                .first()
+                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
+        });
+        // The fetch crosses the room link and lands in the paste.
+        assert_eq!(
+            b.input().clipboard.paste(ClipboardFormat::Image),
+            Some(image)
+        );
+    }
+
+    /// The per-device "share the clipboard" toggle gates offers:
+    /// sessions stay up but nothing is offered while it is off.
+    #[test]
+    fn clipboard_offer_respects_the_peer_toggle() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        a.send(Command::UpdateDevicePermissions {
+            device: b.id(),
+            perms: crate::persistence::DevicePermissions {
+                allow_clipboard: false,
+                ..Default::default()
+            },
+        });
+        a.wait(|s| {
+            s.settings
+                .per_device
+                .get(&b.id())
+                .is_some_and(|p| !p.allow_clipboard)
+        });
+        start_session(&a, &b);
+
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"blocked".to_vec())]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(b.snap().activity.is_empty());
+        assert_eq!(b.input().clipboard.seq(), 0);
+    }
+
+    /// A peer whose negotiated caps lack CLIPBOARD gets nothing: offers
+    /// are gated on the bit, not just the toggle.
+    #[test]
+    fn clipboard_offer_needs_the_capability() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let a = Device::spawn_with_input("cap-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+        a.send(Command::CreateRoom {
+            name: "Desk".into(),
+        });
+        a.wait(|s| s.room == RoomState::Hosting);
+        // An older-build `b`: input sharing but no clipboard bit.
+        let b = Device::spawn_with_input("cap-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+        b.send(Command::SetCapabilities(Capabilities(
+            Capabilities::LAYOUT.0
+                | Capabilities::MIGRATION.0
+                | Capabilities::INPUT.0
+                | Capabilities::FLOOR.0,
+        )));
+        linked_room(&a, &b);
+        start_session(&a, &b);
+
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"no cap".to_vec())]);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(b.snap().activity.is_empty());
+        assert_eq!(b.input().clipboard.seq(), 0);
+    }
+
+    /// A privacy-flagged copy (password managers mark these) is never
+    /// offered, even mid-session.
+    #[test]
+    fn excluded_copy_is_never_offered() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"hunter2".to_vec())]);
+        wait_for(|| (b.input().clipboard.seq() == 1).then_some(()));
+        // A flagged copy afterwards is never offered — the flag is a
+        // property of the content, so the next copy cannot carry it.
+        a.input()
+            .clipboard
+            .copy_excluded(vec![(ClipboardFormat::Text, b"sekrit".to_vec())]);
+        std::thread::sleep(Duration::from_millis(500));
+        // b keeps the unflagged copy; the flagged one never landed.
+        let applied = b.input().clipboard.paste(ClipboardFormat::Text);
+        assert_eq!(applied, Some(b"hunter2".to_vec()));
+        assert_eq!(b.input().clipboard.seq(), 1);
+        assert_eq!(b.snap().activity.len(), 1);
+    }
+
+    /// Latest-wins: rapid copies supersede — only the newest offer is
+    /// live, and ending the leg leaves the deferred paste empty (no
+    /// hang, no stale bytes).
+    #[test]
+    fn latest_copy_wins_and_gone_after_leg_end() {
+        use yoink_platform::clipboard::ClipboardFormat;
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, vec![0xAA; 8])]);
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, vec![0xBB; 8])]);
+        b.wait(|s| {
+            s.activity
+                .first()
+                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
+        });
+        assert_eq!(
+            b.input().clipboard.paste(ClipboardFormat::Image),
+            Some(vec![0xBB; 8])
+        );
+
+        // Leg ends: the applied offer's deferred formats die with it —
+        // the paste yields nothing instead of hanging or serving stale
+        // bytes.
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: -200,
+                dy: 0,
+            }));
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        // Reconcile runs on the 250 ms control tick.
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
     }
 
     /// ADR 0011 end to end: a second controller joins the same target

@@ -56,6 +56,11 @@ pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
         Ok(overlay) => Box::new(overlay),
         Err(_) => Box::new(NoOverlay),
     };
+    // A clipboard thread that cannot start is not an error: clipboard
+    // sharing alone goes off, input sharing still works.
+    let clipboard = crate::WinClipboard::new()
+        .ok()
+        .map(|clip| Box::new(clip) as _);
     Ok(InputDevices {
         capture: Box::new(WinInputCapture::new()),
         injector: Box::new(WinInputInjector::new(data_dir)),
@@ -64,5 +69,6 @@ pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
         overlay,
         session_events: Box::new(session_events),
         foreground: Box::new(WinForegroundState::new()),
+        clipboard,
     })
 }

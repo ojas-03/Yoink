@@ -32,6 +32,37 @@ pub const DEFAULT_PORT: u16 = 47_800;
 /// the UI stops reading. A healthy UI drains the queue every frame.
 pub(crate) const EVENT_QUEUE_CAPACITY: usize = 256;
 
+/// The most clipboard shares kept in [`Snapshot::activity`]; the
+/// oldest is dropped (phase-4, spec 4.4 — the feed shows format kinds
+/// and sizes, never content).
+pub const MAX_ACTIVITY: usize = 64;
+
+/// Which way one clipboard share went (phase-4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShareDirection {
+    /// The peer's clipboard was applied locally.
+    In,
+    /// Our clipboard was offered to the peer.
+    Out,
+}
+
+/// One clipboard share for the activity list (phase-4 P4-T3). Records
+/// the format wire ids and total advertised bytes only — never content
+/// (invariant I6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShareRecord {
+    /// Which way it went.
+    pub direction: ShareDirection,
+    /// The session peer.
+    pub peer: DeviceId,
+    /// The advertised format wire ids.
+    pub formats: Vec<u8>,
+    /// Total advertised bytes across formats.
+    pub total_bytes: u64,
+    /// When it happened, engine clock milliseconds.
+    pub at_ms: u64,
+}
+
 /// The most notices kept in [`Snapshot::notices`]; the oldest is dropped
 /// first. Enough for a screenful the user can work through, and bounds
 /// the snapshot if something raises notices in a loop.
@@ -684,6 +715,9 @@ pub struct Snapshot {
     /// This session is remote (RDP): input capture and injection are
     /// unavailable (phase-3 §1.14).
     pub remote_session: bool,
+    /// Recent clipboard shares, newest first, at most [`MAX_ACTIVITY`]
+    /// (phase-4; format kinds and sizes, never content).
+    pub activity: Vec<ShareRecord>,
     /// Current settings.
     pub settings: Settings,
 }
@@ -722,6 +756,7 @@ impl fmt::Debug for Snapshot {
             .field("control", &self.control)
             .field("cursor_locked", &self.cursor_locked)
             .field("remote_session", &self.remote_session)
+            .field("activity", &self.activity)
             .field("settings", &self.settings)
             .finish()
     }
@@ -888,6 +923,7 @@ impl Snapshot {
             floor: FloorState::Holder,
             cursor_locked: false,
             remote_session: false,
+            activity: Vec::new(),
             settings: Settings {
                 device_name: name,
                 sharing_paused: false,

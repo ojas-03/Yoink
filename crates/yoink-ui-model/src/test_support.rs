@@ -43,6 +43,7 @@ pub(crate) fn snapshot() -> Snapshot {
         floor: yoink_core::FloorState::Holder,
         cursor_locked: false,
         remote_session: false,
+        activity: Vec::new(),
         settings: Settings {
             device_name: "Desk PC".to_owned(),
             sharing_paused: false,
