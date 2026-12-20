@@ -164,6 +164,14 @@ pub enum ControlState {
     Controlling(DeviceId),
     /// `0` controls this device's input (the badge is shown).
     ControlledBy(DeviceId),
+    /// Both at once (ADR 0013): this device controls `controlling`'s
+    /// input while `controlled_by` controls this device's.
+    Mutual {
+        /// The device this device is controlling.
+        controlling: DeviceId,
+        /// The device controlling this device.
+        controlled_by: DeviceId,
+    },
 }
 
 /// Who holds the floor of the session this device's `Remote` leg is in

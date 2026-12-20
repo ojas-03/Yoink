@@ -65,23 +65,17 @@ struct ControlOwned {
     names: BTreeMap<DeviceId, String>,
 }
 
-/// The session tag of any leg — live or pending — the machine holds
-/// with `peer`, or `None` when the phase does not name it. Under
-/// `ControlledBy` this is any controller's leg, not only the one the
-/// phase mirror names (ADR 0011).
-fn leg_session(machine: &ControlMachine, peer: DeviceId) -> Option<u32> {
-    machine.leg_session(peer)
-}
-
-/// The session tag and direction (`true` = outbound, our channel) of
-/// the leg the machine holds with `peer`: `Entering`/`Remote`/a hop are
-/// outbound, `ControlledBy` is inbound.
-fn leg_direction(machine: &ControlMachine, peer: DeviceId) -> Option<(u32, bool)> {
-    let tag = leg_session(machine, peer)?;
-    Some((
-        tag,
-        !matches!(machine.phase(), ControlPhase::ControlledBy { .. }),
-    ))
+/// The session tag of the leg the machine holds with `peer` in channel
+/// direction `outbound` (`true` = the channel we opened — `Entering`,
+/// `Remote`, a hop; `false` = the peer's channel, an inbound leg).
+/// Under mutual control both can exist at once, possibly sharing a
+/// session tag — only the channel tells them apart (ADR 0013).
+fn leg_direction(machine: &ControlMachine, peer: DeviceId, outbound: bool) -> Option<u32> {
+    if outbound {
+        machine.out_leg_session(peer)
+    } else {
+        machine.in_leg_session(peer)
+    }
 }
 
 /// The session tag of the outstanding `Enter` attempt toward `target`
@@ -277,15 +271,15 @@ impl Engine {
         self.apply_control(actions);
     }
 
-    /// `on_link_down` with the current context: used when an `OpenInput`
-    /// could not even start (no canonical conn) so the attempt ends the
-    /// way a refused open would.
+    /// `on_channel_down` for our side with the current context: used
+    /// when an `OpenInput` could not even start (no canonical conn) so
+    /// the attempt ends the way a refused open would.
     fn control_link_down(&mut self, peer: DeviceId) -> Vec<ControlAction> {
         let owned = self.control_owned();
         let ctx = Self::control_ctx(&self.layout, self.input.as_ref(), &self.settings, &owned);
         self.control
             .as_mut()
-            .map(|machine| machine.on_link_down(peer, &ctx))
+            .map(|machine| machine.on_channel_down(peer, true, &ctx))
             .unwrap_or_default()
     }
 
@@ -439,11 +433,12 @@ impl Engine {
     /// Per-channel identity (T4b review): only the stored handle whose
     /// `channel_id` matches is dropped — a re-opened channel or the
     /// peer's cross-attempt may share the conn — and the machine hears
-    /// `on_link_down` only when the dead channel carried the leg it
-    /// holds with `peer`: same session tag, same direction (`opened`
-    /// for our `Entering`/`Remote` legs, accepted for `ControlledBy` —
-    /// both sides allocate tags from 1, so a tag alone can collide),
-    /// and no newer channel stored for that direction. A channel that
+    /// `on_channel_down` only when the dead channel carried the leg it
+    /// holds with `peer` in that direction (`opened` for our
+    /// `Entering`/`Remote` legs, accepted for `ControlledBy` — both
+    /// sides allocate tags from 1, so under mutual control a tag alone
+    /// collides and only the channel tells legs apart, ADR 0013), and
+    /// no newer channel stored for that direction. A channel that
     /// never came up (refused or timed-out open) has a fresh id and no
     /// stored handle, so it ends its attempt like a refusal.
     pub(super) fn input_channel_down(
@@ -454,10 +449,10 @@ impl Engine {
         opened: bool,
         session_tag: Option<u32>,
     ) {
-        let leg = self
+        let expected = self
             .control
             .as_ref()
-            .and_then(|machine| leg_direction(machine, peer));
+            .and_then(|machine| leg_direction(machine, peer, opened));
         let Some(session) = self.sessions.get_mut(&peer) else {
             return;
         };
@@ -485,12 +480,9 @@ impl Engine {
             Some(_) => false,
         };
         tracing::debug!(peer = %peer.short_hex(), channel_id, opened, current, "input channel ended");
-        let carried_leg = matches!(
-            (leg, session_tag),
-            (Some((tag, outbound)), Some(seen)) if tag == seen && outbound == opened
-        );
+        let carried_leg = matches!((expected, session_tag), (Some(tag), Some(seen)) if tag == seen);
         if current && carried_leg {
-            self.drive_control_ctx(|machine, ctx| machine.on_link_down(peer, ctx));
+            self.drive_control_ctx(|machine, ctx| machine.on_channel_down(peer, opened, ctx));
         }
     }
 
@@ -595,7 +587,7 @@ impl Engine {
                         (Some(_), None) => {}
                     }
                 }
-                ControlAction::SendInputMsg { to, msg } => {
+                ControlAction::SendInputMsg { to, msg, inbound } => {
                     // Session-lifecycle messages, outbound side: rare
                     // enough to log at INFO — a bug report can then
                     // pair "enter sent" with the peer's answer.
@@ -614,7 +606,7 @@ impl Engine {
                         }
                         _ => {}
                     }
-                    self.send_input(to, msg);
+                    self.send_input(to, msg, inbound);
                 }
                 ControlAction::SendMotion(at) => self.send_motion(at),
                 ControlAction::Inject(event) => {
@@ -701,21 +693,26 @@ impl Engine {
         self.dirty = true;
     }
 
-    /// Keeps the strip mini-map aligned with the control phase: shown
+    /// Keeps the strip mini-map aligned with the control session: shown
     /// while `Entering`, `Remote` or `ControlledBy` — on either side of
-    /// a session — and hidden back on `Local`, so every end path
-    /// (panic, lock, link loss, return) takes it down with the session.
-    /// The lit circle is the device whose screen the real cursor is on:
-    /// this device while `Entering` or `ControlledBy`, the `Remote`
-    /// target while controlling. A `LayoutSync` or display report lands
-    /// here too (via `apply_layout`): the dots are rebuilt and re-pushed
-    /// only when they actually moved. Best-effort like the badge: a
-    /// missing overlay window just means no strip.
+    /// a session — and hidden back on `Local` with no legs, so every
+    /// end path (panic, lock, link loss, return) takes it down with the
+    /// session. The lit circles are the devices whose screens hold a
+    /// real cursor: this device while `Entering` or controlled, the
+    /// `Remote` target while controlling — both under mutual control
+    /// (ADR 0013). A `LayoutSync` or display report lands here too (via
+    /// `apply_layout`): the dots are rebuilt and re-pushed only when
+    /// they actually moved. Best-effort like the badge: a missing
+    /// overlay window just means no strip.
     pub(super) fn sync_strip(&mut self) {
-        let wanted = self
-            .strip_cursor_device()
-            .map(|device| self.build_strip_dots(&device))
-            .filter(|dots| !dots.is_empty());
+        let wanted = {
+            let lit = self.strip_lit_devices();
+            if lit.is_empty() {
+                None
+            } else {
+                Some(self.build_strip_dots(&lit)).filter(|dots| !dots.is_empty())
+            }
+        };
         match (self.strip.take(), wanted) {
             // Local, or nothing left to draw: the strip is down already,
             // or comes down with the session.
@@ -745,44 +742,54 @@ impl Engine {
         }
     }
 
-    /// The device whose screen the real cursor is on, in layout ids:
+    /// The devices whose screens hold a real cursor, in layout ids:
     /// this device while `Entering` (the cursor is still home) or
-    /// `ControlledBy`, the `Remote` target while controlling. `None`
-    /// while `Local` or without an identity — the strip hides.
-    fn strip_cursor_device(&self) -> Option<yoink_layout::DeviceId> {
-        let phase = self.control.as_ref()?.phase();
-        let self_id = self.identity.as_ref()?.device_id();
-        Some(match phase {
-            ControlPhase::Local => return None,
-            ControlPhase::Entering { .. } | ControlPhase::ControlledBy { .. } => {
-                layout_device(self_id)
+    /// controlled, the `Remote` target while controlling — under mutual
+    /// control both (ADR 0013). Empty while `Local` with no in-legs or
+    /// without an identity — the strip hides.
+    fn strip_lit_devices(&self) -> Vec<yoink_layout::DeviceId> {
+        let Some(machine) = &self.control else {
+            return Vec::new();
+        };
+        let Some(self_id) = self.identity.as_ref().map(|i| i.device_id()) else {
+            return Vec::new();
+        };
+        let controlled = machine.controlled_count() > 0;
+        match machine.phase() {
+            ControlPhase::Local if !controlled => Vec::new(),
+            ControlPhase::Local | ControlPhase::Entering { .. } => vec![layout_device(self_id)],
+            ControlPhase::Remote { target, .. } => {
+                let mut lit = vec![layout_device(target)];
+                if controlled {
+                    lit.push(layout_device(self_id));
+                }
+                lit
             }
-            ControlPhase::Remote { target, .. } => layout_device(target),
-        })
+        }
     }
 
     /// The strip's dots for the current layout and display map, lit on
-    /// `cursor_device`.
-    fn build_strip_dots(&self, cursor_device: &yoink_layout::DeviceId) -> Vec<StripDot> {
-        StripScene::build(self.layout.layout(), self.layout.displays(), cursor_device)
+    /// every device in `lit`.
+    fn build_strip_dots(&self, lit: &[yoink_layout::DeviceId]) -> Vec<StripDot> {
+        StripScene::build(self.layout.layout(), self.layout.displays(), lit)
     }
 
     /// Queues `msg` on the peer's input channel (best-effort ordered
-    /// stream, §1.1). Which channel depends on the message: answers to
-    /// the peer's session — `EnterAnswer`, `Pong`, `Fault`, and a
-    /// `Leave` naming the session `input_in` carries — ride the channel
-    /// the peer opened; everything else rides ours (`input_out`), or
-    /// queues until its `InputUp` while the channel is still opening.
-    fn send_input(&mut self, to: DeviceId, msg: InputMessage) {
+    /// stream, §1.1). `inbound` picks the channel the peer opened into
+    /// us — the machine knows which leg every message belongs to (ADR
+    /// 0013: both legs can carry the same session tag); `!inbound`
+    /// rides our channel, or queues until its `InputUp` while the
+    /// channel is still opening.
+    fn send_input(&mut self, to: DeviceId, msg: InputMessage, inbound: bool) {
         let Some(session) = self.sessions.get_mut(&to) else {
             // An attempt waiting for its member link: the messages
-            // follow the deferred open. A `Floor` ruling is bound to a
-            // live session's inbound channel — never queue one.
+            // follow the deferred open. An inbound-channel message is
+            // bound to a live session's channel — never queue one.
             match self.peer_links.get_mut(&to) {
                 Some(link)
                     if link.awaiting.is_some()
                         && link.pending.len() < INPUT_PENDING_MAX
-                        && !matches!(msg, InputMessage::Floor { .. }) =>
+                        && !inbound =>
                 {
                     link.pending.push_back(msg);
                 }
@@ -801,17 +808,6 @@ impl Engine {
             tracing::trace!(peer = %to.short_hex(), "floor ruling for a peer without FLOOR support; dropped");
             return;
         }
-        let inbound = match &msg {
-            InputMessage::EnterAnswer { .. }
-            | InputMessage::Pong { .. }
-            | InputMessage::Fault { .. } => true,
-            // `Floor` rulings answer the peer's session — they ride the
-            // channel it opened (ADR 0011).
-            InputMessage::Floor { session: tag, .. } | InputMessage::Leave { session: tag } => {
-                session.in_session == Some(*tag)
-            }
-            _ => false,
-        };
         let channel = if inbound {
             &mut session.input_in
         } else {
@@ -922,7 +918,7 @@ impl Engine {
         };
         let phase = machine.phase();
         for (peer, session) in &mut self.sessions {
-            if leg_session(machine, *peer).is_none() {
+            if machine.out_leg_session(*peer).is_none() {
                 session.input_out = None;
                 session.out_session = None;
                 session.input_pending.clear();

@@ -53,7 +53,9 @@ pub struct EdgeInputs<'a> {
     pub self_id: DeviceId,
     /// The control machine's phase: `Local` pushes against this device's
     /// edges, `Remote` without a pending hop against the target's; every
-    /// other phase has an `Enter` outstanding or is controlled.
+    /// other phase has an `Enter` outstanding. Being controlled does not
+    /// suppress a crossing — `Local` with in-legs still pushes out
+    /// (ADR 0013).
     pub phase: ControlPhase,
     /// The "lock cursor to this PC" toggle.
     pub cursor_locked: bool,
@@ -833,10 +835,6 @@ mod tests {
                 session: 1,
                 entry: PxPoint::default(),
                 deadline_ms: 2_000,
-            },
-            ControlPhase::ControlledBy {
-                controller: PEER,
-                session: 1,
             },
             ControlPhase::Remote {
                 target: PEER,
