@@ -29,6 +29,11 @@ pub enum ClipboardFormat {
     /// through verbatim — Windows synthesises `CF_BITMAP` for apps that
     /// want it.
     Image,
+    /// A PNG file's bytes (the registered `PNG` format). Windows' own
+    /// screenshot tool (Win+Shift+S) keeps its image only here — its
+    /// bitmap form can be empty — so an image without it never left
+    /// the PC (alpha build 20).
+    Png,
 }
 
 impl ClipboardFormat {
@@ -39,6 +44,7 @@ impl ClipboardFormat {
             Self::Html => 2,
             Self::Rtf => 3,
             Self::Image => 4,
+            Self::Png => 5,
         }
     }
 
@@ -49,6 +55,7 @@ impl ClipboardFormat {
             2 => Some(Self::Html),
             3 => Some(Self::Rtf),
             4 => Some(Self::Image),
+            5 => Some(Self::Png),
             _ => None,
         }
     }
@@ -270,6 +277,7 @@ mod tests {
             ClipboardFormat::Html,
             ClipboardFormat::Rtf,
             ClipboardFormat::Image,
+            ClipboardFormat::Png,
         ] {
             assert_eq!(
                 ClipboardFormat::from_wire_id(format.wire_id()),

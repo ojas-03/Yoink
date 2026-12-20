@@ -20,6 +20,9 @@ pub mod names {
     pub const HTML: &str = "HTML Format";
     /// Standard `Rich Text Format` (CF_RTF).
     pub const RTF: &str = "Rich Text Format";
+    /// A PNG file's bytes — browsers, Office and Windows' screenshot
+    /// tool all use this name.
+    pub const PNG: &str = "PNG";
     /// Its presence marks content do-not-sync (the Emacs convention
     /// Windows password managers adopted).
     pub const EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
@@ -38,6 +41,8 @@ pub struct FormatIds {
     pub html: u32,
     /// `Rich Text Format`.
     pub rtf: u32,
+    /// `PNG`.
+    pub png: u32,
     /// `ExcludeClipboardContentFromMonitorProcessing`.
     pub exclude_monitor: u32,
     /// `CanIncludeInClipboardHistory`.
@@ -54,7 +59,7 @@ pub fn os_ids_for(format: ClipboardFormat) -> &'static [u32] {
     match format {
         ClipboardFormat::Text => &[CF_UNICODETEXT],
         ClipboardFormat::Image => &[CF_DIBV5, CF_DIB],
-        ClipboardFormat::Html | ClipboardFormat::Rtf => &[],
+        ClipboardFormat::Html | ClipboardFormat::Rtf | ClipboardFormat::Png => &[],
     }
 }
 
@@ -64,6 +69,7 @@ pub fn registered_os_ids(format: ClipboardFormat, ids: &FormatIds) -> Option<u32
     match format {
         ClipboardFormat::Html => Some(ids.html),
         ClipboardFormat::Rtf => Some(ids.rtf),
+        ClipboardFormat::Png => Some(ids.png),
         _ => None,
     }
 }
@@ -87,6 +93,8 @@ pub fn logical_for_os(id: u32, ids: &FormatIds) -> Option<ClipboardFormat> {
         Some(ClipboardFormat::Html)
     } else if id == ids.rtf {
         Some(ClipboardFormat::Rtf)
+    } else if id == ids.png {
+        Some(ClipboardFormat::Png)
     } else {
         None
     }
@@ -148,6 +156,7 @@ mod tests {
             exclude_monitor: 0xC003,
             can_history: 0xC004,
             can_cloud: 0xC005,
+            png: 0xC006,
         }
     }
 
@@ -163,6 +172,8 @@ mod tests {
         assert_eq!(logical_for_os(17, &ids), Some(ClipboardFormat::Image));
         assert_eq!(logical_for_os(0xC001, &ids), Some(ClipboardFormat::Html));
         assert_eq!(logical_for_os(0xC002, &ids), Some(ClipboardFormat::Rtf));
+        assert_eq!(candidates_for(ClipboardFormat::Png, &ids), vec![0xC006]);
+        assert_eq!(logical_for_os(0xC006, &ids), Some(ClipboardFormat::Png));
         assert_eq!(logical_for_os(0xC003, &ids), None);
         assert_eq!(logical_for_os(42, &ids), None);
     }
