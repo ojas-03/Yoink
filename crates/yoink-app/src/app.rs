@@ -218,6 +218,9 @@ pub(crate) struct YoinkView {
     pub(crate) linear: LinearEditor,
     /// Which picker pop-up the linear editor has open.
     pub(crate) topology_popup: Option<TopologyPopup>,
+    /// The slot gap a card drag currently hovers over (0..=SLOT_COUNT):
+    /// the insert marker that lights up, and the drop's target.
+    pub(crate) linear_insert_at: Option<usize>,
     /// The state the editor last synced from, kept for the monitor data
     /// the paint needs (scale, primary) that `EditorView` omits.
     pub(crate) editor_state: EditorState,
@@ -403,6 +406,7 @@ impl YoinkView {
             editor: EditorModel::new(),
             linear: LinearEditor::new(),
             topology_popup: None,
+            linear_insert_at: None,
             editor_state,
             editor_seeded: false,
             scene_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
