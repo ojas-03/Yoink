@@ -4,6 +4,7 @@
 //! by an RAII wrapper, and no panic may cross an FFI boundary (I5).
 #![warn(missing_docs)]
 
+mod clipboard;
 mod displays;
 mod dpapi;
 mod input;
@@ -11,6 +12,7 @@ mod single_instance;
 mod tray;
 mod window;
 
+pub use clipboard::WinClipboard;
 pub use displays::WinDisplays;
 pub use dpapi::DpapiSecretStore;
 pub use input::{
