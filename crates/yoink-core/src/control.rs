@@ -20,7 +20,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use yoink_layout::{
-    DeviceId as LayoutDeviceId, Direction, DisplayMap, EdgeRef, Layout, Monitor, MonitorId, PxPoint,
+    DeviceId as LayoutDeviceId, Direction, DisplayMap, EdgeRef, Layout, Monitor, MonitorId,
+    PxPoint, PxVector,
 };
 use yoink_platform::{CaptureMode, HeldKey, HeldState, InputEvent, MouseButton};
 use yoink_proto::{
@@ -452,6 +453,14 @@ pub struct ControlMachine {
     /// Round trips of the live `Remote` leg; replaced whenever a leg is
     /// granted or ends.
     probe: SessionProbe,
+    /// Deltas buffered while an `Enter` is outstanding — folded into
+    /// `vpos` at the grant so the crossing lands where the hand went,
+    /// not snapped back to the entry point.
+    enter_sum: PxVector,
+    /// The last physical cursor position the capture reported — where
+    /// the cursor truly is when it has to reappear (a refused `Enter`)
+    /// or when the last `ControlledBy` leg ends.
+    local_pos: Option<PxPoint>,
 }
 
 impl ControlMachine {
@@ -471,6 +480,8 @@ impl ControlMachine {
             local_pressed: HeldState::default(),
             home: PxPoint::default(),
             probe: SessionProbe::default(),
+            enter_sum: PxVector::default(),
+            local_pos: None,
         }
     }
 
@@ -566,6 +577,7 @@ impl ControlMachine {
                     return Vec::new();
                 }
                 self.home = at;
+                self.enter_sum = PxVector::default();
                 let session = self.alloc_session();
                 self.phase = ControlPhase::Entering {
                     target,
@@ -971,11 +983,22 @@ impl ControlMachine {
                     self.anchor_vpos(target, moved, ctx);
                     vec![ControlAction::SendMotion(self.vpos)]
                 }
+                ControlPhase::Entering { .. } => {
+                    // Buffered, not dropped: folded into `vpos` at the
+                    // grant so the crossing lands where the hand is.
+                    self.enter_sum.dx = self.enter_sum.dx.saturating_add(dx);
+                    self.enter_sum.dy = self.enter_sum.dy.saturating_add(dy);
+                    Vec::new()
+                }
                 _ => Vec::new(),
             },
             // Absolute positions are the edge trigger's input, not the
-            // machine's; `vpos` is driven by raw deltas only.
-            InputEvent::MouseMove { .. } => Vec::new(),
+            // machine's; `vpos` is driven by raw deltas only. The last
+            // physical position is remembered for cursor restores.
+            InputEvent::MouseMove { x, y } => {
+                self.local_pos = Some(PxPoint { x, y });
+                Vec::new()
+            }
         }
     }
 
@@ -988,9 +1011,13 @@ impl ControlMachine {
         match self.phase {
             ControlPhase::Entering { target, .. } if target == peer => {
                 self.phase = ControlPhase::Local;
-                vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                    peer_name: ctx.peer_name(&peer),
-                })]
+                let cursor = self.cancel_entering();
+                vec![
+                    ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&peer),
+                    }),
+                    cursor,
+                ]
             }
             ControlPhase::Remote {
                 target, pending, ..
@@ -1030,11 +1057,13 @@ impl ControlMachine {
                 target, session, ..
             } if !self.link_into(ctx, target) => {
                 self.phase = ControlPhase::Local;
+                let cursor = self.cancel_entering();
                 vec![
                     Self::send(target, InputMessage::Leave { session }),
                     ControlAction::EmitNotice(Notice::ControlRefused {
                         peer_name: ctx.peer_name(&target),
                     }),
+                    cursor,
                 ]
             }
             ControlPhase::Remote {
@@ -1178,6 +1207,9 @@ impl ControlMachine {
             ControlAction::Badge(None),
             ControlAction::SyncGuests(Vec::new()),
         ]);
+        if let Some(cursor) = self.restore_cursor_action() {
+            actions.push(cursor);
+        }
         actions
     }
 
@@ -1218,11 +1250,13 @@ impl ControlMachine {
                 ..
             } if now_ms >= deadline_ms => {
                 self.phase = ControlPhase::Local;
+                let cursor = self.cancel_entering();
                 vec![
                     Self::send(target, InputMessage::Leave { session }),
                     ControlAction::EmitNotice(Notice::ControlRefused {
                         peer_name: ctx.peer_name(&target),
                     }),
+                    cursor,
                 ]
             }
             ControlPhase::Remote { pending, .. } => {
@@ -1285,6 +1319,12 @@ impl ControlMachine {
     /// live forwarded modifier set (§1.11).
     fn open_enter(&self, target: DeviceId, session: u32, entry: PxPoint) -> Vec<ControlAction> {
         vec![
+            // Hide the local cursor for the whole handshake (capture
+            // stays `Observe`, so it still tracks physically): the
+            // alternative is the OS cursor visibly pinned at the edge
+            // for the grant's round trip — the alpha's "wall then
+            // drag". Already hidden for a hop; idempotent there.
+            ControlAction::HideCursor,
             ControlAction::EnsurePeerLink(target),
             ControlAction::OpenInput(target),
             Self::send(
@@ -1709,7 +1749,14 @@ impl ControlMachine {
                         floor: RemoteFloor::Active,
                     };
                     self.probe = SessionProbe::new(enter_sent_ms(deadline_ms));
-                    self.anchor_vpos(target, entry, ctx);
+                    // The handshake's buffered motion continues the
+                    // crossing instead of being dropped.
+                    let landed = PxPoint {
+                        x: entry.x.saturating_add(self.enter_sum.dx),
+                        y: entry.y.saturating_add(self.enter_sum.dy),
+                    };
+                    self.enter_sum = PxVector::default();
+                    self.anchor_vpos(target, landed, ctx);
                     self.last_rx_ms = now_ms;
                     vec![
                         ControlAction::SetCapture(CaptureMode::Swallow),
@@ -1718,15 +1765,23 @@ impl ControlMachine {
                 }
                 EnterAnswer::Busy => {
                     self.phase = ControlPhase::Local;
-                    vec![ControlAction::EmitNotice(Notice::ControlBusy {
-                        peer_name: ctx.peer_name(&from),
-                    })]
+                    let cursor = self.cancel_entering();
+                    vec![
+                        ControlAction::EmitNotice(Notice::ControlBusy {
+                            peer_name: ctx.peer_name(&from),
+                        }),
+                        cursor,
+                    ]
                 }
                 EnterAnswer::Refused(_) => {
                     self.phase = ControlPhase::Local;
-                    vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                        peer_name: ctx.peer_name(&from),
-                    })]
+                    let cursor = self.cancel_entering();
+                    vec![
+                        ControlAction::EmitNotice(Notice::ControlRefused {
+                            peer_name: ctx.peer_name(&from),
+                        }),
+                        cursor,
+                    ]
                 }
             },
             ControlPhase::Remote {
@@ -1806,9 +1861,13 @@ impl ControlMachine {
                 target, session: s, ..
             } if target == from && s == session => {
                 self.phase = ControlPhase::Local;
-                vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                    peer_name: ctx.peer_name(&from),
-                })]
+                let cursor = self.cancel_entering();
+                vec![
+                    ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&from),
+                    }),
+                    cursor,
+                ]
             }
             ControlPhase::ControlledBy { .. }
                 if self
@@ -1865,9 +1924,13 @@ impl ControlMachine {
                 target, session: s, ..
             } if target == from && s == session => {
                 self.phase = ControlPhase::Local;
-                vec![ControlAction::EmitNotice(Notice::InputBlocked {
-                    peer_name: ctx.peer_name(&from),
-                })]
+                let cursor = self.cancel_entering();
+                vec![
+                    ControlAction::EmitNotice(Notice::InputBlocked {
+                        peer_name: ctx.peer_name(&from),
+                    }),
+                    cursor,
+                ]
             }
             _ => Vec::new(),
         }
@@ -1894,16 +1957,39 @@ impl ControlMachine {
         actions.extend(self.restore_actions(exit));
         actions.push(self.close_probe(target, session, 0));
         self.vmonitor = None;
-        self.phase = match pending {
-            Some(p) => ControlPhase::Entering {
-                target: p.target,
-                session: p.session,
-                entry: p.entry,
-                deadline_ms: p.deadline_ms,
-            },
-            None => ControlPhase::Local,
-        };
+        match pending {
+            Some(p) => {
+                self.phase = ControlPhase::Entering {
+                    target: p.target,
+                    session: p.session,
+                    entry: p.entry,
+                    deadline_ms: p.deadline_ms,
+                };
+                self.enter_sum = PxVector::default();
+                // The restore above re-showed the cursor; the hop's own
+                // handshake keeps it hidden like any `Entering`.
+                actions.push(ControlAction::HideCursor);
+            }
+            None => self.phase = ControlPhase::Local,
+        }
         actions
+    }
+
+    /// Ends an unanswered `Enter`: the buffered hand-motion is dropped
+    /// and the hidden cursor reappears where it actually is — the
+    /// capture kept tracking it under `Observe` while it was hidden.
+    fn cancel_entering(&mut self) -> ControlAction {
+        self.enter_sum = PxVector::default();
+        ControlAction::ShowCursorAt(self.local_pos.unwrap_or(self.home))
+    }
+
+    /// The local cursor's home position after the last `ControlledBy`
+    /// leg ends: where the capture last saw it physically. Injections
+    /// move the OS cursor, never this, so the controlled PC's pointer
+    /// snaps back to where its own mouse left it.
+    fn restore_cursor_action(&self) -> Option<ControlAction> {
+        self.local_pos
+            .map(|at| ControlAction::Inject(InputEvent::MouseMove { x: at.x, y: at.y }))
     }
 
     /// Ends the whole `Remote` phase — a pending hop is cancelled too.
@@ -1983,6 +2069,9 @@ impl ControlMachine {
             self.floor = Floor::fresh();
             actions.push(ControlAction::ReleaseAll);
             actions.push(ControlAction::Badge(None));
+            if let Some(cursor) = self.restore_cursor_action() {
+                actions.push(cursor);
+            }
         } else {
             if self.floor.holder == FloorHolder::Leg(peer) {
                 actions.push(ControlAction::ReleaseAll);
@@ -2028,6 +2117,9 @@ impl ControlMachine {
         self.floor = Floor::fresh();
         actions.push(ControlAction::ReleaseAll);
         actions.push(ControlAction::Badge(None));
+        if let Some(cursor) = self.restore_cursor_action() {
+            actions.push(cursor);
+        }
         actions.push(self.sync_guests(ctx));
         actions
     }
@@ -2043,7 +2135,8 @@ impl ControlMachine {
                 target, session, ..
             } => {
                 self.phase = ControlPhase::Local;
-                vec![Self::send(target, InputMessage::Leave { session })]
+                let cursor = self.cancel_entering();
+                vec![Self::send(target, InputMessage::Leave { session }), cursor]
             }
             ControlPhase::Remote { .. } => self.end_remote(self.home, true),
             ControlPhase::ControlledBy { .. } => self.end_all_legs_noctx(true),
@@ -2072,6 +2165,9 @@ impl ControlMachine {
         self.floor = Floor::fresh();
         actions.push(ControlAction::ReleaseAll);
         actions.push(ControlAction::Badge(None));
+        if let Some(cursor) = self.restore_cursor_action() {
+            actions.push(cursor);
+        }
         actions.push(ControlAction::SyncGuests(Vec::new()));
         actions
     }
@@ -2471,13 +2567,15 @@ mod tests {
                 ..
             } if target == device(2) && s == session
         ));
-        // Link + channel + Enter, and nothing swallows.
+        // Cursor hidden first, then link + channel + Enter — nothing
+        // swallows during the handshake.
+        assert!(matches!(actions[0], ControlAction::HideCursor));
         assert!(matches!(
-            actions[0],
+            actions[1],
             ControlAction::EnsurePeerLink(t) if t == device(2)
         ));
         assert!(matches!(
-            actions[1],
+            actions[2],
             ControlAction::OpenInput(t) if t == device(2)
         ));
         assert!(
@@ -2545,9 +2643,12 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::EmitNotice(Notice::ControlBusy {
-                peer_name: "beta".to_string()
-            })]
+            vec![
+                ControlAction::EmitNotice(Notice::ControlBusy {
+                    peer_name: "beta".to_string()
+                }),
+                ControlAction::ShowCursorAt(PxPoint { x: 999, y: 400 }),
+            ]
         );
         assert_eq!(m.phase(), ControlPhase::Local);
         assert_eq!(m.control_state(), ControlState::Local);
@@ -2604,9 +2705,12 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                peer_name: "beta".to_string()
-            })]
+            vec![
+                ControlAction::EmitNotice(Notice::ControlRefused {
+                    peer_name: "beta".to_string()
+                }),
+                ControlAction::ShowCursorAt(PxPoint { x: 999, y: 400 }),
+            ]
         );
         assert_eq!(m.phase(), ControlPhase::Local);
 
@@ -3233,10 +3337,11 @@ mod tests {
         // The attempt is cancelled with a notice — and nothing ever
         // swallowed input along the way.
         assert_eq!(m.phase(), ControlPhase::Local);
-        assert!(matches!(
-            all.last(),
-            Some(ControlAction::EmitNotice(Notice::ControlRefused { .. }))
-        ));
+        assert!(matches!(all.last(), Some(ControlAction::ShowCursorAt(_))));
+        assert!(
+            all.iter()
+                .any(|a| matches!(a, ControlAction::EmitNotice(Notice::ControlRefused { .. })))
+        );
         assert_eq!(leave_to(&all), Some(device(2)));
         assert!(
             !all.iter()
@@ -3477,7 +3582,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(m.vpos(), PxPoint { x: 0, y: 0 });
-        // Granted anchors at entry, not the drifted point.
+        // Granted anchors at entry + the handshake's buffered motion.
         m.on_input(
             device(2),
             &InputMessage::EnterAnswer {
@@ -3487,7 +3592,7 @@ mod tests {
             20,
             &env.inputs(),
         );
-        assert_eq!(m.vpos(), PxPoint { x: 2002, y: 400 });
+        assert_eq!(m.vpos(), PxPoint { x: 2052, y: 450 });
         // While a hop is pending, deltas still flow to the live target.
         m.on_crossing(
             device(3),
@@ -3498,9 +3603,9 @@ mod tests {
         let actions = m.on_local_input(InputEvent::MouseDelta { dx: 3, dy: 4 }, 0, &env.inputs());
         assert_eq!(
             actions,
-            vec![ControlAction::SendMotion(PxPoint { x: 2005, y: 404 })]
+            vec![ControlAction::SendMotion(PxPoint { x: 2055, y: 454 })]
         );
-        assert_eq!(m.vpos(), PxPoint { x: 2005, y: 404 });
+        assert_eq!(m.vpos(), PxPoint { x: 2055, y: 454 });
         assert!(matches!(
             m.phase(),
             ControlPhase::Remote {
@@ -5381,6 +5486,32 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, ControlAction::SyncGuests(g) if g.is_empty()))
         );
+    }
+
+    /// The last `ControlledBy` leg's end puts the local pointer back
+    /// where the capture last saw the physical mouse — not at the edge
+    /// the remote's last injection left it (alpha build 4).
+    #[test]
+    fn controlled_end_restores_cursor_to_physical_position() {
+        let env = Env::new();
+        let mut m = machine();
+        // The capture sees the physical pointer before the session.
+        m.on_local_input(InputEvent::MouseMove { x: 100, y: 200 }, 0, &env.inputs());
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Leave { session: 55 },
+            10,
+            &env.inputs(),
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::Inject(InputEvent::MouseMove { x: 100, y: 200 })
+            )),
+            "{actions:?}"
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
     }
 
     #[test]
