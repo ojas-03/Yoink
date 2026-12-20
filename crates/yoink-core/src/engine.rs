@@ -4608,6 +4608,27 @@ mod tests {
         wait_for(|| (b.input().overlay.cursors().len() == 2).then_some(()));
     }
 
+    /// ADR 0011: while the local user holds the floor the map's dot
+    /// still tracks the real cursor — local moves feed it too, not
+    /// only the injected remote ones (alpha run: the dot looked dead).
+    #[test]
+    fn minimap_dot_tracks_the_local_cursor() {
+        use yoink_platform::{CaptureEvent, InputEvent};
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        wait_for(|| b.input().overlay.is_visible().then_some(()));
+
+        // b's own cursor moving on its screen lands as the map's dot.
+        b.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseMove {
+                x: 2005,
+                y: 300,
+            }));
+        wait_for(|| (b.input().overlay.cursors().len() == 1).then_some(()));
+    }
+
     /// P3b-B: a `ReplaceLayout` under a live session rebuilds the shown
     /// scene — the moved device box reaches the overlay.
     #[test]
