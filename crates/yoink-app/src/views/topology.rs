@@ -24,16 +24,16 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Bounds, ClickEvent, Context, DispatchPhase, Div, Entity, HitboxBehavior, HitboxId,
-    IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, Stateful, Window, canvas,
-    div, fill, point, prelude::*, px, size, transparent_black,
+    AnyElement, Bounds, ClickEvent, Context, DispatchPhase, Div, DragMoveEvent, Entity,
+    HitboxBehavior, HitboxId, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollDelta, ScrollEvent, Stateful,
+    Window, canvas, div, fill, point, prelude::*, px, size, transparent_black,
 };
 use yoink_core::{Command, Snapshot};
 use yoink_ui_model::{
     ConnectorView, DeviceId, DiagramPoint, DiagramRect, Direction, EditorInput, EditorKey,
-    EditorOutput, EditorView, EndView, LinearView, MonitorId, PairEnd, PointerButton, Selection,
-    Side, SlotChoice, SlotView, Vec2, active_modal_from_snapshot, layout_error_text,
+    EditorOutput, EditorView, EndView, LinearView, MonitorId, PairEnd, PointerButton, SLOT_COUNT,
+    Selection, Side, SlotChoice, SlotView, Vec2, active_modal_from_snapshot, layout_error_text,
     notice_banners,
 };
 
@@ -53,6 +53,36 @@ const GRID_STEP: f32 = 40.0;
 const GRID_MAX_LINES: usize = 800;
 /// Width of the name-and-badges label centred under each node.
 const NODE_LABEL_W: f32 = 200.0;
+
+/// The drag payload a slot card carries: its index and display name.
+#[derive(Clone)]
+struct SlotDrag {
+    index: usize,
+    name: String,
+}
+
+/// The drag ghost: a mini slot card that follows the cursor.
+struct SlotGhost {
+    name: String,
+}
+
+impl Render for SlotGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(170.0))
+            .h(px(84.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(space(theme::RADIUS * 2.0))
+            .border_2()
+            .border_color(color(theme::ACCENT))
+            .bg(color(theme::SURFACE_RAISED))
+            .opacity(0.9)
+            .text_sm()
+            .child(self.name.clone())
+    }
+}
 
 /// The [`PointerButton`] a GPUI [`MouseButton`] maps to, if any (the
 /// right button and navigation buttons are not editor input).
@@ -649,6 +679,11 @@ impl YoinkView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view = self.linear.view();
+        // A drag that ended outside every drop zone (or while the page
+        // was off) leaves no live drag: the insert marker clears.
+        if !cx.has_active_drag() {
+            self.linear_insert_at = None;
+        }
         if self.topology_popup_stale(&view) {
             self.topology_popup = None;
         }
@@ -702,14 +737,27 @@ impl YoinkView {
                     })),
             );
 
-        // Five slots with a connector between each adjacent pair.
+        // Five slots with a connector between each adjacent pair. The
+        // thin bars are the drag-drop insert markers: they light up
+        // where the dragged card would land.
+        let marker = |gap: usize| -> Div {
+            div().w(px(6.0)).h(px(96.0)).rounded(px(3.0)).bg(
+                if self.linear_insert_at == Some(gap) {
+                    color(theme::ACCENT)
+                } else {
+                    theme::color_alpha(0x00000000)
+                },
+            )
+        };
         let mut row = div().flex().items_start().gap(space(theme::SPACE_3));
         for (i, slot) in view.slots.iter().enumerate() {
+            row = row.child(marker(i));
             if i > 0 {
                 row = row.child(self.linear_connector(&view, &view.connectors[i - 1], cx));
             }
             row = row.child(self.linear_slot(slot, cx));
         }
+        row = row.child(marker(SLOT_COUNT));
 
         let scene = div()
             .id("linear-scene")
@@ -843,6 +891,41 @@ impl YoinkView {
         } else {
             "Click to pick a PC"
         }));
+        // Drag to reorder: the card's ghost follows the cursor and the
+        // row's insert markers light up. A drop on this card's left or
+        // right half inserts before/after it; landing back on the same
+        // gap (or off every zone) leaves the model untouched — the card
+        // snaps home instead of drawing an arbitrary layout.
+        card = card
+            .can_drop(|value, _, _| value.is::<SlotDrag>())
+            .on_drop(cx.listener(move |this, drag: &SlotDrag, _window, cx| {
+                let gap = this.linear_insert_at.unwrap_or(index);
+                this.linear_insert_at = None;
+                let out = this.linear.move_slot(drag.index, gap);
+                this.apply_editor_outputs(out, cx);
+            }));
+        card = card.on_drag_move(cx.listener(
+            move |this, event: &DragMoveEvent<SlotDrag>, _window, cx| {
+                let half_right =
+                    event.event.position.x >= event.bounds.origin.x + event.bounds.size.width / 2.0;
+                let gap = index + usize::from(half_right);
+                if this.linear_insert_at != Some(gap) {
+                    this.linear_insert_at = Some(gap);
+                    cx.notify();
+                }
+            },
+        ));
+        if taken {
+            let drag = SlotDrag {
+                index,
+                name: slot.name.clone().unwrap_or_else(|| "PC".to_owned()),
+            };
+            card = card.on_drag(drag, |drag, _offset, _window, cx| {
+                cx.new(|_| SlotGhost {
+                    name: drag.name.clone(),
+                })
+            });
+        }
         card.tab_index(0)
             .key_context(PRESSABLE_CONTEXT)
             .focus(theme::focus_ring)
@@ -867,6 +950,7 @@ impl YoinkView {
         cx: &mut Context<Self>,
     ) -> Div {
         let pair = conn.pair;
+        // The whole connector accepts a drop between its two slots.
         let mut col = div()
             .w(px(200.0))
             .flex()
@@ -874,6 +958,20 @@ impl YoinkView {
             .items_center()
             .gap(space(theme::SPACE_2))
             .pt(space(theme::SPACE_4))
+            .can_drop(|value, _, _| value.is::<SlotDrag>())
+            .on_drop(cx.listener(move |this, drag: &SlotDrag, _window, cx| {
+                this.linear_insert_at = None;
+                let out = this.linear.move_slot(drag.index, pair + 1);
+                this.apply_editor_outputs(out, cx);
+            }))
+            .on_drag_move(cx.listener(
+                move |this, _event: &DragMoveEvent<SlotDrag>, _window, cx| {
+                    if this.linear_insert_at != Some(pair + 1) {
+                        this.linear_insert_at = Some(pair + 1);
+                        cx.notify();
+                    }
+                },
+            ))
             .child(div().h(px(2.0)).w_full().bg(color(if conn.active {
                 theme::ACCENT
             } else {
@@ -891,6 +989,9 @@ impl YoinkView {
             col = col
                 .child(self.linear_end(pair, PairEnd::Left, &left_name, left, cx))
                 .child(self.linear_end(pair, PairEnd::Right, &right_name, right, cx));
+            if left.needs_pick || right.needs_pick {
+                col = col.child(muted("Order changed — set both ends"));
+            }
         }
         col
     }
@@ -925,7 +1026,13 @@ impl YoinkView {
                     ("end-side", pair * 2 + end_idx),
                     format!("{} ▾", side_label(ev.side)),
                 )
-                .variant(ButtonVariant::Secondary)
+                // A reordered end flags itself so the user re-checks the
+                // edge rather than silently keeping the default.
+                .variant(if ev.needs_pick {
+                    ButtonVariant::Primary
+                } else {
+                    ButtonVariant::Secondary
+                })
                 .on_press(cx.listener(move |this, _: &(), window, cx| {
                     this.open_topology_popup(TopologyPopup::Side { pair, end }, window, cx);
                 })),

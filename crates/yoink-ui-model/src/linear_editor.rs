@@ -9,7 +9,7 @@
 //! view's `Command::ReplaceLayout`), `discard` reverts to the synced
 //! base, and members never hold a draft.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use yoink_layout::crossing::outer_edges;
 use yoink_layout::{
@@ -46,7 +46,7 @@ const WARN_COVERED_SIDE: &str = "a physical monitor sits on that side";
 
 /// Which end of an adjacent slot pair a change targets: the device in
 /// the left slot or the one in the right slot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PairEnd {
     /// The end on the left slot's device (the link's `a` end).
     Left,
@@ -209,6 +209,10 @@ pub struct EndView {
     pub monitors: Vec<(MonitorId, String)>,
     /// Why this end cannot be used (`None` = usable).
     pub warning: Option<String>,
+    /// A drag reorder changed this pair's devices: the end was reset
+    /// and must be re-picked before Sync (no silent external-monitor
+    /// edge grab).
+    pub needs_pick: bool,
 }
 
 /// The linear editor's mutable state: the layout last synced from the
@@ -236,6 +240,10 @@ pub struct LinearEditor {
     /// False until the first sync: the empty default draft is not
     /// unsent work — the first room state always loads.
     seeded: bool,
+    /// Pair ends a drag reorder reset: each `(pair, end)` entry blocks
+    /// Sync until the user re-picks that end's side or monitor. Only
+    /// counts while the pair is still occupied.
+    reconfirm: BTreeSet<(usize, PairEnd)>,
 }
 
 impl Default for LinearEditor {
@@ -258,6 +266,7 @@ impl LinearEditor {
             pending_publish: None,
             members: Vec::new(),
             seeded: false,
+            reconfirm: BTreeSet::new(),
         }
     }
 
@@ -293,6 +302,7 @@ impl LinearEditor {
         self.seeded = true;
         if !self.editable || !self.dirty() || fresh {
             self.draft = self.base_draft.clone();
+            self.reconfirm.clear();
         }
     }
 
@@ -354,6 +364,47 @@ impl LinearEditor {
         vec![EditorOutput::NeedsRepaint]
     }
 
+    /// Move the device in slot `from` to gap `gap` (0 = before slot 0,
+    /// `SLOT_COUNT` = after the last slot): the dragged-card drop
+    /// target. Landing on its own gap does nothing — the card snaps
+    /// back. A real reorder resets every pair whose device combo
+    /// changed: its stored ends drop to the defaults and both ends are
+    /// flagged [`Self::reconfirm`], so Sync waits for a fresh pick
+    /// instead of silently grabbing an external-monitor edge.
+    pub fn move_slot(&mut self, from: usize, gap: usize) -> Vec<EditorOutput> {
+        if !self.editable || from >= SLOT_COUNT || gap > SLOT_COUNT {
+            return Vec::new();
+        }
+        let Some(device) = self.draft.slots[from] else {
+            return Vec::new();
+        };
+        let to = if gap > from { gap - 1 } else { gap };
+        if to == from {
+            return Vec::new();
+        }
+        let old = self.draft.slots;
+        self.draft.slots[from] = None;
+        // The remaining entries keep their relative order while the
+        // gap between `to - 1` and `to` opens for the moved device.
+        for i in (to..from).rev() {
+            self.draft.slots[i + 1] = self.draft.slots[i];
+        }
+        for i in from + 1..=to {
+            self.draft.slots[i - 1] = self.draft.slots[i];
+        }
+        self.draft.slots[to] = Some(device);
+        for pair in 0..SLOT_COUNT - 1 {
+            let changed =
+                (old[pair], old[pair + 1]) != (self.draft.slots[pair], self.draft.slots[pair + 1]);
+            if changed {
+                self.draft.ends.remove(&pair);
+                self.reconfirm.insert((pair, PairEnd::Left));
+                self.reconfirm.insert((pair, PairEnd::Right));
+            }
+        }
+        vec![EditorOutput::NeedsRepaint]
+    }
+
     /// Set one end's side. Any side is allowed; a side with no free
     /// outer-edge run surfaces as a warning and blocks Sync rather than
     /// producing an invalid link.
@@ -365,6 +416,7 @@ impl LinearEditor {
             PairEnd::Left => ends.left.side = side,
             PairEnd::Right => ends.right.side = side,
         }
+        self.reconfirm.remove(&(pair, end));
         vec![EditorOutput::NeedsRepaint]
     }
 
@@ -383,6 +435,7 @@ impl LinearEditor {
             PairEnd::Left => ends.left.monitor = monitor,
             PairEnd::Right => ends.right.monitor = monitor,
         }
+        self.reconfirm.remove(&(pair, end));
         vec![EditorOutput::NeedsRepaint]
     }
 
@@ -412,6 +465,7 @@ impl LinearEditor {
             return Vec::new();
         }
         self.draft = self.base_draft.clone();
+        self.reconfirm.clear();
         vec![EditorOutput::NeedsRepaint]
     }
 
@@ -419,6 +473,11 @@ impl LinearEditor {
     /// resolves to no monitor edge, or the draft layout fails
     /// validation (e.g. two ends sharing one edge's outgoing span).
     pub fn sync_blocked(&self) -> bool {
+        if self.reconfirm.iter().any(|&(pair, _)| {
+            self.draft.slots[pair].is_some() && self.draft.slots[pair + 1].is_some()
+        }) {
+            return true;
+        }
         if self.has_invalid_end() {
             return true;
         }
@@ -494,7 +553,11 @@ impl LinearEditor {
             let ends = match (a_dev, b_dev) {
                 (Some(a), Some(b)) => {
                     let ends = self.pair_ends(pair, a, b);
-                    Some((self.end_view(a, &ends.left), self.end_view(b, &ends.right)))
+                    let (mut left, mut right) =
+                        (self.end_view(a, &ends.left), self.end_view(b, &ends.right));
+                    left.needs_pick = self.reconfirm.contains(&(pair, PairEnd::Left));
+                    right.needs_pick = self.reconfirm.contains(&(pair, PairEnd::Right));
+                    Some((left, right))
                 }
                 _ => None,
             };
@@ -671,6 +734,7 @@ impl LinearEditor {
             resolved_monitor: resolved.map(|e| e.monitor),
             monitors,
             warning,
+            needs_pick: false,
         }
     }
 
@@ -1224,5 +1288,87 @@ mod tests {
         let (a, b) = link_ends(&layout, 1, 3);
         assert_eq!(a.side, Side::Right);
         assert_eq!(b.side, Side::Bottom);
+    }
+
+    #[test]
+    fn drag_reorder_moves_and_flags_ends() {
+        let mut ed = editor_with(0, Layout::default(), one_monitor_members(&[1, 2, 3, 4]));
+        for (i, d) in [1, 2, 3, 4].iter().enumerate() {
+            ed.set_slot(i, SlotChoice::Device(device(*d)));
+        }
+        ed.set_end_side(0, PairEnd::Left, Side::Top);
+        ed.set_end_side(0, PairEnd::Right, Side::Bottom);
+        assert!(!ed.sync_blocked());
+
+        // Drop slot 0's card after slot 1 (gap 2): [2, 1, 3, 4, _].
+        ed.move_slot(0, 2);
+        assert_eq!(
+            ed.slots(),
+            [
+                Some(device(2)),
+                Some(device(1)),
+                Some(device(3)),
+                Some(device(4)),
+                None,
+            ]
+        );
+        let view = ed.view();
+        // Pairs 0 and 1 re-paired: ends reset to defaults and flagged.
+        let (left0, right0) = view.connectors[0].ends.clone().unwrap();
+        assert_eq!(left0.side, Side::Right);
+        assert_eq!(right0.side, Side::Left);
+        assert!(left0.needs_pick);
+        assert!(right0.needs_pick);
+        let (left1, _right1) = view.connectors[1].ends.clone().unwrap();
+        assert!(left1.needs_pick);
+        // Pair 2 is still (3, 4): untouched.
+        let (left2, right2) = view.connectors[2].ends.clone().unwrap();
+        assert!(!left2.needs_pick);
+        assert!(!right2.needs_pick);
+        assert!(ed.sync_blocked());
+
+        // Re-picking an end clears only that end's flag.
+        ed.set_end_side(0, PairEnd::Left, Side::Right);
+        let view = ed.view();
+        assert!(!view.connectors[0].ends.clone().unwrap().0.needs_pick);
+        assert!(view.connectors[0].ends.clone().unwrap().1.needs_pick);
+        assert!(ed.sync_blocked());
+        ed.set_end_side(0, PairEnd::Right, Side::Left);
+        ed.set_end_side(1, PairEnd::Left, Side::Right);
+        ed.set_end_side(1, PairEnd::Right, Side::Left);
+        assert!(!ed.sync_blocked());
+        // The reorder's links land in the emitted layout.
+        let layout = ed.to_layout();
+        assert_eq!(layout.links.len(), 3);
+        link_ends(&layout, 2, 1);
+        link_ends(&layout, 1, 3);
+    }
+
+    #[test]
+    fn drag_back_to_same_gap_is_a_noop() {
+        let mut ed = editor_with(0, Layout::default(), one_monitor_members(&[1, 2]));
+        ed.set_slot(0, SlotChoice::Device(device(1)));
+        ed.set_slot(1, SlotChoice::Device(device(2)));
+        let before = ed.slots();
+        // Gap on the card's own left or right edge: no reorder.
+        ed.move_slot(0, 0);
+        ed.move_slot(0, 1);
+        assert_eq!(ed.slots(), before);
+        assert!(!ed.sync_blocked());
+        // An empty slot can't be dragged; read-only can't either.
+        ed.move_slot(3, 4);
+        assert_eq!(ed.slots(), before);
+    }
+
+    #[test]
+    fn discard_clears_reorder_flags() {
+        let mut ed = editor_with(0, Layout::default(), one_monitor_members(&[1, 2]));
+        ed.set_slot(0, SlotChoice::Device(device(1)));
+        ed.set_slot(1, SlotChoice::Device(device(2)));
+        ed.move_slot(0, 2);
+        assert!(ed.sync_blocked());
+        ed.discard();
+        assert!(!ed.sync_blocked());
+        assert!(!ed.dirty());
     }
 }
