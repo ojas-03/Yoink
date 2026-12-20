@@ -23,9 +23,10 @@ use windows::Win32::Foundation::{
     ERROR_TIMEOUT, GetLastError, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, GetClipboardData,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
+    AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
+    GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
+    RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
@@ -429,11 +430,16 @@ fn read_offer(seq: u64, ids: &FormatIds) -> Result<ClipboardOffer, ClipboardErro
         ClipboardFormat::Html,
         ClipboardFormat::Rtf,
         ClipboardFormat::Image,
+        ClipboardFormat::Png,
     ] {
-        let Some(os_id) = candidates_for(format, ids).into_iter().find(|f| has(*f)) else {
-            continue;
-        };
-        let Some(size) = handle_size(os_id) else {
+        // Every candidate in turn: a present id whose data cannot be
+        // produced (a screenshot tool's empty bitmap) must not hide a
+        // later one that can.
+        let Some((os_id, size)) = candidates_for(format, ids)
+            .into_iter()
+            .filter(|f| has(*f))
+            .find_map(|f| handle_size(f).map(|size| (f, size)))
+        else {
             continue;
         };
         if format == ClipboardFormat::Text
@@ -445,6 +451,8 @@ fn read_offer(seq: u64, ids: &FormatIds) -> Result<ClipboardOffer, ClipboardErro
         formats.push((format, size as u64));
     }
     if formats.is_empty() {
+        // Metadata only (I6): which formats were there, never content.
+        tracing::info!(formats = ?present_formats(), "clipboard holds nothing offerable");
         return Err(ClipboardError::Empty);
     }
     Ok(ClipboardOffer {
@@ -453,6 +461,39 @@ fn read_offer(seq: u64, ids: &FormatIds) -> Result<ClipboardOffer, ClipboardErro
         formats,
         text,
     })
+}
+
+/// The ids and names of every format on the open clipboard — for the
+/// "nothing offerable" diagnostic (names and ids only, never data).
+fn present_formats() -> Vec<(u32, String)> {
+    let mut out = Vec::new();
+    let mut format = 0u32;
+    loop {
+        // SAFETY: the clipboard is open on this thread; enumeration only.
+        format = unsafe { EnumClipboardFormats(format) };
+        if format == 0 || out.len() >= 32 {
+            break;
+        }
+        let mut name = [0u16; 64];
+        // SAFETY: `name` is a live, writable buffer of the given length.
+        let len = unsafe { GetClipboardFormatNameW(format, &mut name) };
+        let name = if len > 0 {
+            String::from_utf16_lossy(&name[..len as usize])
+        } else {
+            "(standard)".to_string()
+        };
+        out.push((format, name));
+    }
+    out
+}
+
+/// Whether `hwnd` owns the clipboard right now — the ground truth for
+/// "this content is our own write". A foreign copy empties the
+/// clipboard and takes ownership whether or not our window got to
+/// process the WM_DESTROYCLIPBOARD it was sent.
+fn owned_by(hwnd: HWND) -> bool {
+    // SAFETY: no preconditions; a null owner simply differs.
+    unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == hwnd)
 }
 
 /// Allocates a clipboard-owned block holding `bytes` and hands it to
@@ -497,7 +538,7 @@ fn handle(sink: &mut Sink, cmd: Cmd) {
             // — a peer's offer or its settle — never a local copy, and
             // reading our own delayed formats would render to
             // ourselves. Nothing to offer.
-            if sink.we_own {
+            if owned_by(sink.hwnd) {
                 let _ = reply.send(Err(ClipboardError::Empty));
                 return;
             }
@@ -513,8 +554,8 @@ fn handle(sink: &mut Sink, cmd: Cmd) {
                 let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
                 candidates_for(format, &sink.ids)
                     .into_iter()
-                    .find(|f| has(*f))
-                    .and_then(read_handle)
+                    .filter(|f| has(*f))
+                    .find_map(read_handle)
                     .map(|bytes| {
                         if format == ClipboardFormat::Text {
                             payload_to_text(&bytes)
@@ -690,6 +731,7 @@ fn create_window() -> Result<(HINSTANCE, HWND, FormatIds), u32> {
     };
     let ids = FormatIds {
         html: reg(names::HTML),
+        png: reg(names::PNG),
         rtf: reg(names::RTF),
         exclude_monitor: reg(names::EXCLUDE_MONITOR),
         can_history: reg(names::CAN_HISTORY),
@@ -744,7 +786,7 @@ unsafe extern "system" fn clipboard_wnd_proc(
                         // never pass for a copy.
                         let _ = sink.tx.try_send(ClipboardChange {
                             seq: seq as u64,
-                            ours: sink.we_own || seq == sink.last_write_seq,
+                            ours: owned_by(hwnd) || seq == sink.last_write_seq,
                         });
                     }
                     WM_RENDERFORMAT => {
@@ -907,6 +949,91 @@ mod tests {
         );
         assert_eq!(width, "64");
         assert!(answered.load(std::sync::atomic::Ordering::SeqCst) > 0);
+        drop(clip);
+        let _ = responder.join();
+    }
+
+    /// A 1x1 PNG — the payload only has to round-trip, not decode.
+    const PNG_1X1: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+
+    /// Places what Windows' screenshot tool (Win+Shift+S) leaves: the
+    /// image as `PNG`, a `CF_BITMAP` nobody can render, the history and
+    /// cloud allow-flags set — owned by no window of ours.
+    fn place_snip_style(png: &[u8]) {
+        let reg = |name: &str| -> u32 {
+            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+            // SAFETY: a NUL-terminated name.
+            unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
+        };
+        // SAFETY: a null owner opens the clipboard for this thread only.
+        unsafe { OpenClipboard(None) }.unwrap();
+        // SAFETY: the clipboard is open on this thread.
+        unsafe { EmptyClipboard() }.unwrap();
+        set_bytes(reg(names::PNG), png).unwrap();
+        set_bytes(reg(names::CAN_HISTORY), &1u32.to_le_bytes()).unwrap();
+        set_bytes(reg(names::CAN_CLOUD), &1u32.to_le_bytes()).unwrap();
+        // SAFETY: a delayed CF_BITMAP with no owner to render it.
+        let _ = unsafe { SetClipboardData(2, None) };
+        // SAFETY: pairs with the OpenClipboard above.
+        unsafe { CloseClipboard() }.unwrap();
+    }
+
+    /// A snip-style clipboard offers `Png` — the unrenderable bitmap
+    /// hides nothing — and even right after our own write it reads as a
+    /// foreign copy (alpha build 20: screenshots never left the PC).
+    #[test]
+    #[ignore = "touches the real system clipboard"]
+    fn snip_style_png_is_offered_after_own_write() {
+        let clip = WinClipboard::new().unwrap();
+        let events = clip.events();
+        clip.write(ClipboardWrite {
+            formats: vec![(ClipboardFormat::Text, b"from the peer".to_vec())],
+        })
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        while events.try_recv().is_ok() {}
+        place_snip_style(PNG_1X1);
+        std::thread::sleep(Duration::from_millis(300));
+        let mut foreign = false;
+        while let Ok(change) = events.try_recv() {
+            foreign |= !change.ours;
+        }
+        assert!(foreign, "the snip's update read as our own");
+        let offer = clip.read().unwrap();
+        assert!(!offer.excluded);
+        assert!(
+            offer
+                .formats
+                .contains(&(ClipboardFormat::Png, PNG_1X1.len() as u64))
+        );
+        assert_eq!(clip.read_format(ClipboardFormat::Png).unwrap(), PNG_1X1);
+    }
+
+    /// The paste side for `Png`: a deferred `PNG` renders for another
+    /// process's paste from the bytes the ticket answers.
+    #[test]
+    #[ignore = "touches the real system clipboard"]
+    fn deferred_png_renders_for_another_process() {
+        let clip = WinClipboard::new().unwrap();
+        let (ticket, _) = clip.write_deferred(vec![ClipboardFormat::Png]).unwrap();
+        let responder = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Some(ask) = ticket.next_timeout(Duration::from_millis(100)) {
+                    ask.reply(Some(PNG_1X1.to_vec()));
+                }
+            }
+        });
+        let len = powershell(
+            "Add-Type -AssemblyName System.Windows.Forms;              $s = [System.Windows.Forms.Clipboard]::GetDataObject().GetData('PNG');              if ($s) { $s.Length } else { 'none' }",
+        );
+        assert_eq!(len, PNG_1X1.len().to_string());
         drop(clip);
         let _ = responder.join();
     }

@@ -6524,6 +6524,7 @@ version = "0.1.0"
 dependencies = [
  "async-channel",
  "thiserror",
+ "tracing",
  "windows 0.62.2",
  "yoink-layout",
  "yoink-platform",

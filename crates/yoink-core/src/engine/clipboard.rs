@@ -361,7 +361,7 @@ impl Engine {
         if self.clipboard_peer() != Some((peer, session)) {
             return;
         }
-        let read = match result {
+        let mut read = match result {
             Ok(read) => read,
             // Our own write (or an unrecognised copy) holds the
             // clipboard: nothing to offer, nothing wrong.
@@ -381,6 +381,7 @@ impl Engine {
         }
         // Privacy flags (password managers): never synced (phase-4).
         if read.excluded {
+            tracing::info!("clipboard copy marked private by its app; not offered");
             return;
         }
         // The share cap (P4-T5): a copy advertising more than the
@@ -390,8 +391,22 @@ impl Engine {
             .settings
             .clipboard_max_bytes
             .min(yoink_proto::CLIPBOARD_FETCH_MAX as u64);
-        let total: u64 = read.formats.iter().map(|(_, size)| size).sum();
-        if total > cap {
+        let total = |formats: &[(ClipboardFormat, u64)]| -> u64 {
+            formats.iter().map(|(_, size)| size).sum()
+        };
+        // A screenshot's bitmap is several times its PNG: over the cap,
+        // the PNG alone still carries the picture.
+        if total(&read.formats) > cap
+            && read.formats.iter().any(|(f, _)| *f == ClipboardFormat::Png)
+        {
+            read.formats.retain(|(f, _)| *f != ClipboardFormat::Image);
+        }
+        if total(&read.formats) > cap {
+            tracing::info!(
+                bytes = total(&read.formats),
+                cap,
+                "clipboard copy over the share limit; not offered"
+            );
             let peer_name = self
                 .control_owned()
                 .names

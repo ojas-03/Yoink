@@ -4595,6 +4595,39 @@ mod tests {
         });
     }
 
+    /// The field sequence of alpha build 20: sessions both ways, then
+    /// a copy on `a` carried into `b` on the next crossing.
+    #[test]
+    fn carry_over_after_sessions_both_ways() {
+        use yoink_platform::CaptureEvent;
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        // `b` crosses first, so `a`'s first outgoing tag equals the tag
+        // `b`'s leg into `a` carried (both counters start at 1).
+        b.send(Command::SimulateCrossing {
+            target: a.id(),
+            entry: PxPoint { x: 100, y: 100 },
+            at: PxPoint { x: 2000, y: 100 },
+        });
+        a.wait(|s| s.control == ControlState::ControlledBy(b.id()));
+        std::thread::sleep(Duration::from_millis(400));
+        b.input().capture.push_event(CaptureEvent::PanicHotkey);
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+        std::thread::sleep(Duration::from_millis(400));
+
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Image, vec![0xEE; 256])]);
+        std::thread::sleep(Duration::from_millis(300));
+        start_session(&a, &b);
+        wait_for(|| {
+            (b.input().clipboard.paste(ClipboardFormat::Image) == Some(vec![0xEE; 256]))
+                .then_some(())
+        });
+    }
+
     /// Both PCs holding contents at session start: the cursor carries
     /// the CONTROLLER's clipboard — the target's contents never ride
     /// the other way. The target's grant lands before the controller
@@ -5111,6 +5144,34 @@ mod tests {
             "the parked paste outlived the fetch timeout"
         );
         assert_eq!(paste.join().unwrap(), None);
+    }
+
+    /// A screenshot (Win+Shift+S keeps its image as PNG) crosses as
+    /// PNG; over the share limit its bulky bitmap is dropped and the
+    /// PNG alone still carries the picture — no "too large" notice.
+    #[test]
+    fn screenshot_png_crosses_and_survives_the_cap() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        a.send(Command::SetClipboardMaxBytes(0));
+        wait_for(|| (a.snap().settings.clipboard_max_bytes == (1 << 20)).then_some(()));
+
+        let png = vec![0x89; 4096];
+        a.input().clipboard.copy(vec![
+            (ClipboardFormat::Image, vec![0x55; (1 << 20) + 8]),
+            (ClipboardFormat::Png, png.clone()),
+        ]);
+        wait_for(|| {
+            (b.input().clipboard.paste(ClipboardFormat::Png) == Some(png.clone())).then_some(())
+        });
+        assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
+        assert!(
+            !drain(&a.events)
+                .iter()
+                .any(|e| matches!(e, Event::Notice(Notice::ClipboardTooLarge { .. })))
+        );
     }
 
     /// P4-T5: a copy advertising more than `clipboard_max_bytes` is

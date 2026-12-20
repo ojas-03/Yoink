@@ -274,7 +274,7 @@ fn share_kind(wire_id: u8) -> &'static str {
         1 => "text",
         2 => "HTML",
         3 => "RTF",
-        4 => "image",
+        4 | 5 => "image",
         _ => "data",
     }
 }
