@@ -4153,6 +4153,7 @@ mod tests {
 
     /// Polls `f` until it yields — for fake-platform state that engine
     /// tasks write asynchronously (no event or snapshot mirrors it).
+    #[track_caller]
     fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
         for _ in 0..400 {
             if let Some(v) = f() {
@@ -4435,8 +4436,8 @@ mod tests {
         }));
 
         // `c`'s motion injects nothing: it lands as a labelled sprite
-        // at its position on `b`'s overlay. The holder `a` shows too,
-        // label-only, so every remote cursor is identified.
+        // at its position on `b`'s overlay. The holder `a` draws
+        // nothing — it drives the real cursor and the badge names it.
         let before = b.input().injector.injected().len();
         c.input()
             .capture
@@ -4450,10 +4451,8 @@ mod tests {
                 .guests()
                 .last()
                 .is_some_and(|set| {
-                    let holder = set.iter().find(|g| g.device == layout_device(a.id()));
                     let guest = set.iter().find(|g| g.device == layout_device(c.id()));
-                    set.len() == 2
-                        && holder.is_some_and(|g| g.floor)
+                    set.len() == 1
                         && guest.is_some_and(|g| {
                             !g.floor && g.x == 2510 && g.y == 300 && !g.name.is_empty()
                         })
@@ -4484,8 +4483,8 @@ mod tests {
                 .then_some(())
         });
 
-        // `c` backs out: only its own leg and arrow end — `a`'s
-        // floor-holding label stays.
+        // `c` backs out: its leg and sprite end; `a` keeps driving the
+        // real cursor with no label sprite of its own.
         c.input().capture.push_event(CaptureEvent::PanicHotkey);
         c.wait(|s| s.control == ControlState::Local);
         wait_for(|| {
@@ -4493,7 +4492,7 @@ mod tests {
                 .overlay
                 .guests()
                 .last()
-                .is_some_and(|set| set.len() == 1 && set[0].floor)
+                .is_some_and(|set| set.is_empty())
                 .then_some(())
         });
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
