@@ -46,7 +46,10 @@ fn init_logging(paths: &AppPaths) {
     let log = dir.join("yoink.log");
     const LOG_CAP_BYTES: u64 = 8 * 1024 * 1024;
     if std::fs::metadata(&log).is_ok_and(|m| m.len() > LOG_CAP_BYTES) {
-        let _ = std::fs::rename(&log, dir.join("yoink.prev.log"));
+        // Windows rename refuses an existing destination.
+        let prev = dir.join("yoink.prev.log");
+        let _ = std::fs::remove_file(&prev);
+        let _ = std::fs::rename(&log, prev);
     }
     let Ok(file) = std::fs::create_dir_all(&dir)
         .and_then(|()| OpenOptions::new().create(true).append(true).open(&log))

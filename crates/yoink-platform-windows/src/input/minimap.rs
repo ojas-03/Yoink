@@ -781,16 +781,36 @@ fn sync_guest_windows() {
                         && g.sprite.color == sprite.color
                         && g.sprite.floor == sprite.floor;
                     g.sprite = sprite.clone();
+                    // The floor holder's label rides the REAL cursor —
+                    // easing it would trail visibly behind; it snaps.
+                    if g.sprite.floor {
+                        g.x = g.sprite.x;
+                        g.y = g.sprite.y;
+                    }
                     (g.hwnd, same_ink)
                 })
         })
         .flatten();
         match found {
             Some((hwnd, same_ink)) => {
-                if !same_ink {
-                    // SAFETY: `hwnd` is a live window owned by this
-                    // thread; no erase — the sprite paints opaque.
-                    let _ = unsafe { InvalidateRect(Some(HWND(hwnd as _)), None, false) };
+                // SAFETY: `hwnd` is a live window owned by this thread.
+                // Positions glide on the smooth timer, but the window
+                // must be (re)asserted shown — a sprite born settled
+                // never passes through `smooth_guests`.
+                unsafe {
+                    let _ = SetWindowPos(
+                        HWND(hwnd as _),
+                        Some(HWND_TOPMOST),
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                    );
+                    if !same_ink {
+                        // No erase — the sprite paints opaque.
+                        let _ = InvalidateRect(Some(HWND(hwnd as _)), None, false);
+                    }
                 }
             }
             None => {

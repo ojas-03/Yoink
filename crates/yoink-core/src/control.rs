@@ -87,7 +87,7 @@ pub enum ControlPhase {
         /// The session id this `Enter` opens.
         session: u32,
         /// The entry point in target space; `vpos` anchors here on
-        /// `Granted` — pre-grant deltas are never folded in.
+        /// `Granted`, plus the deltas buffered while the `Enter` flew.
         entry: PxPoint,
         /// When the attempt gives up and returns to `Local`.
         deadline_ms: u64,
@@ -1100,6 +1100,9 @@ impl ControlMachine {
                         actions.push(ControlAction::EmitNotice(Notice::ControlRefused {
                             peer_name: ctx.peer_name(&hop),
                         }));
+                        // drop_remote_leg re-hid the cursor for the
+                        // hop's Entering; the cancel has to show it.
+                        actions.push(self.cancel_entering());
                     }
                     return actions;
                 }
@@ -3589,7 +3592,7 @@ mod tests {
     fn entering_deltas_do_not_move_vpos_pending_deltas_flow_to_t() {
         let env = Env::new();
         let mut m = machine();
-        // While Entering, deltas never fold into vpos.
+        // While Entering, deltas buffer — folded into vpos at the grant.
         m.on_crossing(
             device(2),
             PxPoint { x: 2002, y: 400 },
@@ -3949,6 +3952,41 @@ mod tests {
     }
 
     // --- Session tagging, lease, staleness ---------------------------
+
+    /// Both links dropping mid-hop: the live leg's release runs and
+    /// the hop's cancel must still show the cursor — `drop_remote_leg`
+    /// re-hid it for the hop's `Entering`.
+    #[test]
+    fn link_loss_on_both_ends_mid_pending_restores_cursor() {
+        let mut env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let entered = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        let (hop, ..) = enter_sent(&entered);
+        env.layout.links.clear();
+        let actions = m.on_layout(&env.inputs());
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::SendInputMsg {
+                    to,
+                    msg: InputMessage::Leave { session },
+                } if *to == device(3) && *session == hop
+            )),
+            "{actions:?}"
+        );
+        // Ends shown — it was re-hidden for the hop's Entering.
+        assert!(matches!(
+            actions.last(),
+            Some(ControlAction::ShowCursorAt(_))
+        ));
+    }
 
     #[test]
     fn wrong_session_id_dropped() {
