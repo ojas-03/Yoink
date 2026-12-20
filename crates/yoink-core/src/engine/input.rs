@@ -595,7 +595,27 @@ impl Engine {
                         (Some(_), None) => {}
                     }
                 }
-                ControlAction::SendInputMsg { to, msg } => self.send_input(to, msg),
+                ControlAction::SendInputMsg { to, msg } => {
+                    // Session-lifecycle messages, outbound side: rare
+                    // enough to log at INFO — a bug report can then
+                    // pair "enter sent" with the peer's answer.
+                    match &msg {
+                        InputMessage::Enter { session, .. } => {
+                            tracing::info!(peer = %to.short_hex(), session, "enter sent");
+                        }
+                        InputMessage::EnterAnswer { session, answer } => {
+                            tracing::info!(peer = %to.short_hex(), session, ?answer, "enter answer sent");
+                        }
+                        InputMessage::Leave { session } => {
+                            tracing::info!(peer = %to.short_hex(), session, "leave sent");
+                        }
+                        InputMessage::Fault { session, kind } => {
+                            tracing::info!(peer = %to.short_hex(), session, ?kind, "fault sent");
+                        }
+                        _ => {}
+                    }
+                    self.send_input(to, msg);
+                }
                 ControlAction::SendMotion(at) => self.send_motion(at),
                 ControlAction::Inject(event) => {
                     let blocked = match &mut self.input {
