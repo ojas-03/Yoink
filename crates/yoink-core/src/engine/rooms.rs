@@ -1512,7 +1512,21 @@ impl Engine {
         for action in actions {
             match action {
                 RoomAction::SendControl { to, msg } => self.send_control(to, msg),
-                RoomAction::DisconnectPeer { peer } => self.disconnect_peer(peer),
+                RoomAction::DisconnectPeer { peer } => {
+                    self.disconnect_peer(peer);
+                    // A locally-initiated close echoes no
+                    // PeerDisconnected/ControlDown, so the same
+                    // bookkeeping runs here: a rejoin re-sends the
+                    // catch-up and hears the member's restarted
+                    // generation counter. No-ops for peers that were
+                    // never members (denied or pending joiners). Any
+                    // input legs to the peer end fail-open through the
+                    // session's channel teardown (`InputDown`).
+                    if self.room_state() == RoomState::Hosting {
+                        self.layout.on_member_offline(layout_device(peer));
+                        self.catchup_sent.remove(&peer);
+                    }
+                }
                 RoomAction::AllowSessionFingerprints(fps) => {
                     self.session_fps = fps;
                     self.recompute_pins();

@@ -3157,6 +3157,50 @@ mod tests {
         assert_eq!(b.snap().layout, host.snap().layout);
     }
 
+    /// REPRO: a member leaves and rejoins the same room — the catch-up
+    /// must restore the host's monitors in its display map so links
+    /// resolve again (alpha run: DELTAX saw a broken link + refusals).
+    #[test]
+    fn rejoined_member_gets_display_catchup() {
+        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
+        let b = Device::spawn_with_displays("b", vec![monitor("b1", 0, 0, 2560, 1440)]);
+        join_and_approve(&host, &b, true);
+        b.wait(|s| reported_monitors(s, host.id()) == ["h1"]);
+
+        // Link the two so the refusal path needs the host's monitor.
+        let converged = host.wait(|s| s.layout.positions.len() == 2);
+        let mut linked = converged.layout.clone();
+        linked.links.push(link(
+            1,
+            host.id(),
+            "h1",
+            yoink_layout::Side::Right,
+            b.id(),
+            "b1",
+            yoink_layout::Side::Left,
+        ));
+        host.send(Command::ReplaceLayout {
+            base_revision: converged.layout.revision,
+            layout: linked,
+        });
+        host.wait(|s| s.layout.links.len() == 1);
+        b.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
+
+        // b leaves and rejoins: its display map must be level again.
+        // (Remembered, so it is let back in without a prompt.)
+        b.send(Command::LeaveRoom);
+        b.wait(|s| s.room == RoomState::Idle);
+        host.wait(|s| s.roster.iter().all(|m| m.device_id != b.id() || !m.online));
+        drain(&b.events);
+        b.send(Command::JoinRoom {
+            target: host.address(),
+            code: Some(host.code()),
+        });
+        b.wait(|s| s.room == RoomState::Joined);
+        b.wait(|s| reported_monitors(s, host.id()) == ["h1"]);
+        assert!(b.snap().broken_links.is_empty());
+    }
+
     // ----- engine handlers driven directly -----
 
     /// An engine loaded on the calling thread instead of its own, so a
