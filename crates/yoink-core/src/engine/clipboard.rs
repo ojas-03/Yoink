@@ -190,10 +190,22 @@ impl Engine {
             self.expire_applied();
         }
         self.clipboard_sync.peer = now;
-        // The cursor arrived (session start, or a floor/peer change):
-        // offer the clipboard as it stands — what was copied before
-        // crossing is part of what the user carries (A3).
-        if let Some((peer, session)) = now {
+        // The cursor carries its owner's clipboard: only the
+        // controlling side offers on a peer transition — what was
+        // copied before crossing is part of what the user carries
+        // (A3). The controlled side must not: its grant goes out
+        // before the controller knows the session started, so its
+        // carry-over would always land first, apply on the
+        // controller, and get the controller's own offer echo-skipped
+        // — the target's clipboard would win every session and the
+        // controller's contents would never ride across (alpha build
+        // 15: "pc1's copy into pc2 wasn't working").
+        if let Some((peer, session)) = now
+            && self
+                .control
+                .as_ref()
+                .is_some_and(|c| matches!(c.phase(), ControlPhase::Remote { .. }))
+        {
             self.offer_current(peer, session);
         }
     }

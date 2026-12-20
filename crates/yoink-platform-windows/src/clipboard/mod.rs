@@ -17,7 +17,7 @@ mod formats;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     ERROR_TIMEOUT, GetLastError, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
@@ -540,10 +540,16 @@ fn handle(sink: &mut Sink, cmd: Cmd) {
 }
 
 /// Answers one `WM_RENDERFORMAT`/`WM_RENDERALLFORMATS` ask: sends the
-/// engine a [`RenderRequest`] and parks the proc for at most
+/// engine a [`RenderRequest`] and waits for its bytes at most
 /// [`RENDER_TIMEOUT`]. Returns whether the format was supplied.
-fn render(sink: &Sink, os_id: u32) -> bool {
-    let Some(asks) = &sink.asks else {
+///
+/// The wait services queued [`Cmd`]s between slices: a remote fetch
+/// can hold this ask for the full timeout and a bare wait would park
+/// the pump — and every engine call queued behind it — that long
+/// (alpha build 15: a paste ask during a session stalled the engine
+/// long enough to lag the cursor).
+fn render(sink: &mut Sink, os_id: u32) -> bool {
+    let Some(asks) = sink.asks.clone() else {
         return false;
     };
     let Some(format) = logical_for_os(os_id, &sink.ids) else {
@@ -553,9 +559,22 @@ fn render(sink: &Sink, os_id: u32) -> bool {
     if asks.send(RenderRequest::new(format, reply)).is_err() {
         return false;
     }
-    let Some(Some(bytes)) = wait.recv_timeout(RENDER_TIMEOUT).ok() else {
-        return false;
+    let deadline = Instant::now() + RENDER_TIMEOUT;
+    let bytes = loop {
+        match wait.recv_timeout(Duration::from_millis(15)) {
+            Ok(bytes) => break bytes,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if Instant::now() >= deadline {
+                    return false;
+                }
+                while let Ok(cmd) = sink.commands.try_recv() {
+                    handle(sink, cmd);
+                }
+            }
+        }
     };
+    let Some(bytes) = bytes else { return false };
     // WM_RENDERFORMAT answers go straight to SetClipboardData — no
     // OpenClipboard, no EmptyClipboard (per the API contract).
     set_bytes(os_id, &bytes).is_ok()

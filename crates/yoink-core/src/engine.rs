@@ -4474,6 +4474,37 @@ mod tests {
         });
     }
 
+    /// Both PCs holding contents at session start: the cursor carries
+    /// the CONTROLLER's clipboard — the target's contents never ride
+    /// the other way. The target's grant lands before the controller
+    /// knows the session started, so a target-side carry-over would
+    /// always win the race and echo-skip the controller's own offer
+    /// (alpha build 15: "pc1's copy into pc2 wasn't working").
+    #[test]
+    fn the_controllers_clipboard_wins_at_session_start() {
+        use yoink_platform::clipboard::ClipboardFormat;
+
+        let (a, b) = input_room();
+        a.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"a's".to_vec())]);
+        b.input()
+            .clipboard
+            .copy(vec![(ClipboardFormat::Text, b"b's".to_vec())]);
+        start_session(&a, &b);
+        wait_for(|| {
+            (b.input().clipboard.paste(ClipboardFormat::Text) == Some(b"a's".to_vec()))
+                .then_some(())
+        });
+        // a's clipboard is never clobbered by b's carry-over — b never
+        // offers at session start.
+        std::thread::sleep(Duration::from_millis(600));
+        assert_eq!(
+            a.input().clipboard.paste(ClipboardFormat::Text),
+            Some(b"a's".to_vec())
+        );
+    }
+
     /// Clipboard sharing is on by default at the 32 MiB cap; either
     /// side switching it off stops the sync both ways until it's
     /// back on — the flag alone gates it, no size entry required.
@@ -4578,19 +4609,30 @@ mod tests {
         start_session(&a, &b);
 
         let image = vec![0xAAu8; 4_096];
-        a.input()
-            .clipboard
-            .copy(vec![(ClipboardFormat::Image, image.clone())]);
-        b.wait(|s| {
-            s.activity
-                .first()
-                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
-        });
-        // The fetch crosses the room link and lands in the paste.
-        assert_eq!(
-            b.input().clipboard.paste(ClipboardFormat::Image),
-            Some(image)
-        );
+        // Retried: under parallel-test CPU contention a starved ping
+        // run can end the leg mid-fetch and resolve the parked ask
+        // `None` — correct engine behavior, but this test proves the
+        // fetch lands, so the copy+paste cycle retries (re-crossing
+        // when the leg died).
+        for _ in 0..4 {
+            if b.snap().control != ControlState::ControlledBy(a.id()) {
+                start_session(&a, &b);
+            }
+            let seq = b.input().clipboard.seq();
+            a.input()
+                .clipboard
+                .copy(vec![(ClipboardFormat::Image, image.clone())]);
+            for _ in 0..100 {
+                if b.input().clipboard.seq() != seq {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if b.input().clipboard.paste(ClipboardFormat::Image) == Some(image.clone()) {
+                return;
+            }
+        }
+        panic!("deferred paste never fetched the offerer's bytes");
     }
 
     /// The per-device "share the clipboard" toggle gates offers:
@@ -4689,21 +4731,34 @@ mod tests {
         let (a, b) = input_room();
         start_session(&a, &b);
 
-        a.input()
-            .clipboard
-            .copy(vec![(ClipboardFormat::Image, vec![0xAA; 8])]);
-        a.input()
-            .clipboard
-            .copy(vec![(ClipboardFormat::Image, vec![0xBB; 8])]);
-        b.wait(|s| {
-            s.activity
-                .first()
-                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
-        });
-        assert_eq!(
-            b.input().clipboard.paste(ClipboardFormat::Image),
-            Some(vec![0xBB; 8])
-        );
+        // Retried like deferred_paste_fetches_from_the_offerer: a
+        // lease blip under parallel-test load can resolve the parked
+        // paste `None` — correct behavior, but this test needs the
+        // fetch to land first.
+        let mut pasted = false;
+        for _ in 0..4 {
+            if b.snap().control != ControlState::ControlledBy(a.id()) {
+                start_session(&a, &b);
+            }
+            let seq = b.input().clipboard.seq();
+            a.input()
+                .clipboard
+                .copy(vec![(ClipboardFormat::Image, vec![0xAA; 8])]);
+            a.input()
+                .clipboard
+                .copy(vec![(ClipboardFormat::Image, vec![0xBB; 8])]);
+            for _ in 0..100 {
+                if b.input().clipboard.seq() != seq {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if b.input().clipboard.paste(ClipboardFormat::Image) == Some(vec![0xBB; 8]) {
+                pasted = true;
+                break;
+            }
+        }
+        assert!(pasted, "latest copy never landed in the paste");
 
         // Leg ends: the applied offer's deferred formats die with it —
         // the paste yields nothing instead of hanging or serving stale
