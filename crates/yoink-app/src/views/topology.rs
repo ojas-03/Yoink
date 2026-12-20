@@ -737,9 +737,17 @@ impl YoinkView {
                     })),
             );
 
-        // Five slots with a connector between each adjacent pair. The
-        // thin bars are the drag-drop insert markers: they light up
-        // where the dragged card would land.
+        // Render one slot per room device (a draft holding a device
+        // further out keeps that slot visible), not all five. The thin
+        // bars are the drag-drop insert markers: they light up where
+        // the dragged card would land.
+        let occupied = view
+            .slots
+            .iter()
+            .rposition(|slot| slot.device.is_some())
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let show = view.devices.len().max(occupied).clamp(1, SLOT_COUNT);
         let marker = |gap: usize| -> Div {
             div().w(px(6.0)).h(px(96.0)).rounded(px(3.0)).bg(
                 if self.linear_insert_at == Some(gap) {
@@ -750,14 +758,14 @@ impl YoinkView {
             )
         };
         let mut row = div().flex().items_start().gap(space(theme::SPACE_3));
-        for (i, slot) in view.slots.iter().enumerate() {
+        for (i, slot) in view.slots.iter().enumerate().take(show) {
             row = row.child(marker(i));
             if i > 0 {
                 row = row.child(self.linear_connector(&view, &view.connectors[i - 1], cx));
             }
             row = row.child(self.linear_slot(slot, cx));
         }
-        row = row.child(marker(SLOT_COUNT));
+        row = row.child(marker(show));
 
         let scene = div()
             .id("linear-scene")
