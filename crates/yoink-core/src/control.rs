@@ -20,7 +20,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use yoink_layout::{
-    DeviceId as LayoutDeviceId, Direction, DisplayMap, EdgeRef, Layout, Monitor, MonitorId, PxPoint,
+    DeviceId as LayoutDeviceId, Direction, DisplayMap, EdgeRef, Layout, Monitor, MonitorId,
+    PxPoint, PxVector,
 };
 use yoink_platform::{CaptureMode, HeldKey, HeldState, InputEvent, MouseButton};
 use yoink_proto::{
@@ -37,6 +38,12 @@ use crate::persistence::DevicePermissions;
 /// to `Local` (§1.13): bounds the full link-up → input-up → answer path,
 /// all under `Observe`.
 pub const ENTER_DEADLINE_MS: u64 = 2_000;
+
+/// How long `Enter`s are refused after an inject-blocked fault ended
+/// the leg set: the elevated foreground that ate the input may still
+/// be up, and a granted-but-eaten leg oscillates between screens
+/// (alpha build 4).
+pub const INJECT_BLOCK_COOLDOWN_MS: u64 = 2_500;
 
 /// Silence after which a live session ends, fail open (§1.7). Well inside
 /// QUIC's idle timeout; the input writer's pings keep a healthy session
@@ -80,7 +87,7 @@ pub enum ControlPhase {
         /// The session id this `Enter` opens.
         session: u32,
         /// The entry point in target space; `vpos` anchors here on
-        /// `Granted` — pre-grant deltas are never folded in.
+        /// `Granted`, plus the deltas buffered while the `Enter` flew.
         entry: PxPoint,
         /// When the attempt gives up and returns to `Local`.
         deadline_ms: u64,
@@ -452,6 +459,17 @@ pub struct ControlMachine {
     /// Round trips of the live `Remote` leg; replaced whenever a leg is
     /// granted or ends.
     probe: SessionProbe,
+    /// Deltas buffered while an `Enter` is outstanding — folded into
+    /// `vpos` at the grant so the crossing lands where the hand went,
+    /// not snapped back to the entry point.
+    enter_sum: PxVector,
+    /// The last physical cursor position the capture reported — where
+    /// the cursor truly is when it has to reappear (a refused `Enter`)
+    /// or when the last `ControlledBy` leg ends.
+    local_pos: Option<PxPoint>,
+    /// `Enter`s get `Refused` until this time after an inject-blocked
+    /// fault — see [`INJECT_BLOCK_COOLDOWN_MS`].
+    inject_blocked_until_ms: u64,
 }
 
 impl ControlMachine {
@@ -471,6 +489,9 @@ impl ControlMachine {
             local_pressed: HeldState::default(),
             home: PxPoint::default(),
             probe: SessionProbe::default(),
+            enter_sum: PxVector::default(),
+            local_pos: None,
+            inject_blocked_until_ms: 0,
         }
     }
 
@@ -566,6 +587,7 @@ impl ControlMachine {
                     return Vec::new();
                 }
                 self.home = at;
+                self.enter_sum = PxVector::default();
                 let session = self.alloc_session();
                 self.phase = ControlPhase::Entering {
                     target,
@@ -971,11 +993,22 @@ impl ControlMachine {
                     self.anchor_vpos(target, moved, ctx);
                     vec![ControlAction::SendMotion(self.vpos)]
                 }
+                ControlPhase::Entering { .. } => {
+                    // Buffered, not dropped: folded into `vpos` at the
+                    // grant so the crossing lands where the hand is.
+                    self.enter_sum.dx = self.enter_sum.dx.saturating_add(dx);
+                    self.enter_sum.dy = self.enter_sum.dy.saturating_add(dy);
+                    Vec::new()
+                }
                 _ => Vec::new(),
             },
             // Absolute positions are the edge trigger's input, not the
-            // machine's; `vpos` is driven by raw deltas only.
-            InputEvent::MouseMove { .. } => Vec::new(),
+            // machine's; `vpos` is driven by raw deltas only. The last
+            // physical position is remembered for cursor restores.
+            InputEvent::MouseMove { x, y } => {
+                self.local_pos = Some(PxPoint { x, y });
+                Vec::new()
+            }
         }
     }
 
@@ -988,9 +1021,13 @@ impl ControlMachine {
         match self.phase {
             ControlPhase::Entering { target, .. } if target == peer => {
                 self.phase = ControlPhase::Local;
-                vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                    peer_name: ctx.peer_name(&peer),
-                })]
+                let cursor = self.cancel_entering();
+                vec![
+                    ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&peer),
+                    }),
+                    cursor,
+                ]
             }
             ControlPhase::Remote {
                 target, pending, ..
@@ -1030,11 +1067,13 @@ impl ControlMachine {
                 target, session, ..
             } if !self.link_into(ctx, target) => {
                 self.phase = ControlPhase::Local;
+                let cursor = self.cancel_entering();
                 vec![
                     Self::send(target, InputMessage::Leave { session }),
                     ControlAction::EmitNotice(Notice::ControlRefused {
                         peer_name: ctx.peer_name(&target),
                     }),
+                    cursor,
                 ]
             }
             ControlPhase::Remote {
@@ -1061,6 +1100,9 @@ impl ControlMachine {
                         actions.push(ControlAction::EmitNotice(Notice::ControlRefused {
                             peer_name: ctx.peer_name(&hop),
                         }));
+                        // drop_remote_leg re-hid the cursor for the
+                        // hop's Entering; the cancel has to show it.
+                        actions.push(self.cancel_entering());
                     }
                     return actions;
                 }
@@ -1153,10 +1195,14 @@ impl ControlMachine {
     /// `ControlledBy` side EVERY leg ends — a session set is no good
     /// where nothing can be injected. Each controller is told with
     /// `Fault{InjectionBlocked}` (§1.7).
-    pub fn on_inject_blocked(&mut self) -> Vec<ControlAction> {
+    pub fn on_inject_blocked(&mut self, now_ms: u64) -> Vec<ControlAction> {
         if !matches!(self.phase, ControlPhase::ControlledBy { .. }) {
             return Vec::new();
         }
+        // Refuse `Enter`s for a window: whatever ate the input (an
+        // elevated foreground, a secure desktop) is likely still up,
+        // and a granted-but-eaten leg is what stutters.
+        self.inject_blocked_until_ms = now_ms.saturating_add(INJECT_BLOCK_COOLDOWN_MS);
         let mut actions: Vec<ControlAction> = self
             .controlled
             .iter()
@@ -1178,6 +1224,9 @@ impl ControlMachine {
             ControlAction::Badge(None),
             ControlAction::SyncGuests(Vec::new()),
         ]);
+        if let Some(cursor) = self.restore_cursor_action() {
+            actions.push(cursor);
+        }
         actions
     }
 
@@ -1218,11 +1267,13 @@ impl ControlMachine {
                 ..
             } if now_ms >= deadline_ms => {
                 self.phase = ControlPhase::Local;
+                let cursor = self.cancel_entering();
                 vec![
                     Self::send(target, InputMessage::Leave { session }),
                     ControlAction::EmitNotice(Notice::ControlRefused {
                         peer_name: ctx.peer_name(&target),
                     }),
+                    cursor,
                 ]
             }
             ControlPhase::Remote { pending, .. } => {
@@ -1285,6 +1336,12 @@ impl ControlMachine {
     /// live forwarded modifier set (§1.11).
     fn open_enter(&self, target: DeviceId, session: u32, entry: PxPoint) -> Vec<ControlAction> {
         vec![
+            // Hide the local cursor for the whole handshake (capture
+            // stays `Observe`, so it still tracks physically): the
+            // alternative is the OS cursor visibly pinned at the edge
+            // for the grant's round trip — the alpha's "wall then
+            // drag". Already hidden for a hop; idempotent there.
+            ControlAction::HideCursor,
             ControlAction::EnsurePeerLink(target),
             ControlAction::OpenInput(target),
             Self::send(
@@ -1576,6 +1633,11 @@ impl ControlMachine {
             // (1) we are the controller ourselves — Busy. (A Local
             // phase with leftover legs can't happen; belt and braces.)
             Some(EnterAnswer::Busy)
+        } else if now_ms < self.inject_blocked_until_ms {
+            // (1c) injected input was eaten very recently — whatever
+            // blocked it is likely still in front; a granted leg would
+            // fault straight back (the alpha's Task-Manager stutter).
+            Some(EnterAnswer::Refused(Refusal::NotPermitted))
         } else if !re_enter && self.controlled.len() >= MAX_CONTROLLERS {
             // (1b) the room's controller cap is reached (ADR 0011).
             Some(EnterAnswer::Busy)
@@ -1709,7 +1771,14 @@ impl ControlMachine {
                         floor: RemoteFloor::Active,
                     };
                     self.probe = SessionProbe::new(enter_sent_ms(deadline_ms));
-                    self.anchor_vpos(target, entry, ctx);
+                    // The handshake's buffered motion continues the
+                    // crossing instead of being dropped.
+                    let landed = PxPoint {
+                        x: entry.x.saturating_add(self.enter_sum.dx),
+                        y: entry.y.saturating_add(self.enter_sum.dy),
+                    };
+                    self.enter_sum = PxVector::default();
+                    self.anchor_vpos(target, landed, ctx);
                     self.last_rx_ms = now_ms;
                     vec![
                         ControlAction::SetCapture(CaptureMode::Swallow),
@@ -1718,15 +1787,23 @@ impl ControlMachine {
                 }
                 EnterAnswer::Busy => {
                     self.phase = ControlPhase::Local;
-                    vec![ControlAction::EmitNotice(Notice::ControlBusy {
-                        peer_name: ctx.peer_name(&from),
-                    })]
+                    let cursor = self.cancel_entering();
+                    vec![
+                        ControlAction::EmitNotice(Notice::ControlBusy {
+                            peer_name: ctx.peer_name(&from),
+                        }),
+                        cursor,
+                    ]
                 }
                 EnterAnswer::Refused(_) => {
                     self.phase = ControlPhase::Local;
-                    vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                        peer_name: ctx.peer_name(&from),
-                    })]
+                    let cursor = self.cancel_entering();
+                    vec![
+                        ControlAction::EmitNotice(Notice::ControlRefused {
+                            peer_name: ctx.peer_name(&from),
+                        }),
+                        cursor,
+                    ]
                 }
             },
             ControlPhase::Remote {
@@ -1806,9 +1883,13 @@ impl ControlMachine {
                 target, session: s, ..
             } if target == from && s == session => {
                 self.phase = ControlPhase::Local;
-                vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                    peer_name: ctx.peer_name(&from),
-                })]
+                let cursor = self.cancel_entering();
+                vec![
+                    ControlAction::EmitNotice(Notice::ControlRefused {
+                        peer_name: ctx.peer_name(&from),
+                    }),
+                    cursor,
+                ]
             }
             ControlPhase::ControlledBy { .. }
                 if self
@@ -1865,9 +1946,13 @@ impl ControlMachine {
                 target, session: s, ..
             } if target == from && s == session => {
                 self.phase = ControlPhase::Local;
-                vec![ControlAction::EmitNotice(Notice::InputBlocked {
-                    peer_name: ctx.peer_name(&from),
-                })]
+                let cursor = self.cancel_entering();
+                vec![
+                    ControlAction::EmitNotice(Notice::InputBlocked {
+                        peer_name: ctx.peer_name(&from),
+                    }),
+                    cursor,
+                ]
             }
             _ => Vec::new(),
         }
@@ -1894,16 +1979,39 @@ impl ControlMachine {
         actions.extend(self.restore_actions(exit));
         actions.push(self.close_probe(target, session, 0));
         self.vmonitor = None;
-        self.phase = match pending {
-            Some(p) => ControlPhase::Entering {
-                target: p.target,
-                session: p.session,
-                entry: p.entry,
-                deadline_ms: p.deadline_ms,
-            },
-            None => ControlPhase::Local,
-        };
+        match pending {
+            Some(p) => {
+                self.phase = ControlPhase::Entering {
+                    target: p.target,
+                    session: p.session,
+                    entry: p.entry,
+                    deadline_ms: p.deadline_ms,
+                };
+                self.enter_sum = PxVector::default();
+                // The restore above re-showed the cursor; the hop's own
+                // handshake keeps it hidden like any `Entering`.
+                actions.push(ControlAction::HideCursor);
+            }
+            None => self.phase = ControlPhase::Local,
+        }
         actions
+    }
+
+    /// Ends an unanswered `Enter`: the buffered hand-motion is dropped
+    /// and the hidden cursor reappears where it actually is — the
+    /// capture kept tracking it under `Observe` while it was hidden.
+    fn cancel_entering(&mut self) -> ControlAction {
+        self.enter_sum = PxVector::default();
+        ControlAction::ShowCursorAt(self.local_pos.unwrap_or(self.home))
+    }
+
+    /// The local cursor's home position after the last `ControlledBy`
+    /// leg ends: where the capture last saw it physically. Injections
+    /// move the OS cursor, never this, so the controlled PC's pointer
+    /// snaps back to where its own mouse left it.
+    fn restore_cursor_action(&self) -> Option<ControlAction> {
+        self.local_pos
+            .map(|at| ControlAction::Inject(InputEvent::MouseMove { x: at.x, y: at.y }))
     }
 
     /// Ends the whole `Remote` phase — a pending hop is cancelled too.
@@ -1983,6 +2091,9 @@ impl ControlMachine {
             self.floor = Floor::fresh();
             actions.push(ControlAction::ReleaseAll);
             actions.push(ControlAction::Badge(None));
+            if let Some(cursor) = self.restore_cursor_action() {
+                actions.push(cursor);
+            }
         } else {
             if self.floor.holder == FloorHolder::Leg(peer) {
                 actions.push(ControlAction::ReleaseAll);
@@ -2028,6 +2139,9 @@ impl ControlMachine {
         self.floor = Floor::fresh();
         actions.push(ControlAction::ReleaseAll);
         actions.push(ControlAction::Badge(None));
+        if let Some(cursor) = self.restore_cursor_action() {
+            actions.push(cursor);
+        }
         actions.push(self.sync_guests(ctx));
         actions
     }
@@ -2043,7 +2157,8 @@ impl ControlMachine {
                 target, session, ..
             } => {
                 self.phase = ControlPhase::Local;
-                vec![Self::send(target, InputMessage::Leave { session })]
+                let cursor = self.cancel_entering();
+                vec![Self::send(target, InputMessage::Leave { session }), cursor]
             }
             ControlPhase::Remote { .. } => self.end_remote(self.home, true),
             ControlPhase::ControlledBy { .. } => self.end_all_legs_noctx(true),
@@ -2072,6 +2187,9 @@ impl ControlMachine {
         self.floor = Floor::fresh();
         actions.push(ControlAction::ReleaseAll);
         actions.push(ControlAction::Badge(None));
+        if let Some(cursor) = self.restore_cursor_action() {
+            actions.push(cursor);
+        }
         actions.push(ControlAction::SyncGuests(Vec::new()));
         actions
     }
@@ -2471,13 +2589,15 @@ mod tests {
                 ..
             } if target == device(2) && s == session
         ));
-        // Link + channel + Enter, and nothing swallows.
+        // Cursor hidden first, then link + channel + Enter — nothing
+        // swallows during the handshake.
+        assert!(matches!(actions[0], ControlAction::HideCursor));
         assert!(matches!(
-            actions[0],
+            actions[1],
             ControlAction::EnsurePeerLink(t) if t == device(2)
         ));
         assert!(matches!(
-            actions[1],
+            actions[2],
             ControlAction::OpenInput(t) if t == device(2)
         ));
         assert!(
@@ -2545,9 +2665,12 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::EmitNotice(Notice::ControlBusy {
-                peer_name: "beta".to_string()
-            })]
+            vec![
+                ControlAction::EmitNotice(Notice::ControlBusy {
+                    peer_name: "beta".to_string()
+                }),
+                ControlAction::ShowCursorAt(PxPoint { x: 999, y: 400 }),
+            ]
         );
         assert_eq!(m.phase(), ControlPhase::Local);
         assert_eq!(m.control_state(), ControlState::Local);
@@ -2604,9 +2727,12 @@ mod tests {
         );
         assert_eq!(
             actions,
-            vec![ControlAction::EmitNotice(Notice::ControlRefused {
-                peer_name: "beta".to_string()
-            })]
+            vec![
+                ControlAction::EmitNotice(Notice::ControlRefused {
+                    peer_name: "beta".to_string()
+                }),
+                ControlAction::ShowCursorAt(PxPoint { x: 999, y: 400 }),
+            ]
         );
         assert_eq!(m.phase(), ControlPhase::Local);
 
@@ -3233,10 +3359,11 @@ mod tests {
         // The attempt is cancelled with a notice — and nothing ever
         // swallowed input along the way.
         assert_eq!(m.phase(), ControlPhase::Local);
-        assert!(matches!(
-            all.last(),
-            Some(ControlAction::EmitNotice(Notice::ControlRefused { .. }))
-        ));
+        assert!(matches!(all.last(), Some(ControlAction::ShowCursorAt(_))));
+        assert!(
+            all.iter()
+                .any(|a| matches!(a, ControlAction::EmitNotice(Notice::ControlRefused { .. })))
+        );
         assert_eq!(leave_to(&all), Some(device(2)));
         assert!(
             !all.iter()
@@ -3465,7 +3592,7 @@ mod tests {
     fn entering_deltas_do_not_move_vpos_pending_deltas_flow_to_t() {
         let env = Env::new();
         let mut m = machine();
-        // While Entering, deltas never fold into vpos.
+        // While Entering, deltas buffer — folded into vpos at the grant.
         m.on_crossing(
             device(2),
             PxPoint { x: 2002, y: 400 },
@@ -3477,7 +3604,7 @@ mod tests {
                 .is_empty()
         );
         assert_eq!(m.vpos(), PxPoint { x: 0, y: 0 });
-        // Granted anchors at entry, not the drifted point.
+        // Granted anchors at entry + the handshake's buffered motion.
         m.on_input(
             device(2),
             &InputMessage::EnterAnswer {
@@ -3487,7 +3614,7 @@ mod tests {
             20,
             &env.inputs(),
         );
-        assert_eq!(m.vpos(), PxPoint { x: 2002, y: 400 });
+        assert_eq!(m.vpos(), PxPoint { x: 2052, y: 450 });
         // While a hop is pending, deltas still flow to the live target.
         m.on_crossing(
             device(3),
@@ -3498,9 +3625,9 @@ mod tests {
         let actions = m.on_local_input(InputEvent::MouseDelta { dx: 3, dy: 4 }, 0, &env.inputs());
         assert_eq!(
             actions,
-            vec![ControlAction::SendMotion(PxPoint { x: 2005, y: 404 })]
+            vec![ControlAction::SendMotion(PxPoint { x: 2055, y: 454 })]
         );
-        assert_eq!(m.vpos(), PxPoint { x: 2005, y: 404 });
+        assert_eq!(m.vpos(), PxPoint { x: 2055, y: 454 });
         assert!(matches!(
             m.phase(),
             ControlPhase::Remote {
@@ -3826,6 +3953,41 @@ mod tests {
 
     // --- Session tagging, lease, staleness ---------------------------
 
+    /// Both links dropping mid-hop: the live leg's release runs and
+    /// the hop's cancel must still show the cursor — `drop_remote_leg`
+    /// re-hid it for the hop's `Entering`.
+    #[test]
+    fn link_loss_on_both_ends_mid_pending_restores_cursor() {
+        let mut env = Env::new();
+        let mut m = machine();
+        enter_remote(&mut m, &env, 2, PxPoint { x: 2002, y: 400 }, 0);
+        let entered = m.on_crossing(
+            device(3),
+            PxPoint { x: 4002, y: 100 },
+            PxPoint { x: 999, y: 400 },
+            10,
+        );
+        let (hop, ..) = enter_sent(&entered);
+        env.layout.links.clear();
+        let actions = m.on_layout(&env.inputs());
+        assert_eq!(m.phase(), ControlPhase::Local);
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::SendInputMsg {
+                    to,
+                    msg: InputMessage::Leave { session },
+                } if *to == device(3) && *session == hop
+            )),
+            "{actions:?}"
+        );
+        // Ends shown — it was re-hidden for the hop's Entering.
+        assert!(matches!(
+            actions.last(),
+            Some(ControlAction::ShowCursorAt(_))
+        ));
+    }
+
     #[test]
     fn wrong_session_id_dropped() {
         let env = Env::new();
@@ -4021,7 +4183,7 @@ mod tests {
         // the fault upstream.
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
-        let actions = m.on_inject_blocked();
+        let actions = m.on_inject_blocked(200);
         assert_eq!(
             actions,
             vec![
@@ -5363,7 +5525,7 @@ mod tests {
         enter_controlled(&mut m, &env, 3, 77, 0);
         // Blocked injection is device-level: every session ends, each
         // controller hears the fault (ADR 0011 fail-open).
-        let actions = m.on_inject_blocked();
+        let actions = m.on_inject_blocked(200);
         let faults: Vec<_> = actions
             .iter()
             .filter_map(|a| match a {
@@ -5381,6 +5543,96 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, ControlAction::SyncGuests(g) if g.is_empty()))
         );
+    }
+
+    /// An eaten-injection fault refuses re-entry for
+    /// [`INJECT_BLOCK_COOLDOWN_MS`] — the elevated window that ate the
+    /// input is likely still up, and granted-but-eaten legs are the
+    /// oscillation the alpha saw. Once the window lapses an `Enter`
+    /// answers `Granted` again.
+    #[test]
+    fn inject_blocked_refuses_reentry_for_a_window() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        m.on_inject_blocked(200);
+
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 56,
+                x: 10,
+                y: 10,
+                held_mods: 0,
+            },
+            200 + INJECT_BLOCK_COOLDOWN_MS - 1,
+            &env.inputs(),
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::SendInputMsg {
+                    msg: InputMessage::EnterAnswer {
+                        answer: EnterAnswer::Refused(_),
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "{actions:?}"
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
+
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Enter {
+                session: 57,
+                x: 10,
+                y: 10,
+                held_mods: 0,
+            },
+            200 + INJECT_BLOCK_COOLDOWN_MS,
+            &env.inputs(),
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::SendInputMsg {
+                    msg: InputMessage::EnterAnswer {
+                        answer: EnterAnswer::Granted,
+                        ..
+                    },
+                    ..
+                }
+            )),
+            "{actions:?}"
+        );
+    }
+
+    /// The last `ControlledBy` leg's end puts the local pointer back
+    /// where the capture last saw the physical mouse — not at the edge
+    /// the remote's last injection left it (alpha build 4).
+    #[test]
+    fn controlled_end_restores_cursor_to_physical_position() {
+        let env = Env::new();
+        let mut m = machine();
+        // The capture sees the physical pointer before the session.
+        m.on_local_input(InputEvent::MouseMove { x: 100, y: 200 }, 0, &env.inputs());
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let actions = m.on_input(
+            device(2),
+            &InputMessage::Leave { session: 55 },
+            10,
+            &env.inputs(),
+        );
+        assert!(
+            actions.iter().any(|a| matches!(
+                a,
+                ControlAction::Inject(InputEvent::MouseMove { x: 100, y: 200 })
+            )),
+            "{actions:?}"
+        );
+        assert_eq!(m.phase(), ControlPhase::Local);
     }
 
     #[test]

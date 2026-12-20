@@ -575,10 +575,11 @@ impl Engine {
                         None => false,
                     };
                     if blocked {
+                        let now = self.clock.now_ms();
                         pending.extend(
                             self.control
                                 .as_mut()
-                                .map(ControlMachine::on_inject_blocked)
+                                .map(|machine| machine.on_inject_blocked(now))
                                 .unwrap_or_default(),
                         );
                     }
@@ -619,7 +620,9 @@ impl Engine {
                     // outward delta (the alpha saw 13 refusals a second).
                     if matches!(
                         notice,
-                        Notice::ControlRefused { .. } | Notice::ControlBusy { .. }
+                        Notice::ControlRefused { .. }
+                            | Notice::ControlBusy { .. }
+                            | Notice::InputBlocked { .. }
                     ) && let Some(target) = self.last_crossing
                     {
                         let until = self.clock.now_ms().saturating_add(CROSS_COOLDOWN_MS);

@@ -4780,6 +4780,8 @@ mod tests {
             [
                 CursorCall::Hidden,
                 CursorCall::Parked,
+                CursorCall::Hidden,
+                CursorCall::Parked,
                 CursorCall::ShownAt(exit)
             ]
         );
@@ -5479,7 +5481,15 @@ mod tests {
         });
         assert_eq!(ended.control, ControlState::Local);
         assert_eq!(a.input().capture.modes(), [CaptureMode::Observe]);
-        assert!(a.input().cursor.calls().is_empty());
+        // Hidden for the attempt, restored where the hand left it.
+        assert_eq!(
+            a.input().cursor.calls(),
+            [
+                CursorCall::Hidden,
+                CursorCall::Parked,
+                CursorCall::ShownAt(PxPoint { x: 1900, y: 100 })
+            ]
+        );
         assert_eq!(c.snap().control, ControlState::Local);
     }
 
