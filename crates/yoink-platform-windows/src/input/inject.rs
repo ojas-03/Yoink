@@ -644,11 +644,15 @@ impl WinInputInjector {
             _ => None,
         };
         let before = target.map(|_| (self.cursor_pos)());
+        // A send or verdict failure keeps any frozen run going: the
+        // next misses then trip `Blocked` sooner — fail toward the
+        // fault path on purpose.
         send(&outs)?;
-        self.note(event);
         if let (Some((tx, ty)), Some((bx, by))) = (target, before) {
             self.verify_move(tx, ty, bx, by)?;
         }
+        // After verify so an eaten button-down is never journaled held.
+        self.note(event);
         Ok(())
     }
 

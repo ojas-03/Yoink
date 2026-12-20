@@ -206,6 +206,9 @@ impl EdgeTrigger {
             if let Some(arrival) = &mut self.arrival
                 && arrival.device == from
             {
+                if arrival.pushed_out == 0 {
+                    arrival.push_since_ms = now_ms;
+                }
                 arrival.pushed_out =
                     (arrival.pushed_out + outward(arrival.entry_side, delta)).max(0);
             }
@@ -261,7 +264,11 @@ impl EdgeTrigger {
                 },
             },
         };
-        push.sum += outward(side, delta);
+        // A re-armed run's sum already counts this delta; a fresh push
+        // still needs it added.
+        if rearmed_run.is_none() {
+            push.sum += outward(side, delta);
+        }
         push.fired = self.held == 0 || push.sum >= DRAG_PUSH_PX;
         self.push = Some(push);
         if push.fired {
@@ -269,7 +276,10 @@ impl EdgeTrigger {
                 device: to,
                 link: crossing.link,
                 entry: crossing.entry,
-                entry_side: link_side(ctx.layout, crossing.link, crossing.to).unwrap_or(side),
+                // resolve_crossing already found this link's ends on
+                // the same layout, so the end exists.
+                entry_side: link_side(ctx.layout, crossing.link, crossing.to)
+                    .unwrap_or_else(|| side.opposite()),
                 pushed_out: 0,
                 push_since_ms: now_ms,
             });
@@ -764,6 +774,32 @@ mod tests {
         assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 30), None);
         // The run crosses `REARM_PUSH_PX`: this crossing fires.
         let home = env.push(&mut trigger, (0, 360), (-15, 0), 40).unwrap();
+        assert_eq!(home.to, layout_device(ME));
+    }
+
+    /// A held-button return re-arms by push but still drags the full
+    /// `DRAG_PUSH_PX`: the seeded push's sum already counts the
+    /// re-arming delta — counting it again would fire the drag early.
+    #[test]
+    fn a_held_return_push_drags_the_full_distance() {
+        let mut env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        // The arrival: a held push crossed out (48 px of 50 fired it).
+        for i in 0..5 {
+            env.push(&mut trigger, (1919, 540), (10, 0), i * 10);
+        }
+        env.phase = remote(PEER);
+        // 40 px of sustained push re-arms the edge — but the seeded
+        // push is NOT fired: 40 < 48. The re-arming delta must not be
+        // counted a second time into the drag sum.
+        assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 60), None);
+        assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 70), None);
+        assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 80), None);
+        assert_eq!(env.push(&mut trigger, (0, 360), (-10, 0), 90), None);
+        // The drag continues: 8 px short, then the last pixel fires.
+        assert_eq!(env.push(&mut trigger, (0, 360), (-7, 0), 100), None);
+        let home = env.push(&mut trigger, (0, 360), (-1, 0), 110).unwrap();
         assert_eq!(home.to, layout_device(ME));
     }
 
