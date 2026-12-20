@@ -4302,7 +4302,8 @@ mod tests {
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
 
         // `c`'s motion injects nothing: it lands as a labelled sprite
-        // at its position on `b`'s overlay.
+        // at its position on `b`'s overlay. The holder `a` shows too,
+        // label-only, so every remote cursor is identified.
         let before = b.input().injector.injected().len();
         c.input()
             .capture
@@ -4316,11 +4317,13 @@ mod tests {
                 .guests()
                 .last()
                 .is_some_and(|set| {
-                    set.len() == 1
-                        && set[0].device == layout_device(c.id())
-                        && set[0].x == 2510
-                        && set[0].y == 300
-                        && !set[0].name.is_empty()
+                    let holder = set.iter().find(|g| g.device == layout_device(a.id()));
+                    let guest = set.iter().find(|g| g.device == layout_device(c.id()));
+                    set.len() == 2
+                        && holder.is_some_and(|g| g.floor)
+                        && guest.is_some_and(|g| {
+                            !g.floor && g.x == 2510 && g.y == 300 && !g.name.is_empty()
+                        })
                 })
                 .then_some(())
         });
@@ -4348,7 +4351,8 @@ mod tests {
                 .then_some(())
         });
 
-        // `c` backs out: only its own leg and sprite end.
+        // `c` backs out: only its own leg and arrow end — `a`'s
+        // floor-holding label stays.
         c.input().capture.push_event(CaptureEvent::PanicHotkey);
         c.wait(|s| s.control == ControlState::Local);
         wait_for(|| {
@@ -4356,7 +4360,7 @@ mod tests {
                 .overlay
                 .guests()
                 .last()
-                .is_some_and(Vec::is_empty)
+                .is_some_and(|set| set.len() == 1 && set[0].floor)
                 .then_some(())
         });
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));

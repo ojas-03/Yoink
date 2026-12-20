@@ -707,6 +707,11 @@ pub struct GuestSprite {
     pub x: i32,
     /// Last motion position y, screen px.
     pub y: i32,
+    /// `true` while this device holds the floor: the real cursor is
+    /// already its arrow, so only the name label draws beside it —
+    /// every remote cursor on the screen stays identified (alpha
+    /// finding: a name appeared only once two cursors shared a screen).
+    pub floor: bool,
 }
 
 /// The fixed 8-colour palette for guest cursors (ADR 0011), 0xRRGGBB:
