@@ -32,7 +32,7 @@ pub enum FileReadError {
 }
 
 /// Asks for a channel to the PC that has the files.
-type Dial = Box<dyn Fn(LaneTask) + Send + Sync>;
+type Dial = Arc<dyn Fn(LaneTask) + Send + Sync>;
 
 /// A copy whose files are on another PC. They can be pasted as often as
 /// wanted; every paste reads through a channel of its own.
@@ -64,7 +64,17 @@ impl RemoteFiles {
     ) -> Arc<Self> {
         Arc::new(Self {
             manifest: manifest.into(),
-            dial: Box::new(dial),
+            dial: Arc::new(dial),
+            idle: Mutex::default(),
+        })
+    }
+
+    /// The same files for one more reader, whose channels are its own and end
+    /// with it.
+    pub(super) fn fork(&self) -> Arc<Self> {
+        Arc::new(Self {
+            manifest: Arc::clone(&self.manifest),
+            dial: Arc::clone(&self.dial),
             idle: Mutex::default(),
         })
     }

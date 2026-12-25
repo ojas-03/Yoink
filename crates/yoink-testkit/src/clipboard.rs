@@ -170,7 +170,9 @@ impl Clipboard for FakeClipboard {
                     seq: state.seq,
                     formats: state.contents.clone(),
                     files: match &state.files {
-                        Some(ClipboardFiles::Here(paths)) => paths.clone(),
+                        Some(ClipboardFiles::Here(paths) | ClipboardFiles::Fetched(paths)) => {
+                            paths.clone()
+                        }
                         _ => Vec::new(),
                     },
                 })
@@ -194,7 +196,7 @@ impl Clipboard for FakeClipboard {
             let raw = state.contents.iter();
             let raw = raw.map(|(f, bytes)| (u32::from(f.wire_id()), bytes.clone()));
             let files = state.files.iter().filter_map(|files| match files {
-                ClipboardFiles::Here(paths) => {
+                ClipboardFiles::Here(paths) | ClipboardFiles::Fetched(paths) => {
                     let paths: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
                     Some((KEPT_FILES, paths.join("\n").into_bytes()))
                 }

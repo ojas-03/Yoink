@@ -308,6 +308,31 @@ fn displaced_content_comes_back_whole() {
     assert_eq!(desk.show(visitor(), true), None);
 }
 
+/// What the user had copied in File Explorer is still there when Yoink ends,
+/// also after a visitor's clipboard was shown in between.
+#[test]
+#[ignore = "touches the real system clipboard"]
+fn the_users_own_files_outlast_yoink() {
+    let mut desk = Desk::new("outlast");
+    let notes = desk.dir.join("notes.txt");
+    fs::write(&notes, "x").unwrap();
+    let visitor = || vec![(ClipboardFormat::Text, b"visitor".to_vec())];
+    copy_files(&[&notes]);
+    let kept = desk
+        .show(ClipboardContent::Formats(visitor()), true)
+        .unwrap();
+    desk.show(ClipboardContent::Kept(kept), false);
+    let here = desk.dir.join("cache");
+    drop(desk.clip.take());
+    assert_eq!(PathBuf::from(powershell("$clip::GetFileDropList()")), notes);
+    // The same for a copy the engine knows as files.
+    desk.clip = Some(WinClipboard::new(here).unwrap());
+    let files = ClipboardFiles::Here(vec![notes.clone()]);
+    desk.show(ClipboardContent::Files(files, visitor()), false);
+    drop(desk.clip.take());
+    assert_eq!(PathBuf::from(powershell("$clip::GetFileDropList()")), notes);
+}
+
 /// Text goes both ways unchanged, every update our write causes reads as
 /// ours, and what a read saw is covered by its sequence number.
 #[test]
@@ -391,11 +416,14 @@ struct Elsewhere {
     fails: Option<(usize, u64, VirtualReadError)>,
     /// How often a file was asked for.
     opened: std::sync::atomic::AtomicUsize,
+    /// How long every read takes.
+    pace: Duration,
 }
 
 struct Reader {
     index: usize,
     size: u64,
+    pace: Duration,
     fails: Option<(u64, VirtualReadError)>,
 }
 
@@ -416,6 +444,7 @@ impl Elsewhere {
             files: files.collect(),
             fails: None,
             opened: 0.into(),
+            pace: Duration::ZERO,
         }
     }
 }
@@ -437,6 +466,7 @@ impl VirtualFiles for Elsewhere {
         Ok(Box::new(Reader {
             index,
             size: self.files[index].size,
+            pace: self.pace,
             fails: fails.map(|(_, at, why)| (at, why)),
         }))
     }
@@ -447,6 +477,7 @@ impl VirtualRead for Reader {
         if let Some((_, why)) = self.fails.filter(|(from, _)| at >= *from) {
             return Err(why);
         }
+        thread::sleep(self.pace);
         let len = self.size.saturating_sub(at).min(buf.len() as u64) as usize;
         for (n, byte) in buf[..len].iter_mut().enumerate() {
             *byte = made_up(self.index, at + n as u64);
@@ -655,6 +686,49 @@ fn a_failed_file_is_left_out_and_a_cancel_ends_the_paste() {
         // The next file is asked for and refused, and that was it.
         let all = paste(Some((1, at, VirtualReadError::Ended)));
         assert_eq!(all, ("a.bin".into(), 3), "at {at}");
+    }
+}
+
+/// Copying something else, here or on another PC, does not stop a paste that
+/// is under way: neither the file at work nor those that follow.
+#[test]
+#[ignore = "touches the real system clipboard"]
+fn a_paste_goes_on_after_the_next_copy() {
+    let desk = Desk::new("goes-on");
+    let folder = desk.dir.join("out");
+    for from_a_peer in [true, false] {
+        let mut away = Elsewhere::new(&[
+            ("a.bin", 300_000),
+            ("b.bin", 3_000_000),
+            ("c.bin", 300_000),
+            ("d.bin", 5),
+        ]);
+        away.pace = Duration::from_millis(150);
+        let away = Arc::new(away);
+        let files = ClipboardFiles::Away(away.clone());
+        desk.show(ClipboardContent::Files(files, Vec::new()), false);
+        let _ = fs::remove_dir_all(&folder);
+        thread::scope(|threads| {
+            let paste = threads.spawn(|| paste_into(&folder));
+            let started = Instant::now();
+            while away.opened.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+                assert!(started.elapsed() < Duration::from_secs(20));
+                thread::sleep(Duration::from_millis(20));
+            }
+            if from_a_peer {
+                desk.receive(vec![(ClipboardFormat::Text, b"next".to_vec())]);
+            } else {
+                powershell("$clip::SetText('next')");
+            }
+            paste.join().unwrap();
+        });
+        assert_eq!(powershell("$clip::GetText()"), "next");
+        let (whole, others) = pasted(&folder, &away.files);
+        assert_eq!(
+            (whole.join(" "), others.len()),
+            ("a.bin b.bin c.bin d.bin".into(), 0),
+            "from a peer: {from_a_peer}"
+        );
     }
 }
 

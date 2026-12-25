@@ -139,6 +139,9 @@ impl fmt::Debug for KeptClipboard {
 pub enum ClipboardFiles {
     /// Files and folders on this PC.
     Here(Vec<PathBuf>),
+    /// Also on this PC, but only until Yoink ends: then they come off the
+    /// clipboard.
+    Fetched(Vec<PathBuf>),
     /// Files that are elsewhere. Their contents are fetched when they are
     /// pasted, which not every program can do.
     Away(Arc<dyn VirtualFiles>),
@@ -149,6 +152,7 @@ impl fmt::Debug for ClipboardFiles {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Here(paths) => write!(f, "Here(<{} paths>)", paths.len()),
+            Self::Fetched(paths) => write!(f, "Fetched(<{} paths>)", paths.len()),
             Self::Away(_) => f.write_str("Away"),
         }
     }

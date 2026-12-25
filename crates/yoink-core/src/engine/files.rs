@@ -23,7 +23,8 @@ use yoink_platform::{
     date_of, find_files,
 };
 use yoink_proto::{
-    Capabilities, DeviceId, FILE_BLOCK_BYTES, MAX_FILE_ENTRIES, Manifest, TransferMessage,
+    Capabilities, DeviceId, FILE_BLOCK_BYTES, FileEntry, MAX_FILE_ENTRIES, Manifest,
+    TransferMessage,
 };
 
 use super::Engine;
@@ -39,9 +40,11 @@ use crate::files::{
 /// files.
 const SMALL_BYTES: u64 = 64 << 20;
 const SMALL_FILES: usize = 1_000;
-/// Fetched copies kept on disk. More than one, because a program may still
-/// be reading the last one when the next arrives.
-const KEPT_COPIES: u64 = 4;
+/// Fetched copies kept on disk that nobody has on a clipboard any more. A
+/// program may still be reading them.
+const KEPT_COPIES: usize = 3;
+/// The longest path most programs can open.
+const LONGEST_PATH: usize = 259;
 /// A paste that has asked for nothing for this long has been given up.
 const IDLE: Duration = Duration::from_secs(30);
 /// How long a transfer is still shown after its end.
@@ -75,11 +78,11 @@ impl ClipFiles {
         Self::new(ClipboardFiles::Here(paths), None)
     }
 
-    /// Files on another PC. A third one gets them through this one.
-    pub(super) fn away(files: Arc<RemoteFiles>) -> Self {
-        let relay = OfferedFiles::relay(Arc::clone(&files));
+    /// Files on another PC: read through `files` here, and through `relay`
+    /// for a third one.
+    fn away(files: Arc<RemoteFiles>, relay: Arc<RemoteFiles>) -> Self {
         let shown = ClipboardFiles::Away(Arc::new(Pasted(files)));
-        Self::new(shown, Some(Arc::new(relay)))
+        Self::new(shown, Some(Arc::new(OfferedFiles::relay(relay))))
     }
 
     fn new(shown: ClipboardFiles, offered: Option<Arc<OfferedFiles>>) -> Self {
@@ -101,7 +104,7 @@ impl ClipFiles {
     /// The paths, when they are on this PC.
     pub(super) fn paths(&self) -> Option<Vec<PathBuf>> {
         match &self.state().shown {
-            ClipboardFiles::Here(paths) => Some(paths.clone()),
+            ClipboardFiles::Here(paths) | ClipboardFiles::Fetched(paths) => Some(paths.clone()),
             ClipboardFiles::Away(_) => None,
         }
     }
@@ -179,7 +182,7 @@ pub(super) enum FilesEvent {
         /// The list.
         result: Result<Manifest, TransferEnd>,
     },
-    /// A paste, or fetching a small copy, needs a channel.
+    /// Someone reads files of a copy and needs a channel.
     Wanted {
         /// Where the files are.
         peer: DeviceId,
@@ -187,9 +190,9 @@ pub(super) enum FilesEvent {
         id: u64,
         /// Its files.
         list: Arc<Manifest>,
-        /// Nobody has pasted it yet.
-        ahead: bool,
-        /// Who waits for the channel.
+        /// Who reads them.
+        reader: Reader,
+        /// What waits for the channel.
         lane: LaneTask,
     },
     /// A small copy was fetched: its files, and what is at their top.
@@ -204,13 +207,25 @@ pub(super) enum FilesEvent {
 /// Both halves of a file-transfer channel a peer opened.
 pub(super) type Channel = (TransferSender, TransferReceiver);
 
-/// A transfer the user can see.
-struct Shown {
+/// Who reads files on another PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reader {
+    /// A program they are pasted in.
+    Paste,
+    /// Yoink, before anyone has pasted them.
+    Ahead,
+    /// A third PC, through this one. What the user sees here is the transfer
+    /// to it.
+    Relay,
+}
+
+/// A transfer under way, or just over.
+struct Running {
     transfer: Arc<Transfer>,
     peer: DeviceId,
     direction: ShareDirection,
     list: Arc<Manifest>,
-    ahead: bool,
+    reader: Reader,
     /// Engine clock, ms.
     began: u64,
     ended: Option<u64>,
@@ -218,7 +233,7 @@ struct Shown {
     steps: VecDeque<(u64, u64)>,
 }
 
-impl Shown {
+impl Running {
     /// Its state now, for the user.
     fn info(&mut self, id: u64, now: u64) -> TransferInfo {
         let (entry, done) = self.transfer.at();
@@ -245,7 +260,7 @@ impl Shown {
                 .checked_div(span)
                 .unwrap_or(0),
             failed: self.transfer.failed(),
-            ahead: self.ahead,
+            ahead: self.reader == Reader::Ahead,
             running_ms: self.ended.unwrap_or(now) - self.began,
             state: match self.transfer.ended() {
                 None => TransferState::Running,
@@ -262,13 +277,36 @@ pub(super) struct FileShare {
     /// channels that wait for it.
     looking: HashMap<u64, (DeviceId, Vec<(DeviceId, Channel)>)>,
     /// Transfers under way or just over, by id.
-    shown: Vec<(u64, Shown)>,
+    running: Vec<(u64, Running)>,
     /// The last id given out.
     last_id: u64,
     /// Copies from other PCs that may still be pasted.
     remotes: Vec<Weak<RemoteFiles>>,
-    /// How many small copies have been fetched.
-    fetched: u64,
+    /// Where fetched copies are on disk, oldest first, and what copies they
+    /// are.
+    fetched: Vec<(PathBuf, Weak<Clip>)>,
+    /// The number of the last one.
+    last_fetched: u64,
+}
+
+impl FileShare {
+    /// The folders of fetched copies to remove now: all that nobody has on a
+    /// clipboard any more, but for the last few.
+    fn no_longer_needed(&mut self) -> Vec<PathBuf> {
+        let unused = |(_, clip): &(PathBuf, Weak<Clip>)| clip.strong_count() == 0;
+        let count = self.fetched.iter().filter(|copy| unused(copy)).count();
+        let mut surplus = count.saturating_sub(KEPT_COPIES);
+        let mut old = Vec::new();
+        self.fetched.retain(|copy| {
+            if surplus == 0 || !unused(copy) {
+                return true;
+            }
+            surplus -= 1;
+            old.push(copy.0.clone());
+            false
+        });
+        old
+    }
 }
 
 /// Out: files copied on this PC, or passing through it.
@@ -368,7 +406,7 @@ impl Engine {
         };
         let transfer = Arc::new(Transfer::default());
         let list = Arc::clone(files.manifest());
-        self.show_transfer(peer, ShareDirection::Out, list, false, &transfer);
+        self.watch(peer, ShareDirection::Out, list, Reader::Paste, &transfer);
         tokio::spawn(serve(files, tx, rx, transfer));
     }
 }
@@ -395,7 +433,7 @@ impl Engine {
         peer: DeviceId,
         id: u64,
         list: Arc<Manifest>,
-        ahead: bool,
+        reader: Reader,
     ) -> Arc<RemoteFiles> {
         let (net, of) = (self.net_tx.clone(), Arc::clone(&list));
         let files = RemoteFiles::new(list, move |lane| {
@@ -404,7 +442,7 @@ impl Engine {
                 peer,
                 id,
                 list,
-                ahead,
+                reader,
                 lane,
             };
             report(&net, wanted);
@@ -424,31 +462,29 @@ impl Engine {
         if list.entries().is_empty() {
             return None;
         }
-        Some(ClipFiles::away(self.remote_files(
-            peer,
-            id,
-            Arc::new(list),
-            false,
-        )))
+        let list = Arc::new(list);
+        let files = self.remote_files(peer, id, Arc::clone(&list), Reader::Paste);
+        let relay = self.remote_files(peer, id, list, Reader::Relay);
+        Some(ClipFiles::away(files, relay))
     }
 
-    /// A paste, or [`Self::fetch_ahead`], needs a channel to `peer`.
+    /// `reader` needs a channel to `peer`.
     fn on_files_wanted(
         &mut self,
         (peer, id): (DeviceId, u64),
         list: Arc<Manifest>,
-        ahead: bool,
+        reader: Reader,
         lane: LaneTask,
     ) {
+        let transfer = Arc::clone(lane.transfer());
+        self.watch(peer, ShareDirection::In, list, reader, &transfer);
         let conn = self.links.get(&peer).cloned();
         let conn = conn.filter(|_| self.shares_files_with(peer));
         let (Some(conn), Some(hello)) = (conn, self.local_hello()) else {
             tracing::info!(peer = %peer.short_hex(), "files cannot be fetched: no connection");
-            lane.transfer().end(TransferEnd::LinkLost);
+            transfer.end(TransferEnd::LinkLost);
             return;
         };
-        let transfer = Arc::clone(lane.transfer());
-        self.show_transfer(peer, ShareDirection::In, list, ahead, &transfer);
         tokio::spawn(fetch(conn, hello, id, lane));
     }
 
@@ -461,19 +497,27 @@ impl Engine {
             return;
         };
         let list = Arc::clone(offered.manifest());
-        if list.total_bytes() > SMALL_BYTES || list.entries().len() > SMALL_FILES {
+        let number = self.files.last_fetched + 1;
+        let folder = self.paths.files_cache().join(format!("copy-{number}"));
+        let room = LONGEST_PATH.saturating_sub(folder.as_os_str().len() + 1);
+        let too_long = |entry: &FileEntry| entry.path.encode_utf16().count() > room;
+        if list.total_bytes() > SMALL_BYTES
+            || list.entries().len() > SMALL_FILES
+            || list.entries().iter().any(too_long)
+        {
             return;
         }
         let (id, stop) = (clip.id, Arc::clone(&files.stop));
-        let remote = self.remote_files(peer, id, list, true);
-        self.files.fetched += 1;
-        let (cache, number) = (self.paths.files_cache(), self.files.fetched);
+        let remote = self.remote_files(peer, id, list, Reader::Ahead);
+        let old = self.files.no_longer_needed();
+        self.files.last_fetched = number;
+        let ours = (folder.clone(), Arc::downgrade(clip));
+        self.files.fetched.push(ours);
         let net = self.net_tx.clone();
         tokio::task::spawn_blocking(move || {
-            if let Some(old) = number.checked_sub(KEPT_COPIES) {
-                remove(&copy_folder(&cache, old));
+            for folder in old {
+                remove(&folder);
             }
-            let folder = copy_folder(&cache, number);
             let stored = store(&remote, &folder, &stop).and_then(|top| {
                 let found = find_files(&top, MAX_FILE_ENTRIES, &stop);
                 let found = found.map_err(io::Error::other)?;
@@ -502,7 +546,7 @@ impl Engine {
                 "a small copy is here"
             );
             *files.state() = FilesState {
-                shown: ClipboardFiles::Here(top),
+                shown: ClipboardFiles::Fetched(top),
                 offered: Some(Arc::new(offered)),
             };
             self.clipboard_sync.changed(id);
@@ -523,41 +567,42 @@ impl Engine {
                 peer,
                 id,
                 list,
-                ahead,
+                reader,
                 lane,
-            } => self.on_files_wanted((peer, id), list, ahead, lane),
+            } => self.on_files_wanted((peer, id), list, reader, lane),
             FilesEvent::Fetched { id, result } => self.on_files_fetched(id, result),
         }
     }
 
-    fn show_transfer(
+    /// Keeps an eye on `transfer` from now on.
+    fn watch(
         &mut self,
         peer: DeviceId,
         direction: ShareDirection,
         list: Arc<Manifest>,
-        ahead: bool,
+        reader: Reader,
         transfer: &Arc<Transfer>,
     ) {
         self.files.last_id += 1;
-        let shown = Shown {
+        let running = Running {
             transfer: Arc::clone(transfer),
             peer,
             direction,
             list,
-            ahead,
+            reader,
             began: self.clock.now_ms(),
             ended: None,
             steps: VecDeque::new(),
         };
-        self.files.shown.push((self.files.last_id, shown));
+        self.files.running.push((self.files.last_id, running));
     }
 
     /// The user stops a transfer.
     pub(super) fn cancel_transfer(&mut self, id: u64) {
-        let shown = self.files.shown.iter().find(|(n, _)| *n == id);
-        if let Some((_, shown)) = shown {
-            tracing::info!(peer = %shown.peer.short_hex(), "copy of files cancelled here");
-            shown.transfer.end(TransferEnd::Cancelled);
+        let running = self.files.running.iter().find(|(n, _)| *n == id);
+        if let Some((_, running)) = running {
+            tracing::info!(peer = %running.peer.short_hex(), "copy of files cancelled here");
+            running.transfer.end(TransferEnd::Cancelled);
         }
     }
 
@@ -565,24 +610,33 @@ impl Engine {
     /// which have to end.
     pub(super) fn files_tick(&mut self) {
         let now = self.clock.now_ms();
-        for (_, shown) in &self.files.shown {
+        for (_, running) in &self.files.running {
             // Switched off here. A lost connection ends them by itself.
-            if !self.may_share_files_with(shown.peer) {
-                shown.transfer.end(TransferEnd::Cancelled);
+            if !self.may_share_files_with(running.peer) {
+                running.transfer.end(TransferEnd::Cancelled);
             }
         }
         self.files.remotes.retain(|files| {
             let files = files.upgrade();
             files.inspect(|files| files.close_idle(IDLE)).is_some()
         });
-        let shown = &mut self.files.shown;
-        // One that only asked for the list is none.
-        let transfers: Vec<TransferInfo> = shown
-            .iter_mut()
-            .map(|(id, shown)| shown.info(*id, now))
-            .filter(|info| info.done > 0 || info.failed > 0)
-            .collect();
-        shown.retain(|(_, s)| s.ended.is_none_or(|at| now - at < SHOWN_AFTER_MS));
+        let running = &mut self.files.running;
+        let mut transfers = Vec::new();
+        for (id, running) in running.iter_mut() {
+            let info = running.info(*id, now);
+            // A paste that got nothing at all is worth a word; a channel that
+            // was only for the list is not.
+            let in_vain = info.direction == ShareDirection::In
+                && matches!(
+                    info.state,
+                    TransferState::Ended(TransferEnd::LinkLost | TransferEnd::Gone)
+                );
+            let shown = info.done > 0 || info.failed > 0 || in_vain;
+            if shown && running.reader != Reader::Relay {
+                transfers.push(info);
+            }
+        }
+        running.retain(|(_, r)| r.ended.is_none_or(|at| now - at < SHOWN_AFTER_MS));
         if self.view.transfers != transfers {
             self.view.transfers = transfers;
             self.dirty = true;
@@ -599,11 +653,6 @@ impl Engine {
 /// has stopped does not need it.
 fn report(net: &tokio::sync::mpsc::Sender<NetEvent>, event: FilesEvent) {
     let _ = net.blocking_send(NetEvent::Files(Box::new(event)));
-}
-
-/// Where the small copy with this number goes.
-fn copy_folder(cache: &Path, number: u64) -> PathBuf {
-    cache.join(format!("copy-{number}"))
 }
 
 /// Removes a folder that may not exist. What a program still has open stays

@@ -74,6 +74,15 @@ impl OfferedFiles {
         }
     }
 
+    /// The same for one channel. Files that only pass through come over a
+    /// channel that ends with it.
+    fn for_a_channel(self: Arc<Self>) -> Arc<Self> {
+        match &self.sources {
+            Sources::Here(_) => self,
+            Sources::Away(files) => Arc::new(Self::relay(files.fork())),
+        }
+    }
+
     /// The list of files and folders.
     pub fn manifest(&self) -> &Arc<Manifest> {
         &self.manifest
@@ -87,19 +96,23 @@ impl OfferedFiles {
 
     /// Sends the contents of all files from a place on to `out`, until
     /// nobody takes them any more. Reads from disk.
-    fn read_from(&self, first: usize, offset: u64, out: &mpsc::Sender<TransferMessage>) {
+    fn read_from(&self, first: usize, offset: u64, out: &mpsc::Sender<Step>) {
         let mut next = self.manifest.file_from(first);
         while let Some(entry) = next {
             let from = if entry == first { offset } else { 0 };
             match self.read_file(entry, from, out) {
                 Ok(true) => {}
                 Ok(false) => return,
-                Err(why) => {
+                Err(Trouble::File(why)) => {
                     let entry = entry as u32;
                     let failed = TransferMessage::Failed { entry, why };
-                    if out.blocking_send(failed).is_err() {
+                    if out.blocking_send(Ok(failed)).is_err() {
                         return;
                     }
+                }
+                Err(Trouble::All(how)) => {
+                    let _ = out.blocking_send(Err(how));
+                    return;
                 }
             }
             next = self.manifest.file_from(entry + 1);
@@ -111,20 +124,16 @@ impl OfferedFiles {
         &self,
         entry: usize,
         mut at: u64,
-        out: &mpsc::Sender<TransferMessage>,
-    ) -> Result<bool, FileTrouble> {
-        let Some(wanted) = self.manifest.entries().get(entry) else {
-            return Err(FileTrouble::Unreadable);
-        };
+        out: &mpsc::Sender<Step>,
+    ) -> Result<bool, Trouble> {
+        let wanted = self.manifest.entries().get(entry);
+        let wanted = wanted.ok_or(FileTrouble::Unreadable)?;
         let mut file: Box<dyn Source> = match &self.sources {
             Sources::Here(paths) => {
                 let path = paths.get(entry).ok_or(FileTrouble::Unreadable)?;
                 Box::new(Copied::open(path, wanted, at)?)
             }
-            Sources::Away(files) => {
-                let file = files.open(entry).map_err(|_| FileTrouble::Unreadable)?;
-                Box::new(file)
-            }
+            Sources::Away(files) => Box::new(files.open(entry).map_err(Trouble::All)?),
         };
         while at < wanted.size {
             let len = (wanted.size - at).min(FILE_BLOCK_BYTES as u64);
@@ -135,7 +144,7 @@ impl OfferedFiles {
                 offset: at,
                 bytes,
             };
-            if out.blocking_send(block).is_err() {
+            if out.blocking_send(Ok(block)).is_err() {
                 return Ok(false);
             }
             at += len;
@@ -144,10 +153,27 @@ impl OfferedFiles {
     }
 }
 
+/// What the reading thread hands on, or why it has stopped.
+type Step = Result<TransferMessage, TransferEnd>;
+
+/// Why a file is not sent.
+enum Trouble {
+    /// It cannot be had.
+    File(FileTrouble),
+    /// None can any more: the PC they come from no longer sends them.
+    All(TransferEnd),
+}
+
+impl From<FileTrouble> for Trouble {
+    fn from(why: FileTrouble) -> Self {
+        Self::File(why)
+    }
+}
+
 /// A file to send, read from front to back.
 trait Source {
     /// Fills `buf` from `at` on, up to the end of the file if `last`.
-    fn fill(&mut self, at: u64, buf: &mut [u8], last: bool) -> Result<(), FileTrouble>;
+    fn fill(&mut self, at: u64, buf: &mut [u8], last: bool) -> Result<(), Trouble>;
 }
 
 /// A file on this PC, sent only while it is the one that was copied.
@@ -180,26 +206,29 @@ impl Copied {
 }
 
 impl Source for Copied {
-    fn fill(&mut self, _: u64, buf: &mut [u8], last: bool) -> Result<(), FileTrouble> {
+    fn fill(&mut self, _: u64, buf: &mut [u8], last: bool) -> Result<(), Trouble> {
         self.file.read_exact(buf).map_err(|e| match e.kind() {
             ErrorKind::UnexpectedEof => FileTrouble::Changed,
             _ => FileTrouble::Unreadable,
         })?;
         // The last block makes the file complete over there, so it only goes
         // out if the file is still the same.
-        if last { self.check() } else { Ok(()) }
+        if last {
+            self.check()?;
+        }
+        Ok(())
     }
 }
 
 impl Source for RemoteFile {
-    fn fill(&mut self, at: u64, buf: &mut [u8], _: bool) -> Result<(), FileTrouble> {
+    fn fill(&mut self, at: u64, buf: &mut [u8], _: bool) -> Result<(), Trouble> {
         let mut read = 0;
         while read < buf.len() {
             match self.read(at + read as u64, &mut buf[read..]) {
-                Ok(0) => return Err(FileTrouble::Changed),
+                Ok(0) => return Err(FileTrouble::Changed.into()),
                 Ok(got) => read += got,
-                Err(FileReadError::File(why)) => return Err(why),
-                Err(FileReadError::Ended(_)) => return Err(FileTrouble::Unreadable),
+                Err(FileReadError::File(why)) => return Err(why.into()),
+                Err(FileReadError::Ended(how)) => return Err(Trouble::All(how)),
             }
         }
         Ok(())
@@ -224,15 +253,16 @@ pub async fn serve(
     transfer: Arc<Transfer>,
 ) {
     tx.go_last();
+    let files = files.for_a_channel();
     let how = tokio::select! {
         how = transfer.wait() => how,
         how = answer(&files, &mut tx, rx, &transfer) => how,
     };
     transfer.end(how);
-    if transfer.ended() == Some(TransferEnd::Cancelled) {
-        tx.cancel();
-    } else {
+    if transfer.ended() == Some(TransferEnd::Finished) {
         let _ = tx.finish();
+    } else {
+        tx.cancel();
     }
 }
 
@@ -288,7 +318,7 @@ async fn reply(
                 }
                 _ => return Err(TransferEnd::Broken),
             },
-            message = reading.next() => message,
+            step = reading.next() => step?,
         };
         tx.send(&message).await.map_err(|e| TransferEnd::of(&e))?;
         let before = |entry: usize| files.manifest.bytes_before(entry);
@@ -325,7 +355,7 @@ async fn send_list(files: &OfferedFiles, tx: &mut TransferSender) -> Result<(), 
 
 /// The thread that reads files for one channel, at most one at a time.
 #[derive(Default)]
-struct Reading(Option<(mpsc::Receiver<TransferMessage>, JoinHandle<()>)>);
+struct Reading(Option<(mpsc::Receiver<Step>, JoinHandle<()>)>);
 
 impl Reading {
     /// Reads from another place on.
@@ -351,11 +381,11 @@ impl Reading {
     }
 
     /// The next message; waits for good when there is nothing to read.
-    async fn next(&mut self) -> TransferMessage {
+    async fn next(&mut self) -> Step {
         if let Some((blocks, _)) = &mut self.0
-            && let Some(message) = blocks.recv().await
+            && let Some(step) = blocks.recv().await
         {
-            return message;
+            return step;
         }
         std::future::pending().await
     }

@@ -72,11 +72,11 @@ fn files_on(device: &Device) -> ClipboardFiles {
     wait_for(|| device.input().clipboard.paste_files())
 }
 
-/// Waits until the files on `device`'s clipboard are on its own disk.
+/// Waits until the files on `device`'s clipboard have been fetched to it.
 fn files_here(device: &Device) -> Vec<std::path::PathBuf> {
     wait_for(|| match device.input().clipboard.paste_files()? {
-        ClipboardFiles::Here(paths) => Some(paths),
-        ClipboardFiles::Away(_) => None,
+        ClipboardFiles::Fetched(paths) => Some(paths),
+        _ => None,
     })
 }
 
@@ -84,7 +84,7 @@ fn files_here(device: &Device) -> Vec<std::path::PathBuf> {
 fn paste(files: &ClipboardFiles) -> Result<Vec<(String, Vec<u8>)>, VirtualReadError> {
     let mut got = Vec::new();
     match files {
-        ClipboardFiles::Here(paths) => {
+        ClipboardFiles::Here(paths) | ClipboardFiles::Fetched(paths) => {
             for root in paths {
                 let above = root.parent().unwrap();
                 let mut todo = vec![root.clone()];
@@ -159,12 +159,12 @@ fn a_small_copy_becomes_real_files() {
     let (a, b) = input_room();
     let copied = Copied::small("files-small");
     copied.copy_on(&a);
+    let own = Copied::new("files-own", &[("mine.txt", 7)]);
+    own.copy_on(&b);
+    let_it_settle();
     start_session(&a, &b);
     let paths = files_here(&b);
-    assert_eq!(
-        paste(&ClipboardFiles::Here(paths.clone())).unwrap(),
-        copied.contents
-    );
+    assert_eq!(paste(&files_on(&b)).unwrap(), copied.contents);
     assert!(
         paths.iter().all(|p| !p.starts_with(&copied.dir.0)),
         "{paths:?}"
@@ -175,10 +175,11 @@ fn a_small_copy_becomes_real_files() {
     let there = paths[0].parent().unwrap();
     assert_eq!(date(&there.join(&file)), date(&copied.dir.0.join(&file)));
 
-    // They were the visitor's.
+    // They were the visitor's; `b`'s user has their own.
     go_home(&a, &b);
-    wait_for(|| b.input().clipboard.paste_files().is_none().then_some(()));
+    wait_for(|| (paste(&files_on(&b)).unwrap() == own.contents).then_some(()));
     start_session(&a, &b);
+    wait_for(|| (paste(&files_on(&b)).unwrap() == copied.contents).then_some(()));
     assert_eq!(files_here(&b), paths);
     let Device {
         core, events, _dir, ..
@@ -237,34 +238,45 @@ fn files_copied_over_there_come_home() {
     assert!(a.input().clipboard.paste_files().is_none());
 }
 
-/// A paste goes on when something else is copied meanwhile. The old files
-/// cannot be pasted again.
+/// A paste goes on when something else is copied meanwhile, and when whoever
+/// started it leaves. Files that were replaced cannot be pasted again.
 #[test]
-fn a_paste_outlives_the_copy_it_came_from() {
+fn a_paste_outlives_the_copy_and_the_visit() {
     let (a, b) = input_room();
-    let copied = Copied::small("files-outlive").with_large();
-    copied.copy_on(&a);
-    start_session(&a, &b);
-    let files = files_on(&b);
-    let ClipboardFiles::Away(away) = &files else {
-        panic!("fetched before anyone pasted");
-    };
-    let list = away.list();
-    let first = list.iter().position(|f| f.size == LARGE).unwrap();
-    let mut buf = vec![0; 1 << 20];
-    for (n, about) in list.iter().enumerate().skip(first).filter(|(_, f)| !f.dir) {
-        let mut file = away.open(n).unwrap();
-        let mut at = 0;
-        while at < about.size {
-            at += file.read(at, &mut buf).unwrap() as u64;
-            if n == first && b.input().clipboard.paste_files().is_some() {
-                copies(&a, ClipboardFormat::Text, b"next");
-                wait_paste(&b, ClipboardFormat::Text, b"next");
+    for replaced in [true, false] {
+        let copied = Copied::small("files-outlive").with_large();
+        copied.copy_on(&a);
+        start_session(&a, &b);
+        let files = wait_for(|| {
+            let files = b.input().clipboard.paste_files()?;
+            matches!(files, ClipboardFiles::Away(_)).then_some(files)
+        });
+        let ClipboardFiles::Away(away) = &files else {
+            unreachable!();
+        };
+        let list = away.list();
+        let first = list.iter().position(|f| f.size == LARGE).unwrap();
+        let mut buf = vec![0; 1 << 20];
+        for (n, about) in list.iter().enumerate().skip(first).filter(|(_, f)| !f.dir) {
+            let mut file = away.open(n).unwrap();
+            let mut at = 0;
+            while at < about.size {
+                let interrupt = n == first && at == 0;
+                at += file.read(at, &mut buf).unwrap() as u64;
+                if interrupt && replaced {
+                    copies(&a, ClipboardFormat::Text, b"next");
+                    wait_paste(&b, ClipboardFormat::Text, b"next");
+                } else if interrupt {
+                    go_home(&a, &b);
+                }
             }
         }
+        wait_for(|| b.input().clipboard.paste_files().is_none().then_some(()));
+        if replaced {
+            assert_eq!(paste(&files), Err(VirtualReadError::Ended));
+            go_home(&a, &b);
+        }
     }
-    assert!(b.input().clipboard.paste_files().is_none());
-    assert_eq!(paste(&files), Err(VirtualReadError::Ended));
 }
 
 /// The switch for files works on either side, and text still goes along. So
@@ -329,7 +341,7 @@ fn files_travel_on_to_a_third_pc() {
         let files = if large {
             files_on(&c)
         } else {
-            ClipboardFiles::Here(files_here(&c))
+            ClipboardFiles::Fetched(files_here(&c))
         };
         let mut got = paste(&files).unwrap();
         got.retain(|(path, _)| path != "large.bin");
@@ -387,4 +399,100 @@ fn the_files_go_when_their_pc_leaves_the_room() {
     go_home(&a, &b);
     b.send(Command::LeaveRoom);
     wait_for(|| a.input().clipboard.paste_files().is_none().then_some(()));
+}
+
+/// Files that pass through a third PC stop there too, at once, whoever stops
+/// them. It shows only the transfer it sends.
+#[test]
+fn files_that_pass_through_can_be_stopped() {
+    let (a, b, c) = three_in_a_row();
+    let copied = Copied::small("files-through").with_large();
+    visit(&a, &b);
+    copied.copy_on(&b);
+    files_on(&a);
+    a.send(Command::SimulateCrossing {
+        target: c.id(),
+        entry: PxPoint { x: 3900, y: 100 },
+        at: PxPoint { x: 1900, y: 100 },
+    });
+    let ClipboardFiles::Away(files) = files_on(&c) else {
+        panic!("fetched before anyone pasted");
+    };
+    let large = files.list().iter().position(|f| f.size == LARGE).unwrap();
+    for stops in [&c, &a, &b] {
+        let mut file = files.open(large).unwrap();
+        let mut at = file.read(0, &mut [0; 1000]).unwrap() as u64;
+        let running = |t: &TransferInfo| t.state == TransferState::Running;
+        let ids = [&a, &b, &c].map(|device| {
+            let shown = wait_for(|| {
+                let shown: Vec<_> = transfers(device).into_iter().filter(running).collect();
+                (!shown.is_empty()).then_some(shown)
+            });
+            assert_eq!(shown.len(), 1, "{shown:?}");
+            shown[0].id
+        });
+        let which = [&a, &b, &c].iter().position(|d| d.id() == stops.id());
+        stops.send(Command::CancelTransfer(ids[which.unwrap()]));
+        while let Ok(got) = file.read(at, &mut [0; 100_000]) {
+            assert!(got > 0, "all of it came");
+            at += got as u64;
+        }
+        for (device, id) in [&a, &b, &c].into_iter().zip(ids) {
+            device.wait(|s| {
+                let mut all = s.transfers.iter();
+                !all.any(|t| t.id == id && t.state == TransferState::Running)
+            });
+        }
+        drop(file);
+        assert_eq!(files.open(large + 1).err(), Some(VirtualReadError::Ended));
+    }
+}
+
+/// A fetched copy stays on disk for as long as someone can paste it, however
+/// many come after it. The others go.
+#[test]
+fn fetched_copies_stay_while_they_can_be_pasted() {
+    let (a, b) = input_room();
+    let first = Copied::new("files-first", &[("first.txt", 100)]);
+    visit(&a, &b);
+    first.copy_on(&b);
+    let paths = files_here(&a);
+    go_home(&a, &b);
+    // What is copied there from now on is not `a`'s any more.
+    b.clock.advance(Duration::from_secs(4));
+    for n in 0..6 {
+        let next = Copied::new("files-next", &[("next.txt", 200 + n)]);
+        next.copy_on(&b);
+        cross_back(&b, &a);
+        wait_for(|| (paste(&files_on(&a)).ok()? == next.contents).then_some(()));
+        files_here(&a);
+        b.input()
+            .capture
+            .push_event(yoink_platform::CaptureEvent::PanicHotkey);
+        b.wait(|s| s.control == ControlState::Local);
+        a.wait(|s| s.control == ControlState::Local);
+    }
+    wait_for(|| (files_here(&a) == paths).then_some(()));
+    assert_eq!(paste(&files_on(&a)).unwrap(), first.contents);
+    let copies = fs::read_dir(a._dir.app_paths().files_cache()).unwrap();
+    assert!(copies.count() <= 5);
+}
+
+/// The other PC is gone, or has started anew and knows nothing of the copy:
+/// the paste ends, and the user is told why.
+#[test]
+fn a_paste_that_gets_nothing_is_reported() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-vain").with_large();
+    visit(&a, &b);
+    copied.copy_on(&b);
+    let files = files_on(&a);
+    go_home(&a, &b);
+    drop(b);
+    a.wait(|s| s.roster.iter().any(|m| !m.online));
+    assert_eq!(paste(&files), Err(VirtualReadError::Ended));
+    a.wait(|s| {
+        let mut all = s.transfers.iter();
+        all.any(|t| t.done == 0 && t.state == TransferState::Ended(TransferEnd::LinkLost))
+    });
 }
