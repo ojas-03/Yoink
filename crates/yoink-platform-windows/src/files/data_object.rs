@@ -2,7 +2,10 @@
 //! 0003): a list of names and, for every file, a stream.
 //!
 //! File Explorer calls all of this on threads of its own choice. `Read`
-//! waits there until the contents arrive, so nothing else waits with it.
+//! waits there until the contents arrive, so nothing else waits with it. A
+//! folder window pastes on a thread of its own only if the data object
+//! allows it; otherwise it could not be used until all is there (measured,
+//! ADR 0018).
 
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
@@ -15,7 +18,7 @@ use windows::Win32::Foundation::{
     STG_E_INVALIDFUNCTION,
 };
 use windows::Win32::System::Com::{
-    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IDataObject, IDataObject_Impl,
+    DATADIR_GET, DVASPECT_CONTENT, FORMATETC, IAdviseSink, IBindCtx, IDataObject, IDataObject_Impl,
     IEnumFORMATETC, IEnumSTATDATA, ISequentialStream_Impl, IStream, IStream_Impl, LOCKTYPE,
     STATFLAG, STATSTG, STGC, STGMEDIUM, STGMEDIUM_0, STGTY_STREAM, STREAM_SEEK, STREAM_SEEK_CUR,
     STREAM_SEEK_END, STREAM_SEEK_SET, TYMED, TYMED_HGLOBAL, TYMED_ISTREAM,
@@ -24,7 +27,10 @@ use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalUnlock,
 };
-use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, SHCreateStdEnumFmtEtc};
+use windows::Win32::UI::Shell::{
+    CFSTR_FILECONTENTS, CFSTR_FILEDESCRIPTORW, IDataObjectAsyncCapability,
+    IDataObjectAsyncCapability_Impl, SHCreateStdEnumFmtEtc,
+};
 use windows_core::{BOOL, Error, HRESULT, Ref, Result, implement};
 use yoink_platform::{VirtualFile, VirtualFiles, VirtualRead, VirtualReadError};
 
@@ -55,6 +61,7 @@ pub fn data_object(files: Arc<dyn VirtualFiles>, blocks: Arc<Vec<(u32, Vec<u8>)>
         names,
         contents,
         blocks,
+        pasting: Mutex::new(0),
     }
     .into()
 }
@@ -82,7 +89,7 @@ fn block(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<HGLOBAL> {
     }
 }
 
-#[implement(IDataObject)]
+#[implement(IDataObject, IDataObjectAsyncCapability)]
 struct PasteData {
     files: Arc<dyn VirtualFiles>,
     list: Vec<VirtualFile>,
@@ -90,9 +97,15 @@ struct PasteData {
     names: u32,
     contents: u32,
     blocks: Arc<Vec<(u32, Vec<u8>)>>,
+    /// Pastes under way whose programs say when they are done.
+    pasting: Mutex<usize>,
 }
 
 impl PasteData {
+    fn pasting(&self) -> MutexGuard<'_, usize> {
+        self.pasting.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// What comes as a memory block in `format`.
     fn block(&self, format: u32) -> Option<Result<HGLOBAL>> {
         if format == self.names {
@@ -207,6 +220,40 @@ impl IDataObject_Impl for PasteData_Impl {
 
     fn EnumDAdvise(&self) -> Result<IEnumSTATDATA> {
         Err(OLE_E_ADVISENOTSUPPORTED.into())
+    }
+}
+
+#[allow(non_snake_case, reason = "named by COM")]
+impl IDataObjectAsyncCapability_Impl for PasteData_Impl {
+    fn SetAsyncMode(&self, _: BOOL) -> Result<()> {
+        Ok(())
+    }
+
+    fn GetAsyncMode(&self) -> Result<BOOL> {
+        Ok(true.into())
+    }
+
+    fn StartOperation(&self, _: Ref<'_, IBindCtx>) -> Result<()> {
+        guard(|| {
+            *self.pasting() += 1;
+            self.files.set_pasting(true);
+            Ok(())
+        })
+    }
+
+    fn InOperation(&self) -> Result<BOOL> {
+        Ok((*self.pasting() > 0).into())
+    }
+
+    fn EndOperation(&self, _: HRESULT, _: Ref<'_, IBindCtx>, _: u32) -> Result<()> {
+        guard(|| {
+            let mut pasting = self.pasting();
+            *pasting = pasting.saturating_sub(1);
+            if *pasting == 0 {
+                self.files.set_pasting(false);
+            }
+            Ok(())
+        })
     }
 }
 
@@ -412,8 +459,11 @@ impl IStream_Impl for Contents_Impl {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use windows::Win32::System::Memory::GlobalSize;
     use windows::Win32::System::Ole::ReleaseStgMedium;
+    use windows_core::Interface;
 
     use super::*;
 
@@ -421,6 +471,7 @@ mod tests {
     struct Fake {
         files: Vec<(VirtualFile, Vec<u8>)>,
         fails: Option<(usize, u64, VirtualReadError)>,
+        pasting: AtomicBool,
     }
 
     struct FakeRead {
@@ -431,6 +482,10 @@ mod tests {
     impl VirtualFiles for Fake {
         fn list(&self) -> Vec<VirtualFile> {
             self.files.iter().map(|(file, _)| file.clone()).collect()
+        }
+
+        fn set_pasting(&self, now: bool) {
+            self.pasting.store(now, Ordering::SeqCst);
         }
 
         fn open(
@@ -467,7 +522,7 @@ mod tests {
         }
     }
 
-    fn fake(fails: Option<(usize, u64, VirtualReadError)>) -> IDataObject {
+    fn files(fails: Option<(usize, u64, VirtualReadError)>) -> Arc<Fake> {
         let file = |path: &str, size: usize, dir| {
             let about = VirtualFile {
                 path: path.to_owned(),
@@ -482,8 +537,16 @@ mod tests {
             file("d/a", 10_000, false),
             file("empty", 0, false),
         ];
+        Arc::new(Fake {
+            files,
+            fails,
+            pasting: AtomicBool::new(false),
+        })
+    }
+
+    fn offer(files: &Arc<Fake>) -> IDataObject {
         let blocks = Arc::new(vec![(EXTRA, vec![1, 2, 3, 4])]);
-        data_object(Arc::new(Fake { files, fails }), blocks)
+        data_object(files.clone(), blocks)
     }
 
     /// Any number in the range for registered formats.
@@ -540,7 +603,7 @@ mod tests {
 
     #[test]
     fn names_and_contents_are_there() {
-        let object = fake(None);
+        let object = offer(&files(None));
         // SAFETY: a static name.
         let names = unsafe { RegisterClipboardFormatW(CFSTR_FILEDESCRIPTORW) };
         assert_eq!(bytes_of(&object, names).unwrap().len(), list_size(3));
@@ -578,9 +641,36 @@ mod tests {
         assert!(listed.contains(&(names as u16)) && listed.contains(&(EXTRA as u16)));
     }
 
+    /// Lets a folder window stay usable, and says when a paste is over.
+    #[test]
+    fn a_program_may_paste_on_a_thread_of_its_own() {
+        let files = files(None);
+        let object: IDataObjectAsyncCapability = offer(&files).cast().unwrap();
+        let pasting = || {
+            // SAFETY: a plain call on a live object.
+            let told = unsafe { object.InOperation() }.unwrap().as_bool();
+            assert_eq!(files.pasting.load(Ordering::SeqCst), told);
+            told
+        };
+        // SAFETY: as above.
+        unsafe {
+            assert!(object.GetAsyncMode().unwrap().as_bool());
+            assert!(!pasting());
+            object.StartOperation(None).unwrap();
+            object.StartOperation(None).unwrap();
+            object.EndOperation(S_OK, None, 1).unwrap();
+            assert!(pasting());
+            // One too many does no harm.
+            for _ in 0..2 {
+                object.EndOperation(S_OK, None, 1).unwrap();
+                assert!(!pasting());
+            }
+        }
+    }
+
     #[test]
     fn a_stream_can_be_moved_around_in_and_copied() {
-        let object = fake(None);
+        let object = offer(&files(None));
         let first = stream(&object, 1).unwrap();
         // SAFETY: plain calls on a live stream.
         unsafe {
@@ -605,7 +695,7 @@ mod tests {
     #[test]
     fn a_failed_file_and_an_ended_paste_differ() {
         for why in [VirtualReadError::File, VirtualReadError::Ended] {
-            let object = fake(Some((1, 5_000, why)));
+            let object = offer(&files(Some((1, 5_000, why))));
             let file = stream(&object, 1).unwrap();
             // What came before is not lost, and it stays failed.
             assert!(read(&file, 8_000).unwrap().len() >= 5_000);
@@ -614,10 +704,10 @@ mod tests {
             }
             assert_eq!(read(&stream(&object, 2).unwrap(), 10).unwrap(), []);
         }
-        let object = fake(Some((1, u64::MAX, VirtualReadError::File)));
+        let object = offer(&files(Some((1, u64::MAX, VirtualReadError::File))));
         let file = stream(&object, 1).unwrap();
         assert_eq!(read(&file, 10).unwrap_err().code(), CANCELLED);
-        let object = fake(Some((1, u64::MAX, VirtualReadError::Ended)));
+        let object = offer(&files(Some((1, u64::MAX, VirtualReadError::Ended))));
         assert_eq!(stream(&object, 1).unwrap_err().code(), CANCELLED);
     }
 }

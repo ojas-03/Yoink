@@ -44,9 +44,16 @@ type Dial = Arc<dyn Fn(LaneTask) + Send + Sync>;
 pub struct RemoteFiles {
     manifest: Arc<Manifest>,
     dial: Dial,
-    /// Channels between two files of their pastes, and those that ended
-    /// before their paste knew.
-    idle: Mutex<Vec<Lane>>,
+    idle: Mutex<Idle>,
+}
+
+/// What is known of pastes that are between two files.
+#[derive(Default)]
+struct Idle {
+    /// Their channels, and those that ended before their paste knew.
+    lanes: Vec<Lane>,
+    /// Programs that say when they are done are pasting.
+    pasting: bool,
 }
 
 impl fmt::Debug for RemoteFiles {
@@ -102,13 +109,14 @@ impl RemoteFiles {
     }
 
     /// How the paste ended that would come to `entry` next, if it did not
-    /// come that far. It is told once.
+    /// come that far. Told once to programs that take that as the end, and
+    /// for every file to those that go on asking.
     fn ended_before(&self, entry: usize) -> Option<TransferEnd> {
         let mut idle = self.idle();
-        idle.retain(|lane| !lane.is_over());
+        idle.lanes.retain(|lane| !lane.is_over());
         // A paste that still runs and has come as far may be the one.
         let last = |ended: bool| {
-            let lanes = idle.iter().enumerate();
+            let lanes = idle.lanes.iter().enumerate();
             lanes
                 .filter(|(_, lane)| lane.last < entry && lane.transfer.ended().is_some() == ended)
                 .max_by_key(|(_, lane)| lane.last)
@@ -118,14 +126,31 @@ impl RemoteFiles {
         if last(false).is_some_and(|(_, running)| running >= at) {
             return None;
         }
-        idle.swap_remove(n).transfer.ended()
+        let how = idle.lanes[n].transfer.ended();
+        if idle.pasting {
+            idle.lanes[n].last = entry;
+        } else {
+            idle.lanes.swap_remove(n);
+        }
+        how
+    }
+
+    /// Whether programs that say when they are done are pasting. When none is
+    /// any more, nobody comes for the next file, and nobody has to be told
+    /// how a paste ended.
+    pub fn set_pasting(&self, now: bool) {
+        let mut idle = self.idle();
+        idle.pasting = now;
+        if !now {
+            idle.lanes.clear();
+        }
     }
 
     /// Frees what pastes that have ended between two files still hold.
     pub fn tidy(&self) {
         let mut idle = self.idle();
-        idle.retain(|lane| !lane.is_over());
-        for lane in idle.iter_mut() {
+        idle.lanes.retain(|lane| !lane.is_over());
+        for lane in &mut idle.lanes {
             if lane.transfer.ended().is_some() {
                 lane.blocks.close();
                 while lane.blocks.try_recv().is_ok() {}
@@ -134,22 +159,21 @@ impl RemoteFiles {
         }
     }
 
-    fn idle(&self) -> MutexGuard<'_, Vec<Lane>> {
+    fn idle(&self) -> MutexGuard<'_, Idle> {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The channel of the paste that comes to `entry` now, or a new one.
     fn lane(&self, entry: usize) -> Lane {
-        let mut idle = self.idle();
+        let lanes = &mut self.idle().lanes;
         // A paste goes forwards. It may leave files out, or try the last one
         // again. Anything else is another paste.
-        let mine = (0..idle.len())
-            .filter(|n| idle[*n].last <= entry && idle[*n].transfer.ended().is_none())
-            .max_by_key(|n| idle[*n].last);
+        let mine = (0..lanes.len())
+            .filter(|n| lanes[*n].last <= entry && lanes[*n].transfer.ended().is_none())
+            .max_by_key(|n| lanes[*n].last);
         if let Some(n) = mine {
-            return idle.swap_remove(n);
+            return lanes.swap_remove(n);
         }
-        drop(idle);
         let (asks, asked) = mpsc::channel(ASKS);
         let (arrived, blocks) = mpsc::channel(WAITING);
         let transfer = Arc::new(Transfer::default());
@@ -329,7 +353,7 @@ impl Drop for RemoteFile {
         if let Some(lane) = self.lane.take()
             && !lane.is_over()
         {
-            self.files.idle().push(lane);
+            self.files.idle().lanes.push(lane);
         }
     }
 }
