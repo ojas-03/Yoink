@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::time::Instant;
 
+use yoink_layout::PxPoint;
 use yoink_platform::{CaptureEvent, CaptureMode, Hotkey};
 
 use super::hotkey;
@@ -110,6 +111,31 @@ pub const fn is_made_up(scan_code: u32) -> bool {
     scan_code & 0x200 != 0
 }
 
+/// Shorter jumps are not watched: a late report does little harm there,
+/// and a quick hand could cover the distance itself.
+const JUMP_MIN_PX: i64 = 200;
+/// A report from before a jump turns up within this time.
+const JUMP_LATE_MS: u64 = 100;
+/// After this long, one report from the new place ends the watch.
+const JUMP_SETTLED_MS: u64 = 8;
+
+/// The distance between two points along the longer axis.
+fn apart(a: PxPoint, b: PxPoint) -> i64 {
+    let along = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs();
+    along(a.x, b.x).max(along(a.y, b.y))
+}
+
+const fn pack_point(p: PxPoint) -> u64 {
+    (p.x as u32 as u64) << 32 | p.y as u32 as u64
+}
+
+const fn unpack_point(packed: u64) -> PxPoint {
+    PxPoint {
+        x: (packed >> 32) as u32 as i32,
+        y: packed as u32 as i32,
+    }
+}
+
 /// The state the callbacks read and the owner writes. All fields are
 /// atomics; methods never lock, allocate or block.
 #[derive(Debug)]
@@ -139,6 +165,11 @@ pub struct SharedState {
     probe_mouse_seen: AtomicBool,
     /// The keyboard callback consumed its probe event.
     probe_key_seen: AtomicBool,
+    /// The cursor's last long jump on Yoink's order: from, to (packed)
+    /// and when, `0` once it has settled.
+    jump_from: AtomicU64,
+    jump_to: AtomicU64,
+    jump_ms: AtomicU64,
 }
 
 impl SharedState {
@@ -154,7 +185,46 @@ impl SharedState {
             hotkey_latch: AtomicU16::new(0),
             probe_mouse_seen: AtomicBool::new(false),
             probe_key_seen: AtomicBool::new(false),
+            jump_from: AtomicU64::new(0),
+            jump_to: AtomicU64::new(0),
+            jump_ms: AtomicU64::new(0),
         }
+    }
+
+    /// Yoink is about to move the cursor from one place to another.
+    pub fn note_jump(&self, from: PxPoint, to: PxPoint, now_ms: u64) {
+        if apart(from, to) >= JUMP_MIN_PX {
+            self.jump_from.store(pack_point(from), Ordering::Relaxed);
+            self.jump_to.store(pack_point(to), Ordering::Relaxed);
+            self.jump_ms.store(now_ms.max(1), Ordering::Release);
+        }
+    }
+
+    /// Whether a mouse move to `at` was worked out before the last jump.
+    ///
+    /// Windows adds a movement to the cursor's position first and asks
+    /// the hook afterwards. When Yoink moves the cursor in between, that
+    /// report still tells the old place and, let through, takes the
+    /// cursor back there.
+    pub fn predates_jump(&self, at: PxPoint, now_ms: u64) -> bool {
+        let jumped = self.jump_ms.load(Ordering::Acquire);
+        if jumped == 0 {
+            return false;
+        }
+        let from = unpack_point(self.jump_from.load(Ordering::Relaxed));
+        let to = unpack_point(self.jump_to.load(Ordering::Relaxed));
+        let age = now_ms.saturating_sub(jumped);
+        if age <= JUMP_LATE_MS && apart(at, from) < apart(at, to) {
+            return true;
+        }
+        if age >= JUMP_SETTLED_MS {
+            // Reports come from the new place now: the user may go
+            // anywhere, however fast.
+            let _ = self
+                .jump_ms
+                .compare_exchange(jumped, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+        false
     }
 
     /// Whether the callbacks currently swallow (I1 checks freshness on
@@ -374,6 +444,41 @@ mod tests {
         for scan in [0x1D, 0x38, 0x2A, 0x36, 0x1E] {
             assert!(!is_made_up(scan), "{scan:#x}");
         }
+    }
+
+    fn at(x: i32, y: i32) -> PxPoint {
+        PxPoint { x, y }
+    }
+
+    /// Coming home: parked in the middle, put to the right edge, and one
+    /// movement was already on its way (measured: the cursor stayed in the
+    /// middle after 3 to 13 of 100 crossings).
+    #[test]
+    fn a_move_from_before_a_jump_does_not_undo_it() {
+        let state = SharedState::new();
+        assert!(!state.predates_jump(at(1280, 764), 500));
+        state.note_jump(at(1280, 764), at(2559, 800), 1_000);
+        assert!(state.predates_jump(at(1272, 764), 1_000));
+        // The jump's own report, then the hand going on, and still a late
+        // one.
+        assert!(!state.predates_jump(at(2559, 800), 1_001));
+        assert!(state.predates_jump(at(1264, 764), 1_002));
+        assert!(!state.predates_jump(at(2540, 801), 1_004));
+        // Settled: the hand may race back to the middle.
+        assert!(!state.predates_jump(at(2400, 801), 1_010));
+        assert!(!state.predates_jump(at(1300, 770), 1_030));
+    }
+
+    #[test]
+    fn a_jump_is_watched_for_a_moment_only() {
+        let state = SharedState::new();
+        // Negative coordinates: a monitor to the left of the primary one.
+        state.note_jump(at(-1500, -20), at(1919, 500), 1_000);
+        assert!(state.predates_jump(at(-1490, -25), 1_100));
+        assert!(!state.predates_jump(at(-1490, -25), 1_101));
+        // Too short to matter.
+        state.note_jump(at(100, 100), at(180, 100), 2_000);
+        assert!(!state.predates_jump(at(101, 100), 2_000));
     }
 
     #[test]

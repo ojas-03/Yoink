@@ -2316,15 +2316,18 @@ impl ControlMachine {
     }
 
     /// The restore actions for returning to `Local` from `Remote`:
-    /// capture back to `Observe`, cursor at `exit`, and the mirrored
-    /// local held set released (§1.11). ADR 0013: while an in-leg lives
+    /// cursor at `exit`, capture back to `Observe`, and the mirrored
+    /// local held set released (§1.11). In that order: a movement let
+    /// through before the cursor is in place takes it back to where it
+    /// was parked. ADR 0013: while an in-leg lives
     /// the cursor is its sprite's anchor — no `ShowCursorAt` re-points
     /// it, it stays where it is.
     fn restore_actions(&mut self, exit: PxPoint) -> Vec<ControlAction> {
-        let mut actions = vec![ControlAction::SetCapture(CaptureMode::Observe)];
+        let mut actions = Vec::new();
         if self.controlled.is_empty() {
             actions.push(ControlAction::ShowCursorAt(exit));
         }
+        actions.push(ControlAction::SetCapture(CaptureMode::Observe));
         let held = std::mem::take(&mut self.local_pressed);
         if !held.keys.is_empty() || !held.buttons.is_empty() {
             actions.push(ControlAction::InjectLocal(held));
@@ -4079,15 +4082,11 @@ mod tests {
                 inbound: false,
             }
         );
+        // The cursor is in place before the hand moves it again.
+        let step = |wanted: ControlAction| actions.iter().position(|a| *a == wanted).unwrap();
         assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, ControlAction::SetCapture(CaptureMode::Observe)))
-        );
-        assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, ControlAction::ShowCursorAt(p) if *p == reentry))
+            step(ControlAction::ShowCursorAt(reentry))
+                < step(ControlAction::SetCapture(CaptureMode::Observe))
         );
         assert_eq!(m.phase(), ControlPhase::Local);
     }
