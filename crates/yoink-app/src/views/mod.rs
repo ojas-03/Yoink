@@ -212,7 +212,15 @@ impl YoinkView {
                     .border_l_4()
                     .border_color(color(edge))
                     .bg(color(theme::SURFACE_RAISED))
-                    .child(div().flex_1().text_sm().child(banner.text.clone()))
+                    // Without the zero minimum a long text runs past the
+                    // banner's end instead of wrapping.
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_sm()
+                            .child(banner.text.clone()),
+                    )
                     // Only a banner that stays up needs the button; the
                     // rest dismiss themselves (alpha finding).
                     .when(banner.dismissable, |row| {
