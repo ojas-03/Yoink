@@ -44,7 +44,7 @@ use windows::core::{PCWSTR, w};
 
 use yoink_platform::{GuestSprite, InputError, MapPlacement, RoomMap, TopologyOverlay};
 
-use super::canvas::{Area, Canvas, circle, polygon, round_rect, text_mask};
+use super::canvas::{Area, Canvas, TextMask, circle, polygon, round_rect, text_mask};
 
 /// The window class of the map and the cursors.
 const CLASS: PCWSTR = w!("Yoink.Overlay");
@@ -90,8 +90,10 @@ const ARROW: [(f32, f32); 7] = [
 ];
 /// Room around the arrow for its border and shadow.
 const SPRITE_PAD: f32 = 7.0;
-/// Where a cursor's name tag starts, seen from the arrow's tip.
+/// Where a cursor's name tag starts, seen from the arrow's tip, and how
+/// far from the tip it ends when it has to go to the left or above.
 const TAG_AT: (f32, f32) = (12.0, 18.0);
+const TAG_GAP: f32 = 3.0;
 const TAG_H: f32 = 21.0;
 /// Most name characters drawn; longer names are cut short.
 const NAME_MAX: usize = 24;
@@ -211,6 +213,8 @@ struct GuestWin {
     /// What it shows.
     sprite: GuestSprite,
     look: Look,
+    /// The name tag's width.
+    tag_w: f32,
 }
 
 /// What a cursor's drawing depends on besides its name and colour.
@@ -220,6 +224,70 @@ struct Look {
     /// The arrow is drawn. Not where the visitor moves the real cursor
     /// and that is no arrow at the moment, say over text.
     arrow: bool,
+    /// The name tag is left of the tip, or above it: there is no room at
+    /// its usual place, right and below.
+    left: bool,
+    above: bool,
+}
+
+impl Look {
+    fn scale(self) -> f32 {
+        self.dpi as f32 / 96.0
+    }
+
+    /// Where the arrow's tip is in the drawing.
+    fn tip(self, tag_w: f32) -> (f32, f32) {
+        let s = self.scale();
+        let pad = (SPRITE_PAD * s).round();
+        let beside = |there: bool, size: f32| {
+            if there {
+                (size + TAG_GAP * s).round()
+            } else {
+                0.0
+            }
+        };
+        (
+            pad + beside(self.left, tag_w),
+            pad + beside(self.above, TAG_H * s),
+        )
+    }
+
+    /// Where the name tag is in the drawing.
+    fn tag(self, tag_w: f32) -> Area {
+        let s = self.scale();
+        let (x, y) = self.tip(tag_w);
+        let h = TAG_H * s;
+        let x = if self.left {
+            x - TAG_GAP * s - tag_w
+        } else {
+            x + TAG_AT.0 * s
+        };
+        let y = if self.above {
+            y - TAG_GAP * s - h
+        } else {
+            y + TAG_AT.1 * s
+        };
+        (x, y, tag_w, h)
+    }
+}
+
+/// Whether the name tag of a cursor at `at` has to go to its left, and
+/// above it, to stay on `screen`.
+fn tag_side(at: POINT, tag_w: f32, scale: f32, screen: &RECT) -> (bool, bool) {
+    let right = at.x as f32 + TAG_AT.0 * scale + tag_w;
+    let bottom = at.y as f32 + (TAG_AT.1 + TAG_H) * scale;
+    (right > screen.right as f32, bottom > screen.bottom as f32)
+}
+
+/// A name as it is drawn, and the width of its tag.
+fn name_tag(name: &str, scale: f32) -> (TextMask, f32) {
+    let mut short: String = name.chars().take(NAME_MAX).collect();
+    if name.chars().count() > NAME_MAX {
+        short.push('…');
+    }
+    let label = text_mask(&short, (12.0 * scale).round() as i32);
+    let width = label.w as f32 + 18.0 * scale;
+    (label, width)
 }
 
 /// The overlay thread's state.
@@ -424,16 +492,28 @@ impl Painter {
             };
             // SAFETY: no preconditions; NEAREST always yields a monitor.
             let monitor = unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) };
-            let look = Look {
-                dpi: monitor_dpi(monitor),
-                arrow: !sprite.floor || real_cursor_is_arrow(),
-            };
-            let pad = (SPRITE_PAD * look.dpi as f32 / 96.0).round() as i32;
-            let (x, y) = (sprite.x - pad, sprite.y - pad);
+            let dpi = monitor_dpi(monitor);
+            let scale = dpi as f32 / 96.0;
             let known = self
                 .guests
                 .iter_mut()
                 .find(|guest| guest.sprite.device == sprite.device);
+            // Measuring text takes a while, and a moving cursor keeps its
+            // name.
+            let tag_w = known
+                .as_ref()
+                .filter(|guest| guest.look.dpi == dpi && guest.sprite.name == sprite.name)
+                .map_or_else(|| name_tag(&sprite.name, scale).1, |guest| guest.tag_w);
+            let (left, above) = screen_area(monitor)
+                .map_or((false, false), |screen| tag_side(at, tag_w, scale, &screen));
+            let look = Look {
+                dpi,
+                arrow: !sprite.floor || real_cursor_is_arrow(),
+                left,
+                above,
+            };
+            let tip = look.tip(tag_w);
+            let (x, y) = (sprite.x - tip.0 as i32, sprite.y - tip.1 as i32);
             match known {
                 Some(guest) => {
                     let same = guest.look == look
@@ -458,6 +538,7 @@ impl Painter {
                     }
                     guest.sprite = sprite;
                     guest.look = look;
+                    guest.tag_w = tag_w;
                 }
                 None => {
                     if let Ok(hwnd) = create_window() {
@@ -467,6 +548,7 @@ impl Painter {
                             hwnd: hwnd.0 as isize,
                             sprite,
                             look,
+                            tag_w,
                         });
                     }
                 }
@@ -507,6 +589,15 @@ fn real_cursor_is_arrow() -> bool {
 
 /// A monitor's work area (the screen minus the taskbar).
 fn work_area(monitor: HMONITOR) -> Option<RECT> {
+    monitor_info(monitor).map(|info| info.rcWork)
+}
+
+/// The whole of a monitor.
+fn screen_area(monitor: HMONITOR) -> Option<RECT> {
+    monitor_info(monitor).map(|info| info.rcMonitor)
+}
+
+fn monitor_info(monitor: HMONITOR) -> Option<MONITORINFO> {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -514,7 +605,7 @@ fn work_area(monitor: HMONITOR) -> Option<RECT> {
     // SAFETY: `info` is a live MONITORINFO whose `cbSize` is set.
     unsafe { GetMonitorInfoW(monitor, &mut info) }
         .as_bool()
-        .then_some(info.rcWork)
+        .then_some(info)
 }
 
 fn monitor_dpi(monitor: HMONITOR) -> u32 {
@@ -669,30 +760,21 @@ fn draw_cursor(canvas: &mut Canvas, map: &RoomMap, dpi: u32) {
 }
 
 /// Draws a visitor's cursor: a white arrow with a border in its colour
-/// and, at its lower right, a tab with its name.
+/// and a tab with its name, at its lower right where there is room.
 fn draw_guest(sprite: &GuestSprite, look: Look) -> Canvas {
-    let s = look.dpi as f32 / 96.0;
-    let mut name: String = sprite.name.chars().take(NAME_MAX).collect();
-    if sprite.name.chars().count() > NAME_MAX {
-        name.push('…');
-    }
-    let label = text_mask(&name, (12.0 * s).round() as i32);
+    let s = look.scale();
+    let (label, tag_w) = name_tag(&sprite.name, s);
     let pad = (SPRITE_PAD * s).round();
-    let tag = (
-        pad + TAG_AT.0 * s,
-        pad + TAG_AT.1 * s,
-        label.w as f32 + 18.0 * s,
-        TAG_H * s,
-    );
+    let (tip, tag) = (look.tip(tag_w), look.tag(tag_w));
     let mut canvas = Canvas::new(
-        (tag.0 + tag.2 + pad) as i32 + 1,
-        (tag.1 + tag.3 + pad) as i32 + 1,
+        ((tag.0 + tag.2).max(tip.0 + 16.0 * s) + pad) as i32 + 1,
+        ((tag.1 + tag.3).max(tip.1 + 26.0 * s) + pad) as i32 + 1,
     );
 
     if look.arrow {
-        let points = ARROW.map(|(x, y)| (pad + x * s, pad + y * s));
+        let points = ARROW.map(|(x, y)| (tip.0 + x * s, tip.1 + y * s));
         let shape = polygon(&points);
-        let area = (0.0, 0.0, pad + 16.0 * s, pad + 26.0 * s);
+        let area = (tip.0 - pad, tip.1 - pad, pad + 16.0 * s, pad + 26.0 * s);
         canvas.fill(area, 0, 0.35, 5.0 * s, |x, y| {
             shape(x, y - 1.2 * s) - 1.5 * s
         });
@@ -702,20 +784,20 @@ fn draw_guest(sprite: &GuestSprite, look: Look) -> Canvas {
 
     let below = (tag.0, tag.1 + 1.5 * s, tag.2, tag.3);
     canvas.fill(below, 0, 0.35, 5.0 * s, round_rect(below, 8.0 * s));
-    canvas.fill(tag, sprite.color, 1.0, 1.0, tab(tag, 8.0 * s, 2.5 * s));
+    let shape = tab(tag, 8.0 * s, 2.5 * s, look);
+    canvas.fill(tag, sprite.color, 1.0, 1.0, shape);
     let x = (tag.0 + 9.0 * s).round() as i32;
     let y = (tag.1 + (tag.3 - label.h as f32) / 2.0).round() as i32;
     canvas.text(&label, x, y, ink_on(sprite.color));
     canvas
 }
 
-/// A rounded rectangle whose top-left corner, the one at the cursor, is
-/// nearly square.
-fn tab(area: Area, radius: f32, corner: f32) -> impl Fn(f32, f32) -> f32 {
+/// A rounded rectangle whose corner at the cursor is nearly square.
+fn tab(area: Area, radius: f32, corner: f32, look: Look) -> impl Fn(f32, f32) -> f32 {
     let (x, y, w, h) = area;
     let (round, sharp) = (round_rect(area, radius), round_rect(area, corner));
     move |px, py| {
-        if px < x + w / 2.0 && py < y + h / 2.0 {
+        if (px < x + w / 2.0) != look.left && (py < y + h / 2.0) != look.above {
             sharp(px, py)
         } else {
             round(px, py)
@@ -871,6 +953,8 @@ mod tests {
         let arrow = Look {
             dpi: 96,
             arrow: true,
+            left: false,
+            above: false,
         };
         let canvas = draw_guest(&sprite(0, false), arrow);
         let pad = SPRITE_PAD as i32;
@@ -887,6 +971,58 @@ mod tests {
         assert_eq!(tab_only.at(pad + 3, pad + 8) >> 24, 0);
         assert_eq!(tab_only.at(pad + 17, pad + 28), 0xFF2F_7BFF);
         assert_eq!((ink_on(0xFEBC2E), ink_on(0x2F7BFF)), (0x14161B, WHITE));
+
+        // With the tab on another side the arrow stays as it is.
+        let tag_w = name_tag("DELTAX", 1.0).1;
+        for (left, above) in [(true, false), (false, true), (true, true)] {
+            let look = Look {
+                left,
+                above,
+                ..arrow
+            };
+            let canvas = draw_guest(&sprite(0, false), look);
+            let (tip, tag) = (look.tip(tag_w), look.tag(tag_w));
+            let at = |x: f32, y: f32| canvas.at(x as i32, y as i32);
+            assert_eq!(at(tip.0 + 3.0, tip.1 + 8.0), 0xFFFF_FFFF);
+            assert_eq!(at(tip.0 - 1.0, tip.1 + 8.0), 0xFF2F_7BFF);
+            assert_eq!(at(tag.0 + 4.0, tag.1 + tag.3 / 2.0), 0xFF2F_7BFF);
+        }
+    }
+
+    /// Near the right or the bottom edge the name goes to the other side
+    /// of the arrow, so it can be read everywhere.
+    #[test]
+    fn a_visitors_name_stays_on_the_screen() {
+        // A monitor to the left of the primary one.
+        let screen = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        for scale in [1.0, 1.5] {
+            let (_, tag_w) = name_tag("OJAS_PREDATOR", scale);
+            for (x, y, sides) in [
+                (-1000, 500, (false, false)),
+                (-1920, 0, (false, false)),
+                (-2, 500, (true, false)),
+                (-1000, 1079, (false, true)),
+                (-1, 1079, (true, true)),
+            ] {
+                let (left, above) = tag_side(POINT { x, y }, tag_w, scale, &screen);
+                assert_eq!((left, above), sides, "at {x}, {y}");
+                let look = Look {
+                    dpi: (96.0 * scale) as u32,
+                    arrow: true,
+                    left,
+                    above,
+                };
+                let (tip, tag) = (look.tip(tag_w), look.tag(tag_w));
+                let (l, t) = (x as f32 + tag.0 - tip.0, y as f32 + tag.1 - tip.1);
+                assert!(l >= -1920.0 && l + tag.2 <= 0.0, "at {x}, {y}: {l}");
+                assert!(t >= 0.0 && t + tag.3 <= 1080.0, "at {x}, {y}: {t}");
+            }
+        }
     }
 
     #[test]
