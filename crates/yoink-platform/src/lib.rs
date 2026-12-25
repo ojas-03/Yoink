@@ -7,6 +7,7 @@
 
 pub mod clipboard;
 pub mod displays;
+pub mod find_files;
 pub mod found_files;
 pub mod image_files;
 pub mod input;
@@ -22,6 +23,7 @@ pub use clipboard::{
 pub use displays::{
     Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,
 };
+pub use find_files::find_files;
 pub use found_files::{FindFilesError, FoundFile, FoundFiles, file_time};
 pub use image_files::{
     ImageFile, MAX_IMAGE_FILES, decode_image_files, encode_image_files, is_image_name,

@@ -42,7 +42,8 @@ type Dial = Box<dyn Fn(LaneTask) + Send + Sync>;
 pub struct RemoteFiles {
     manifest: Manifest,
     dial: Dial,
-    /// Channels between two files of their pastes.
+    /// Channels between two files of their pastes, and those that ended
+    /// before their paste knew.
     idle: Mutex<Vec<Lane>>,
 }
 
@@ -70,16 +71,38 @@ impl RemoteFiles {
         &self.manifest
     }
 
-    /// The file at `entry` of the list, or `None` for a folder. Nothing
-    /// moves before it is read.
-    pub fn open(self: &Arc<Self>, entry: usize) -> Option<RemoteFile> {
-        let file = self.manifest.entries().get(entry).filter(|e| !e.dir)?;
-        Some(RemoteFile {
-            size: file.size,
+    /// The file at `entry` of the list; a folder reads as an empty one.
+    /// Nothing moves before it is read. Fails when the paste that comes to
+    /// this file has been cancelled or broke off.
+    pub fn open(self: &Arc<Self>, entry: usize) -> Result<RemoteFile, TransferEnd> {
+        if let Some(how) = self.ended_before(entry) {
+            return Err(how);
+        }
+        Ok(RemoteFile {
+            size: self.manifest.entries().get(entry).map_or(0, |e| e.size),
             files: Arc::clone(self),
             entry,
             lane: None,
         })
+    }
+
+    /// How the paste ended that would come to `entry` next, if it did not
+    /// come that far. It is told once.
+    fn ended_before(&self, entry: usize) -> Option<TransferEnd> {
+        let mut idle = self.idle();
+        // A paste that still runs and has come as far may be the one.
+        let last = |ended: bool| {
+            let lanes = idle.iter().enumerate();
+            lanes
+                .filter(|(_, lane)| lane.last < entry && lane.transfer.ended().is_some() == ended)
+                .max_by_key(|(_, lane)| lane.last)
+                .map(|(n, lane)| (n, lane.last))
+        };
+        let (n, at) = last(true)?;
+        if last(false).is_some_and(|(_, running)| running >= at) {
+            return None;
+        }
+        idle.swap_remove(n).transfer.ended()
     }
 
     /// Ends pastes that have not read anything for `age`. A program that
@@ -95,21 +118,10 @@ impl RemoteFiles {
     /// The channel of the paste that comes to `entry` now, or a new one.
     fn lane(&self, entry: usize) -> Lane {
         let mut idle = self.idle();
-        // One that was cancelled between two files stays: its paste goes on
-        // asking until it is told.
-        idle.retain(|lane| {
-            matches!(
-                lane.transfer.ended(),
-                None | Some(TransferEnd::Cancelled | TransferEnd::EndedThere)
-            )
-        });
         // A paste goes forwards. It may leave files out, or try the last one
         // again. Anything else is another paste.
         let mine = (0..idle.len())
-            .filter(|n| {
-                let lane = &idle[*n];
-                lane.last < entry || (lane.last == entry && lane.transfer.ended().is_none())
-            })
+            .filter(|n| idle[*n].last <= entry && idle[*n].transfer.ended().is_none())
             .max_by_key(|n| idle[*n].last);
         if let Some(n) = mine {
             return idle.swap_remove(n);
@@ -173,9 +185,13 @@ impl Lane {
                 return Err(self.over());
             }
         }
-        while self.block.is_empty() {
+        loop {
+            // At once, whatever is here already.
             if self.transfer.ended() == Some(TransferEnd::Cancelled) {
                 return Err(self.over());
+            }
+            if !self.block.is_empty() {
+                break;
             }
             match self.blocks.blocking_recv() {
                 Some(TransferMessage::Block {
@@ -277,9 +293,9 @@ impl RemoteFile {
 
 impl Drop for RemoteFile {
     fn drop(&mut self) {
-        // The paste goes on with the next file.
+        // The paste goes on with the next file, or is told that it ended.
         if let Some(mut lane) = self.lane.take()
-            && lane.transfer.ended().is_none()
+            && lane.transfer.ended() != Some(TransferEnd::Finished)
         {
             lane.since = Instant::now();
             self.files.idle().push(lane);

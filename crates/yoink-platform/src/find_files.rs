@@ -3,11 +3,10 @@
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use yoink_platform::{FindFilesError, FoundFile, FoundFiles, file_time};
+use crate::found_files::{FindFilesError, FoundFile, FoundFiles, file_time};
 
 /// Lists the files and folders `copied` and all that is in them, at most
 /// `most`. Setting `stop` ends it soon. It may take seconds and belongs
@@ -66,7 +65,7 @@ pub fn find_files(
             found.files.push(FoundFile {
                 path,
                 source,
-                size: if meta.is_dir() { 0 } else { meta.file_size() },
+                size: if meta.is_dir() { 0 } else { meta.len() },
                 modified: file_time(&meta),
                 dir: meta.is_dir(),
             });
@@ -88,10 +87,11 @@ fn free_name(name: &str, taken: &mut HashSet<String>) -> String {
         .unwrap_or_else(|| name.to_owned())
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use std::os::windows::fs::MetadataExt;
     use std::path::Path;
     use std::process::Command;
     use std::sync::atomic::AtomicU32;
