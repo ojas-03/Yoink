@@ -207,6 +207,8 @@ struct Reading {
     again: bool,
     /// What `person` had before this copy.
     prior: Option<Slot>,
+    /// The version of `person`'s clipboard being read.
+    version: u64,
 }
 
 /// A copy on its way here from a peer.
@@ -598,11 +600,10 @@ impl Engine {
             // A copy we have not heard of, or an app that filled in a
             // format it had promised: look again.
             Err(ClipboardError::Superseded) => {
-                if sync.changed_seq <= sync.seq
-                    && let Some(slot) = sync.slots.get_mut(&sync.on_os.0)
-                {
-                    slot.holding = Holding::Unread;
+                if sync.changed_seq <= sync.seq && sync.reading.is_none() {
                     sync.foreign = true;
+                    let of = sync.on_os.0;
+                    self.read_clipboard(of, BTreeSet::new(), SETTLE);
                 }
             }
             Err(e) => {
@@ -704,6 +705,7 @@ impl Engine {
                 reading.prior = prior;
             }
             reading.audience = audience;
+            reading.version = sync.versions;
             return;
         }
         // Soon after a write of ours it may be a clipboard manager
@@ -765,6 +767,7 @@ impl Engine {
             audience,
             again: false,
             prior: None,
+            version: sync.slots.get(&person).map_or(0, |slot| slot.version),
         });
     }
 
@@ -785,7 +788,23 @@ impl Engine {
             self.read_clipboard(person, reading.audience, SETTLE);
             if let Some(again) = &mut self.clipboard_sync.reading {
                 again.prior = reading.prior;
+                again.version = reading.version;
             }
+            return;
+        }
+        // The user has copied something on another PC since: that is
+        // newer than what lies here.
+        if person.is_none()
+            && sync
+                .slots
+                .get(&None)
+                .is_some_and(|slot| slot.version != reading.version)
+        {
+            sync.seq = match done.result {
+                Ok(snapshot) => snapshot.seq,
+                Err((_, seq)) => sync.seq.max(seq),
+            };
+            self.clipboard_tick();
             return;
         }
         match done.result {

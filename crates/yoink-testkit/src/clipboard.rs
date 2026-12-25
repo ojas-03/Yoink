@@ -64,14 +64,23 @@ impl FakeClipboard {
 
     /// Replaces the content and reports the change, like the OS does.
     fn put(&self, contents: Formats, ours: bool, private: bool) -> u64 {
-        let seq = {
-            let mut state = self.state();
-            state.seq += 1;
-            state.contents = contents;
-            state.ours = ours;
-            state.private = private;
-            state.seq
-        };
+        self.replace(self.state(), contents, ours, private)
+    }
+
+    /// [`Self::put`] for a caller who has looked at the content: like an
+    /// open clipboard, `state` lets nobody in between.
+    fn replace(
+        &self,
+        mut state: MutexGuard<'_, State>,
+        contents: Formats,
+        ours: bool,
+        private: bool,
+    ) -> u64 {
+        state.seq += 1;
+        state.contents = contents;
+        state.ours = ours;
+        state.private = private;
+        let seq = state.seq;
         let _ = self.changes.try_send(ClipboardChange { seq, ours });
         seq
     }
@@ -155,19 +164,17 @@ impl Clipboard for FakeClipboard {
     }
 
     fn write(&self, write: ClipboardWrite) -> Result<ClipboardWritten, ClipboardError> {
-        let kept = {
-            let state = self.state();
-            if !state.ours && state.seq != write.over {
-                return Err(ClipboardError::Superseded);
-            }
-            (write.keep && !state.private).then(|| {
-                let raw = state.contents.iter();
-                KeptClipboard(Arc::new(
-                    raw.map(|(f, bytes)| (u32::from(f.wire_id()), bytes.clone()))
-                        .collect(),
-                ))
-            })
-        };
+        let state = self.state();
+        if !state.ours && state.seq != write.over {
+            return Err(ClipboardError::Superseded);
+        }
+        let kept = (write.keep && !state.private).then(|| {
+            let raw = state.contents.iter();
+            KeptClipboard(Arc::new(
+                raw.map(|(f, bytes)| (u32::from(f.wire_id()), bytes.clone()))
+                    .collect(),
+            ))
+        });
         let formats = match write.content {
             ClipboardContent::Formats(formats) => formats,
             ClipboardContent::Kept(kept) => kept
@@ -179,7 +186,7 @@ impl Clipboard for FakeClipboard {
                 })
                 .collect(),
         };
-        let seq = self.put(formats, true, false);
+        let seq = self.replace(state, formats, true, false);
         Ok(ClipboardWritten { seq, kept })
     }
 }

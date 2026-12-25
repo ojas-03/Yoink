@@ -4595,6 +4595,7 @@ mod tests {
     }
 
     /// Waits until pasting `format` on `device` gives `bytes`.
+    #[track_caller]
     fn wait_paste(device: &Device, format: ClipboardFormat, bytes: &[u8]) {
         wait_for(|| {
             (device.input().clipboard.paste(format).as_deref() == Some(bytes)).then_some(())
@@ -4722,6 +4723,30 @@ mod tests {
         b.wait(|s| s.control == ControlState::Local);
         wait_paste(&a, ClipboardFormat::Text, b"by a");
         wait_paste(&b, ClipboardFormat::Png, &[0xB1; 5000]);
+    }
+
+    /// Crossing starts reading the clipboard, which takes a moment for a
+    /// big picture. What the cursor copies over there meanwhile is newer:
+    /// the old content must not come back over it, on either PC.
+    #[test]
+    fn a_copy_made_right_after_crossing_beats_the_one_brought_along() {
+        for old in [Some(b"old".as_slice()), None] {
+            let (a, b) = input_room();
+            if let Some(old) = old {
+                copies(&a, ClipboardFormat::Png, old);
+            }
+            a.input()
+                .clipboard
+                .set_read_delay(Duration::from_millis(700));
+            start_session(&a, &b);
+            // `b`'s own clipboard is put away first.
+            wait_for(|| (b.input().clipboard.seq() > 0).then_some(()));
+            copies(&b, ClipboardFormat::Text, b"new");
+            wait_paste(&a, ClipboardFormat::Text, b"new");
+            std::thread::sleep(Duration::from_millis(1_200));
+            wait_paste(&a, ClipboardFormat::Text, b"new");
+            wait_paste(&b, ClipboardFormat::Text, b"new");
+        }
     }
 
     /// What the user copies while a peer's picture is still arriving is
