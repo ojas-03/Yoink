@@ -21,8 +21,10 @@ const PAUSE_MS: u64 = 300;
 /// Held cursors are logged at most this often.
 const LOG_EVERY_MS: u64 = 15_000;
 
+/// Cursor moves without any raw movement until it counts as missing.
+const MOVES_WITHOUT_RAW: u32 = 500;
+
 /// What was already said about edges.
-#[derive(Default)]
 pub(super) struct EdgeWatch {
     /// The push going on: when it began and when it last moved.
     push: Option<(u64, u64)>,
@@ -32,9 +34,38 @@ pub(super) struct EdgeWatch {
     obstructed: BTreeSet<(LinkId, Side)>,
     /// The screens as last logged.
     screens: String,
+    /// Cursor moves seen while no raw movement had come; `None` once it
+    /// has.
+    moves: Option<u32>,
+}
+
+impl Default for EdgeWatch {
+    fn default() -> Self {
+        Self {
+            push: None,
+            logged_ms: None,
+            obstructed: BTreeSet::new(),
+            screens: String::new(),
+            moves: Some(0),
+        }
+    }
 }
 
 impl EdgeWatch {
+    /// The cursor or the pointer (`raw`) moved. Crossing takes raw
+    /// movement: only that goes on once the cursor stands at an edge. A
+    /// pointer that sends none (some tablets and virtual machines) can
+    /// never get out, and [`Self::held`] would never hear of it.
+    pub(super) fn moved(&mut self, raw: bool) {
+        self.moves = self
+            .moves
+            .filter(|_| !raw)
+            .map(|moves| moves.saturating_add(1));
+        if self.moves == Some(MOVES_WITHOUT_RAW) {
+            tracing::warn!("this PC's pointer reports no raw movement; its cursor cannot cross");
+        }
+    }
+
     /// A raw delta did not cross. Once the cursor has been pressed
     /// against the outside of its PC for [`HELD_MS`], the log gets the
     /// reason. Cheap: this runs on every pointer move.
@@ -195,5 +226,18 @@ mod tests {
         assert!(logged.is_some_and(|at| (11_600..11_620).contains(&at)));
         assert_eq!(push(14_008, 26_000, 1999), logged);
         assert!(push(26_008, 27_000, 1999) > logged);
+    }
+
+    /// Missing raw movement is only counted until the first arrives.
+    #[test]
+    fn raw_movement_settles_the_question() {
+        let mut watch = EdgeWatch::default();
+        for _ in 0..700 {
+            watch.moved(false);
+        }
+        assert_eq!(watch.moves, Some(700));
+        watch.moved(true);
+        watch.moved(false);
+        assert_eq!(watch.moves, None);
     }
 }

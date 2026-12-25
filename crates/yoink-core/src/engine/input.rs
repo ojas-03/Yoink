@@ -306,7 +306,9 @@ impl Engine {
                             })
                             .and_then(|monitors| clamp_to_union(monitors, point))
                             .unwrap_or(point);
+                        self.edge_watch.moved(false);
                     }
+                    InputEvent::MouseDelta { .. } => self.edge_watch.moved(true),
                     InputEvent::MouseButton { button, down, .. } => {
                         self.edge.on_button(button, down);
                     }
