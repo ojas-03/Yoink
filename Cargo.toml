@@ -24,6 +24,8 @@ gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 # Matches the `windows` version gpui 0.3.0 depends on (spec 4.2).
 windows = "0.62"
+# The `implement` macro for COM objects names this crate in what it writes.
+windows-core = "0.62"
 # Derive macros for wire types and persisted types.
 serde = { version = "1", features = ["derive"] }
 # Trust store and saved rooms files (spec 3.9).
