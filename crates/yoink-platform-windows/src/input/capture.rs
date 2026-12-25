@@ -26,7 +26,7 @@ use yoink_platform::{
     InputHeartbeat,
 };
 
-use super::blend::MotionBlend;
+use super::blend::{MotionBlend, RawReport};
 use super::hooks::{self, HookThread};
 use super::raw::{self, RawThread};
 use super::state::{self, EVENT_RING, HOOK_DELTA_RING, MOTION_RING, RAW_MOTION_RING, STATE};
@@ -160,6 +160,7 @@ impl InputHeartbeat for WinInputHeartbeat {
 fn run_drain(sink: CaptureSink, stop: Arc<AtomicBool>) {
     let mut trip_reported = STATE.watchdog_tripped();
     let mut blend = MotionBlend::default();
+    let mut reports: Vec<RawReport> = Vec::new();
     let start = Instant::now();
     let pass_on = |step: Option<(i32, i32)>| {
         if let Some((dx, dy)) = step {
@@ -177,27 +178,36 @@ fn run_drain(sink: CaptureSink, stop: Arc<AtomicBool>) {
         if !led {
             blend.forget();
         }
-        while let Some((dx, dy)) = HOOK_DELTA_RING.pop() {
+        // The hook saw what a report tells before the report was written:
+        // taking the reports out first leaves none without its movements.
+        while let Some(report) = RAW_MOTION_RING.pop() {
+            reports.push(report);
+        }
+        while let Some(moved) = HOOK_DELTA_RING.pop() {
             if led {
-                pass_on(blend.hooked(dx, dy, start.elapsed()));
+                pass_on(blend.hooked(moved, start.elapsed()));
             }
             drained = true;
         }
-        while let Some(event) = RAW_MOTION_RING.pop() {
-            match event {
-                CaptureEvent::Input(InputEvent::MouseDelta { dx, dy }) if led => {
-                    pass_on(blend.raw(dx, dy, start.elapsed()));
-                }
-                event => {
-                    let _ = sink.try_send(event);
-                }
-            }
+        for report in reports.drain(..) {
+            pass_on(if led {
+                blend.raw(report, start.elapsed())
+            } else {
+                Some((report.dx, report.dy))
+            });
             drained = true;
         }
         if led {
             pass_on(blend.settle(start.elapsed()));
         }
         while let Some(event) = EVENT_RING.pop() {
+            let at_the_cursor = matches!(
+                event,
+                CaptureEvent::Input(InputEvent::MouseButton { .. } | InputEvent::Wheel { .. })
+            );
+            if led && at_the_cursor {
+                pass_on(blend.hurry(start.elapsed()));
+            }
             let _ = sink.try_send(event);
             drained = true;
         }
