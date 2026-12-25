@@ -37,6 +37,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_XBUTTONUP,
 };
 
+use yoink_layout::PxPoint;
 use yoink_platform::{CaptureEvent, InputEvent, MouseButton};
 
 use super::hotkey::{self, Matched};
@@ -532,6 +533,13 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let xbtn = (m.mouseData >> 16) & 0xFFFF;
     match msg {
         WM_MOUSEMOVE => {
+            let at = PxPoint {
+                x: m.pt.x,
+                y: m.pt.y,
+            };
+            if STATE.predates_jump(at, state::now_ms()) {
+                return LRESULT(1);
+            }
             MOTION_RING.push_overwrite(CaptureEvent::Input(InputEvent::MouseMove {
                 x: m.pt.x,
                 y: m.pt.y,

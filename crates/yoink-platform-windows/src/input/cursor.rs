@@ -163,6 +163,15 @@ impl ShimOs for Win32 {
     }
 
     fn set_cursor(&mut self, at: PxPoint) -> Result<(), InputError> {
+        let mut from = POINT::default();
+        // SAFETY: `from` is a live, writable POINT.
+        if unsafe { GetCursorPos(&mut from) }.is_ok() {
+            let from = PxPoint {
+                x: from.x,
+                y: from.y,
+            };
+            STATE.note_jump(from, at, state::now_ms());
+        }
         // SAFETY: plain setter; coordinates are physical pixels under
         // per-monitor-V2 DPI awareness.
         unsafe { SetCursorPos(at.x, at.y) }.map_err(|e| InputError::Os(e.code().0 as u32))
