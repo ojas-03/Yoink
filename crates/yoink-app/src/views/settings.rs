@@ -32,10 +32,7 @@ impl YoinkView {
                             .on_press(cx.listener(|this, _: &(), _, cx| this.save_device_name(cx))),
                     ),
             )
-            .child(muted(format!(
-                "Other PCs see this PC as \"{}\". Leave it empty to use the computer name.",
-                vm.device_name
-            )));
+            .child(muted(vm.device_name_note.clone()));
 
         let sharing = card("Sharing")
             .child(div().flex().child(

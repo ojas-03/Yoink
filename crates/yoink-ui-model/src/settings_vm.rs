@@ -174,8 +174,10 @@ pub struct TrustedDeviceRow {
 /// Everything the settings screen shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettingsViewModel {
-    /// The name other devices see.
+    /// This device's name.
     pub device_name: String,
+    /// Who sees which name, for the text under the name field.
+    pub device_name_note: String,
     /// Nothing leaves this PC while set.
     pub sharing_paused: bool,
     /// Closing the window hides Yoink to the tray.
@@ -234,8 +236,29 @@ impl SettingsViewModel {
                 }
             })
             .collect();
+        let device_name = display_name(&s.settings.device_name, DEFAULT_DEVICE_NAME);
+        // A room keeps the name this PC joined with.
+        let in_room = s
+            .roster
+            .iter()
+            .find(|m| m.device_id == s.this_device.id)
+            .map(|m| display_name(&m.name, DEFAULT_DEVICE_NAME))
+            .filter(|name| *name != device_name);
+        let device_name_note = in_room.map_or_else(
+            || {
+                format!(
+                    "Other PCs see this PC as \"{device_name}\". Leave it empty to use the computer name."
+                )
+            },
+            |old| {
+                format!(
+                    "This room still shows this PC as \"{old}\". It shows \"{device_name}\" once you leave the room and join again."
+                )
+            },
+        );
         Self {
-            device_name: display_name(&s.settings.device_name, DEFAULT_DEVICE_NAME),
+            device_name,
+            device_name_note,
             sharing_paused: s.settings.sharing_paused,
             close_to_tray: s.settings.close_to_tray,
             allow_control: s.settings.allow_control,
@@ -270,7 +293,36 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-    use crate::test_support::snapshot;
+    use crate::test_support::{cert, device, snapshot};
+
+    /// A room keeps the name a PC joined with. The page used to claim
+    /// that the others see the new one right away.
+    #[test]
+    fn the_note_under_the_name_tells_what_others_see() {
+        let mut s = snapshot();
+        let note = |s: &Snapshot| SettingsViewModel::from_snapshot(s).device_name_note;
+        let now = "Other PCs see this PC as \"Desk PC\". Leave it empty to use the computer name.";
+        assert_eq!(note(&s), now);
+
+        s.roster = [(1, "Desk PC"), (2, "Laptop")]
+            .map(|(n, name)| yoink_core::MemberInfo {
+                device_id: device(n),
+                cert_fp: cert(n),
+                name: name.to_owned(),
+                display_disambiguator: None,
+                is_host: n == 2,
+                online: true,
+                addrs: Vec::new(),
+                monitors: Vec::new(),
+            })
+            .to_vec();
+        assert_eq!(note(&s), now);
+        s.settings.device_name = "Studio".to_owned();
+        assert_eq!(
+            note(&s),
+            "This room still shows this PC as \"Desk PC\". It shows \"Studio\" once you leave the room and join again."
+        );
+    }
 
     #[test]
     fn allow_control_toggle_and_hotkey_fields() {
