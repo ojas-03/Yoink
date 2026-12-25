@@ -439,6 +439,16 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
 
+    // Follows the key it belongs to: kept from this PC's apps exactly
+    // when that one is, and reported to nobody.
+    if state::is_made_up(k.scanCode) {
+        if gate_swallow(&STATE, state::now_ms()) {
+            return LRESULT(1);
+        }
+        // SAFETY: forwarding unchanged.
+        return unsafe { CallNextHookEx(None, code, wparam, lparam) };
+    }
+
     let vk = k.vkCode as u16;
     STATE.note_key(vk, down);
 
