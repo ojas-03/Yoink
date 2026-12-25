@@ -3,7 +3,10 @@
 use std::fmt;
 use std::fs::Metadata;
 use std::path::PathBuf;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// From 1601 to 1970, in 100-nanosecond steps.
+const TO_1970: u64 = 116_444_736_000_000_000;
 
 /// One file or folder of a copy, and where it is on this PC.
 #[derive(Clone, PartialEq, Eq)]
@@ -34,8 +37,6 @@ impl fmt::Debug for FoundFile {
 /// When a file was last changed, as [`FoundFile::modified`] counts; 0 when
 /// the system does not tell.
 pub fn file_time(meta: &Metadata) -> u64 {
-    /// From 1601 to 1970.
-    const TO_1970: u64 = 116_444_736_000_000_000;
     let steps = |span: Duration| {
         let whole = span.as_secs().saturating_mul(10_000_000);
         whole.saturating_add(u64::from(span.subsec_nanos() / 100))
@@ -44,6 +45,19 @@ pub fn file_time(meta: &Metadata) -> u64 {
         Ok(Ok(after)) => TO_1970.saturating_add(steps(after)),
         Ok(Err(before)) => TO_1970.saturating_sub(steps(before.duration())),
         Err(_) => 0,
+    }
+}
+
+/// The date behind [`FoundFile::modified`]; `None` when it is unknown.
+pub fn date_of(modified: u64) -> Option<SystemTime> {
+    let steps = |steps: u64| {
+        let nanos = (steps % 10_000_000) as u32 * 100;
+        Duration::new(steps / 10_000_000, nanos)
+    };
+    match modified.checked_sub(TO_1970) {
+        _ if modified == 0 => None,
+        Some(after) => UNIX_EPOCH.checked_add(steps(after)),
+        None => UNIX_EPOCH.checked_sub(steps(TO_1970 - modified)),
     }
 }
 
@@ -71,4 +85,26 @@ pub enum FindFilesError {
     /// Something newer was copied meanwhile.
     #[error("no longer wanted")]
     Stopped,
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use super::*;
+
+    #[test]
+    fn dates_survive_the_way_there_and_back() {
+        let file = std::env::temp_dir().join(format!("yoink-date-{}", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        // One before 1970 too.
+        for modified in [TO_1970 + 17_000_000_000_000_123, TO_1970 - 5_000_000_007] {
+            let open = std::fs::File::options().write(true).open(&file).unwrap();
+            open.set_modified(date_of(modified).unwrap()).unwrap();
+            drop(open);
+            assert_eq!(file_time(&std::fs::metadata(&file).unwrap()), modified);
+        }
+        assert_eq!(date_of(0), None);
+        std::fs::remove_file(&file).unwrap();
+    }
 }

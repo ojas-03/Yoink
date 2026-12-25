@@ -221,7 +221,11 @@ impl Engine {
         // I10: received files leave the clipboard and the disk. Off this
         // thread, as another app may be holding the clipboard.
         let worker = self.release_clipboard();
-        let clipboard = tokio::task::spawn_blocking(move || drop(worker));
+        let cache = self.paths.files_cache();
+        let clipboard = tokio::task::spawn_blocking(move || {
+            drop(worker);
+            super::files::remove(&cache);
+        });
         let endpoint = self.endpoint.clone();
         self.stop_endpoint();
         if let Some(endpoint) = endpoint {
@@ -1027,6 +1031,7 @@ impl Engine {
             NetEvent::ClipboardChanged(change) => self.on_clipboard_change(change),
             NetEvent::ClipboardRead(done) => self.on_clipboard_read(*done),
             NetEvent::ClipboardWritten(done) => self.on_clipboard_written(*done),
+            NetEvent::Files(event) => self.on_files(*event),
             NetEvent::ClipboardFetchDone {
                 peer,
                 stable_id,

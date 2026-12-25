@@ -44,6 +44,7 @@ pub(crate) fn snapshot() -> Snapshot {
         cursor_locked: false,
         remote_session: false,
         activity: Vec::new(),
+        transfers: Vec::new(),
         settings: Settings {
             device_name: "Desk PC".to_owned(),
             sharing_paused: false,

@@ -109,8 +109,9 @@ enum Cmd {
 
 /// What a write puts on the clipboard.
 enum Content {
-    /// These payloads.
-    Here(Payloads),
+    /// These payloads. With the flag set they name files that are removed
+    /// when Yoink ends.
+    Here(Payloads, bool),
     /// Files that are elsewhere, and payloads beside them. Only OLE can
     /// offer those.
     Away(Arc<dyn VirtualFiles>, Payloads),
@@ -136,7 +137,7 @@ struct Sink {
     ids: FormatIds,
     /// The sequence number our latest write settled at.
     last_write_seq: u64,
-    /// Our latest write named files on this PC.
+    /// Our latest write named files that are removed when Yoink ends.
     holds_files: bool,
     /// Our latest write went through OLE.
     away: bool,
@@ -354,18 +355,24 @@ impl Clipboard for WinClipboard {
     }
 
     fn write(&self, write: ClipboardWrite) -> Result<ClipboardWritten, ClipboardError> {
-        let mut away = None;
+        let (mut away, mut fetched) = (None, false);
         let mut payloads: Vec<(u32, Vec<u8>)> = match write.content {
             ClipboardContent::Formats(formats) => {
                 let wanted = !formats.is_empty();
+                let is_files = |(format, _): &(_, _)| *format == ClipboardFormat::ImageFiles;
+                fetched = formats.iter().any(is_files);
                 let payloads = self.all_payloads(formats);
                 if wanted && payloads.is_empty() {
                     return Err(ClipboardError::Empty);
                 }
                 payloads
             }
-            ClipboardContent::Files(ClipboardFiles::Here(paths), formats) => {
-                let mut payloads = self.files_here(&paths);
+            ClipboardContent::Files(
+                ref files @ (ClipboardFiles::Here(ref paths) | ClipboardFiles::Fetched(ref paths)),
+                formats,
+            ) => {
+                fetched = matches!(files, ClipboardFiles::Fetched(_));
+                let mut payloads = self.files_here(paths);
                 payloads.extend(self.all_payloads(formats));
                 payloads
             }
@@ -389,7 +396,7 @@ impl Clipboard for WinClipboard {
         let payloads = Arc::new(payloads);
         let content = match away {
             Some(files) => Content::Away(files, payloads),
-            None => Content::Here(payloads),
+            None => Content::Here(payloads, fetched),
         };
         self.call(|reply| Cmd::Write(content, write.over, write.keep, reply))
     }
@@ -587,7 +594,7 @@ impl Sink {
             Cmd::Write(content, _, keep, reply) => {
                 let kept = if keep { keep_all(&self.ids) } else { None };
                 let done = match content {
-                    Content::Here(payloads) => {
+                    Content::Here(payloads, fetched) => {
                         let done = empty().and_then(|()| {
                             if payloads.is_empty() {
                                 Ok(())
@@ -595,7 +602,7 @@ impl Sink {
                                 write_all(&payloads)
                             }
                         });
-                        self.holds_files = payloads.iter().any(|(id, _)| *id == CF_HDROP);
+                        self.holds_files = fetched;
                         self.away = false;
                         drop(open);
                         done

@@ -11,8 +11,8 @@ use std::net::SocketAddr;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CLIPBOARD_FETCH_MAX, CLIPBOARD_OFFER_FORMATS_MAX, CLIPBOARD_TEXT_INLINE_MAX, Capabilities,
-    CertFingerprint, CodecError, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId,
+    CLIPBOARD_FETCH_MAX, CLIPBOARD_FILES, CLIPBOARD_OFFER_FORMATS_MAX, CLIPBOARD_TEXT_INLINE_MAX,
+    Capabilities, CertFingerprint, CodecError, DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId,
     MAX_INHERITED_REMEMBERED, MAX_MEMBER_ADDRS, MAX_NAME_CHARS, MAX_ROOM_DEVICES,
     MAX_SUCCESSION_CANDIDATES, ProtocolVersion, RoomId, WireLayout, WireMonitor, check_layout,
     check_monitors, sanitize_name_or_default,
@@ -375,7 +375,7 @@ pub enum ControlMessage {
         session: u32,
         /// `(wire format id, byte size)` pairs, at most
         /// [`CLIPBOARD_OFFER_FORMATS_MAX`], each size at most
-        /// [`CLIPBOARD_FETCH_MAX`].
+        /// [`CLIPBOARD_FETCH_MAX`], but for [`CLIPBOARD_FILES`].
         formats: Vec<(u8, u64)>,
         /// The text payload inlined (≤ [`CLIPBOARD_TEXT_INLINE_MAX`]).
         text: Option<ClipboardText>,
@@ -524,7 +524,7 @@ fn check_clipboard_offer(
     }
     if formats
         .iter()
-        .any(|(_, size)| *size > CLIPBOARD_FETCH_MAX as u64)
+        .any(|(id, size)| *id != CLIPBOARD_FILES && *size > CLIPBOARD_FETCH_MAX as u64)
     {
         return Err(CodecError::Invalid("clipboard format too large"));
     }
@@ -684,8 +684,9 @@ mod tests {
     #[test]
     fn protocol_minor_2_advertises_migration_and_1_1_compatible() {
         // Host migration made V1 minor 2; input sharing made it minor 3,
-        // floor control minor 4, clipboard sharing minor 5 (see ids::tests).
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 5 });
+        // floor control minor 4, clipboard sharing minor 5, files minor 6
+        // (see ids::tests).
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 6 });
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -935,7 +936,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 5 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 6 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");

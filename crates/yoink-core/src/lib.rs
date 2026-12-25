@@ -22,7 +22,7 @@ pub use contract::{
     CLIPBOARD_LIMIT_MAX_MIB, CLIPBOARD_LIMIT_MIN_MIB, Command, ControlState, CoreHandle,
     DEFAULT_CLIPBOARD_MAX_BYTES, DEFAULT_PORT, DeviceInfo, EngineConfig, Event, EventReceiver,
     FloorState, MAX_ACTIVITY, MAX_NOTICES, Notice, RecvEventError, RoomState, RoomTarget, Settings,
-    ShareDirection, ShareRecord, Snapshot, TryRecvEventError,
+    ShareDirection, ShareRecord, Snapshot, TransferInfo, TransferState, TryRecvEventError,
 };
 
 /// The platform types needed to start the engine, re-exported so the

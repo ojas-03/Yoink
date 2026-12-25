@@ -19,6 +19,7 @@ use yoink_platform::{
 };
 use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 
+use crate::files::TransferEnd;
 use crate::persistence::{DevicePermissions, SavedRoom};
 use crate::room::{MemberInfo, PendingJoin};
 
@@ -63,6 +64,63 @@ pub struct ShareRecord {
     /// When it happened, wall-clock seconds since the UNIX epoch —
     /// shown to the user, never used for timeouts.
     pub unix_secs: u64,
+}
+
+/// How a [`TransferInfo`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TransferState {
+    /// Under way, or waiting for the program that pastes.
+    Running,
+    /// Over. It stays in [`Snapshot::transfers`] for a few seconds.
+    Ended(TransferEnd),
+}
+
+/// One copy of files between this PC and another (phase 5). Every paste is
+/// one, and so is fetching a small copy before anyone has pasted it.
+#[derive(Clone, PartialEq, Eq)]
+pub struct TransferInfo {
+    /// What [`Command::CancelTransfer`] names it by.
+    pub id: u64,
+    /// The other PC.
+    pub peer: DeviceId,
+    /// Which way the files go.
+    pub direction: ShareDirection,
+    /// The path of the file at work. Shown to the user, never logged (I6).
+    pub name: String,
+    /// The number of that file, from 1, and how many there are.
+    pub file: usize,
+    /// See [`Self::file`]. Folders are not counted.
+    pub files: usize,
+    /// Bytes behind.
+    pub done: u64,
+    /// Bytes of all files together.
+    pub total: u64,
+    /// The average of the last seconds.
+    pub bytes_per_sec: u64,
+    /// Files that could not be had.
+    pub failed: usize,
+    /// Fetched before anyone has pasted it.
+    pub ahead: bool,
+    /// How long it has been running, or ran.
+    pub running_ms: u64,
+    /// Whether it still runs.
+    pub state: TransferState,
+}
+
+impl fmt::Debug for TransferInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TransferInfo")
+            .field("id", &self.id)
+            .field("direction", &self.direction)
+            .field("file", &self.file)
+            .field("files", &self.files)
+            .field("done", &self.done)
+            .field("total", &self.total)
+            .field("failed", &self.failed)
+            .field("ahead", &self.ahead)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The most notices kept in [`Snapshot::notices`]; the oldest is dropped
@@ -333,6 +391,9 @@ pub enum Command {
     /// Turns clipboard sharing on or off entirely (phase-4). On by
     /// default; toggled from the Settings Clipboard card. Persisted.
     SetClipboardSharing(bool),
+    /// Stops the copy of files with this [`TransferInfo::id`]. Ignored once
+    /// it has ended.
+    CancelTransfer(u64),
     /// Pins or releases the cursor on this device; edge crossings are
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
@@ -774,6 +835,8 @@ pub struct Snapshot {
     /// Recent clipboard shares, newest first, at most [`MAX_ACTIVITY`]
     /// (phase-4; format kinds and sizes, never content).
     pub activity: Vec<ShareRecord>,
+    /// Copies of files under way or just over, oldest first.
+    pub transfers: Vec<TransferInfo>,
     /// Current settings.
     pub settings: Settings,
 }
@@ -813,6 +876,7 @@ impl fmt::Debug for Snapshot {
             .field("cursor_locked", &self.cursor_locked)
             .field("remote_session", &self.remote_session)
             .field("activity", &self.activity)
+            .field("transfers", &self.transfers)
             .field("settings", &self.settings)
             .finish()
     }
@@ -1007,6 +1071,7 @@ impl Snapshot {
             cursor_locked: false,
             remote_session: false,
             activity: Vec::new(),
+            transfers: Vec::new(),
             settings: Settings {
                 device_name: name,
                 sharing_paused: false,

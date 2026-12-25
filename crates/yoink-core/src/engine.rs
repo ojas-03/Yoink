@@ -13,6 +13,7 @@
 
 mod clipboard;
 mod edges;
+mod files;
 mod input;
 mod mesh;
 mod net;
@@ -299,6 +300,8 @@ struct Engine {
     /// Clipboard sharing policy (phase-4 P4-T3): offer/serve/apply
     /// bookkeeping; the platform object itself is `input.clipboard`.
     clipboard_sync: clipboard::ClipboardSync,
+    /// Copies of files, and those under way (phase 5).
+    files: files::FileShare,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -529,7 +532,7 @@ impl Engine {
                 // (phase-4 §P4-T3): a peer reading it may send offers and
                 // open fetch channels.
                 if devices.clipboard.is_some() {
-                    caps |= Capabilities::CLIPBOARD.0;
+                    caps |= Capabilities::CLIPBOARD.0 | Capabilities::FILES.0;
                 }
                 Capabilities(caps)
             }
@@ -561,6 +564,7 @@ impl Engine {
             input,
             control,
             clipboard_sync: clipboard::ClipboardSync::default(),
+            files: files::FileShare::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -645,6 +649,7 @@ impl Engine {
             tokio::spawn(net::forward_clipboard(clip.events(), engine.net_tx.clone()));
             engine.clipboard_sync =
                 clipboard::ClipboardSync::new(clipboard::ClipWorker::spawn(clip));
+            engine.sweep_files();
         }
         engine.start_capture();
         engine
@@ -768,6 +773,7 @@ impl Engine {
                 self.update_settings(|s| s.clipboard_max_bytes = clamped);
                 self.clipboard_limit_changed();
             }
+            Command::CancelTransfer(id) => self.cancel_transfer(id),
             Command::SetClipboardSharing(on) => {
                 self.update_settings(|s| s.clipboard_sharing = on);
             }
@@ -1110,6 +1116,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetMinimapPlacement(_) => "SetMinimapPlacement",
         Command::SetClipboardMaxBytes(_) => "SetClipboardMaxBytes",
         Command::SetClipboardSharing(_) => "SetClipboardSharing",
+        Command::CancelTransfer(_) => "CancelTransfer",
         Command::SetCursorLocked(_) => "SetCursorLocked",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         Command::ReplaceLayout { .. } => "ReplaceLayout",
@@ -4280,23 +4287,40 @@ mod tests {
         // The link needs both ends' monitors in both display maps.
         a.wait(|s| reported_monitors(s, b.id()) == ["b1"]);
         b.wait(|s| reported_monitors(s, a.id()) == ["a1"]);
-        let converged = a.snap();
-        let mut linked = converged.layout.clone();
-        linked.links.push(link(
-            1,
-            a.id(),
-            "a1",
-            yoink_layout::Side::Right,
-            b.id(),
-            "b1",
-            yoink_layout::Side::Left,
-        ));
-        a.send(Command::ReplaceLayout {
-            base_revision: converged.layout.revision,
-            layout: linked,
-        });
+        add_link(
+            a,
+            link(
+                1,
+                a.id(),
+                "a1",
+                yoink_layout::Side::Right,
+                b.id(),
+                "b1",
+                yoink_layout::Side::Left,
+            ),
+        );
         a.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
         b.wait(|s| s.layout.links.len() == 1 && s.broken_links.is_empty());
+    }
+
+    /// Adds `new` to the room's layout. The host may just be giving a
+    /// newcomer its place, which makes a change based on the layout before
+    /// that too old: then it is sent again.
+    fn add_link(host: &Device, new: yoink_layout::Link) {
+        wait_for(|| {
+            let snap = host.snap();
+            if snap.layout.links.contains(&new) {
+                return Some(());
+            }
+            let mut layout = snap.layout.clone();
+            layout.links.push(new.clone());
+            host.send(Command::ReplaceLayout {
+                base_revision: snap.layout.revision,
+                layout,
+            });
+            std::thread::sleep(Duration::from_millis(50));
+            None
+        });
     }
 
     /// `a` crosses into `b` and both machines settle: `a` controlling,
@@ -4360,11 +4384,13 @@ mod tests {
              [void]$l.Add('{}'); [System.Windows.Forms.Clipboard]::SetFileDropList($l)",
             file.display()
         ));
-        let files = wait_for(|| b.input().clipboard.paste(ClipboardFormat::ImageFiles));
-        let files = yoink_platform::decode_image_files(&files).unwrap();
+        let files = wait_for(|| match b.input().clipboard.paste_files()? {
+            yoink_platform::ClipboardFiles::Fetched(paths) => Some(paths),
+            _ => None,
+        });
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "holiday.png");
-        assert_eq!(files[0].bytes, png);
+        assert_eq!(files[0].file_name().unwrap(), "holiday.png");
+        assert_eq!(fs::read(&files[0]).unwrap(), png);
     }
 
     /// Motion is the hot path: a burst of cursor motion through a live
@@ -4627,6 +4653,8 @@ mod tests {
             at: PxPoint { x: 2000, y: 100 },
         });
     }
+
+    mod files;
 
     /// How many shares went `direction` on `device`.
     fn shares(device: &Device, direction: crate::contract::ShareDirection) -> usize {
@@ -5030,35 +5058,37 @@ mod tests {
         );
     }
 
+    /// Three PCs in a row, all linked.
+    fn three_in_a_row() -> (Device, Device, Device) {
+        let (a, b) = input_room();
+        let c = Device::spawn_with_input("ctl-c", vec![monitor("c1", 3840, 0, 5760, 1080)]);
+        join_and_approve(&a, &c, false);
+        a.wait(|s| reported_monitors(s, c.id()) == ["c1"]);
+        add_link(
+            &a,
+            link(
+                2,
+                b.id(),
+                "b1",
+                yoink_layout::Side::Right,
+                c.id(),
+                "c1",
+                yoink_layout::Side::Left,
+            ),
+        );
+        for device in [&a, &b, &c] {
+            device.wait(|s| s.layout.links.len() == 2 && s.broken_links.is_empty());
+            device.wait(|s| s.roster.iter().filter(|m| m.online).count() == 3);
+        }
+        (a, b, c)
+    }
+
     /// Three PCs in a row: `a`'s cursor copies on `b`, moves on into `c`
     /// and pastes there, even when it got to `c` before the copy had
     /// reached `a`. Later copies on `a` skip nobody either.
     #[test]
     fn a_copy_picked_up_on_one_pc_travels_to_the_next() {
-        let (a, b) = input_room();
-        let c = Device::spawn_with_input("ctl-c", vec![monitor("c1", 3840, 0, 5760, 1080)]);
-        join_and_approve(&a, &c, false);
-        a.wait(|s| reported_monitors(s, c.id()) == ["c1"]);
-        let snap = a.snap();
-        let mut layout = snap.layout.clone();
-        layout.links.push(link(
-            2,
-            b.id(),
-            "b1",
-            yoink_layout::Side::Right,
-            c.id(),
-            "c1",
-            yoink_layout::Side::Left,
-        ));
-        a.send(Command::ReplaceLayout {
-            base_revision: snap.layout.revision,
-            layout,
-        });
-        for device in [&a, &b, &c] {
-            device.wait(|s| s.layout.links.len() == 2 && s.broken_links.is_empty());
-            device.wait(|s| s.roster.iter().filter(|m| m.online).count() == 3);
-        }
-
+        let (a, b, c) = three_in_a_row();
         start_session(&a, &b);
         b.input()
             .clipboard
@@ -5372,6 +5402,7 @@ mod tests {
     fn over_cap_copy_notifies_once_per_burst() {
         let (a, b) = input_room();
         start_session(&a, &b);
+        let_it_settle();
 
         // The command clamps: 0 lands as the 1 MiB floor.
         a.send(Command::SetClipboardMaxBytes(0));
