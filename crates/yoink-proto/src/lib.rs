@@ -14,6 +14,7 @@
 
 pub mod clipboard_wire;
 pub mod error;
+pub mod files_wire;
 pub mod frame;
 pub mod ids;
 pub mod input_wire;
@@ -25,6 +26,7 @@ pub use clipboard_wire::{
     ClipboardMessage, decode_clipboard_frame, decode_clipboard_payload, encode_clipboard,
 };
 pub use error::CodecError;
+pub use files_wire::{FileEntry, MAX_FILE_ENTRIES, MAX_FILE_PATH_UTF16, Manifest, check_path};
 pub use frame::{
     check_frame_len, check_frame_len_within, decode_control_frame, decode_control_payload,
     decode_pair_frame, decode_pair_payload, encode_control, encode_pair,
