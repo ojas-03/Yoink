@@ -100,6 +100,16 @@ pub const fn is_self_injection(injected: bool, extra_info: usize) -> bool {
     injected && extra_info == INJECT_MAGIC
 }
 
+/// Whether Windows made this key event up. It adds a left Ctrl to AltGr
+/// and lets go of Shift around number pad keys, and marks both with this
+/// bit in the scan code. They carry no tag even when Yoink's own input
+/// caused them, so they must not count as someone's hand; and they need
+/// not travel, since the other PC's Windows adds its own.
+#[inline]
+pub const fn is_made_up(scan_code: u32) -> bool {
+    scan_code & 0x200 != 0
+}
+
 /// The state the callbacks read and the owner writes. All fields are
 /// atomics; methods never lock, allocate or block.
 #[derive(Debug)]
@@ -350,6 +360,20 @@ mod tests {
         // they get their own handling.
         assert!(!is_self_injection(false, PROBE_MAGIC));
         assert!(!is_self_injection(false, PROBE_KEY_MAGIC));
+    }
+
+    /// Scan codes as Windows 11 reports them with an AltGr layout.
+    #[test]
+    fn keys_windows_makes_up_are_told_apart() {
+        // The Ctrl that comes with AltGr, and the Shift released around
+        // number pad keys while Num Lock is on.
+        assert!(is_made_up(0x21D));
+        assert!(is_made_up(0x22A));
+        assert!(is_made_up(0x236));
+        // Left Ctrl, right Alt, left and right Shift, a letter.
+        for scan in [0x1D, 0x38, 0x2A, 0x36, 0x1E] {
+            assert!(!is_made_up(scan), "{scan:#x}");
+        }
     }
 
     #[test]
