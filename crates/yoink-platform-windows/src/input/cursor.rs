@@ -96,6 +96,8 @@ trait ShimOs {
     fn set_cursor(&mut self, at: PxPoint) -> Result<(), InputError>;
     /// Tells the hook whether the hidden cursor is parked.
     fn set_parked(&mut self, parked: bool);
+    /// Where the hardware cursor is, if Windows tells.
+    fn cursor(&mut self) -> Option<PxPoint>;
     /// Where `park` moves the cursor.
     fn park_point(&mut self) -> Result<PxPoint, InputError>;
     /// Makes the shim catch up with the cursor now.
@@ -149,7 +151,15 @@ impl<O: ShimOs> ShimLifecycle<O> {
             return Ok(());
         };
         let to = self.os.park_point()?;
-        self.os.set_cursor(to)?;
+        // Parked already, give or take what the hand did meanwhile. The
+        // hook tells no short jump from a push of the hand.
+        let there = self
+            .os
+            .cursor()
+            .is_some_and(|at| state::apart(at, to) < state::JUMP_MIN_PX);
+        if !there {
+            self.os.set_cursor(to)?;
+        }
         self.os.set_parked(true);
         O::wake(shim);
         Ok(())
@@ -167,13 +177,7 @@ impl ShimOs for Win32 {
     }
 
     fn set_cursor(&mut self, at: PxPoint) -> Result<(), InputError> {
-        let mut from = POINT::default();
-        // SAFETY: `from` is a live, writable POINT.
-        if unsafe { GetCursorPos(&mut from) }.is_ok() {
-            let from = PxPoint {
-                x: from.x,
-                y: from.y,
-            };
+        if let Some(from) = self.cursor() {
             STATE.note_jump(from, at, state::now_ms());
         }
         // SAFETY: plain setter; coordinates are physical pixels under
@@ -185,22 +189,16 @@ impl ShimOs for Win32 {
         STATE.set_parked(parked);
     }
 
+    fn cursor(&mut self) -> Option<PxPoint> {
+        let mut pt = POINT::default();
+        // SAFETY: `pt` is a live, writable POINT. Fails on a secure
+        // desktop.
+        unsafe { GetCursorPos(&mut pt) }.ok()?;
+        Some(PxPoint { x: pt.x, y: pt.y })
+    }
+
     fn refresh_shape(&mut self) {
-        // A tagged zero-length relative move: the hooks skip Yoink's own
-        // injections and the raw sink drops zero deltas, so nothing but
-        // the cursor shape notices it.
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    dwExtraInfo: state::INJECT_MAGIC,
-                    ..Default::default()
-                },
-            },
-        };
-        // SAFETY: one fully initialised INPUT; the size is its own.
-        let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+        refresh_shape();
     }
 
     fn park_point(&mut self) -> Result<PxPoint, InputError> {
@@ -226,6 +224,26 @@ impl ShimOs for Win32 {
     fn wake(shim: &ShimThread) {
         shim.wake();
     }
+}
+
+/// Makes Windows pick the cursor's shape anew, which it only does on a
+/// mouse event. Best effort.
+fn refresh_shape() {
+    // A tagged zero-length relative move: the hooks skip Yoink's own
+    // injections and the raw sink drops zero deltas, so nothing but
+    // the cursor shape notices it.
+    let input = INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dwFlags: MOUSEEVENTF_MOVE,
+                dwExtraInfo: state::INJECT_MAGIC,
+                ..Default::default()
+            },
+        },
+    };
+    // SAFETY: one fully initialised INPUT; the size is its own.
+    let _ = unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
 }
 
 /// The Win32 [`CursorPresenter`] (phase-3 §1.6): the shim window on its
@@ -504,9 +522,10 @@ impl Follow {
         if !self.visible {
             self.visible = true;
             // A still cursor only picks up the shim's class cursor on the
-            // next mouse message; re-setting the position sends one.
-            // SAFETY: plain setter, to the position just read.
-            let _ = unsafe { SetCursorPos(pt.x, pt.y) };
+            // next mouse event. Setting the position read above would send
+            // one too, but the engine may have moved the cursor since: it
+            // would jump back, and to the hook that is a push of the hand.
+            refresh_shape();
         }
     }
 }
@@ -559,12 +578,38 @@ mod tests {
         fail_spawn: Rc<RefCell<bool>>,
         fail_set: Rc<RefCell<bool>>,
         parked: Rc<RefCell<bool>>,
+        cursor: Rc<RefCell<PxPoint>>,
     }
 
     impl FakeOs {
         fn take(&self) -> Vec<Call> {
             std::mem::take(&mut self.log.borrow_mut())
         }
+    }
+
+    /// The cursor is parked when the other PC is asked and again when it
+    /// says yes. The hand moved it a little in between; a second jump at
+    /// that moment looks like a push of the hand to the hook, and sent
+    /// the cursor straight back home (measured on two PCs).
+    #[test]
+    fn a_parked_cursor_is_not_moved_again() {
+        let os = FakeOs::default();
+        let mut shim = ShimLifecycle::new(os.clone());
+        shim.hide().unwrap();
+        shim.park().unwrap();
+        assert!(os.take().contains(&Call::SetCursor(PARK)));
+        let beside = |dx| PxPoint {
+            x: PARK.x + dx,
+            ..PARK
+        };
+        *os.cursor.borrow_mut() = beside(89);
+        shim.park().unwrap();
+        assert!(!os.take().contains(&Call::SetCursor(PARK)));
+        assert!(*os.parked.borrow());
+        // A slow answer to a quick hand: too close to an edge by now.
+        *os.cursor.borrow_mut() = beside(-300);
+        shim.park().unwrap();
+        assert!(os.take().contains(&Call::SetCursor(PARK)));
     }
 
     /// The hook may lead only while nobody else moves the cursor and no
@@ -609,11 +654,16 @@ mod tests {
                 return Err(InputError::Os(5));
             }
             self.log.borrow_mut().push(Call::SetCursor(at));
+            *self.cursor.borrow_mut() = at;
             Ok(())
         }
 
         fn set_parked(&mut self, parked: bool) {
             *self.parked.borrow_mut() = parked;
+        }
+
+        fn cursor(&mut self) -> Option<PxPoint> {
+            Some(*self.cursor.borrow())
         }
 
         fn park_point(&mut self) -> Result<PxPoint, InputError> {
