@@ -1,8 +1,13 @@
 //! Where this process keeps its data and what it calls itself.
 //!
-//! Release builds always use the real setup: `%APPDATA%\Yoink` and
+//! Normally that is the real setup: `%APPDATA%\Yoink` and
 //! `%LOCALAPPDATA%\Yoink`, the default port, single-instance name `App`
 //! and the window title "Yoink".
+//!
+//! `--data-dir <folder>` keeps everything in `<folder>\config` and
+//! `<folder>\data` instead, so a copy on trial shares no identity,
+//! settings or paired devices with the installed one. It claims a
+//! single-instance name of its own; the port stays the default one.
 //!
 //! Debug builds only: a developer profile for running two instances on one
 //! PC (for example a host and a guest). Set `YOINK_PROFILE=<name>` (letters,
@@ -19,6 +24,8 @@
 //! An invalid name is an error rather than silently falling back to the
 //! real profile. Release builds ignore the variable.
 
+use std::ffi::OsString;
+use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -34,12 +41,27 @@ pub const PROFILE_ENV: &str = "YOINK_PROFILE";
 #[cfg(any(debug_assertions, test))]
 const MAX_PROFILE_CHARS: usize = 32;
 
+/// The option that names one folder for all of this copy's files.
+const DATA_DIR_OPTION: &str = "--data-dir";
+
 /// Suffix of the kernel-object names used for single-instance. The
 /// `Local\` prefix makes the claim per user session (spec 3.1).
 const INSTANCE_NAME: &str = "App";
 
 /// The main window's title in the real profile.
 const WINDOW_TITLE: &str = "Yoink";
+
+/// Where this process keeps its files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Place {
+    /// The user's AppData folders.
+    AppData,
+    /// The folder given with [`DATA_DIR_OPTION`].
+    Folder(PathBuf),
+    /// A developer profile (debug builds only).
+    #[cfg(any(debug_assertions, test))]
+    Dev(String),
+}
 
 /// How this process runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,17 +70,16 @@ pub struct Launch {
     pub instance_name: String,
     /// The main window's title; also the tray tooltip.
     pub window_title: String,
-    /// The developer profile in use, if any (debug builds only).
-    dev_profile: Option<String>,
+    place: Place,
 }
 
 impl Launch {
-    /// The real setup (the only one in release builds).
+    /// The real setup.
     pub fn production() -> Self {
         Self {
             instance_name: INSTANCE_NAME.to_owned(),
             window_title: WINDOW_TITLE.to_owned(),
-            dev_profile: None,
+            place: Place::AppData,
         }
     }
 
@@ -68,13 +89,40 @@ impl Launch {
         Self {
             instance_name: format!("{INSTANCE_NAME}-{name}"),
             window_title: format!("{WINDOW_TITLE} ({name})"),
-            dev_profile: Some(name.to_owned()),
+            place: Place::Dev(name.to_owned()),
         }
     }
 
-    /// Reads [`PROFILE_ENV`] in debug builds; always the real setup in
-    /// release builds.
+    /// Everything in `folder`, one running copy per folder.
+    fn in_folder(folder: PathBuf) -> Self {
+        // A kernel-object name may not hold a path's backslashes.
+        let mut hash = DefaultHasher::new();
+        folder.to_string_lossy().to_lowercase().hash(&mut hash);
+        Self {
+            instance_name: format!("{INSTANCE_NAME}-{:016x}", hash.finish()),
+            window_title: WINDOW_TITLE.to_owned(),
+            place: Place::Folder(folder),
+        }
+    }
+
+    /// What [`DATA_DIR_OPTION`] asks for, if it is given.
+    fn from_args(mut args: impl Iterator<Item = OsString>) -> anyhow::Result<Option<Self>> {
+        if !args.any(|arg| arg == DATA_DIR_OPTION) {
+            return Ok(None);
+        }
+        args.next()
+            .map(PathBuf::from)
+            .filter(|folder| folder.is_absolute())
+            .map(|folder| Some(Self::in_folder(folder)))
+            .ok_or_else(|| anyhow!("{DATA_DIR_OPTION} needs the full path of a folder"))
+    }
+
+    /// Reads [`DATA_DIR_OPTION`], then [`PROFILE_ENV`] in debug builds;
+    /// otherwise the real setup.
     pub fn from_env() -> anyhow::Result<Self> {
+        if let Some(launch) = Self::from_args(std::env::args_os().skip(1))? {
+            return Ok(launch);
+        }
         #[cfg(debug_assertions)]
         if let Some(raw) = std::env::var_os(PROFILE_ENV) {
             return raw
@@ -90,28 +138,34 @@ impl Launch {
         Ok(Self::production())
     }
 
+    /// Where this launch keeps its files.
+    fn paths(&self) -> anyhow::Result<AppPaths> {
+        let root = match &self.place {
+            Place::AppData => {
+                return AppPaths::detect()
+                    .ok_or_else(|| anyhow!("cannot find the user's AppData folders"));
+            }
+            Place::Folder(folder) => folder.clone(),
+            #[cfg(any(debug_assertions, test))]
+            Place::Dev(name) => std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .ok_or_else(|| anyhow!("LOCALAPPDATA is not set"))?
+                .join("Yoink-dev")
+                .join(name),
+        };
+        Ok(AppPaths::with_root(root.join("config"), root.join("data")))
+    }
+
     /// The engine configuration for this launch, with the real display
     /// enumeration (layout sync) and input stack (input sharing) wired
     /// in.
     pub fn engine_config(&self, secrets: Arc<dyn SecretStore>) -> anyhow::Result<EngineConfig> {
-        let Some(name) = &self.dev_profile else {
-            let paths = AppPaths::detect()
-                .ok_or_else(|| anyhow!("cannot find the user's AppData folders"))?;
-            let mut config = EngineConfig::production(paths, secrets);
-            config.displays = Some(Arc::new(WinDisplays::new()));
-            config.input = input_stack(&config.paths);
-            return Ok(config);
-        };
-        let local = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow!("LOCALAPPDATA is not set"))?;
-        let root = local.join("Yoink-dev").join(name);
-        let mut config = EngineConfig::production(
-            AppPaths::with_root(root.join("config"), root.join("data")),
-            secrets,
-        );
-        // Two profiles on one PC cannot share the default port.
-        config.bind_addr.set_port(0);
+        let mut config = EngineConfig::production(self.paths()?, secrets);
+        #[cfg(any(debug_assertions, test))]
+        if matches!(self.place, Place::Dev(_)) {
+            // Two profiles on one PC cannot share the default port.
+            config.bind_addr.set_port(0);
+        }
         config.displays = Some(Arc::new(WinDisplays::new()));
         config.input = input_stack(&config.paths);
         Ok(config)
@@ -179,6 +233,41 @@ mod tests {
                         .join("config")
                 )
             );
+        }
+    }
+
+    fn args(list: &[&str]) -> anyhow::Result<Option<Launch>> {
+        Launch::from_args(list.iter().map(OsString::from))
+    }
+
+    #[test]
+    fn a_data_folder_holds_everything_and_has_its_own_instance() {
+        let launch = args(&["--other", "--data-dir", r"C:\Trial"])
+            .unwrap()
+            .unwrap();
+        let paths = launch.paths().unwrap();
+        assert_eq!(paths.config_dir, PathBuf::from(r"C:\Trial\config"));
+        assert_eq!(paths.local_data_dir, PathBuf::from(r"C:\Trial\data"));
+        assert_eq!(launch.window_title, "Yoink");
+        assert_ne!(launch.instance_name, Launch::production().instance_name);
+        assert!(!launch.instance_name.contains(r"\"));
+        // The same folder, however it is written, is the same copy.
+        let same = args(&["--data-dir", r"c:\TRIAL"]).unwrap().unwrap();
+        assert_eq!(same.instance_name, launch.instance_name);
+        let other = args(&["--data-dir", r"C:\Trial2"]).unwrap().unwrap();
+        assert_ne!(other.instance_name, launch.instance_name);
+    }
+
+    #[test]
+    fn a_data_folder_must_be_a_full_path() {
+        assert_eq!(args(&[]).unwrap(), None);
+        assert_eq!(args(&["--other"]).unwrap(), None);
+        for bad in [
+            &["--data-dir"][..],
+            &["--data-dir", "Trial"],
+            &["--data-dir", ""],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?}");
         }
     }
 
