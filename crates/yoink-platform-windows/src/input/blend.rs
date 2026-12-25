@@ -14,8 +14,11 @@ use std::time::Duration;
 /// After a raw report with nothing from the hook since, what is still
 /// missing goes out this much later.
 const CATCH_UP: Duration = Duration::from_millis(4);
-/// Once the hand rests this long, every raw report has arrived.
-const AT_REST: Duration = Duration::from_millis(24);
+/// Once the hand rests this long, every raw report has arrived. Windows
+/// hands out what is left of a movement only 50 to 66 ms after its end.
+const AT_REST: Duration = Duration::from_millis(120);
+/// The hand has stopped: a report that is not held back would be here.
+const STOPPED: Duration = Duration::from_millis(10);
 /// Hook pixels below which a report teaches nothing about the scale.
 const TELLING_PX: f32 = 4.0;
 /// Weight of the newest report in the scale.
@@ -67,10 +70,12 @@ impl Axis {
         self.since = 0.0;
     }
 
-    /// What raw input will report for the pixels seen since its last one.
+    /// To where the hand is: the last report, and at this scale the pixels
+    /// seen since.
     fn hurry(&mut self, scale: f32) -> i32 {
         let by = (self.since * scale - self.lead).round();
         self.lead += by;
+        self.debt = 0.0;
         by as i32
     }
 
@@ -167,23 +172,31 @@ impl MotionBlend {
     /// the movement to pass on first, so that it happens where the hand
     /// is and not where the last raw report left the cursor.
     pub fn hurry(&mut self, now: Duration) -> Option<(i32, i32)> {
-        // The hook's movements are out already, or say too little.
-        let (scale, at) = self.newest.filter(|_| !self.leads)?;
+        // Reports that are not held back are there already.
+        if self.crowd <= PROMPT {
+            return None;
+        }
+        let (scale, at) = self.newest?;
         if now.saturating_sub(at) > SAME_STROKE {
             return None;
         }
         some(self.x.hurry(scale), self.y.hurry(scale))
     }
 
-    /// Call often. When the hand rests, or only raw input has something,
-    /// returns what is still missing.
+    /// Call often. When the hand has stopped, or only raw input has
+    /// something, returns what is still missing.
     pub fn settle(&mut self, now: Duration) -> Option<(i32, i32)> {
         let quiet = now.saturating_sub(self.hook_at);
-        let due = if self.events == 0 {
-            quiet >= CATCH_UP && now.saturating_sub(self.raw_at) >= CATCH_UP
-        } else {
-            quiet >= AT_REST
-        };
+        if self.events > 0 && quiet < AT_REST {
+            // The report on these movements is yet to come. The cursor
+            // does not wait for it.
+            return if quiet < STOPPED {
+                None
+            } else {
+                self.hurry(now)
+            };
+        }
+        let due = quiet >= CATCH_UP && now.saturating_sub(self.raw_at) >= CATCH_UP;
         if !due || (self.x.lead.abs() < 0.5 && self.y.lead.abs() < 0.5) {
             return None;
         }
@@ -207,7 +220,10 @@ mod tests {
     /// When Windows hands out raw reports.
     #[derive(Debug, Clone, Copy, PartialEq)]
     enum Raw {
-        /// One for everything since the last, at least 8 ms apart.
+        /// As Windows 11 does it for a program in the background: with a
+        /// movement at least 8 ms after the last report, telling all
+        /// since then. What is left when the hand stops comes 50 to 66 ms
+        /// later (measured on two PCs).
         Throttled,
         /// One per movement, before or after the hook gets it.
         First,
@@ -233,6 +249,8 @@ mod tests {
         raw_total: i32,
         /// The same when a button was pressed on the way.
         click_off: Option<f32>,
+        /// The same from 12 ms after the hand stopped.
+        wobble: f32,
     }
 
     impl Seen {
@@ -266,9 +284,9 @@ mod tests {
     ) -> Seen {
         let mut seen = Seen::default();
         let (mut hand, mut px_rest, mut waiting, mut last_raw) = (0f32, 0f32, 0, 0u64);
-        let end = (secs * 1e6) as u64;
-        // Every half millisecond, and 60 ms on after the hand stops.
-        for us in (0..end + 60_000).step_by(500) {
+        let (end, mut last_move) = ((secs * 1e6) as u64, 0);
+        // Every half millisecond, and 250 ms on after the hand stops.
+        for us in (0..end + 250_000).step_by(500) {
             let now = Duration::from_micros(start + us);
             if us < end && us % every == 0 {
                 let v = speed(us as f32 / 1e6);
@@ -290,8 +308,10 @@ mod tests {
                     Raw::Last => seen.note(blend.raw(counts, 0, now), hand),
                     Raw::Throttled | Raw::Only => waiting += counts,
                 }
+                last_move = us;
             }
-            if waiting != 0 && us >= last_raw + 8_000 {
+            let flush = us >= last_move + 58_000;
+            if waiting != 0 && (us == last_move && us >= last_raw + 8_000 || flush) {
                 seen.note(blend.raw(waiting, 0, now), hand);
                 (waiting, last_raw) = (0, us);
             }
@@ -300,6 +320,9 @@ mod tests {
                 seen.click_off = Some((seen.total as f32 - hand).abs());
             }
             seen.note(blend.settle(now), hand);
+            if us >= last_move + 12_000 {
+                seen.wobble = seen.wobble.max((seen.total as f32 - hand).abs());
+            }
         }
         seen
     }
@@ -342,6 +365,32 @@ mod tests {
         // An abrupt stop at full speed is the worst case.
         let seen = stroke(Raw::Throttled, 2_000, 0.2, |_| 4000.0);
         assert!(seen.backwards <= 3, "{seen:?}");
+    }
+
+    /// The last report comes late. Until then the cursor stays where the
+    /// hand put it: it neither waits for the report nor goes back.
+    #[test]
+    fn the_cursor_is_there_when_the_hand_stops() {
+        for every in [1_000, 2_000, 4_000] {
+            for hundredths in 2..40 {
+                let secs = hundredths as f32 / 100.0 + 0.003;
+                // As people do it: speeding up, then slowing down.
+                let counts = 300.0 + 40.0 * hundredths as f32;
+                let human = move |t: f32| {
+                    let p = t / secs;
+                    counts / secs * 30.0 * (p * p - 2.0 * p * p * p + p * p * p * p)
+                };
+                let seen = stroke(Raw::Throttled, every, secs, human);
+                let most = if secs < 0.08 { 3.0 } else { 1.5 };
+                assert!(seen.wobble <= most, "{secs} s, every {every} us: {seen:?}");
+                // As a wall does it.
+                let seen = stroke(Raw::Throttled, every, secs, |_| 3000.0);
+                assert!(
+                    seen.wobble <= 3.0,
+                    "sudden, {secs} s, every {every} us: {seen:?}"
+                );
+            }
+        }
     }
 
     /// Yoink's window in front, Windows 10, or a mouse that reports only
@@ -396,7 +445,7 @@ mod tests {
                     );
                     // One raw report is 48 counts at this speed.
                     let off = seen.click_off.unwrap();
-                    assert!(off <= 7.0, "{off} off at {click} us, every {every} us");
+                    assert!(off <= 3.0, "{off} off at {click} us, every {every} us");
                     assert_eq!(seen.total, seen.raw_total);
                 }
             }
@@ -407,7 +456,11 @@ mod tests {
     /// distance: nothing is guessed.
     #[test]
     fn a_button_after_a_rest_moves_nothing() {
-        let mut blend = MotionBlend::default();
+        // Reports held back a little, not enough for the hook to lead.
+        let mut blend = MotionBlend {
+            crowd: 1.5,
+            ..MotionBlend::default()
+        };
         let ms = Duration::from_millis;
         assert_eq!(blend.hooked(30, 0, ms(1_000)), None);
         assert_eq!(blend.hurry(ms(1_001)), None);
@@ -416,6 +469,7 @@ mod tests {
         assert_eq!(blend.hurry(ms(2_001)), None);
         assert_eq!(blend.raw(20, 0, ms(2_002)), Some((20, 0)));
         // Half a stroke later it does know.
+        blend.crowd = 1.5;
         blend.hooked(30, 0, ms(2_004));
         assert_eq!(blend.hurry(ms(2_005)), Some((20, 0)));
         assert_eq!(blend.hurry(ms(2_005)), None);
