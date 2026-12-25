@@ -5219,15 +5219,7 @@ mod tests {
         b.input()
             .clipboard
             .copy(vec![(ClipboardFormat::Text, b"back to a".to_vec())]);
-        a.wait(|s| {
-            s.activity
-                .first()
-                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
-        });
-        assert_eq!(
-            a.input().clipboard.paste(ClipboardFormat::Text),
-            Some(b"back to a".to_vec())
-        );
+        wait_paste(&a, ClipboardFormat::Text, b"back to a");
 
         // Echo suppression: `a`'s applied write fired a change marked
         // ours — it must never return to `b` as a new offer. Give the

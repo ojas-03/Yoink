@@ -1627,6 +1627,28 @@ impl ControlMachine {
         actions
     }
 
+    /// Nobody here uses the cursor any more: the local user is on another
+    /// PC. The visitor who moved last gets it, where that visitor left
+    /// it. It is handed over, not taken, so there is no hold on it.
+    fn yield_cursor(&mut self, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
+        let last = self
+            .controlled
+            .iter()
+            .max_by_key(|(_, leg)| leg.last_active_ms);
+        let (FloorHolder::Local, Some((peer, at))) =
+            (self.floor.holder, last.map(|(peer, leg)| (*peer, leg.pos)))
+        else {
+            return Vec::new();
+        };
+        let mut actions = self.set_floor(FloorHolder::Leg(peer), 0, ctx);
+        self.floor.since_ms = None;
+        actions.push(ControlAction::Inject(InputEvent::MouseMove {
+            x: at.x,
+            y: at.y,
+        }));
+        actions
+    }
+
     /// A `Floor` ruling for every live session (ADR 0011): each leg
     /// hears whether it is active and who holds the floor.
     fn floor_msgs(&self) -> Vec<ControlAction> {
@@ -1859,6 +1881,7 @@ impl ControlMachine {
                     if self.controlled.is_empty() {
                         actions.push(ControlAction::HideCursor);
                     }
+                    actions.extend(self.yield_cursor(ctx));
                     actions
                 }
                 EnterAnswer::Busy => {
@@ -2205,7 +2228,14 @@ impl ControlMachine {
                 let local_active = self.floor.local_active_ms;
                 self.floor = Floor::fresh();
                 self.floor.local_active_ms = local_active;
-                actions.extend(self.floor_msgs());
+                // Nor does the cursor stay at the edge the visitor left
+                // over.
+                if matches!(self.phase, ControlPhase::Remote { .. }) {
+                    actions.extend(self.yield_cursor(ctx));
+                } else {
+                    actions.extend(self.floor_msgs());
+                    actions.extend(self.restore_cursor_action());
+                }
             }
         }
         actions.push(self.sync_guests(ctx));
@@ -2913,6 +2943,89 @@ mod tests {
         assert!(actions.is_empty());
         assert!(m.controlled.is_empty());
         assert_eq!(m.control_state(), ControlState::Local);
+    }
+
+    /// The local user pushes over the edge while a visitor's cursor rests
+    /// here. The cursor on screen is the visitor's from then on, so it
+    /// goes back to where the visitor left it. It used to stay at the
+    /// edge until the visitor moved (alpha build 23).
+    #[test]
+    fn leaving_a_visited_pc_gives_the_cursor_to_the_visitor() {
+        let env = Env::new();
+        let mut m = machine();
+        enter_controlled(&mut m, &env, 2, 55, 0);
+        let motion = MotionDatagram::new(55, 1, 300, 200);
+        m.on_motion(device(2), motion, 10, &env.inputs());
+        m.on_local_input(InputEvent::MouseMove { x: 999, y: 400 }, 20, &env.inputs());
+        assert_eq!(m.floor_holder(), None);
+
+        let at = PxPoint { x: 999, y: 400 };
+        let sent = m.on_crossing(device(3), PxPoint { x: 4002, y: 400 }, at, 100);
+        let (session, ..) = enter_sent(&sent);
+        let answer = InputMessage::EnterAnswer {
+            session,
+            answer: EnterAnswer::Granted,
+        };
+        let actions = m.on_input(device(3), &answer, true, 110, &env.inputs());
+        assert_eq!(m.floor_holder(), Some(device(2)));
+        assert_eq!(
+            actions.last(),
+            Some(&ControlAction::Inject(InputEvent::MouseMove {
+                x: 300,
+                y: 200
+            }))
+        );
+        assert!(!actions.contains(&ControlAction::HideCursor));
+    }
+
+    /// Two visitors, and the one moving the cursor goes home over the
+    /// edge. The cursor does not stay there: it is the local user's
+    /// again, or the other visitor's while the local user is away.
+    #[test]
+    fn a_leaving_visitor_does_not_leave_the_cursor_behind() {
+        let env = Env::new();
+        let visited = || {
+            let mut m = machine();
+            let mouse = InputEvent::MouseMove { x: 500, y: 600 };
+            m.on_local_input(mouse, 0, &env.inputs());
+            enter_controlled(&mut m, &env, 2, 55, 5_000);
+            enter_controlled(&mut m, &env, 3, 66, 5_000);
+            assert_eq!(m.floor_holder(), Some(device(2)));
+            let resting = MotionDatagram::new(66, 1, 300, 200);
+            m.on_motion(device(3), resting, 5_100, &env.inputs());
+            let to_the_edge = MotionDatagram::new(55, 1, 0, 400);
+            m.on_motion(device(2), to_the_edge, 5_200, &env.inputs());
+            m
+        };
+        let leave = InputMessage::Leave { session: 55 };
+        let cursor = |actions: &[ControlAction]| {
+            actions.iter().rev().find_map(|a| match a {
+                ControlAction::Inject(InputEvent::MouseMove { x, y }) => Some((*x, *y)),
+                _ => None,
+            })
+        };
+
+        let mut m = visited();
+        let actions = m.on_input(device(2), &leave, false, 5_300, &env.inputs());
+        assert_eq!(m.floor_holder(), None);
+        assert_eq!(cursor(&actions), Some((500, 600)));
+
+        let mut m = visited();
+        let sent = m.on_crossing(
+            device(2),
+            PxPoint { x: 4002, y: 400 },
+            PxPoint { x: 999, y: 400 },
+            5_210,
+        );
+        let answer = InputMessage::EnterAnswer {
+            session: enter_sent(&sent).0,
+            answer: EnterAnswer::Granted,
+        };
+        m.on_input(device(2), &answer, true, 5_220, &env.inputs());
+        assert_eq!(m.floor_holder(), Some(device(2)), "it was using the cursor");
+        let actions = m.on_input(device(2), &leave, false, 5_300, &env.inputs());
+        assert_eq!(m.floor_holder(), Some(device(3)));
+        assert_eq!(cursor(&actions), Some((300, 200)));
     }
 
     /// Pushing off an edge while controlled opens an outgoing `Enter`
