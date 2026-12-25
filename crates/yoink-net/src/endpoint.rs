@@ -32,9 +32,10 @@ use quinn::{ReadExactError, VarInt};
 use rustls::pki_types::CertificateDer;
 use yoink_proto::{
     Capabilities, CertFingerprint, ClipboardMessage, CodecError, ControlMessage, DeviceId, Hello,
-    InputMessage, PairMessage, ProtocolVersion, WireErrorCode, check_frame_len_within,
-    decode_clipboard_payload, decode_control_payload, decode_input_payload, decode_pair_payload,
-    encode_clipboard, encode_control, encode_input, encode_pair,
+    InputMessage, PairMessage, ProtocolVersion, TransferMessage, WireErrorCode,
+    check_frame_len_within, decode_clipboard_payload, decode_control_payload, decode_input_payload,
+    decode_pair_payload, decode_transfer_payload, encode_clipboard, encode_control, encode_input,
+    encode_pair, encode_transfer,
 };
 
 use crate::congestion::ShortQueueConfig;
@@ -71,9 +72,9 @@ const DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 64 * 1024;
 const DATAGRAM_SEND_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Bidirectional streams a peer may have open at once: the control or
-/// pairing channel plus room for a few short-lived extras, small so a
-/// peer cannot make us track many streams.
-const MAX_CONCURRENT_BIDI_STREAMS: u32 = 8;
+/// pairing channel, a few short-lived extras and some file copies, small
+/// so a peer cannot make us track many streams.
+const MAX_CONCURRENT_BIDI_STREAMS: u32 = 16;
 
 /// No channel uses unidirectional streams yet; later phases raise this.
 const MAX_CONCURRENT_UNI_STREAMS: u32 = 0;
@@ -109,6 +110,12 @@ pub const ERR_UNPINNED: u32 = 3;
 /// Connection close code: a second connection to the same peer lost the
 /// duplicate tie-break, or a newer session replaced this one.
 pub const ERR_DUPLICATE: u32 = 4;
+
+/// Stream reset code: the user cancelled what the stream was for.
+pub const ERR_CANCELLED: u32 = 5;
+
+/// The priority of file contents. Everything else has 0 and goes first.
+const FILES_PRIORITY: i32 = -1;
 
 /// The two application protocols (spec 3.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +194,9 @@ pub enum TransportError {
     /// A stream failed or ended early.
     #[error("stream error: {0}")]
     Stream(String),
+    /// The peer cancelled what the stream was for.
+    #[error("cancelled by the peer")]
+    Cancelled,
     /// A datagram could not be sent.
     #[error("datagram error: {0}")]
     Datagram(&'static str),
@@ -220,6 +230,9 @@ fn describe_connection_error(e: &quinn::ConnectionError) -> String {
 fn read_error(e: quinn::ReadError) -> TransportError {
     match e {
         quinn::ReadError::ConnectionLost(c) => TransportError::Connection(c),
+        quinn::ReadError::Reset(code) if code == VarInt::from_u32(ERR_CANCELLED) => {
+            TransportError::Cancelled
+        }
         other => TransportError::Stream(other.to_string()),
     }
 }
@@ -674,6 +687,45 @@ impl ChannelKind for ClipboardKind {
     }
 }
 
+/// The file-transfer channel on `yoink/1` (phase-5 plan P5-T3): opened by
+/// the PC that wants the files of a copy, for one paste.
+struct TransferKind;
+
+impl ChannelKind for TransferKind {
+    type Msg = TransferMessage;
+    const ALPN: Alpn = Alpn::Yoink;
+    const TAG: u8 = 5;
+    const REQUIRED_CAPS: Capabilities = Capabilities::FILES;
+    const MAX_FRAME_PAYLOAD: usize = yoink_proto::MAX_TRANSFER_FRAME_BYTES;
+
+    fn encode(msg: &TransferMessage) -> Result<Vec<u8>, CodecError> {
+        encode_transfer(msg)
+    }
+
+    fn decode(payload: &[u8]) -> Result<TransferMessage, CodecError> {
+        decode_transfer_payload(payload)
+    }
+
+    fn hello(hello: Hello) -> TransferMessage {
+        TransferMessage::Hello(hello)
+    }
+
+    fn reject(code: WireErrorCode, local_version: ProtocolVersion) -> TransferMessage {
+        TransferMessage::HelloReject {
+            code,
+            local_version,
+        }
+    }
+
+    fn hello_step(msg: TransferMessage) -> HelloStep {
+        match msg {
+            TransferMessage::Hello(hello) => HelloStep::Hello(hello),
+            TransferMessage::HelloReject { code, .. } => HelloStep::Reject(code),
+            _ => HelloStep::Other,
+        }
+    }
+}
+
 /// Writes whole frames to a stream.
 struct FrameWriter {
     /// The stream.
@@ -811,6 +863,12 @@ pub struct ClipboardSender(TypedSender<ClipboardKind>);
 /// Receives [`ClipboardMessage`]s on a `yoink/1` clipboard-fetch channel.
 pub struct ClipboardReceiver(TypedReceiver<ClipboardKind>);
 
+/// Sends [`TransferMessage`]s on a `yoink/1` file-transfer channel.
+pub struct TransferSender(TypedSender<TransferKind>);
+
+/// Receives [`TransferMessage`]s on a `yoink/1` file-transfer channel.
+pub struct TransferReceiver(TypedReceiver<TransferKind>);
+
 /// One accepted stream after [`PeerConnection::accept_any_channel`]
 /// sorted it by tag — the channel halves and the peer's `Hello`.
 pub enum AcceptedChannel {
@@ -818,6 +876,8 @@ pub enum AcceptedChannel {
     Input(InputSender, InputReceiver, Hello),
     /// A peer-opened clipboard-fetch channel.
     Clipboard(ClipboardSender, ClipboardReceiver, Hello),
+    /// A peer-opened file-transfer channel.
+    Transfer(TransferSender, TransferReceiver, Hello),
 }
 
 /// Implements `Debug` without fields for a channel half.
@@ -840,6 +900,8 @@ opaque_debug!(
     InputReceiver,
     ClipboardSender,
     ClipboardReceiver,
+    TransferSender,
+    TransferReceiver,
     AcceptedChannel
 );
 
@@ -919,6 +981,38 @@ impl ClipboardReceiver {
     /// The next validated message; `None` when the peer finished the
     /// channel cleanly.
     pub async fn recv(&mut self) -> Result<Option<ClipboardMessage>, TransportError> {
+        self.0.recv().await
+    }
+}
+
+impl TransferSender {
+    /// Sends one message after checking its limits.
+    pub async fn send(&mut self, msg: &TransferMessage) -> Result<(), TransportError> {
+        self.0.send(msg).await
+    }
+
+    /// Lets everything else on the connection go first.
+    pub fn go_last(&self) {
+        let _ = self.0.writer.send.set_priority(FILES_PRIORITY);
+    }
+
+    /// Ends the channel; the peer's receiver then returns `None`.
+    pub fn finish(&mut self) -> Result<(), TransportError> {
+        self.0.finish()
+    }
+
+    /// Ends the channel at once, with what is still on its way thrown
+    /// away; the peer's receiver then fails with
+    /// [`TransportError::Cancelled`].
+    pub fn cancel(&mut self) {
+        let _ = self.0.writer.send.reset(VarInt::from_u32(ERR_CANCELLED));
+    }
+}
+
+impl TransferReceiver {
+    /// The next validated message; `None` when the peer finished the
+    /// channel cleanly.
+    pub async fn recv(&mut self) -> Result<Option<TransferMessage>, TransportError> {
         self.0.recv().await
     }
 }
@@ -1061,6 +1155,19 @@ impl PeerConnection {
         Ok((ClipboardSender(tx), ClipboardReceiver(rx), hello))
     }
 
+    /// Opens a file-transfer channel to the PC that has the files, running
+    /// the same `Hello` exchange as [`open_control`](Self::open_control).
+    /// `yoink/1` only; both `Hello`s must advertise `Capabilities::FILES`.
+    /// The other side takes it from
+    /// [`accept_any_channel`](Self::accept_any_channel).
+    pub async fn open_transfer(
+        &self,
+        local_hello: &Hello,
+    ) -> Result<(TransferSender, TransferReceiver, Hello), TransportError> {
+        let (tx, rx, hello) = self.open_channel::<TransferKind>(local_hello).await?;
+        Ok((TransferSender(tx), TransferReceiver(rx), hello))
+    }
+
     /// Fails unless the connection negotiated `expected`.
     fn require_alpn(&self, expected: Alpn) -> Result<(), TransportError> {
         if self.alpn == expected {
@@ -1159,6 +1266,12 @@ impl PeerConnection {
                 .await
                 .map(|(tx, rx, peer)| {
                     AcceptedChannel::Clipboard(ClipboardSender(tx), ClipboardReceiver(rx), peer)
+                }),
+            TransferKind::TAG => self
+                .accept_typed::<TransferKind>(send, recv, local_hello)
+                .await
+                .map(|(tx, rx, peer)| {
+                    AcceptedChannel::Transfer(TransferSender(tx), TransferReceiver(rx), peer)
                 }),
             _ => Err(wrong_tag(send, recv)),
         }
@@ -1689,6 +1802,55 @@ mod tests {
         }
         s.close(ERR_NORMAL, b"test done");
         assert!(guard(open_fut).await.is_err());
+    }
+
+    /// A channel both sides can do, one that is cancelled, and a peer
+    /// that knows nothing of files.
+    #[tokio::test]
+    async fn transfer_channel_hello_cancel_and_capability() {
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::FILES;
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = Capabilities::FILES;
+        let (opened, accepted) = guard(async {
+            tokio::join!(
+                c.open_transfer(&client_hello),
+                s.accept_any_channel(&server_hello)
+            )
+        })
+        .await;
+        let (mut ctx, mut crx, peer_hello) = opened.unwrap();
+        assert_eq!(&peer_hello, &server_hello);
+        let Ok(AcceptedChannel::Transfer(mut stx, mut srx, peer_hello)) = accepted else {
+            panic!("{accepted:?}");
+        };
+        assert_eq!(&peer_hello, &client_hello);
+        let open = TransferMessage::Open { copy: 7 };
+        guard(ctx.send(&open)).await.unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), Some(open));
+        let block = TransferMessage::Block {
+            entry: 0,
+            offset: 0,
+            bytes: vec![5; yoink_proto::FILE_BLOCK_BYTES],
+        };
+        stx.go_last();
+        guard(stx.send(&block)).await.unwrap();
+        assert_eq!(guard(crx.recv()).await.unwrap(), Some(block));
+        stx.cancel();
+        assert!(matches!(
+            guard(crx.recv()).await,
+            Err(TransportError::Cancelled)
+        ));
+
+        // The other channels of the connection are not affected.
+        match c.open_transfer(client.hello()).await {
+            Err(TransportError::MissingCapability(caps)) => {
+                assert_eq!(caps, Capabilities::FILES);
+            }
+            other => panic!("expected MissingCapability, got {other:?}"),
+        }
+        assert!(c.close_reason().is_none());
     }
 
     #[tokio::test]

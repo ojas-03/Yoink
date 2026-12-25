@@ -26,7 +26,11 @@ pub use clipboard_wire::{
     ClipboardMessage, decode_clipboard_frame, decode_clipboard_payload, encode_clipboard,
 };
 pub use error::CodecError;
-pub use files_wire::{FileEntry, MAX_FILE_ENTRIES, MAX_FILE_PATH_UTF16, Manifest, check_path};
+pub use files_wire::{
+    FILE_BLOCK_BYTES, FileEntry, FileTrouble, MAX_FILE_ENTRIES, MAX_FILE_PATH_UTF16,
+    MAX_TRANSFER_FRAME_BYTES, Manifest, TransferMessage, check_path, decode_transfer_frame,
+    decode_transfer_payload, encode_transfer,
+};
 pub use frame::{
     check_frame_len, check_frame_len_within, decode_control_frame, decode_control_payload,
     decode_pair_frame, decode_pair_payload, encode_control, encode_pair,

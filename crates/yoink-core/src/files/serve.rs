@@ -1,0 +1,293 @@
+//! The PC that has the files.
+
+use std::convert::Infallible;
+use std::fs::File;
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
+use yoink_net::{TransferReceiver, TransferSender};
+use yoink_platform::{FoundFiles, file_time};
+use yoink_proto::{FILE_BLOCK_BYTES, FileEntry, FileTrouble, Manifest, TransferMessage};
+
+use super::{Transfer, TransferEnd};
+
+/// Blocks read ahead of the network.
+const READ_AHEAD: usize = 4;
+/// Requests waiting while a message goes out.
+const ASKS: usize = 4;
+/// How long a peer may take to say what its channel is about.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The files of one copy made on this PC, as they were when they were
+/// copied.
+#[derive(Debug)]
+pub struct OfferedFiles {
+    manifest: Manifest,
+    /// Where each entry is on this PC.
+    sources: Vec<PathBuf>,
+    left_out: usize,
+}
+
+impl OfferedFiles {
+    /// Offers what was `found`, without what another PC could not create.
+    pub fn new(found: FoundFiles) -> Self {
+        let mut files = Self {
+            manifest: Manifest::new(),
+            sources: Vec::with_capacity(found.files.len()),
+            left_out: found.links + found.unreadable + found.unnamed,
+        };
+        for file in found.files {
+            let entry = FileEntry {
+                path: file.path,
+                size: file.size,
+                modified: file.modified,
+                dir: file.dir,
+            };
+            match files.manifest.push(entry) {
+                Ok(()) => files.sources.push(file.source),
+                Err(_) => files.left_out += 1,
+            }
+        }
+        files
+    }
+
+    /// The list of files and folders.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// How many of the copied files and folders are not offered: links,
+    /// whatever could not be looked at, and names no other PC would take.
+    pub fn left_out(&self) -> usize {
+        self.left_out
+    }
+
+    /// Sends the contents of all files from a place on to `out`, until
+    /// nobody takes them any more. Reads from disk.
+    fn read_from(&self, first: usize, offset: u64, out: &mpsc::Sender<TransferMessage>) {
+        let mut next = self.manifest.file_from(first);
+        while let Some(entry) = next {
+            let from = if entry == first { offset } else { 0 };
+            match self.read_file(entry, from, out) {
+                Ok(true) => {}
+                Ok(false) => return,
+                Err(why) => {
+                    let entry = entry as u32;
+                    let failed = TransferMessage::Failed { entry, why };
+                    if out.blocking_send(failed).is_err() {
+                        return;
+                    }
+                }
+            }
+            next = self.manifest.file_from(entry + 1);
+        }
+    }
+
+    /// Sends one file from `at` on, exactly as long as it was when it was
+    /// copied. `false` when nobody takes it any more.
+    fn read_file(
+        &self,
+        entry: usize,
+        mut at: u64,
+        out: &mpsc::Sender<TransferMessage>,
+    ) -> Result<bool, FileTrouble> {
+        let (Some(wanted), Some(source)) =
+            (self.manifest.entries().get(entry), self.sources.get(entry))
+        else {
+            return Err(FileTrouble::Unreadable);
+        };
+        let same = |file: &File| {
+            file.metadata().is_ok_and(|meta| {
+                meta.is_file() && meta.len() == wanted.size && file_time(&meta) == wanted.modified
+            })
+        };
+        let mut file = File::open(source).map_err(|_| FileTrouble::Unreadable)?;
+        if !same(&file) {
+            return Err(FileTrouble::Changed);
+        }
+        let start = file.seek(SeekFrom::Start(at));
+        start.map_err(|_| FileTrouble::Unreadable)?;
+        while at < wanted.size {
+            let len = (wanted.size - at).min(FILE_BLOCK_BYTES as u64);
+            let mut bytes = vec![0; len as usize];
+            file.read_exact(&mut bytes).map_err(|e| match e.kind() {
+                ErrorKind::UnexpectedEof => FileTrouble::Changed,
+                _ => FileTrouble::Unreadable,
+            })?;
+            // The last block makes the file complete over there, so it only
+            // goes out if the file is still the same.
+            if at + len == wanted.size && !same(&file) {
+                return Err(FileTrouble::Changed);
+            }
+            let block = TransferMessage::Block {
+                entry: entry as u32,
+                offset: at,
+                bytes,
+            };
+            if out.blocking_send(block).is_err() {
+                return Ok(false);
+            }
+            at += len;
+        }
+        Ok(true)
+    }
+}
+
+/// Which copy the peer opened its channel for; `None` when it does not
+/// say.
+pub async fn opened(rx: &mut TransferReceiver) -> Option<u64> {
+    match tokio::time::timeout(OPEN_TIMEOUT, rx.recv()).await {
+        Ok(Ok(Some(TransferMessage::Open { copy }))) => Some(copy),
+        _ => None,
+    }
+}
+
+/// Sends the peer what it asks for of `files`, until it closes the channel
+/// or `transfer` is ended.
+pub async fn serve(
+    files: Arc<OfferedFiles>,
+    mut tx: TransferSender,
+    rx: TransferReceiver,
+    transfer: Arc<Transfer>,
+) {
+    tx.go_last();
+    let how = tokio::select! {
+        how = transfer.wait() => how,
+        how = answer(&files, &mut tx, rx, &transfer) => how,
+    };
+    transfer.end(how);
+    if transfer.ended() == Some(TransferEnd::Cancelled) {
+        tx.cancel();
+    } else {
+        let _ = tx.finish();
+    }
+}
+
+async fn answer(
+    files: &Arc<OfferedFiles>,
+    tx: &mut TransferSender,
+    mut rx: TransferReceiver,
+    transfer: &Transfer,
+) -> TransferEnd {
+    let (asked, asks) = mpsc::channel(ASKS);
+    // On its own, because a message half read is lost when the other side
+    // of a `select!` wins.
+    let listen = async {
+        loop {
+            match rx.recv().await {
+                Ok(Some(ask)) => {
+                    if asked.send(ask).await.is_err() {
+                        std::future::pending::<()>().await;
+                    }
+                }
+                // It has got what it wanted.
+                Ok(None) => return TransferEnd::Finished,
+                Err(e) => return TransferEnd::of(&e),
+            }
+        }
+    };
+    tokio::select! {
+        how = listen => how,
+        Err(how) = reply(files, tx, asks, transfer) => how,
+    }
+}
+
+/// Sends what is asked for until something ends it.
+async fn reply(
+    files: &Arc<OfferedFiles>,
+    tx: &mut TransferSender,
+    mut asks: mpsc::Receiver<TransferMessage>,
+    transfer: &Transfer,
+) -> Result<Infallible, TransferEnd> {
+    let mut reading = Reading::default();
+    loop {
+        // What is asked for goes before the rest of what was.
+        let message = tokio::select! {
+            biased;
+            Some(ask) = asks.recv() => match ask {
+                TransferMessage::GetList => {
+                    send_list(files, tx).await?;
+                    continue;
+                }
+                TransferMessage::Get { entry, offset } => {
+                    reading.start(files, entry as usize, offset).await?;
+                    continue;
+                }
+                _ => return Err(TransferEnd::Broken),
+            },
+            message = reading.next() => message,
+        };
+        tx.send(&message).await.map_err(|e| TransferEnd::of(&e))?;
+        let before = |entry: usize| files.manifest.bytes_before(entry);
+        match message {
+            TransferMessage::Block {
+                entry,
+                offset,
+                bytes,
+            } => {
+                let entry = entry as usize;
+                transfer.move_to(entry, before(entry) + offset + bytes.len() as u64);
+            }
+            TransferMessage::Failed { entry, .. } => {
+                let entry = entry as usize;
+                transfer.note_failed();
+                transfer.move_to(entry, before(entry + 1));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn send_list(files: &OfferedFiles, tx: &mut TransferSender) -> Result<(), TransferEnd> {
+    let mut parts = files.manifest.parts().peekable();
+    while let Some(part) = parts.next() {
+        let list = TransferMessage::List {
+            entries: part.to_vec(),
+            more: parts.peek().is_some(),
+        };
+        tx.send(&list).await.map_err(|e| TransferEnd::of(&e))?;
+    }
+    Ok(())
+}
+
+/// The thread that reads files for one channel, at most one at a time.
+#[derive(Default)]
+struct Reading(Option<(mpsc::Receiver<TransferMessage>, JoinHandle<()>)>);
+
+impl Reading {
+    /// Reads from another place on.
+    async fn start(
+        &mut self,
+        files: &Arc<OfferedFiles>,
+        entry: usize,
+        offset: u64,
+    ) -> Result<(), TransferEnd> {
+        let wanted = files.manifest.entries().get(entry);
+        if wanted.is_none_or(|wanted| offset > wanted.size) {
+            return Err(TransferEnd::Broken);
+        }
+        if let Some((blocks, thread)) = self.0.take() {
+            drop(blocks);
+            let _ = thread.await;
+        }
+        let (out, blocks) = mpsc::channel(READ_AHEAD);
+        let files = Arc::clone(files);
+        let thread = tokio::task::spawn_blocking(move || files.read_from(entry, offset, &out));
+        self.0 = Some((blocks, thread));
+        Ok(())
+    }
+
+    /// The next message; waits for good when there is nothing to read.
+    async fn next(&mut self) -> TransferMessage {
+        if let Some((blocks, _)) = &mut self.0
+            && let Some(message) = blocks.recv().await
+        {
+            return message;
+        }
+        std::future::pending().await
+    }
+}

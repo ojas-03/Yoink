@@ -21,7 +21,7 @@ pub use clipboard::{
 pub use displays::{
     Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,
 };
-pub use found_files::{FindFilesError, FoundFile, FoundFiles};
+pub use found_files::{FindFilesError, FoundFile, FoundFiles, file_time};
 pub use image_files::{
     ImageFile, MAX_IMAGE_FILES, decode_image_files, encode_image_files, is_image_name,
 };
