@@ -12,6 +12,7 @@
 //! Callback discipline matches the hooks: `catch_unwind` around the
 //! wndproc (I5), atomics and a `Copy` ring push only (I4).
 
+use std::cell::Cell;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::mpsc;
@@ -34,7 +35,7 @@ use windows::core::{PCWSTR, w};
 
 use yoink_platform::{CaptureEvent, InputEvent};
 
-use super::state::{INJECT_MAGIC, PROBE_KEY_MAGIC, PROBE_MAGIC, RAW_MOTION_RING};
+use super::state::{self, INJECT_MAGIC, PROBE_KEY_MAGIC, PROBE_MAGIC, RAW_MOTION_RING};
 
 /// HID usage page for the generic desktop controls.
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
@@ -260,18 +261,63 @@ fn handle_input(lparam: LPARAM) {
     if is_own_injection(raw.header.hDevice.0.is_null(), m.ulExtraInformation) {
         return;
     }
-    if m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
-        // Absolute-positioning raw devices (some digitizers, RDP —
-        // unsupported anyway) carry a position, not a delta.
-        return;
-    }
-    if m.lLastX == 0 && m.lLastY == 0 {
+    let moved = SOURCE.with(|source| {
+        let mut from = source.get();
+        let absolute = m.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0;
+        let device = raw.header.hDevice.0 as isize;
+        let moved = from.is_movement(device, absolute, m.lLastX, m.lLastY, state::now_ms());
+        source.set(from);
+        moved
+    });
+    if !moved {
         return;
     }
     RAW_MOTION_RING.push_overwrite(CaptureEvent::Input(InputEvent::MouseDelta {
         dx: m.lLastX,
         dy: m.lLastY,
     }));
+}
+
+/// The largest movement recognised in a report that claims to be a
+/// position. Positions span 0 to 65535, so a real one is this small only
+/// in the corner of the screens.
+const MISMARKED_MAX: u32 = 1_000;
+/// A device that has moved within this time reports movements.
+const MOVES_MS: u64 = 1_000;
+
+thread_local! {
+    /// Only the raw thread uses it.
+    static SOURCE: Cell<Source> = const { Cell::new(Source { device: 0, moved_ms: None }) };
+}
+
+/// Where the last movement came from.
+#[derive(Debug, Default, Clone, Copy)]
+struct Source {
+    device: isize,
+    moved_ms: Option<u64>,
+}
+
+impl Source {
+    /// Whether a report tells a movement. Some digitizers and remote
+    /// control tools report positions instead, which are no use here.
+    ///
+    /// A mouse never does, but when two mouse events come at the same
+    /// moment Windows 11 may swap their flags. The movement then claims
+    /// to be a position; dropping it left the other PC's cursor short.
+    fn is_movement(&mut self, device: isize, absolute: bool, x: i32, y: i32, now_ms: u64) -> bool {
+        if x == 0 && y == 0 {
+            return false;
+        }
+        if absolute {
+            let mouse = self.device == device
+                && self
+                    .moved_ms
+                    .is_some_and(|at| now_ms.saturating_sub(at) <= MOVES_MS);
+            return mouse && x.unsigned_abs().max(y.unsigned_abs()) <= MISMARKED_MAX;
+        }
+        (self.device, self.moved_ms) = (device, Some(now_ms));
+        true
+    }
 }
 
 /// Whether a raw mouse report is one of Yoink's own `SendInput` events
@@ -289,6 +335,28 @@ fn is_own_injection(null_device: bool, extra: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Seen on two PCs: when two mouse events come at the same moment,
+    /// Windows 11 may swap their flags, and a movement claims to be a
+    /// position.
+    #[test]
+    fn a_movement_marked_as_a_position_still_counts() {
+        let (mouse, tablet) = (7, 9);
+        let mut from = Source::default();
+        // Nothing known about the device yet.
+        assert!(!from.is_movement(mouse, true, 7, 0, 1_000));
+        assert!(from.is_movement(mouse, false, -7, 2, 1_010));
+        assert!(from.is_movement(mouse, true, 7, 0, 1_020));
+        assert!(from.is_movement(mouse, true, -40, 12, 1_900));
+        // A real position, from a tool that shares the null device.
+        assert!(!from.is_movement(mouse, true, 32_780, 30_000, 1_910));
+        assert!(!from.is_movement(mouse, true, 5, 30_000, 1_920));
+        // Another device, or a mouse that has rested for long.
+        assert!(!from.is_movement(tablet, true, 5, 5, 1_930));
+        assert!(!from.is_movement(mouse, true, 7, 0, 3_000));
+        // No movement at all.
+        assert!(!from.is_movement(mouse, false, 0, 0, 3_010));
+    }
 
     #[test]
     fn touchpad_motion_counts_and_own_injections_do_not() {

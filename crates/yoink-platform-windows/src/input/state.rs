@@ -161,9 +161,9 @@ pub struct SharedState {
     /// of that vk is swallowed without re-firing, so key auto-repeat
     /// cannot queue duplicate `PanicHotkey`/`LockCursorToggled` events.
     hotkey_latch: AtomicU16,
-    /// The mouse callback consumed its probe event.
+    /// The mouse callback ran since the last probe round.
     probe_mouse_seen: AtomicBool,
-    /// The keyboard callback consumed its probe event.
+    /// The keyboard callback ran since the last probe round.
     probe_key_seen: AtomicBool,
     /// The cursor's last long jump on Yoink's order: from, to (packed)
     /// and when, `0` once it has settled.
@@ -341,12 +341,13 @@ impl SharedState {
         mask
     }
 
-    /// The probe-seen flag the mouse callback sets.
+    /// The flag the mouse callback sets whenever it runs, for its probe
+    /// or for real input: either shows that the hook works.
     pub fn probe_mouse_seen(&self) -> &AtomicBool {
         &self.probe_mouse_seen
     }
 
-    /// The probe-seen flag the keyboard callback sets.
+    /// The same for the keyboard callback.
     pub fn probe_key_seen(&self) -> &AtomicBool {
         &self.probe_key_seen
     }

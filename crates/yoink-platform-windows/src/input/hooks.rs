@@ -6,7 +6,8 @@
 //! `catch_unwind` wraps every proc so nothing unwinds into Windows.
 //!
 //! Beyond the callbacks the pump also owns hook health (§1.3): every
-//! `PROBE_INTERVAL_MS` it injects the two magic-tagged probes, and
+//! `PROBE_INTERVAL_MS` it injects a magic-tagged probe for each hook
+//! that no real input has reached meanwhile, and
 //! `PROBE_MISSES_MAX` misses on either hook reinstalls both. A
 //! `MsgWaitForMultipleObjects` wait bounds each loop turn, and a gap
 //! over `PUMP_STALL_MS` between turns counts as a pump stall and runs
@@ -14,7 +15,7 @@
 
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -194,7 +195,7 @@ fn run(ready: mpsc::Sender<Result<u32, u32>>) {
             && !probes.pending()
             && rehook_misses < REHOOK_GIVE_UP
         {
-            start_probe_cycle(&mut probes, &mut probe_deadline, now);
+            start_probe_cycle(&mut probes, &mut probe_deadline, now, true);
         }
         last_turn = now;
 
@@ -246,7 +247,9 @@ fn run(ready: mpsc::Sender<Result<u32, u32>>) {
             && now.saturating_sub(last_probe) >= PROBE_INTERVAL_MS
         {
             last_probe = now;
-            start_probe_cycle(&mut probes, &mut probe_deadline, now);
+            if start_probe_cycle(&mut probes, &mut probe_deadline, now, false) {
+                rehook_misses = 0;
+            }
         }
     }
 
@@ -376,15 +379,23 @@ fn inject_key_probe() -> bool {
     send(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)])
 }
 
-/// Opens a probe round: clears the seen flags, injects both probes and
-/// arms the slots whose sends were accepted.
-fn start_probe_cycle(probes: &mut ProbeState, deadline: &mut u64, now: u64) {
-    STATE.probe_mouse_seen().store(false, Ordering::SeqCst);
-    STATE.probe_key_seen().store(false, Ordering::SeqCst);
-    let mouse_ok = inject_mouse_probe();
-    let key_ok = inject_key_probe();
-    probes.arm(mouse_ok, key_ok);
+/// Opens a probe round: clears the seen flags, injects the probes and
+/// arms the slots whose sends were accepted. Returns whether both hooks
+/// are known to work already.
+///
+/// A hook that real input has reached since the last round gets no
+/// probe, unless the pump `stalled` after that. Among the movements of a
+/// busy hand a probe does harm: Windows 11 may swap the flags of mouse
+/// events that come at the same moment, and a probe sent right after a
+/// movement comes at the same moment.
+fn start_probe_cycle(probes: &mut ProbeState, deadline: &mut u64, now: u64, stalled: bool) -> bool {
+    let works = |seen: &AtomicBool| seen.swap(false, Ordering::SeqCst) && !stalled;
+    let mouse = works(STATE.probe_mouse_seen());
+    let key = works(STATE.probe_key_seen());
+    probes.working(mouse, key);
+    probes.arm(!mouse && inject_mouse_probe(), !key && inject_key_probe());
     *deadline = now + PROBE_WINDOW_MS;
+    mouse && key
 }
 
 // ---------------------------------------------------------------------------
@@ -412,6 +423,7 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // SAFETY: forwarding untouched is required when nCode < 0.
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
+    STATE.probe_key_seen().store(true, Ordering::Release);
     // SAFETY: for WH_KEYBOARD_LL with nCode >= 0, lparam points to a
     // valid KBDLLHOOKSTRUCT owned by the OS for the callback's duration.
     let k = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
@@ -424,10 +436,9 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let injected = k.flags.contains(LLKHF_INJECTED);
     let extra = k.dwExtraInfo;
 
-    // Our own liveness probe: account for it and swallow — the probe
-    // never reaches the ring or any application.
+    // Our own liveness probe: swallowed, so that it never reaches the
+    // ring or any application.
     if injected && extra == PROBE_KEY_MAGIC {
-        STATE.probe_key_seen().store(true, Ordering::Release);
         return LRESULT(1);
     }
     // Self-injection skip needs the injected flag AND our magic. The
@@ -511,6 +522,7 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         // SAFETY: forwarding untouched is required when nCode < 0.
         return unsafe { CallNextHookEx(None, code, wparam, lparam) };
     }
+    STATE.probe_mouse_seen().store(true, Ordering::Release);
     // SAFETY: for WH_MOUSE_LL with nCode >= 0, lparam points to a valid
     // MSLLHOOKSTRUCT owned by the OS for the callback's duration.
     let m = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
@@ -519,7 +531,6 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let extra = m.dwExtraInfo;
 
     if injected && extra == PROBE_MAGIC {
-        STATE.probe_mouse_seen().store(true, Ordering::Release);
         return LRESULT(1);
     }
     if state::is_self_injection(injected, extra) {
