@@ -15,7 +15,6 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
 
 use yoink_net::{TransferReceiver, TransferSender};
 use yoink_platform::{
@@ -45,8 +44,8 @@ const SMALL_FILES: usize = 1_000;
 const KEPT_COPIES: usize = 3;
 /// The longest path most programs can open.
 const LONGEST_PATH: usize = 259;
-/// A paste that has asked for nothing for this long has been given up.
-const IDLE: Duration = Duration::from_secs(30);
+/// A paste that has read nothing for this long has been given up.
+const IDLE_MS: u64 = 30_000;
 /// How long a transfer is still shown after its end.
 const SHOWN_AFTER_MS: u64 = 5_000;
 /// The span the speed is measured over.
@@ -231,6 +230,8 @@ struct Running {
     ended: Option<u64>,
     /// When it was how far, over the last [`SPEED_SPAN_MS`].
     steps: VecDeque<(u64, u64)>,
+    /// Since when a paste has not read on, and where.
+    resting: Option<(u64, (usize, u64))>,
 }
 
 impl Running {
@@ -245,6 +246,23 @@ impl Running {
                 Some(Finished) => self.transfer.failed() > 0 || self.list.left_out() > 0,
                 _ => false,
             }
+    }
+
+    /// Gives up a paste here that does not read on. A program may be gone,
+    /// or have been told to stop, without Yoink ever hearing of it.
+    fn end_if_resting(&mut self, now: u64) {
+        let at = self.transfer.at();
+        match self.resting {
+            _ if self.direction == ShareDirection::Out || self.transfer.is_awaited() => {
+                self.resting = None;
+            }
+            Some((since, there)) if there == at => {
+                if now - since > IDLE_MS {
+                    self.transfer.end(TransferEnd::GivenUp);
+                }
+            }
+            _ => self.resting = Some((now, at)),
+        }
     }
 
     /// Its state now, for the user.
@@ -301,6 +319,8 @@ pub(super) struct FileShare {
     fetched: Vec<(PathBuf, Weak<Clip>)>,
     /// The number of the last one.
     last_fetched: u64,
+    /// The PC may not go to sleep by itself right now.
+    awake: bool,
 }
 
 impl FileShare {
@@ -614,6 +634,7 @@ impl Engine {
             began: self.clock.now_ms(),
             ended: None,
             steps: VecDeque::new(),
+            resting: None,
         };
         self.files.running.push((self.files.last_id, running));
     }
@@ -644,9 +665,12 @@ impl Engine {
                 running.transfer.end(TransferEnd::Cancelled);
             }
         }
+        for (_, running) in &mut self.files.running {
+            running.end_if_resting(now);
+        }
         self.files.remotes.retain(|files| {
             let files = files.upgrade();
-            files.inspect(|files| files.close_idle(IDLE)).is_some()
+            files.inspect(|files| files.tidy()).is_some()
         });
         let running = &mut self.files.running;
         let mut transfers = Vec::new();
@@ -667,6 +691,14 @@ impl Engine {
         running.retain(|(_, r)| {
             r.is_to_be_read() || r.ended.is_none_or(|at| now - at < SHOWN_AFTER_MS)
         });
+        let moving = |t: &TransferInfo| t.state == TransferState::Running && t.bytes_per_sec > 0;
+        let awake = transfers.iter().any(moving);
+        if self.files.awake != awake
+            && let Some(input) = &self.input
+        {
+            self.files.awake = awake;
+            input.session_events.keep_awake(awake);
+        }
         if self.view.transfers != transfers {
             self.view.transfers = transfers;
             self.dirty = true;

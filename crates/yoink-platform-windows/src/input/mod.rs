@@ -29,13 +29,15 @@
 //!
 //! Session and power notifications (phase-3 P3-T8, §1.14) are
 //! [`sys_events`]: [`WinSessionEvents`] runs its own hidden window and
-//! pump, independent of whether capture is started.
+//! pump, independent of whether capture is started. [`awake`] keeps the PC
+//! from going to sleep during a copy.
 //!
 //! Pure, separately testable pieces: [`state`] (the shared atomics the
 //! callbacks read), [`ringbuf`] (the two SPSC rings by drop policy),
 //! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
 //! [`probe`] (per-hook miss counting).
 
+mod awake;
 mod blend;
 mod canvas;
 mod capture;

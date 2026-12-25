@@ -13,7 +13,7 @@ mod serve;
 #[cfg(test)]
 mod tests;
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::watch;
 use yoink_net::TransportError;
@@ -31,7 +31,8 @@ pub enum TransferEnd {
     Cancelled,
     /// Cancelled or given up on the other PC.
     EndedThere,
-    /// The program that pasted here gave up before the end.
+    /// The program that pasted here gave up before the end, or has not read
+    /// on for long. If it does after all, that is a new transfer.
     GivenUp,
     /// The connection between the PCs broke.
     LinkLost,
@@ -58,6 +59,7 @@ pub struct Transfer {
     entry: AtomicUsize,
     done: AtomicU64,
     failed: AtomicUsize,
+    awaited: AtomicBool,
     end: watch::Sender<Option<TransferEnd>>,
 }
 
@@ -67,6 +69,7 @@ impl Default for Transfer {
             entry: AtomicUsize::new(0),
             done: AtomicU64::new(0),
             failed: AtomicUsize::new(0),
+            awaited: AtomicBool::new(false),
             end: watch::Sender::new(None),
         }
     }
@@ -83,6 +86,15 @@ impl Transfer {
     /// How many files could not be had.
     pub fn failed(&self) -> usize {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Whether the program that pastes waits for contents right now.
+    pub fn is_awaited(&self) -> bool {
+        self.awaited.load(Ordering::Relaxed)
+    }
+
+    fn set_awaited(&self, now: bool) {
+        self.awaited.store(now, Ordering::Relaxed);
     }
 
     /// Ends it, unless it has ended already.
