@@ -19,6 +19,7 @@ mod tests;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -47,13 +48,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 use yoink_platform::{
-    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardSnapshot, ClipboardWrite,
-    decode_image_files, encode_image_files,
+    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFormat,
+    ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard, decode_image_files,
+    encode_image_files,
 };
 
 use files::FileCache;
 use formats::{
-    CF_DIB, CF_HDROP, CF_UNICODETEXT, FormatIds, excluded, fit, logical_for_os, names,
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, FormatIds, excluded, fit, is_block, logical_for_os, names,
     payload_to_text, text_to_payload,
 };
 use picture::{MAX_FILE_BITMAP_PIXELS, MAX_PICTURE_PIXELS, dib_to_png, image_to_dib, is_png};
@@ -79,11 +81,17 @@ const EVENT_QUEUE: usize = 64;
 /// Largest format copied out of the clipboard before it is made smaller:
 /// room for the raw bitmap of an 8K screen.
 const MAX_RAW_BYTES: u64 = 256 * 1024 * 1024;
+/// How long an app may take to produce the formats it promised before
+/// its copy is kept without the rest.
+const KEEP_TIME: Duration = Duration::from_millis(1_500);
 /// `Preferred DropEffect` for received files: always a copy.
 const DROPEFFECT_COPY: u32 = 1;
 
 /// What the clipboard thread answers a call with.
 type Reply<T> = Sender<Result<T, ClipboardError>>;
+
+/// `(OS format id, bytes)` pairs.
+type Payloads = Arc<Vec<(u32, Vec<u8>)>>;
 
 /// A call routed to the clipboard thread.
 enum Cmd {
@@ -91,11 +99,10 @@ enum Cmd {
     /// sequence number they stand for. A single format over the byte
     /// limit is refused; `fit` judges the whole.
     Read(u64, Reply<(u64, Vec<Raw>)>),
-    /// Empty the clipboard and own it.
-    Claim(Reply<()>),
-    /// Replace the content with these OS payloads; with the flag set,
-    /// only while the clipboard is still ours.
-    Write(Vec<(u32, Vec<u8>)>, bool, Reply<u64>),
+    /// Replace the content with these OS payloads while the clipboard is
+    /// still ours or at this sequence number. With the flag set, hand
+    /// back what was there.
+    Write(Payloads, u64, bool, Reply<ClipboardWritten>),
 }
 
 /// One format as found on the clipboard.
@@ -158,7 +165,6 @@ impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::Read(..) => "Read",
-            Self::Claim(_) => "Claim",
             Self::Write(..) => "Write",
         })
     }
@@ -312,20 +318,36 @@ impl Clipboard for WinClipboard {
         Ok(ClipboardSnapshot { seq, formats })
     }
 
-    fn claim(&self) -> Result<(), ClipboardError> {
-        self.call(Cmd::Claim)
+    fn seq(&self) -> u64 {
+        sequence_number()
     }
 
-    fn write(&self, write: ClipboardWrite) -> Result<u64, ClipboardError> {
-        let payloads: Vec<(u32, Vec<u8>)> = write
-            .formats
-            .into_iter()
-            .flat_map(|(format, bytes)| self.os_payloads(format, bytes))
-            .collect();
-        if payloads.is_empty() {
-            return Err(ClipboardError::Empty);
+    fn write(&self, write: ClipboardWrite) -> Result<ClipboardWritten, ClipboardError> {
+        let mut payloads: Vec<(u32, Vec<u8>)> = match write.content {
+            ClipboardContent::Formats(formats) => {
+                let wanted = !formats.is_empty();
+                let payloads: Vec<_> = formats
+                    .into_iter()
+                    .flat_map(|(format, bytes)| self.os_payloads(format, bytes))
+                    .collect();
+                if wanted && payloads.is_empty() {
+                    return Err(ClipboardError::Empty);
+                }
+                payloads
+            }
+            ClipboardContent::Kept(kept) => Arc::unwrap_or_clone(kept.0),
+        };
+        if write.discreet && !payloads.is_empty() {
+            let flags = [
+                self.ids.exclude_monitor,
+                self.ids.can_history,
+                self.ids.can_cloud,
+            ];
+            payloads.retain(|(id, _)| !flags.contains(id));
+            payloads.extend(flags.map(|id| (id, 0u32.to_le_bytes().into())));
         }
-        self.call(|reply| Cmd::Write(payloads, write.claimed, reply))
+        let payloads = Arc::new(payloads);
+        self.call(|reply| Cmd::Write(payloads, write.over, write.keep, reply))
     }
 }
 
@@ -495,19 +517,22 @@ impl Sink {
                 drop(open);
                 let _ = reply.send(raw);
             }
-            Cmd::Claim(reply) => {
-                let done = empty();
-                self.settle(open, false);
-                let _ = reply.send(done);
-            }
-            Cmd::Write(_, true, reply) if !owned_by(self.hwnd) => {
+            Cmd::Write(_, over, _, reply) if !owned_by(self.hwnd) && sequence_number() != over => {
                 drop(open);
                 let _ = reply.send(Err(ClipboardError::Superseded));
             }
-            Cmd::Write(payloads, _, reply) => {
-                let done = empty().and_then(|()| write_all(&payloads));
+            Cmd::Write(payloads, _, keep, reply) => {
+                let kept = if keep { keep_all(&self.ids) } else { None };
+                let done = empty().and_then(|()| {
+                    if payloads.is_empty() {
+                        Ok(())
+                    } else {
+                        write_all(&payloads)
+                    }
+                });
                 self.settle(open, payloads.iter().any(|(id, _)| *id == CF_HDROP));
-                let _ = reply.send(done.map(|()| self.last_write_seq));
+                let seq = self.last_write_seq;
+                let _ = reply.send(done.map(|()| ClipboardWritten { seq, kept }));
             }
         }
     }
@@ -532,30 +557,59 @@ impl Cmd {
             Self::Read(_, reply) => {
                 let _ = reply.send(Err(error));
             }
-            Self::Claim(reply) => {
-                let _ = reply.send(Err(error));
-            }
-            Self::Write(_, _, reply) => {
+            Self::Write(_, _, _, reply) => {
                 let _ = reply.send(Err(error));
             }
         }
     }
 }
 
-/// Copies out what Yoink carries, in the order the copying app placed
-/// it. The clipboard must be open on this thread.
-fn read_raw(max_bytes: u64, ids: &FormatIds) -> Result<Vec<Raw>, ClipboardError> {
-    let present = present_formats();
+/// Whether the open clipboard's content is marked not to be shared.
+fn private(present: &[u32], ids: &FormatIds) -> bool {
     let flag = |id: u32| {
         present.contains(&id).then(|| read_handle(id)).flatten()?[..]
             .first_chunk::<4>()
             .map(|dword| u32::from_le_bytes(*dword))
     };
-    if excluded(
+    excluded(
         present.contains(&ids.exclude_monitor),
         flag(ids.can_history),
         flag(ids.can_cloud),
-    ) {
+    )
+}
+
+/// Everything on the open clipboard that can be put back later. `None`
+/// for private content, which is not ours to hold on to. Apps that only
+/// promised their formats produce them now; past [`KEEP_TIME`] or
+/// [`MAX_RAW_BYTES`] the rest is left out, and the best formats are first.
+fn keep_all(ids: &FormatIds) -> Option<KeptClipboard> {
+    let present = present_formats();
+    if private(&present, ids) {
+        return None;
+    }
+    let give_up = Instant::now() + KEEP_TIME;
+    let mut left = MAX_RAW_BYTES;
+    let mut kept = Vec::new();
+    for id in present {
+        if !is_block(id) || ids.ole.contains(&id) || Instant::now() >= give_up {
+            continue;
+        }
+        if let Some(size) = handle_size(id)
+            && size <= left
+            && let Some(bytes) = read_handle(id)
+        {
+            left -= size;
+            kept.push((id, bytes));
+        }
+    }
+    Some(KeptClipboard(Arc::new(kept)))
+}
+
+/// Copies out what Yoink carries, in the order the copying app placed
+/// it. The clipboard must be open on this thread.
+fn read_raw(max_bytes: u64, ids: &FormatIds) -> Result<Vec<Raw>, ClipboardError> {
+    let present = present_formats();
+    if private(&present, ids) {
         return Err(ClipboardError::Private);
     }
     let mut out: Vec<Raw> = Vec::new();
@@ -810,6 +864,7 @@ fn create_window() -> Result<(HINSTANCE, HWND, FormatIds), u32> {
         exclude_monitor: reg(names::EXCLUDE_MONITOR),
         can_history: reg(names::CAN_HISTORY),
         can_cloud: reg(names::CAN_CLOUD),
+        ole: names::OLE.map(reg),
     };
     Ok((hinst, hwnd, ids))
 }

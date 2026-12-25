@@ -235,6 +235,13 @@ impl Engine {
         }
     }
 
+    /// What our own cursor is up to.
+    fn control_phase(&self) -> ControlPhase {
+        self.control
+            .as_ref()
+            .map_or(ControlPhase::Local, ControlMachine::phase)
+    }
+
     /// Runs `f` on the control machine and applies the actions it
     /// returns. A no-op without an identity (there is no machine).
     pub(super) fn drive_control(
@@ -313,6 +320,9 @@ impl Engine {
                         self.edge.on_button(button, down);
                     }
                     _ => {}
+                }
+                if presses(&input) && !matches!(self.control_phase(), ControlPhase::Remote { .. }) {
+                    self.clipboard_actor(false);
                 }
                 let now = self.clock.now_ms();
                 self.drive_control_ctx(|machine, ctx| machine.on_local_input(input, now, ctx));
@@ -646,6 +656,9 @@ impl Engine {
                 }
                 ControlAction::SendMotion(at) => self.send_motion(at),
                 ControlAction::Inject(event) => {
+                    if presses(&event) {
+                        self.clipboard_actor(true);
+                    }
                     let blocked = match &mut self.input {
                         Some(input) => match input.injector.inject(&event) {
                             Ok(()) => false,
@@ -1031,4 +1044,12 @@ impl Engine {
             session.input_pending.clear();
         }
     }
+}
+
+/// Whether `event` is a key or button going down.
+fn presses(event: &InputEvent) -> bool {
+    matches!(
+        event,
+        InputEvent::Key { down: true, .. } | InputEvent::MouseButton { down: true, .. }
+    )
 }

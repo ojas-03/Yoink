@@ -220,7 +220,7 @@ impl Engine {
         }
         // I10: received files leave the clipboard and the disk. Off this
         // thread, as another app may be holding the clipboard.
-        let worker = self.clipboard_sync.worker.take();
+        let worker = self.release_clipboard();
         let clipboard = tokio::task::spawn_blocking(move || drop(worker));
         let endpoint = self.endpoint.clone();
         self.stop_endpoint();

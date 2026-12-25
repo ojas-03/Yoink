@@ -53,13 +53,18 @@ impl Desk {
 
     /// Writes `formats` the way a peer's copy arrives.
     fn receive(&self, formats: Vec<(ClipboardFormat, Vec<u8>)>) {
-        self.clip().claim().unwrap();
-        self.clip()
-            .write(ClipboardWrite {
-                formats,
-                claimed: true,
-            })
-            .unwrap();
+        self.show(ClipboardContent::Formats(formats), false);
+    }
+
+    /// Replaces whatever is there with `content`.
+    fn show(&self, content: ClipboardContent, keep: bool) -> Option<KeptClipboard> {
+        let write = ClipboardWrite {
+            content,
+            over: self.clip().seq(),
+            keep,
+            discreet: keep,
+        };
+        self.clip().write(write).unwrap().kept
     }
 
     /// The changes seen since the last call that were not our own.
@@ -246,26 +251,70 @@ fn a_received_image_file_pastes_as_file_and_picture() {
     assert!(paste_picture().starts_with("300x200 "));
 }
 
-/// While a picture is on its way the clipboard is empty, and a copy the
-/// user makes in the meantime is not overwritten.
+/// A write over content that has changed since is refused.
 #[test]
 #[ignore = "touches the real system clipboard"]
-fn a_claim_clears_and_a_later_copy_wins() {
-    let desk = Desk::new("claim");
+fn a_later_copy_wins() {
+    let desk = Desk::new("later");
     powershell("$clip::SetText('old')");
-    desk.clip().claim().unwrap();
-    assert_eq!(powershell("$clip::GetDataObject().GetFormats().Count"), "0");
+    let over = desk.clip().seq();
     powershell("$clip::SetText('the user was faster')");
     let late = desk.clip().write(ClipboardWrite {
-        formats: vec![(ClipboardFormat::Png, picture(8, 8, ImageFormat::Png))],
-        claimed: true,
+        content: ClipboardContent::Formats(Vec::new()),
+        over,
+        keep: false,
+        discreet: false,
     });
     assert_eq!(late, Err(ClipboardError::Superseded));
     assert_eq!(powershell("$clip::GetText()"), "the user was faster");
-    assert_eq!(
-        desk.read().unwrap(),
-        [(ClipboardFormat::Text, b"the user was faster".to_vec())]
+}
+
+/// ADR 0017: what a visitor's clipboard displaces comes back whole, down
+/// to formats Yoink does not know, a bitmap and a list of files; private
+/// content does not.
+#[test]
+#[ignore = "touches the real system clipboard"]
+fn displaced_content_comes_back_whole() {
+    let desk = Desk::new("displaced");
+    let visitor = || {
+        let text = vec![(ClipboardFormat::Text, b"visitor".to_vec())];
+        ClipboardContent::Formats(text)
+    };
+    powershell(
+        "$o = New-Object System.Windows.Forms.DataObject; $o.SetText('mine'); \
+         $o.SetData('Some App Format', $false, (New-Object IO.MemoryStream(,[byte[]](1,2,3)))); \
+         $o.SetImage((New-Object System.Drawing.Bitmap 40,30)); $clip::SetDataObject($o, $true)",
     );
+    let kept = desk.show(visitor(), true).unwrap();
+    assert_eq!(powershell("$clip::GetText()"), "visitor");
+    // Out of Win+V, and private to anyone who looks.
+    assert_eq!(
+        powershell("$clip::GetDataObject().GetDataPresent('CanIncludeInClipboardHistory')"),
+        "True"
+    );
+    desk.show(ClipboardContent::Kept(kept), false);
+    assert_eq!(
+        powershell(
+            "$o = $clip::GetDataObject(); $s = $o.GetData('Some App Format'); \
+             \"$($clip::GetText()) $($s.Length) $($clip::GetImage().Width)\""
+        ),
+        "mine 3 40"
+    );
+
+    let notes = desk.dir.join("notes.txt");
+    fs::write(&notes, "x").unwrap();
+    copy_files(&[&notes]);
+    let kept = desk.show(visitor(), true).unwrap();
+    assert_eq!(powershell("$clip::ContainsFileDropList()"), "False");
+    desk.show(ClipboardContent::Kept(kept), false);
+    assert_eq!(PathBuf::from(powershell("$clip::GetFileDropList()")), notes);
+
+    powershell(
+        "$o = New-Object System.Windows.Forms.DataObject; $o.SetText('secret'); \
+         $o.SetData('ExcludeClipboardContentFromMonitorProcessing', $false, \
+         (New-Object IO.MemoryStream(,[byte[]](1)))); $clip::SetDataObject($o, $true)",
+    );
+    assert_eq!(desk.show(visitor(), true), None);
 }
 
 /// Text goes both ways unchanged, every update our write causes reads as
@@ -332,7 +381,13 @@ fn a_busy_clipboard_is_waited_for() {
 
     let holder = hold(OPEN_DEADLINE + Duration::from_secs(1));
     let started = Instant::now();
-    assert_eq!(desk.clip().claim(), Err(ClipboardError::Busy));
+    let clear = ClipboardWrite {
+        content: ClipboardContent::Formats(Vec::new()),
+        over: desk.clip().seq(),
+        keep: false,
+        discreet: false,
+    };
+    assert_eq!(desk.clip().write(clear), Err(ClipboardError::Busy));
     assert!(started.elapsed() < CALL_TIMEOUT);
     holder.join().unwrap();
     assert_eq!(powershell("$clip::GetText()"), "patience");

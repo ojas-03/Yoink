@@ -12,7 +12,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use yoink_platform::{
-    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardSnapshot, ClipboardWrite,
+    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFormat,
+    ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard,
 };
 
 /// Payloads as `(format, bytes)`; `Text` is UTF-8.
@@ -22,7 +23,7 @@ type Formats = Vec<(ClipboardFormat, Vec<u8>)>;
 struct State {
     seq: u64,
     contents: Formats,
-    /// The content is Yoink's own write (or claim), not an app's copy.
+    /// The content is Yoink's own write, not an app's copy.
     ours: bool,
     /// The copy is privacy-flagged.
     private: bool,
@@ -106,7 +107,7 @@ impl FakeClipboard {
         self.state().contents.iter().map(|(f, _)| *f).collect()
     }
 
-    /// The current sequence number: one per copy, claim or write.
+    /// The current sequence number: one per copy or write.
     pub fn seq(&self) -> u64 {
         self.state().seq
     }
@@ -149,16 +150,37 @@ impl Clipboard for FakeClipboard {
         result
     }
 
-    fn claim(&self) -> Result<(), ClipboardError> {
-        self.put(Vec::new(), true, false);
-        Ok(())
+    fn seq(&self) -> u64 {
+        self.state().seq
     }
 
-    fn write(&self, write: ClipboardWrite) -> Result<u64, ClipboardError> {
-        if write.claimed && !self.state().ours {
-            return Err(ClipboardError::Superseded);
-        }
-        Ok(self.put(write.formats, true, false))
+    fn write(&self, write: ClipboardWrite) -> Result<ClipboardWritten, ClipboardError> {
+        let kept = {
+            let state = self.state();
+            if !state.ours && state.seq != write.over {
+                return Err(ClipboardError::Superseded);
+            }
+            (write.keep && !state.private).then(|| {
+                let raw = state.contents.iter();
+                KeptClipboard(Arc::new(
+                    raw.map(|(f, bytes)| (u32::from(f.wire_id()), bytes.clone()))
+                        .collect(),
+                ))
+            })
+        };
+        let formats = match write.content {
+            ClipboardContent::Formats(formats) => formats,
+            ClipboardContent::Kept(kept) => kept
+                .0
+                .iter()
+                .filter_map(|(id, bytes)| {
+                    let format = ClipboardFormat::from_wire_id(u8::try_from(*id).ok()?)?;
+                    Some((format, bytes.clone()))
+                })
+                .collect(),
+        };
+        let seq = self.put(formats, true, false);
+        Ok(ClipboardWritten { seq, kept })
     }
 }
 
@@ -172,10 +194,12 @@ mod tests {
         vec![(ClipboardFormat::Text, s.as_bytes().to_vec())]
     }
 
-    fn write(s: &str, claimed: bool) -> ClipboardWrite {
+    fn write(s: &str, over: u64) -> ClipboardWrite {
         ClipboardWrite {
-            formats: text(s),
-            claimed,
+            content: ClipboardContent::Formats(text(s)),
+            over,
+            keep: true,
+            discreet: false,
         }
     }
 
@@ -200,7 +224,7 @@ mod tests {
     #[test]
     fn own_writes_report_ours_and_are_not_read_back() {
         let clip = FakeClipboard::new();
-        assert_eq!(clip.write(write("remote", false)), Ok(1));
+        assert_eq!(clip.write(write("remote", 0)).unwrap().seq, 1);
         assert_eq!(
             clip.events().try_recv().unwrap(),
             ClipboardChange { seq: 1, ours: true }
@@ -219,19 +243,23 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_after_a_claim_wins() {
+    fn a_write_displaces_only_what_it_was_meant_to() {
         let clip = FakeClipboard::new();
         clip.copy(text("old"));
-        clip.claim().unwrap();
-        assert_eq!(clip.paste(ClipboardFormat::Text), None);
-        clip.write(write("arrived", true)).unwrap();
-        assert_eq!(clip.paste(ClipboardFormat::Text), Some(b"arrived".to_vec()));
-        clip.claim().unwrap();
         clip.copy(text("mine"));
         assert_eq!(
-            clip.write(write("late", true)),
+            clip.write(write("late", 1)),
             Err(ClipboardError::Superseded)
         );
+        let kept = clip.write(write("theirs", 2)).unwrap().kept.unwrap();
+        // Over our own write the number does not matter.
+        let back = ClipboardWrite {
+            content: ClipboardContent::Kept(kept),
+            ..write("", 0)
+        };
+        clip.write(back).unwrap();
         assert_eq!(clip.paste(ClipboardFormat::Text), Some(b"mine".to_vec()));
+        clip.copy_excluded(text("secret"));
+        assert_eq!(clip.write(write("x", clip.seq())).unwrap().kept, None);
     }
 }

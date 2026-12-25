@@ -35,6 +35,9 @@ pub mod names {
     /// A `DWORD` payload of 0 marks content out of cloud sync — the
     /// same privacy signal as `CAN_HISTORY`.
     pub const CAN_CLOUD: &str = "CanUploadToCloudClipboard";
+    /// OLE's links to the copying program's live object. They mean
+    /// nothing once another window owns the clipboard.
+    pub const OLE: [&str; 2] = ["DataObject", "Ole Private Data"];
 }
 
 /// The runtime ids of the registered formats (P4-T1).
@@ -54,6 +57,17 @@ pub struct FormatIds {
     pub can_history: u32,
     /// `CanUploadToCloudClipboard`.
     pub can_cloud: u32,
+    /// The [`names::OLE`] formats.
+    pub ole: [u32; 2],
+}
+
+/// Whether a format's data is a plain memory block. The others are GDI
+/// objects or drawn by their owner; Windows makes the bitmap again from
+/// the `CF_DIB` it offers beside it.
+pub fn is_block(id: u32) -> bool {
+    // Bitmap, metafile picture, palette, enhanced metafile; owner display
+    // and the display-only variants; private and GDI object ranges.
+    !matches!(id, 2 | 3 | 9 | 14 | 0x80..=0x8F | 0x200..=0x3FF)
 }
 
 /// The logical format an OS id carries, if it is one we read.
@@ -143,6 +157,7 @@ mod tests {
             exclude_monitor: 0xC005,
             can_history: 0xC006,
             can_cloud: 0xC007,
+            ole: [900, 901],
         };
         for (id, format) in [
             (13, Some(ClipboardFormat::Text)),

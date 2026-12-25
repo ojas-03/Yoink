@@ -14,7 +14,8 @@ pub mod secret_store;
 pub mod time;
 
 pub use clipboard::{
-    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardSnapshot, ClipboardWrite,
+    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFormat,
+    ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard,
 };
 pub use displays::{
     Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,

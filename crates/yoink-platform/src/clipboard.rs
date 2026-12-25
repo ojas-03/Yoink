@@ -13,6 +13,7 @@
 //! and a typed error — the engine never hangs on a busy clipboard.
 
 use std::fmt;
+use std::sync::Arc;
 
 /// The formats Yoink carries (phase-4 P4-T1). The wire mapping lives in
 /// `yoink-proto`; unknown or unhandled formats are simply not offered.
@@ -103,30 +104,71 @@ pub struct ClipboardChange {
     /// The clipboard's sequence number for the new content.
     pub seq: u64,
     /// Whether the change came from this process's own
-    /// [`Clipboard::write`] or [`Clipboard::claim`].
+    /// [`Clipboard::write`].
     pub ours: bool,
 }
 
-/// Payloads to place on the clipboard (phase-4 P4-T3), in the order they
-/// are written. The implementation empties the clipboard first.
-#[derive(Clone)]
-pub struct ClipboardWrite {
-    /// `(format, bytes)` pairs. A `Text` payload is UTF-8; the
-    /// implementation transcodes.
-    pub formats: Vec<(ClipboardFormat, Vec<u8>)>,
-    /// Write only while the clipboard is still ours since
-    /// [`Clipboard::claim`]: a copy the user made in the meantime wins
-    /// and the call fails with [`ClipboardError::Superseded`].
-    pub claimed: bool,
-}
+/// Everything that was on the clipboard, as the OS stores it, so that it
+/// can be put back after someone else's content was shown (ADR 0017). It
+/// never leaves this PC.
+#[derive(Clone, PartialEq, Eq)]
+pub struct KeptClipboard(
+    /// `(OS format id, bytes)` pairs in the order they were placed.
+    pub Arc<Vec<(u32, Vec<u8>)>>,
+);
 
-impl fmt::Debug for ClipboardWrite {
+// I6: format ids and sizes only.
+impl fmt::Debug for KeptClipboard {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClipboardWrite")
-            .field("formats", &sizes(&self.formats))
-            .field("claimed", &self.claimed)
+        f.debug_list()
+            .entries(self.0.iter().map(|(id, bytes)| (id, bytes.len())))
             .finish()
     }
+}
+
+/// What a [`ClipboardWrite`] places.
+#[derive(Clone)]
+pub enum ClipboardContent {
+    /// `(format, bytes)` pairs in the order they are written; none empties
+    /// the clipboard. A `Text` payload is UTF-8, the implementation
+    /// transcodes.
+    Formats(Vec<(ClipboardFormat, Vec<u8>)>),
+    /// What an earlier write displaced.
+    Kept(KeptClipboard),
+}
+
+impl fmt::Debug for ClipboardContent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Formats(formats) => sizes(formats).fmt(f),
+            Self::Kept(kept) => kept.fmt(f),
+        }
+    }
+}
+
+/// A replacement for the clipboard's content.
+#[derive(Debug, Clone)]
+pub struct ClipboardWrite {
+    /// The new content.
+    pub content: ClipboardContent,
+    /// Write only while the clipboard still holds our own write or the
+    /// content with this sequence number: a copy the user made in the
+    /// meantime wins and the call fails with
+    /// [`ClipboardError::Superseded`].
+    pub over: u64,
+    /// Return the displaced content, unless it is marked private.
+    pub keep: bool,
+    /// Leave no trace in the OS clipboard history.
+    pub discreet: bool,
+}
+
+/// A write that landed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardWritten {
+    /// The sequence number the clipboard settled at.
+    pub seq: u64,
+    /// What was there before, when asked for.
+    pub kept: Option<KeptClipboard>,
 }
 
 /// Why a clipboard call did not deliver.
@@ -149,7 +191,7 @@ pub enum ClipboardError {
     /// The content is this many bytes, more than the caller's limit.
     #[error("the clipboard content is too large ({0} bytes)")]
     TooLarge(u64),
-    /// Another copy took the clipboard after [`Clipboard::claim`].
+    /// The clipboard changed since [`ClipboardWrite::over`].
     #[error("a newer copy is on the clipboard")]
     Superseded,
     /// A Win32 error code from the failing call.
@@ -174,14 +216,11 @@ pub trait Clipboard: Send {
     /// reading it.
     fn read(&self, max_bytes: u64) -> Result<ClipboardSnapshot, ClipboardError>;
 
-    /// Empties the clipboard and takes it over, because its replacement
-    /// is on the way from a peer: a paste in between must give nothing
-    /// rather than the old content.
-    fn claim(&self) -> Result<(), ClipboardError>;
+    /// The clipboard's current sequence number.
+    fn seq(&self) -> u64;
 
-    /// Replaces the clipboard with `write`'s payloads and returns the
-    /// sequence number it settled at.
-    fn write(&self, write: ClipboardWrite) -> Result<u64, ClipboardError>;
+    /// Replaces the clipboard's content.
+    fn write(&self, write: ClipboardWrite) -> Result<ClipboardWritten, ClipboardError>;
 }
 
 #[cfg(test)]
@@ -199,11 +238,18 @@ mod tests {
             seq: 1,
             formats: formats.clone(),
         };
-        let write = ClipboardWrite {
-            formats,
-            claimed: true,
+        let write = |content| ClipboardWrite {
+            content,
+            over: 0,
+            keep: true,
+            discreet: true,
         };
-        for dump in [format!("{snapshot:?}"), format!("{write:?}")] {
+        let kept = KeptClipboard(Arc::new(vec![(1, b"hunter2 password".to_vec())]));
+        for dump in [
+            format!("{snapshot:?}"),
+            format!("{:?}", write(ClipboardContent::Formats(formats))),
+            format!("{:?}", write(ClipboardContent::Kept(kept))),
+        ] {
             assert!(!dump.contains("hunter2"), "{dump}");
             assert!(!dump.contains("password"), "{dump}");
         }
