@@ -33,6 +33,11 @@ pub trait VirtualFiles: Send + Sync {
     /// All files and folders, folders before what is in them.
     fn list(&self) -> Vec<VirtualFile>;
 
+    /// Whether programs are pasting. Not all of them say so. The ones that
+    /// do go on asking for file after file when one is refused, and say when
+    /// they are done, whether or not they got everything.
+    fn set_pasting(&self, _now: bool) {}
+
     /// Opens the file at `index` of the list. Files are opened one after
     /// the other; once a paste has ended, so has every later file of it.
     fn open(&self, index: usize) -> Result<Box<dyn VirtualRead>, VirtualReadError>;

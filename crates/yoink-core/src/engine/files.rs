@@ -137,6 +137,10 @@ impl VirtualFiles for Pasted {
         files.collect()
     }
 
+    fn set_pasting(&self, now: bool) {
+        self.0.set_pasting(now);
+    }
+
     fn open(&self, index: usize) -> Result<Box<dyn VirtualRead>, VirtualReadError> {
         match self.0.open(index) {
             Ok(file) => Ok(Box::new(PastedFile(file))),

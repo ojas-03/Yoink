@@ -522,20 +522,22 @@ async fn a_peer_that_breaks_the_rules_is_cut_off() {
     assert_eq!(got, Err(FileReadError::Ended(TransferEnd::Broken)));
 }
 
-/// Whether it was cancelled in the middle of a file or between two: the
-/// next one is refused, which ends the paste in File Explorer.
+/// Whether it was cancelled in the middle of a file or between two: no later
+/// one is handed out. Some programs stop when one is refused, others ask for
+/// each of them and then say that they are done.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cancelled_paste_gets_no_further_file() {
     let dir = Folder::new();
-    let mut found = ["a", "b", "c"]
-        .map(|name| dir.file(name, name.as_bytes()))
-        .to_vec();
+    let mut found = Vec::from(["a", "b", "c", "d"].map(|name| dir.file(name, name.as_bytes())));
     found.insert(1, dir.large("large", 64 << 20));
     let link = Link::new(found).await;
-    for in_the_middle in [false, true] {
+    for (in_the_middle, asks_for_all) in
+        [(false, false), (true, false), (false, true), (true, true)]
+    {
         let (files, pastes) = link.files(COPY).await.unwrap();
         let reader = Arc::clone(&files);
         paste(move || {
+            reader.set_pasting(asks_for_all);
             assert_eq!(read_all(&reader, 0), Ok(b"a".to_vec()));
             let mut large = reader.open(1).unwrap();
             if in_the_middle {
@@ -547,12 +549,19 @@ async fn a_cancelled_paste_gets_no_further_file() {
                 assert_eq!(large.read(10, &mut [0; 10]), Err(error));
             }
             drop(large);
-            assert_eq!(reader.open(2).unwrap_err(), TransferEnd::Cancelled);
+            for later in 2..if asks_for_all { 5 } else { 3 } {
+                assert_eq!(reader.open(later).unwrap_err(), TransferEnd::Cancelled);
+                reader.tidy();
+            }
+            if asks_for_all {
+                reader.set_pasting(false);
+            }
+            assert_eq!(pastes.lock().unwrap().len(), 1);
         })
         .await;
         // Pasting again is not cancelled.
         let again = paste(move || read_every_file(&files)).await;
-        assert_eq!(again.len(), 4);
+        assert_eq!(again.len(), 5);
         assert!(again.iter().all(Result::is_ok), "{in_the_middle}");
     }
 }
@@ -603,6 +612,19 @@ async fn a_paste_that_was_given_up_can_go_on() {
         assert_eq!(end_of(&link.sending(n)).await, how);
     }
     assert_eq!(end_of(&link.sending(3)).await, TransferEnd::Finished);
+
+    // A program says that it is done, though it has left out a file.
+    let (files, pastes) = link.files(COPY).await.unwrap();
+    let reader = Arc::clone(&files);
+    paste(move || {
+        reader.set_pasting(true);
+        read_all(&reader, 0).unwrap();
+        reader.set_pasting(false);
+    })
+    .await;
+    let last = Arc::clone(&pastes.lock().unwrap()[0]);
+    assert_eq!(end_of(&last).await, TransferEnd::GivenUp);
+    assert_eq!(end_of(&link.sending(5)).await, TransferEnd::EndedThere);
 }
 
 #[test]

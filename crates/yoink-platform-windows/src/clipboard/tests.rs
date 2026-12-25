@@ -490,7 +490,7 @@ impl VirtualRead for Reader {
 const PASTE_INTO: &str = "YOINK_TEST_PASTE_INTO";
 
 /// Pastes into `folder` as File Explorer does, in a program of its own, and
-/// returns once nothing has changed there for a while.
+/// returns once that is done.
 fn paste_into(folder: &std::path::Path) {
     fs::create_dir_all(folder).unwrap();
     let out = Command::new(std::env::current_exe().unwrap())
@@ -509,18 +509,26 @@ fn paste_into(folder: &std::path::Path) {
 fn paste_elsewhere() {
     use windows::Win32::UI::Shell::{
         BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO, IContextMenu, IShellItem,
-        SHCreateItemFromParsingName,
+        SHCreateItemFromParsingName, SHCreateThreadRef, SHSetInstanceExplorer, SHSetThreadRef,
     };
     use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, PM_REMOVE, SW_SHOWNORMAL};
-    use windows::core::{HSTRING, s};
+    use windows::core::{HSTRING, IUnknown, s};
 
     let Some(folder) = std::env::var_os(PASTE_INTO).map(PathBuf::from) else {
         return;
     };
-    // SAFETY: COM and the shell on this thread, which pumps its messages;
-    // the command's text is static.
+    // The shell pastes on a thread of its own and holds on to this while it
+    // does, so that a program does not end too early.
+    let users: &'static std::sync::atomic::AtomicI32 = Box::leak(Box::default());
+    let used = || users.load(std::sync::atomic::Ordering::SeqCst) > 0;
+    // SAFETY: COM and the shell on this thread, which pumps its messages; the
+    // counter lives for good, and the command's text is static.
     unsafe {
         OleInitialize(None).unwrap();
+        let mut held: Option<IUnknown> = None;
+        SHCreateThreadRef(users.as_ptr(), &mut held).unwrap();
+        SHSetThreadRef(held.as_ref()).unwrap();
+        SHSetInstanceExplorer(held.as_ref());
         let path = HSTRING::from(folder.as_path());
         let item: IShellItem = SHCreateItemFromParsingName(&path, None).unwrap();
         let menu: IContextMenu = item.BindToHandler(None, &BHID_SFUIObject).unwrap();
@@ -535,37 +543,20 @@ fn paste_elsewhere() {
         };
         // Fails when the paste is cancelled.
         let _ = menu.InvokeCommand(&paste);
+        SHSetThreadRef(None).unwrap();
+        SHSetInstanceExplorer(None);
     }
-    // Everything below `folder`: names, sizes and dates.
-    let state = || {
-        let (mut seen, mut todo) = (Vec::new(), vec![folder.clone()]);
-        while let Some(entry) = todo.pop() {
-            for entry in fs::read_dir(entry).into_iter().flatten().flatten() {
-                let about = entry.metadata().map(|m| (m.len(), m.modified().ok()));
-                seen.push((entry.path(), about.ok()));
-                todo.push(entry.path());
-            }
-        }
-        seen
-    };
-    let (mut last, mut since) = (state(), Instant::now());
     let mut msg = MSG::default();
-    while since.elapsed() < Duration::from_secs(if last.is_empty() { 10 } else { 2 }) {
-        for _ in 0..50 {
-            // SAFETY: `msg` is live.
-            while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
-                // SAFETY: as above.
-                unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+    while used() {
+        // SAFETY: `msg` is live.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            // SAFETY: as above.
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
             }
-            thread::sleep(Duration::from_millis(5));
         }
-        let now = state();
-        if now != last {
-            (last, since) = (now, Instant::now());
-        }
+        thread::sleep(Duration::from_millis(5));
     }
 }
 
@@ -683,9 +674,9 @@ fn a_failed_file_is_left_out_and_a_cancel_ends_the_paste() {
     for at in [0, 1_000_000] {
         let one = paste(Some((1, at, VirtualReadError::File)));
         assert_eq!(one, ("a.bin c.bin d/e.bin f.bin".into(), 5), "at {at}");
-        // The next file is asked for and refused, and that was it.
-        let all = paste(Some((1, at, VirtualReadError::Ended)));
-        assert_eq!(all, ("a.bin".into(), 3), "at {at}");
+        // Each of the others is asked for and refused.
+        let (all, _) = paste(Some((1, at, VirtualReadError::Ended)));
+        assert_eq!(all, "a.bin", "at {at}");
     }
 }
 
