@@ -165,6 +165,32 @@ impl YoinkView {
             .child(nav_button)
     }
 
+    /// Says on every page that sharing is paused. Nothing else explains a
+    /// cursor that cannot leave this PC, and the setting outlives a restart.
+    pub(crate) fn render_paused_bar(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .gap(space(theme::SPACE_3))
+            .px(space(theme::SPACE_6))
+            .py(space(theme::SPACE_2))
+            .border_l_4()
+            .border_color(color(theme::FOCUS_RING))
+            .bg(color(theme::SURFACE_RAISED))
+            .child(div().flex_1().text_sm().child(
+                "Sharing is paused on this PC. Its cursor can't leave, and other PCs can't get in.",
+            ))
+            .child(
+                Button::new("resume-sharing", "Resume sharing").on_press(cx.listener(
+                    |this, _: &(), _, cx| {
+                        this.core.send(Command::SetSharingPaused(false));
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
     /// Notice banners, oldest first, each with a Dismiss button.
     pub(crate) fn render_banners(&self, banners: &[NoticeBanner], cx: &mut Context<Self>) -> Div {
         let mut list = div().flex().flex_col().gap(space(theme::SPACE_2));
