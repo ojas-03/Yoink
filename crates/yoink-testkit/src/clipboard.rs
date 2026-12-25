@@ -1,52 +1,34 @@
 //! [`FakeClipboard`]: an in-memory [`Clipboard`] for engine tests
-//! (phase-4 P4-T1). Scripted [`FakeClipboard::copy`]s push
-//! [`ClipboardChange`]s the way the OS would, writes are recorded for
-//! assertions, and [`FakeClipboard::paste`] simulates an app pasting —
-//! deferred writes answer the render ask the engine's ticket consumer
-//! supplies, like a real `WM_RENDERFORMAT`.
+//! (phase-4 P4-T1, ADR 0015). Scripted [`FakeClipboard::copy`]s push
+//! [`ClipboardChange`]s the way the OS would, and
+//! [`FakeClipboard::paste`] returns what an app would get.
+//!
+//! It keeps the two rules of the real clipboard that engine bugs have
+//! hidden behind: whoever empties the clipboard owns it, and a read
+//! takes time ([`FakeClipboard::set_read_delay`]) — a screenshot has to
+//! be fetched and encoded.
 
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use yoink_platform::{
-    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardOffer, ClipboardWrite,
-    RenderRequest, RenderTicket,
+    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardSnapshot, ClipboardWrite,
 };
 
-/// How long `paste` waits for an unanswered render ask before giving
-/// up, like a real app's patience.
-const PASTE_WAIT: Duration = Duration::from_secs(5);
+/// Payloads as `(format, bytes)`; `Text` is UTF-8.
+type Formats = Vec<(ClipboardFormat, Vec<u8>)>;
 
-/// The fake's clipboard content: payloads a `copy`/`write` placed, or a
-/// deferred advertisement.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-enum Contents {
-    #[default]
-    Empty,
-    /// Immediate payloads.
-    Set {
-        /// One payload per format.
-        formats: Vec<(ClipboardFormat, Vec<u8>)>,
-    },
-    /// `write_deferred`: formats advertised, bytes asked for on render.
-    Deferred {
-        /// The advertised formats.
-        formats: Vec<ClipboardFormat>,
-    },
-}
-
-#[derive(Debug)]
+#[derive(Debug, Default)]
 struct State {
     seq: u64,
-    contents: Contents,
-    /// Privacy-flag simulation: the next `read` reports `excluded`.
-    excluded: bool,
-    /// Render asks a `paste` resolved — lets a test assert a deferred
-    /// paste fetched.
-    renders: Vec<ClipboardFormat>,
-    /// The ask queue of the live deferred write (`write_deferred`
-    /// replaces it).
-    asks: Option<mpsc::Sender<RenderRequest>>,
+    contents: Formats,
+    /// The content is Yoink's own write (or claim), not an app's copy.
+    ours: bool,
+    /// The copy is privacy-flagged.
+    private: bool,
+    read_delay: Duration,
+    /// How often [`Clipboard::read`] ran.
+    reads: usize,
 }
 
 /// The fake clipboard. Clone it before boxing into a device: clones
@@ -62,13 +44,7 @@ impl Default for FakeClipboard {
     fn default() -> Self {
         let (changes, receiver) = async_channel::unbounded();
         Self {
-            state: Arc::new(Mutex::new(State {
-                seq: 0,
-                contents: Contents::Empty,
-                excluded: false,
-                renders: Vec::new(),
-                asks: None,
-            })),
+            state: Arc::default(),
             changes,
             receiver,
         }
@@ -81,100 +57,63 @@ impl FakeClipboard {
         Self::default()
     }
 
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Replaces the content and reports the change, like the OS does.
+    fn put(&self, contents: Formats, ours: bool, private: bool) -> u64 {
+        let seq = {
+            let mut state = self.state();
+            state.seq += 1;
+            state.contents = contents;
+            state.ours = ours;
+            state.private = private;
+            state.seq
+        };
+        let _ = self.changes.try_send(ClipboardChange { seq, ours });
+        seq
+    }
+
     /// Simulates a local copy: `formats` (a `Text` payload is UTF-8)
-    /// become the content and a not-ours `Changed` event goes out —
-    /// what a real user copy produces.
-    pub fn copy(&self, formats: Vec<(ClipboardFormat, Vec<u8>)>) {
-        let seq = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.seq += 1;
-            state.excluded = false;
-            state.contents = Contents::Set { formats };
-            state.seq
-        };
-        let _ = self.changes.try_send(ClipboardChange { seq, ours: false });
+    /// become the content and a not-ours change event goes out — what a
+    /// real user copy produces.
+    pub fn copy(&self, formats: Formats) {
+        self.put(formats, false, false);
     }
 
-    /// Marks the current content privacy-excluded (a password-manager
-    /// copy): the next `read` reports `excluded`.
-    pub fn mark_excluded(&self) {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .excluded = true;
+    /// A privacy-flagged copy, the way password managers mark theirs.
+    pub fn copy_excluded(&self, formats: Formats) {
+        self.put(formats, false, true);
     }
 
-    /// A privacy-flagged copy: the flag lands atomically with the
-    /// content, so a `read` racing later copies still reports the flag
-    /// the way the OS's per-content privacy format does.
-    pub fn copy_excluded(&self, formats: Vec<(ClipboardFormat, Vec<u8>)>) {
-        let seq = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.seq += 1;
-            state.excluded = true;
-            state.contents = Contents::Set { formats };
-            state.seq
-        };
-        let _ = self.changes.try_send(ClipboardChange { seq, ours: false });
+    /// Makes every later [`Clipboard::read`] take this long.
+    pub fn set_read_delay(&self, delay: Duration) {
+        self.state().read_delay = delay;
     }
 
-    /// Simulates an app pasting `format`: returns the payload for an
-    /// immediate write; for a deferred write it asks the live ticket
-    /// and returns whatever the engine's consumer supplied (`None`
-    /// when the render was declined or timed out).
+    /// What an app pasting `format` gets right now.
     pub fn paste(&self, format: ClipboardFormat) -> Option<Vec<u8>> {
-        let asks = {
-            let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            match &state.contents {
-                Contents::Empty => return None,
-                Contents::Set { formats } => {
-                    return formats
-                        .iter()
-                        .find(|(f, _)| *f == format)
-                        .map(|(_, b)| b.clone());
-                }
-                Contents::Deferred { formats } => {
-                    if !formats.contains(&format) {
-                        return None;
-                    }
-                    state.asks.clone()
-                }
-            }
-        };
-        let asks = asks?;
-        let (reply, wait) = mpsc::sync_channel(1);
-        asks.send(RenderRequest::new(format, reply)).ok()?;
-        let data = wait.recv_timeout(PASTE_WAIT).ok().flatten();
-        if data.is_some() {
-            let seq = {
-                let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                state.renders.push(format);
-                // A fulfilled render lands bytes via the OS's own
-                // SetClipboardData — the seq bumps and the update is
-                // OURS, like the real pump's last_write_seq refresh
-                // (without it the engine re-offered the peer's content
-                // — the alpha build-16 ping-pong).
-                state.seq += 1;
-                state.seq
-            };
-            let _ = self.changes.try_send(ClipboardChange { seq, ours: true });
-        }
-        data
+        self.state()
+            .contents
+            .iter()
+            .find(|(f, _)| *f == format)
+            .map(|(_, bytes)| bytes.clone())
     }
 
-    /// Every format a `paste` got rendered — lets a test assert a
-    /// deferred paste fetched.
-    pub fn rendered(&self) -> Vec<ClipboardFormat> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .renders
-            .clone()
+    /// The formats on the clipboard, in order.
+    pub fn formats(&self) -> Vec<ClipboardFormat> {
+        self.state().contents.iter().map(|(f, _)| *f).collect()
     }
 
-    /// The current sequence number.
+    /// The current sequence number: one per copy, claim or write.
     pub fn seq(&self) -> u64 {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).seq
+        self.state().seq
+    }
+
+    /// How often the engine has read the clipboard.
+    pub fn reads(&self) -> usize {
+        self.state().reads
     }
 }
 
@@ -183,74 +122,43 @@ impl Clipboard for FakeClipboard {
         self.receiver.clone()
     }
 
-    fn read(&self) -> Result<ClipboardOffer, ClipboardError> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        let (formats, text) = match &state.contents {
-            Contents::Empty => return Err(ClipboardError::Empty),
-            Contents::Set { formats } => (
-                formats
-                    .iter()
-                    .map(|(f, b)| (*f, b.len() as u64))
-                    .collect::<Vec<_>>(),
-                formats
-                    .iter()
-                    .find(|(f, _)| *f == ClipboardFormat::Text)
-                    .and_then(|(_, b)| String::from_utf8(b.clone()).ok()),
-            ),
-            Contents::Deferred { formats } => {
-                (formats.iter().map(|f| (*f, 0u64)).collect::<Vec<_>>(), None)
-            }
+    fn read(&self, max_bytes: u64) -> Result<ClipboardSnapshot, ClipboardError> {
+        // The content is taken first, then the time passes: the caller
+        // gets what was there when it asked.
+        let (result, delay) = {
+            let mut state = self.state();
+            state.reads += 1;
+            let size: u64 = state.contents.iter().map(|(_, b)| b.len() as u64).sum();
+            let result = if state.ours {
+                Err(ClipboardError::Ours)
+            } else if state.private {
+                Err(ClipboardError::Private)
+            } else if state.contents.is_empty() {
+                Err(ClipboardError::Empty)
+            } else if size > max_bytes {
+                Err(ClipboardError::TooLarge(size))
+            } else {
+                Ok(ClipboardSnapshot {
+                    seq: state.seq,
+                    formats: state.contents.clone(),
+                })
+            };
+            (result, state.read_delay)
         };
-        Ok(ClipboardOffer {
-            seq: state.seq,
-            excluded: state.excluded,
-            formats,
-            text,
-        })
+        std::thread::sleep(delay);
+        result
     }
 
-    fn read_format(&self, format: ClipboardFormat) -> Result<Vec<u8>, ClipboardError> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &state.contents {
-            Contents::Set { formats } => formats
-                .iter()
-                .find(|(f, _)| *f == format)
-                .map(|(_, b)| b.clone())
-                .ok_or(ClipboardError::Empty),
-            _ => Err(ClipboardError::Empty),
-        }
+    fn claim(&self) -> Result<(), ClipboardError> {
+        self.put(Vec::new(), true, false);
+        Ok(())
     }
 
     fn write(&self, write: ClipboardWrite) -> Result<u64, ClipboardError> {
-        let seq = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.seq += 1;
-            state.excluded = false;
-            state.asks = None;
-            state.contents = Contents::Set {
-                formats: write.formats,
-            };
-            state.seq
-        };
-        let _ = self.changes.try_send(ClipboardChange { seq, ours: true });
-        Ok(seq)
-    }
-
-    fn write_deferred(
-        &self,
-        formats: Vec<ClipboardFormat>,
-    ) -> Result<(RenderTicket, u64), ClipboardError> {
-        let (tx, rx) = mpsc::channel();
-        let seq = {
-            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            state.seq += 1;
-            state.excluded = false;
-            state.contents = Contents::Deferred { formats };
-            state.asks = Some(tx);
-            state.seq
-        };
-        let _ = self.changes.try_send(ClipboardChange { seq, ours: true });
-        Ok((RenderTicket::new(rx), seq))
+        if write.claimed && !self.state().ours {
+            return Err(ClipboardError::Superseded);
+        }
+        Ok(self.put(write.formats, true, false))
     }
 }
 
@@ -259,86 +167,71 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
-    use std::thread;
+
+    fn text(s: &str) -> Formats {
+        vec![(ClipboardFormat::Text, s.as_bytes().to_vec())]
+    }
+
+    fn write(s: &str, claimed: bool) -> ClipboardWrite {
+        ClipboardWrite {
+            formats: text(s),
+            claimed,
+        }
+    }
 
     #[test]
     fn copy_events_and_reads_back() {
         let clip = FakeClipboard::new();
-        clip.copy(vec![(ClipboardFormat::Text, b"hello".to_vec())]);
-        let change = clip.events().try_recv().unwrap();
+        assert_eq!(clip.read(100), Err(ClipboardError::Empty));
+        clip.copy(text("hello"));
         assert_eq!(
-            change,
+            clip.events().try_recv().unwrap(),
             ClipboardChange {
                 seq: 1,
                 ours: false
             }
         );
-        let offer = clip.read().unwrap();
-        assert_eq!(offer.seq, 1);
-        assert!(!offer.excluded);
-        assert_eq!(offer.formats, vec![(ClipboardFormat::Text, 5)]);
-        assert_eq!(offer.text.as_deref(), Some("hello"));
-        assert_eq!(clip.read_format(ClipboardFormat::Text).unwrap(), b"hello");
-        assert_eq!(
-            clip.read_format(ClipboardFormat::Image),
-            Err(ClipboardError::Empty)
-        );
+        assert_eq!(clip.read(5).unwrap().formats, text("hello"));
+        assert_eq!(clip.read(4), Err(ClipboardError::TooLarge(5)));
+        assert_eq!(clip.reads(), 3);
+        assert_eq!(clip.paste(ClipboardFormat::Image), None);
     }
 
     #[test]
-    fn own_writes_report_ours() {
+    fn own_writes_report_ours_and_are_not_read_back() {
         let clip = FakeClipboard::new();
-        let seq = clip
-            .write(ClipboardWrite {
-                formats: vec![(ClipboardFormat::Text, b"remote".to_vec())],
-            })
-            .unwrap();
+        assert_eq!(clip.write(write("remote", false)), Ok(1));
         assert_eq!(
             clip.events().try_recv().unwrap(),
-            ClipboardChange { seq, ours: true }
+            ClipboardChange { seq: 1, ours: true }
         );
+        assert_eq!(clip.read(100), Err(ClipboardError::Ours));
+        assert_eq!(clip.paste(ClipboardFormat::Text), Some(b"remote".to_vec()));
     }
 
     #[test]
-    fn excluded_marks_the_offer() {
+    fn private_copies_are_flagged_until_the_next_copy() {
         let clip = FakeClipboard::new();
-        clip.copy(vec![(ClipboardFormat::Text, b"secret".to_vec())]);
-        clip.mark_excluded();
-        assert!(clip.read().unwrap().excluded);
-        // A real copy clears the mark.
-        clip.copy(vec![(ClipboardFormat::Text, b"next".to_vec())]);
-        assert!(!clip.read().unwrap().excluded);
+        clip.copy_excluded(text("secret"));
+        assert_eq!(clip.read(100), Err(ClipboardError::Private));
+        clip.copy(text("next"));
+        assert_eq!(clip.read(100).unwrap().formats, text("next"));
     }
 
     #[test]
-    fn deferred_paste_asks_the_ticket() {
+    fn a_copy_after_a_claim_wins() {
         let clip = FakeClipboard::new();
-        let (ticket, _) = clip.write_deferred(vec![ClipboardFormat::Image]).unwrap();
-        // The engine-side consumer answers asks off the ticket.
-        let clip2 = clip.clone();
-        let answerer = thread::spawn(move || {
-            let ask = ticket.next().expect("a render ask");
-            assert_eq!(ask.format, ClipboardFormat::Image);
-            ask.reply(Some(vec![0x42; 4]));
-        });
-        assert_eq!(clip2.paste(ClipboardFormat::Image), Some(vec![0x42; 4]));
-        answerer.join().unwrap();
-        assert_eq!(clip.rendered(), vec![ClipboardFormat::Image]);
-        // A format never advertised pastes nothing.
+        clip.copy(text("old"));
+        clip.claim().unwrap();
         assert_eq!(clip.paste(ClipboardFormat::Text), None);
-    }
-
-    #[test]
-    fn unhandled_paste_yields_nothing() {
-        let clip = FakeClipboard::new();
-        // A deferred write nobody answers — the sender dropped with the
-        // write being replaced.
-        let (_ticket, _) = clip.write_deferred(vec![ClipboardFormat::Text]).unwrap();
-        clip.write(ClipboardWrite {
-            formats: vec![(ClipboardFormat::Text, b"plain".to_vec())],
-        })
-        .unwrap();
-        // The new contents read back; the old deferred set is gone.
-        assert_eq!(clip.paste(ClipboardFormat::Text), Some(b"plain".to_vec()));
+        clip.write(write("arrived", true)).unwrap();
+        assert_eq!(clip.paste(ClipboardFormat::Text), Some(b"arrived".to_vec()));
+        clip.claim().unwrap();
+        clip.copy(text("mine"));
+        assert_eq!(
+            clip.write(write("late", true)),
+            Err(ClipboardError::Superseded)
+        );
+        assert_eq!(clip.paste(ClipboardFormat::Text), Some(b"mine".to_vec()));
     }
 }

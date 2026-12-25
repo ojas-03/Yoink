@@ -18,10 +18,15 @@ mod views;
 
 use std::fs::OpenOptions;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 use yoink_core::AppPaths;
 use yoink_platform_windows::{DpapiSecretStore, acquire_single_instance};
+
+/// How long the closed app waits for the engine to clean up. It takes
+/// well under a second unless another app blocks the clipboard.
+const ENGINE_STOP_LIMIT: Duration = Duration::from_secs(4);
 
 fn main() -> anyhow::Result<()> {
     let launch = profile::Launch::from_env()?;
@@ -35,7 +40,12 @@ fn main() -> anyhow::Result<()> {
         tracing::warn!("input sharing is off: the input stack could not start");
     }
     let core = yoink_core::CoreHandle::spawn_with(config);
-    app::run(core, instance, launch.window_title)
+    let engine = core.clone();
+    let result = app::run(core, instance, launch.window_title);
+    if !engine.stop(ENGINE_STOP_LIMIT) {
+        tracing::warn!("the engine did not stop in time");
+    }
+    result
 }
 
 /// Diagnostics (spec 4.4): events matching `YOINK_LOG` append to

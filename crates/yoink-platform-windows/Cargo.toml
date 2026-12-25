@@ -15,6 +15,7 @@ workspace = true
 yoink-platform = { path = "../yoink-platform", version = "0.1.0" }
 yoink-layout = { path = "../yoink-layout", version = "0.1.0" }
 async-channel.workspace = true
+image.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 windows = { workspace = true, features = [

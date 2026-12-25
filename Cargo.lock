@@ -6523,6 +6523,7 @@ name = "yoink-platform-windows"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "image",
  "thiserror",
  "tracing",
  "windows 0.62.2",
