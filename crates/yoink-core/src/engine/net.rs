@@ -97,6 +97,11 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_millis(100);
 /// `watch` slot and the newest wins — at most one datagram per tick.
 const MOTION_FLUSH: Duration = Duration::from_millis(1);
 
+/// When the cursor rests, its position goes out again after these pauses:
+/// a datagram can get lost, and nothing newer would make up for it. The
+/// receiver drops what it has already.
+const MOTION_AGAIN: [Duration; 2] = [Duration::from_millis(12), Duration::from_millis(40)];
+
 /// The window [`MotionMeter`] measures the datagram rate over: the
 /// budget is at most 1000 motion messages per second (phase-3 edge
 /// cases), so one second, sliding.
@@ -1077,34 +1082,63 @@ async fn input_writer(
     let _ = tx.finish();
 }
 
-/// Sends the newest queued cursor position as a motion datagram, paced
-/// to at most one per [`MOTION_FLUSH`] tick (phase-3 §1.7): the `watch`
-/// slot coalesces the machine's updates latest-wins — between a change
-/// and the paced send a newer position replaces what goes out. Ends
-/// when the session's handle drops the slot or the connection dies.
-/// Every datagram sent is counted on `meter`.
+/// Sends the newest queued cursor position as a motion datagram (see
+/// [`flush_motion`]). Ends when the session's handle drops the slot or
+/// the connection dies. Every datagram sent is counted on `meter`.
 async fn motion_flusher(
     conn: PeerConnection,
-    mut motion: watch::Receiver<MotionDatagram>,
+    motion: watch::Receiver<MotionDatagram>,
     meter: Arc<MotionMeter>,
+) {
+    let mut recent = VecDeque::new();
+    flush_motion(motion, |latest| {
+        let Ok(payload) = encode_motion(&latest) else {
+            return false;
+        };
+        let gone = conn.send_datagram(&payload).is_err();
+        if !gone {
+            meter.note_sent(&mut recent, tokio::time::Instant::now());
+        }
+        gone
+    })
+    .await;
+}
+
+/// Hands the newest position to `send`, at most one per [`MOTION_FLUSH`]
+/// tick (phase-3 §1.7): the `watch` slot coalesces the machine's updates
+/// latest-wins — between a change and the paced send a newer position
+/// replaces what goes out. A position nothing newer follows is sent again
+/// ([`MOTION_AGAIN`]). Ends when `send` returns `true` or the slot is
+/// dropped.
+async fn flush_motion(
+    mut motion: watch::Receiver<MotionDatagram>,
+    mut send: impl FnMut(MotionDatagram) -> bool,
 ) {
     let mut pace = tokio::time::interval(MOTION_FLUSH);
     pace.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let mut recent = VecDeque::new();
+    let mut newer = false;
     loop {
-        if motion.changed().await.is_err() {
+        if !newer && motion.changed().await.is_err() {
             return;
         }
+        newer = false;
         // The first tick is immediate; afterwards it paces the burst.
         let _ = pace.tick().await;
         let latest = *motion.borrow_and_update();
-        let Ok(payload) = encode_motion(&latest) else {
-            continue;
-        };
-        if conn.send_datagram(&payload).is_err() {
+        if send(latest) {
             return;
         }
-        meter.note_sent(&mut recent, tokio::time::Instant::now());
+        for pause in MOTION_AGAIN {
+            match tokio::time::timeout(pause, motion.changed()).await {
+                Ok(Ok(())) => {
+                    newer = true;
+                    break;
+                }
+                Ok(Err(_)) => return,
+                Err(_) if send(latest) => return,
+                Err(_) => {}
+            }
+        }
     }
 }
 
@@ -1193,7 +1227,43 @@ pub(super) async fn clipboard_opener(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
     use super::*;
+
+    /// The last position of a movement goes out three times, everything
+    /// before it once.
+    #[tokio::test(start_paused = true)]
+    async fn a_resting_cursor_is_reported_again() {
+        let at = |seq, x| MotionDatagram::new(7, seq, x, 0);
+        let (tx, rx) = watch::channel(at(0, 0));
+        let sent = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = Arc::clone(&sent);
+        let start = tokio::time::Instant::now();
+        let flusher = tokio::spawn(flush_motion(rx, move |motion| {
+            log.lock()
+                .unwrap()
+                .push((motion.seq, start.elapsed().as_millis()));
+            false
+        }));
+        for seq in 1..=3 {
+            tx.send_replace(at(seq, 10));
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let seqs = |sent: &[(u32, u128)]| sent.iter().map(|(seq, _)| *seq).collect::<Vec<_>>();
+        {
+            let sent = sent.lock().unwrap();
+            assert_eq!(seqs(&sent), [1, 2, 3, 3, 3]);
+            assert!(sent[4].1 < 100, "{sent:?}");
+        }
+        // Moving on after a rest starts over.
+        tx.send_replace(at(4, 20));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(seqs(&sent.lock().unwrap()), [1, 2, 3, 3, 3, 4, 4, 4]);
+        drop(tx);
+        flusher.await.unwrap();
+    }
 
     /// The meter's rate is the most sends inside any one-second
     /// window, sliding: a burst straddling a second boundary counts
