@@ -36,6 +36,7 @@
 //! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
 //! [`probe`] (per-hook miss counting).
 
+mod blend;
 mod canvas;
 mod capture;
 mod cursor;

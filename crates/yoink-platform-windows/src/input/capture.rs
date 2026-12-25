@@ -7,8 +7,8 @@
 //!   probes and the stall watch (`hooks.rs`).
 //! * `yoink-input-raw` — the message-only `RIDEV_INPUTSINK` window
 //!   (`raw.rs`).
-//! * `yoink-input-drain` — pops the three SPSC rings and `try_send`s
-//!   into the sink, and emits [`CaptureEvent::WatchdogTripped`] on the
+//! * `yoink-input-drain` — pops the SPSC rings, blends the two sources
+//!   of motion (`blend.rs`) and `try_send`s into the sink, and emits [`CaptureEvent::WatchdogTripped`] on the
 //!   rising edge of the fail-open flag. Polling the rings is cheap;
 //!   callbacks themselves stay atomics-only.
 //!
@@ -19,15 +19,17 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use yoink_platform::{
-    CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, InputCapture, InputError, InputHeartbeat,
+    CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, InputCapture, InputError, InputEvent,
+    InputHeartbeat,
 };
 
+use super::blend::MotionBlend;
 use super::hooks::{self, HookThread};
 use super::raw::{self, RawThread};
-use super::state::{self, EVENT_RING, MOTION_RING, RAW_MOTION_RING, STATE};
+use super::state::{self, EVENT_RING, HOOK_DELTA_RING, MOTION_RING, RAW_MOTION_RING, STATE};
 
 /// The Win32 [`InputCapture`]: low-level keyboard/mouse hooks plus a
 /// raw-input delta sink feeding a [`CaptureSink`] (phase-3 §1.4).
@@ -157,15 +159,43 @@ impl InputHeartbeat for WinInputHeartbeat {
 /// its own terms) and reports watchdog trips once each.
 fn run_drain(sink: CaptureSink, stop: Arc<AtomicBool>) {
     let mut trip_reported = STATE.watchdog_tripped();
+    let mut blend = MotionBlend::default();
+    let start = Instant::now();
+    let pass_on = |step: Option<(i32, i32)>| {
+        if let Some((dx, dy)) = step {
+            let _ = sink.try_send(CaptureEvent::Input(InputEvent::MouseDelta { dx, dy }));
+        }
+    };
     loop {
         let mut drained = false;
         while let Some(event) = MOTION_RING.pop() {
             let _ = sink.try_send(event);
             drained = true;
         }
-        while let Some(event) = RAW_MOTION_RING.pop() {
-            let _ = sink.try_send(event);
+        // Raw reports alone move the cursor, unless the hook may lead.
+        let led = STATE.parked() && STATE.swallowing();
+        if !led {
+            blend.forget();
+        }
+        while let Some((dx, dy)) = HOOK_DELTA_RING.pop() {
+            if led {
+                pass_on(blend.hooked(dx, dy, start.elapsed()));
+            }
             drained = true;
+        }
+        while let Some(event) = RAW_MOTION_RING.pop() {
+            match event {
+                CaptureEvent::Input(InputEvent::MouseDelta { dx, dy }) if led => {
+                    pass_on(blend.raw(dx, dy, start.elapsed()));
+                }
+                event => {
+                    let _ = sink.try_send(event);
+                }
+            }
+            drained = true;
+        }
+        if led {
+            pass_on(blend.settle(start.elapsed()));
         }
         while let Some(event) = EVENT_RING.pop() {
             let _ = sink.try_send(event);
