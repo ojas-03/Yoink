@@ -4742,8 +4742,9 @@ mod tests {
         let (a, b) = input_room();
         start_session(&a, &b);
         copies(&a, ClipboardFormat::Png, &[0xC3; 24 << 20]);
-        // The bytes are on their way.
+        // Announced over there, the bytes perhaps still on their way.
         a.wait(|s| !s.activity.is_empty());
+        let_it_settle();
         copies(&b, ClipboardFormat::Text, b"newer, made over there");
         std::thread::sleep(Duration::from_secs(3));
         wait_paste(&b, ClipboardFormat::Text, b"newer, made over there");
