@@ -22,12 +22,10 @@
 //! [`WinCursorPresenter`] hides the cursor under a shim window on its
 //! own thread while `Remote`.
 //!
-//! The "controlled by" badge (phase-3 P3-T9, §1.15) is [`badge`]:
-//! [`WinSessionBadge`] shows a click-through topmost pill on its own
-//! thread while a peer controls this PC. The strip mini-map is
-//! [`minimap`]: [`WinTopologyOverlay`] draws the room's member
-//! devices as a row of circles on the same pattern, on either side of
-//! a session, with the cursor-holding screen lit.
+//! [`overlay`] draws what others see of a visit (phase-3b, §P3b-B and
+//! C): [`WinTopologyOverlay`] shows the room map and visiting cursors in
+//! click-through topmost windows on its own thread; [`canvas`] is its
+//! soft-edged drawing.
 //!
 //! Session and power notifications (phase-3 P3-T8, §1.14) are
 //! [`sys_events`]: [`WinSessionEvents`] runs its own hidden window and
@@ -38,7 +36,7 @@
 //! [`watchdog`] (the I1 staleness gate), [`hotkey`] (chord matching) and
 //! [`probe`] (per-hook miss counting).
 
-mod badge;
+mod canvas;
 mod capture;
 mod cursor;
 mod devices;
@@ -47,7 +45,7 @@ mod hooks;
 mod hotkey;
 mod inject;
 mod journal;
-mod minimap;
+mod overlay;
 mod probe;
 mod raw;
 mod ringbuf;
@@ -55,11 +53,10 @@ mod state;
 mod sys_events;
 mod watchdog;
 
-pub use badge::WinSessionBadge;
 pub use capture::{WinInputCapture, WinInputHeartbeat};
 pub use cursor::WinCursorPresenter;
 pub use devices::input_devices;
 pub use foreground::WinForegroundState;
 pub use inject::WinInputInjector;
-pub use minimap::WinTopologyOverlay;
+pub use overlay::WinTopologyOverlay;
 pub use sys_events::WinSessionEvents;

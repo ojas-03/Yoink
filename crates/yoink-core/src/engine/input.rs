@@ -15,7 +15,7 @@ use yoink_layout::{Monitor, PxPoint, PxVector};
 use yoink_net::endpoint::PeerConnection;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, HeldState, InputDevices, InputError, InputEvent,
-    SessionEvent, StripDot, guest_color,
+    RoomMap, SessionEvent,
 };
 use yoink_proto::{Capabilities, DeviceId, InputMessage, MotionDatagram};
 
@@ -26,7 +26,6 @@ use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase,
 use crate::edge::EdgeInputs;
 use crate::layout::LayoutMachine;
 use crate::layout_wire::{layout_device, proto_device};
-use crate::minimap::StripScene;
 use crate::persistence::{DevicePermissions, PersistedSettings};
 
 /// Ordered messages queued while a peer's `input_out` channel is still
@@ -34,17 +33,6 @@ use crate::persistence::{DevicePermissions, PersistedSettings};
 /// `Leave`). Past this they drop — an `Enter` lost means the attempt's
 /// deadline cleans up anyway.
 const INPUT_PENDING_MAX: usize = 8;
-
-/// The state behind the strip mini-map while it is up: `Some` exactly
-/// while the control machine is `Entering`, `Remote` or `ControlledBy`
-/// — on the controlled PC and on the controller alike, so a user sees
-/// which screen their cursor travelled to. The dots the overlay was
-/// last given are kept so a phase or layout change re-pushes only a
-/// real difference.
-pub(super) struct Strip {
-    /// The dots the overlay was last given.
-    dots: Vec<StripDot>,
-}
 
 /// The owned halves of [`ControlInputs`] — `online` and `names` live
 /// inside the room machine and `per_device` is stored hex-keyed, so a
@@ -55,7 +43,7 @@ pub(super) struct ControlOwned {
     online: BTreeSet<DeviceId>,
     /// `Settings::per_device` keyed by device id (I9 check 4).
     per_device: BTreeMap<DeviceId, DevicePermissions>,
-    /// Display names for notices and the badge.
+    /// Display names for notices.
     pub(super) names: BTreeMap<DeviceId, String>,
 }
 
@@ -153,7 +141,7 @@ impl Engine {
     }
 
     /// Stops the hooks at shutdown (I10: no swallow mode, hidden cursor
-    /// or badge survives the engine).
+    /// or overlay survives the engine).
     pub(super) fn stop_capture(&mut self) {
         if let Some(task) = self.heartbeat_task.take() {
             task.abort();
@@ -688,14 +676,6 @@ impl Engine {
                         input.injector.release_all();
                     }
                 }
-                ControlAction::Badge(name) => {
-                    if let Some(input) = &mut self.input {
-                        match name {
-                            Some(name) => input.badge.show(&name),
-                            None => input.badge.hide(),
-                        }
-                    }
-                }
                 // ADR 0011: guest-cursor sprites land at motion rate.
                 // Every set goes straight to the overlay, which wakes
                 // its window once per burst and draws the newest — a
@@ -731,7 +711,7 @@ impl Engine {
                 }
             }
         }
-        self.sync_strip();
+        self.sync_map();
         self.reap_input_channels();
         if !quiet {
             self.clipboard_tick();
@@ -741,108 +721,49 @@ impl Engine {
         }
     }
 
-    /// Keeps the strip aligned with the control session: shown while
-    /// `Entering`, `Remote` or `ControlledBy` — on either side of a
-    /// session — and hidden back on `Local` with no legs, so every
-    /// end path (panic, lock, link loss, return) takes it down with
-    /// the session. Controlled side shows the invader headcount —
-    /// one lit circle per in-leg session; controlling side keeps the
-    /// member row with the lit circle on the device whose screen
-    /// holds this device's own cursor — the `Remote` target while
-    /// controlling, this device otherwise (ADR 0013: under mutual
-    /// control each side lights a different member). A `LayoutSync`
-    /// or display report lands here too (via
-    /// `apply_layout`): the dots are rebuilt and re-pushed only when
-    /// they actually moved. Best-effort like the badge: a missing
-    /// overlay window just means no strip.
-    pub(super) fn sync_strip(&mut self) {
-        let wanted = self.strip_dots();
-        match (self.strip.take(), wanted) {
-            // Local, or nothing left to draw: the strip is down already,
-            // or comes down with the session.
-            (None, None) => {}
-            (Some(_), None) => {
-                if let Some(input) = &mut self.input {
-                    input.overlay.hide();
-                }
-            }
-            (old, Some(dots)) => {
-                if let Some(input) = &mut self.input {
-                    if old.is_none() {
-                        input.overlay.set_placement(self.settings.minimap_placement);
-                    }
-                    if old.as_ref().is_none_or(|o| o.dots != dots) {
-                        // First push, the lit device moved (a grant
-                        // landed), or the room changed under the strip.
-                        input.overlay.set_strip(dots.clone());
-                    }
-                    // Idempotent: re-show every pass so a lost show
-                    // message can't leave the strip down for the
-                    // session.
-                    input.overlay.show();
-                }
-                self.strip = Some(Strip { dots });
-            }
+    /// Shows the room map this moment calls for (see
+    /// [`room_map`](crate::minimap::room_map)), or takes it down: every
+    /// way a session ends passes through here. Runs at motion rate.
+    pub(super) fn sync_map(&mut self) {
+        let map = self.room_map();
+        if map == self.map {
+            return;
         }
-    }
-
-    /// The device whose screen holds THIS device's own cursor, in
-    /// layout ids: the `Remote` target while controlling, this device
-    /// otherwise (`Local`, `Entering` — the cursor is still home — and
-    /// controlled: the pointer on my screen is mine however it is being
-    /// driven). Under mutual control each side's strip lights a
-    /// different member, so the two pills answer "where is my cursor"
-    /// instead of confusing both users with both lights (ADR 0013,
-    /// alpha build 6). Empty while `Local` with no in-legs or without
-    /// an identity — the strip hides.
-    fn strip_lit_devices(&self) -> Vec<yoink_layout::DeviceId> {
-        let Some(machine) = &self.control else {
-            return Vec::new();
-        };
-        let Some(self_id) = self.identity.as_ref().map(|i| i.device_id()) else {
-            return Vec::new();
-        };
-        match machine.phase() {
-            ControlPhase::Remote { target, .. } => vec![layout_device(target)],
-            ControlPhase::Local if machine.controlled_count() == 0 => Vec::new(),
-            ControlPhase::Local | ControlPhase::Entering { .. } => vec![layout_device(self_id)],
+        if let Some(input) = &mut self.input {
+            if self.map.is_none() {
+                input.overlay.set_placement(self.settings.minimap_placement);
+            }
+            input.overlay.set_map(map.clone());
         }
+        self.map = map;
     }
 
-    /// The strip's dots for the current layout and display map, lit on
-    /// every device in `lit`.
-    fn build_strip_dots(&self, lit: &[yoink_layout::DeviceId]) -> Vec<StripDot> {
-        StripScene::build(self.layout.layout(), self.layout.displays(), lit)
-    }
-
-    /// The dots the strip should show right now, or `None` when it
-    /// should be down. While this device is controlled the strip is a
-    /// headcount — one filled circle per PC whose session is inside
-    /// this screen, in each invader's identity colour; the room's
-    /// monitor map is irrelevant here (alpha ask). Otherwise the
-    /// member row, lit where this device's own cursor sits.
-    fn strip_dots(&self) -> Option<Vec<StripDot>> {
+    /// What the map should show right now.
+    fn room_map(&self) -> Option<RoomMap> {
         let machine = self.control.as_ref()?;
-        let invaders: Vec<StripDot> = machine
+        let own = layout_device(self.identity.as_ref()?.device_id());
+        let away = match machine.phase() {
+            ControlPhase::Remote { target, .. } => Some((layout_device(target), machine.vpos())),
+            _ => None,
+        };
+        let visitors: Vec<_> = machine
             .in_leg_peers()
             .into_iter()
-            .map(|peer| {
-                let device = layout_device(peer);
-                StripDot {
-                    device,
-                    color: guest_color(&device),
-                    lit: true,
-                }
-            })
+            .map(layout_device)
             .collect();
-        if !invaders.is_empty() {
-            return Some(invaders);
-        }
-        let lit = self.strip_lit_devices();
-        if lit.is_empty() {
+        if away.is_none() && visitors.is_empty() {
             return None;
         }
-        Some(self.build_strip_dots(&lit)).filter(|dots| !dots.is_empty())
+        let members = self
+            .room
+            .iter()
+            .flat_map(|room| room.roster())
+            .filter(|member| member.online)
+            .map(|member| layout_device(member.device_id))
+            .chain([own])
+            .collect();
+        let (layout, displays) = (self.layout.layout(), self.layout.displays());
+        crate::minimap::room_map(layout, displays, &members, own, away, &visitors)
     }
 
     /// Queues `msg` on the peer's input channel (best-effort ordered

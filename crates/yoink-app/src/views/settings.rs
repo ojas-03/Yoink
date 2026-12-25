@@ -90,7 +90,7 @@ impl YoinkView {
                 })),
             ))
             .child(muted(
-                "While a paired device controls this PC, a small map of the room shows where it moves the cursor. Off, it sits under the top centre; on, at the left edge.",
+                "While your cursor is on another PC, a small map shows where it is. Dots stand for the PCs whose cursors are on this one. It sits at the top, or at the left edge if you pin it there.",
             ))
             .children(HotkeyField::ALL.map(|f| self.hotkey_field(f, cx)))
             .child(muted(

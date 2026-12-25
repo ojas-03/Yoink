@@ -195,9 +195,6 @@ pub enum ControlAction {
     /// Run the injector's `release_all` — every key and button this
     /// device injected for a `ControlledBy` session (I3).
     ReleaseAll,
-    /// Show or hide the "controlled by" badge: `Some(controller name)`
-    /// to show, `None` to hide (§1.15).
-    Badge(Option<String>),
     /// Replace the drawn guest-cursor set on this device's screen
     /// (ADR 0011): one sprite per guest leg at its last motion position,
     /// empty to clear. Emitted at motion rate — the engine throttles the
@@ -337,7 +334,7 @@ pub struct ControlInputs<'a> {
     /// Per-peer permissions (I9 check 4); absent entries get
     /// [`DevicePermissions::default`].
     pub per_device: &'a BTreeMap<DeviceId, DevicePermissions>,
-    /// Display names for notices and the badge; a missing entry falls
+    /// Display names for notices; a missing entry falls
     /// back to the id's short hex.
     pub names: &'a BTreeMap<DeviceId, String>,
     /// `Settings::allow_control` — the global master switch (I9).
@@ -350,7 +347,7 @@ pub struct ControlInputs<'a> {
 }
 
 impl ControlInputs<'_> {
-    /// The name to show for `peer` in notices and on the badge.
+    /// The name to show for `peer` in notices.
     fn peer_name(&self, peer: &DeviceId) -> String {
         self.names
             .get(peer)
@@ -1328,7 +1325,6 @@ impl ControlMachine {
         self.floor = Floor::fresh();
         actions.extend([
             ControlAction::ReleaseAll,
-            ControlAction::Badge(None),
             ControlAction::SyncGuests(Vec::new()),
         ]);
         actions.extend(self.cursor_after_in_legs());
@@ -1342,7 +1338,7 @@ impl ControlMachine {
     }
 
     /// The room's host changed or the room left (§1.12): every session
-    /// ends — release on both sides, badge off, input restored.
+    /// ends — release on both sides, input restored.
     pub fn on_host_changed(&mut self) -> Vec<ControlAction> {
         self.end_all()
     }
@@ -1520,7 +1516,7 @@ impl ControlMachine {
     }
 
     /// The device id of the earliest-entered leg — the one the phase
-    /// mirror, the snapshot and the badge name (ADR 0011).
+    /// mirror, the snapshot (ADR 0011).
     fn first_leg(&self) -> DeviceId {
         self.controlled
             .iter()
@@ -1627,8 +1623,6 @@ impl ControlMachine {
             }
         }
         actions.extend(self.floor_msgs());
-        // The badge names whoever actually injects (ADR 0011).
-        actions.push(self.badge_action(ctx));
         actions.push(self.sync_guests(ctx));
         actions
     }
@@ -1675,22 +1669,8 @@ impl ControlMachine {
         ControlAction::SyncGuests(guests)
     }
 
-    /// The badge text while in-legs live: the floor holder's name
-    /// once one exists (the session actually injecting), else the
-    /// earliest leg's — and `Badge(None)` with none.
-    fn badge_action(&self, ctx: &ControlInputs<'_>) -> ControlAction {
-        if self.controlled.is_empty() {
-            return ControlAction::Badge(None);
-        }
-        let who = match self.floor.holder {
-            FloorHolder::Leg(peer) => peer,
-            FloorHolder::Local => self.first_leg(),
-        };
-        ControlAction::Badge(Some(ctx.peer_name(&who)))
-    }
-
     /// I9 consent, the exact order of §1.8, then the leg joins
-    /// `controlled` + badge on grant — `phase` is untouched (ADR 0013:
+    /// `controlled` on grant — `phase` is untouched (ADR 0013:
     /// being controlled no longer precludes controlling). Refusals
     /// answer with the matching `EnterAnswer`. ADR 0011: up to
     /// [`MAX_CONTROLLERS`] legs coexist — a second `Enter` while
@@ -1795,16 +1775,13 @@ impl ControlMachine {
                         ControlPhase::Local => {}
                     }
                 }
-                actions.extend([
-                    Self::send_in(
-                        from,
-                        InputMessage::EnterAnswer {
-                            session,
-                            answer: EnterAnswer::Granted,
-                        },
-                    ),
-                    self.badge_action(ctx),
-                ]);
+                actions.extend([Self::send_in(
+                    from,
+                    InputMessage::EnterAnswer {
+                        session,
+                        answer: EnterAnswer::Granted,
+                    },
+                )]);
                 // Rulings go out only once the floor settles — sending
                 // the pre-grant state first would flip the new leg
                 // guest-then-active and fire a spurious notice on the
@@ -2191,7 +2168,7 @@ impl ControlMachine {
     /// injected held set is released first and the floor reverts to the
     /// local user, the other legs' ruling is rebroadcast, and the guest
     /// sprites resync. With the last leg gone the phase returns to
-    /// `Local` and the badge comes down (§1.7). `send_leave` is false
+    /// `Local` (§1.7). `send_leave` is false
     /// when the controller already ended it.
     fn end_leg(
         &mut self,
@@ -2199,10 +2176,6 @@ impl ControlMachine {
         send_leave: bool,
         ctx: &ControlInputs<'_>,
     ) -> Vec<ControlAction> {
-        // Remember the mirrored leg before it leaves: while the floor
-        // is local the badge names `first_leg`, so its departure has to
-        // re-name the badge even when it never held the floor.
-        let was_mirrored = self.first_leg() == peer;
         let Some(leg) = self.controlled.remove(&peer) else {
             return Vec::new();
         };
@@ -2220,7 +2193,6 @@ impl ControlMachine {
         if self.controlled.is_empty() {
             self.floor = Floor::fresh();
             actions.push(ControlAction::ReleaseAll);
-            actions.push(ControlAction::Badge(None));
             // The cursor returns to whatever our own side wants of it:
             // hidden under `Remote`/`Entering`, re-placed at the last
             // physical position under `Local` (ADR 0013).
@@ -2234,9 +2206,6 @@ impl ControlMachine {
                 self.floor = Floor::fresh();
                 self.floor.local_active_ms = local_active;
                 actions.extend(self.floor_msgs());
-                actions.push(self.badge_action(ctx));
-            } else if was_mirrored {
-                actions.push(self.badge_action(ctx));
             }
         }
         actions.push(self.sync_guests(ctx));
@@ -2245,7 +2214,7 @@ impl ControlMachine {
 
     /// Ends every `ControlledBy` leg at once (fail open / consent off /
     /// sharing paused / last link gone): `Leave` to each controller, the
-    /// injected held set released once, sprites cleared, badge off.
+    /// injected held set released once, sprites cleared.
     fn end_all_legs(&mut self, send_leave: bool, ctx: &ControlInputs<'_>) -> Vec<ControlAction> {
         if self.controlled.is_empty() {
             return Vec::new();
@@ -2264,7 +2233,6 @@ impl ControlMachine {
         self.controlled.clear();
         self.floor = Floor::fresh();
         actions.push(ControlAction::ReleaseAll);
-        actions.push(ControlAction::Badge(None));
         actions.extend(self.cursor_after_in_legs());
         actions.push(self.sync_guests(ctx));
         actions
@@ -2273,7 +2241,7 @@ impl ControlMachine {
     /// Ends every leg in both directions, notifying both sides where a
     /// session exists (§1.7 orderly end): `Leave` out, capture restored,
     /// cursor back at the exit point, mirrored held keys and buttons
-    /// released, `Leave` in, badge off (ADR 0013 — the directions are
+    /// released, `Leave` in (ADR 0013 — the directions are
     /// independent, but a panic/shutdown tears down both).
     fn end_all(&mut self) -> Vec<ControlAction> {
         let mut actions = match self.phase {
@@ -2312,7 +2280,6 @@ impl ControlMachine {
         self.controlled.clear();
         self.floor = Floor::fresh();
         actions.push(ControlAction::ReleaseAll);
-        actions.push(ControlAction::Badge(None));
         actions.extend(self.cursor_after_in_legs());
         actions.push(ControlAction::SyncGuests(Vec::new()));
         actions
@@ -3497,7 +3464,7 @@ mod tests {
                 .any(|a| matches!(a, ControlAction::Inject(_)))
         );
         assert_eq!(
-            actions[2..],
+            actions[1..],
             [
                 inject_down(0xA1), // RShift
                 inject_down(0xA2), // LCtrl — MOD bit order
@@ -3510,7 +3477,6 @@ mod tests {
                     },
                     inbound: true,
                 },
-                ControlAction::Badge(Some("beta".to_string())),
                 // The holder's sprite rides the real cursor, naming it.
                 ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
                     device: layout_device(device(2)),
@@ -3731,13 +3697,13 @@ mod tests {
     }
 
     #[test]
-    fn inbound_enter_granted_controlled_by_and_badge() {
+    fn inbound_enter_granted_controlled_by() {
         let env = Env::new();
         let mut m = machine();
         let actions = enter_controlled(&mut m, &env, 2, 55, 100);
-        // Granted, the badge, then one settled ruling (ADR 0011 rule 3):
+        // Granted, then one settled ruling (ADR 0011 rule 3):
         // with an idle local user the first leg wins the floor at grant,
-        // so the takeover ruling, badge and empty sprite set follow.
+        // so the takeover ruling and sprite set follow.
         assert_eq!(
             actions,
             vec![
@@ -3749,7 +3715,6 @@ mod tests {
                     },
                     inbound: true,
                 },
-                ControlAction::Badge(Some("beta".to_string())),
                 ControlAction::SendInputMsg {
                     to: device(2),
                     msg: InputMessage::Floor {
@@ -3759,7 +3724,6 @@ mod tests {
                     },
                     inbound: true,
                 },
-                ControlAction::Badge(Some("beta".to_string())),
                 // The holder's sprite rides the real cursor, naming it.
                 ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
                     device: layout_device(device(2)),
@@ -3852,7 +3816,6 @@ mod tests {
             actions,
             vec![
                 ControlAction::ReleaseAll,
-                ControlAction::Badge(None),
                 ControlAction::SyncGuests(Vec::new()),
             ]
         );
@@ -4061,7 +4024,6 @@ mod tests {
             actions,
             vec![
                 ControlAction::ReleaseAll,
-                ControlAction::Badge(None),
                 ControlAction::SyncGuests(Vec::new()),
             ]
         );
@@ -4076,7 +4038,7 @@ mod tests {
     #[test]
     fn lease_expiry_releases_target() {
         let env = Env::new();
-        // ControlledBy leg: silence ends it with release_all + badge off.
+        // ControlledBy leg: silence ends it with release_all.
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 100);
         assert!(m.tick(100 + SESSION_LEASE_MS - 1, &env.inputs()).is_empty());
@@ -4085,11 +4047,6 @@ mod tests {
             actions
                 .iter()
                 .any(|a| matches!(a, ControlAction::ReleaseAll))
-        );
-        assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, ControlAction::Badge(None)))
         );
         assert_eq!(leave_to(&actions), Some(device(2)));
         assert_eq!(m.phase(), ControlPhase::Local);
@@ -4783,7 +4740,6 @@ mod tests {
                     inbound: true,
                 },
                 ControlAction::ReleaseAll,
-                ControlAction::Badge(None),
                 ControlAction::SyncGuests(Vec::new()),
             ]
         );
@@ -4813,11 +4769,6 @@ mod tests {
             actions
                 .iter()
                 .any(|a| matches!(a, ControlAction::ReleaseAll))
-        );
-        assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, ControlAction::Badge(None)))
         );
         assert_eq!(m.phase(), ControlPhase::Local);
         // An Entering attempt is cancelled too.
@@ -4858,13 +4809,12 @@ mod tests {
         );
         assert_eq!(m.phase(), ControlPhase::Local);
         assert!(m.on_session_event().is_empty());
-        // Target: held input released and the badge down.
+        // Target: held input released.
         let mut m = machine();
         enter_controlled(&mut m, &env, 2, 55, 0);
         let actions = m.on_session_event();
         assert_eq!(leave_to(&actions), Some(device(2)));
         assert!(actions.contains(&ControlAction::ReleaseAll));
-        assert!(actions.contains(&ControlAction::Badge(None)));
         assert_eq!(m.phase(), ControlPhase::Local);
         assert!(m.on_session_event().is_empty());
     }
@@ -5123,11 +5073,6 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, ControlAction::ReleaseAll))
         );
-        assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, ControlAction::Badge(None)))
-        );
         assert_eq!(m.phase(), ControlPhase::Local);
     }
 
@@ -5143,11 +5088,6 @@ mod tests {
             actions
                 .iter()
                 .any(|a| matches!(a, ControlAction::ReleaseAll))
-        );
-        assert!(
-            actions
-                .iter()
-                .any(|a| matches!(a, ControlAction::Badge(None)))
         );
         assert_eq!(m.phase(), ControlPhase::Local);
         // A per-device revoke for another device leaves the leg alone;
@@ -5750,30 +5690,6 @@ mod tests {
         );
     }
 
-    /// While the local user holds the floor the badge names the
-    /// earliest leg; when that leg leaves, the name follows the mirror
-    /// to the next leg even though the floor never moved.
-    #[test]
-    fn earliest_leg_end_renames_the_badge_under_local_floor() {
-        let env = Env::new();
-        let mut m = machine();
-        enter_controlled(&mut m, &env, 2, 55, 0);
-        enter_controlled(&mut m, &env, 3, 77, 1);
-        // The local user is using the PC: it holds the floor and the
-        // badge mirrors the earliest leg (device 2, "beta").
-        m.on_local_input(key(0x41, true), 10, &env.inputs());
-        assert_eq!(m.floor_holder(), None);
-        let actions = feed(
-            &mut m,
-            device(2),
-            &InputMessage::Leave { session: 55 },
-            20,
-            &env.inputs(),
-        );
-        assert_eq!(m.controlled_count(), 1);
-        assert!(actions.contains(&ControlAction::Badge(Some("gamma".to_string()))));
-    }
-
     /// Losing the floor notifies; getting it back when the holder
     /// pauses says so too — the handoff notice promised it would come.
     #[test]
@@ -6088,7 +6004,6 @@ mod tests {
             actions,
             vec![
                 ControlAction::ReleaseAll,
-                ControlAction::Badge(None),
                 ControlAction::SyncGuests(Vec::new()),
             ]
         );

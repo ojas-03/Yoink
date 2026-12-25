@@ -100,7 +100,7 @@ pub struct PersistedSettings {
     /// The lock-cursor hotkey, in the same text form.
     pub lock_cursor_hotkey: Hotkey,
     /// Where the topology mini-map sits while this device is controlled
-    /// (phase-3b §P3b-B): top centre under the badge, or left middle.
+    /// (phase-3b §P3b-B): top centre, or left middle.
     pub minimap_placement: MapPlacement,
     /// Permissions per peer, keyed by the peer's `DeviceId` in lowercase
     /// hex.

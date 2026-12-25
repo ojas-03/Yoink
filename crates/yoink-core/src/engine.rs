@@ -305,10 +305,9 @@ struct Engine {
     /// The local cursor's last reported position, kept so local
     /// button-ups on a `Remote` return go where the cursor is.
     cursor_pos: yoink_layout::PxPoint,
-    /// The strip mini-map's state while it is up; `Some` exactly while
-    /// the control machine is `Entering`, `Remote` or `ControlledBy` —
-    /// on either side of a session.
-    strip: Option<input::Strip>,
+    /// The room map on screen: while our cursor is on another PC or a
+    /// visitor's is here.
+    map: Option<yoink_platform::RoomMap>,
     /// The §1.10 edge trigger fed by raw capture deltas; its crossings
     /// drive the control machine.
     edge: crate::edge::EdgeTrigger,
@@ -564,7 +563,7 @@ impl Engine {
             clipboard_sync: clipboard::ClipboardSync::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
-            strip: None,
+            map: None,
             edge: crate::edge::EdgeTrigger::new(),
             edge_watch: edges::EdgeWatch::default(),
             last_crossing: None,
@@ -867,9 +866,9 @@ impl Engine {
             Ok((identity, _moved)) => {
                 self.links = LinkRegistry::new(identity.device_id());
                 self.control = Some(crate::control::ControlMachine::new(identity.device_id()));
-                // The fresh machine is `Local` again: drop the strip
+                // The fresh machine is `Local` again: drop the map
                 // without waiting for the next drive to notice.
-                self.sync_strip();
+                self.sync_map();
                 self.identity = Some(identity);
                 self.identity_corrupted = false;
                 self.dirty = true;
@@ -4404,7 +4403,7 @@ mod tests {
 
     /// §1.7 end to end: a crossing opens the input channel on the
     /// canonical link, the target grants, capture swallows and the shim
-    /// hides the cursor, the badge shows, and a pushed delta rides the
+    /// hides the cursor, and a pushed delta rides the
     /// motion lane to an injected `MouseMove` — the whole
     /// `ControlAction` drain exercised against real loopback QUIC.
     #[test]
@@ -4419,13 +4418,12 @@ mod tests {
         start_session(&a, &b);
 
         // The grant's actions landed: capture swallows, the cursor is
-        // under the shim, and the target's badge names the controller.
+        // under the shim.
         assert_eq!(
             a.input().capture.modes().last(),
             Some(&CaptureMode::Swallow)
         );
         assert!(a.input().cursor.calls().contains(&CursorCall::Hidden));
-        assert!(b.input().badge.is_visible());
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
         assert_eq!(a.snap().control, ControlState::Controlling(b_id));
 
@@ -4543,22 +4541,13 @@ mod tests {
                 .then_some(())
         });
 
-        // Each strip lights only the screen holding its OWN cursor
-        // (alpha build 6 feedback): a's pill lights b, b's pill lights
-        // a — never both, so users don't confuse the cursors.
-        let lit = |e: &Device| {
-            e.input()
-                .overlay
-                .strips()
-                .last()
-                .unwrap()
-                .iter()
-                .filter(|d| d.lit)
-                .map(|d| d.device)
-                .collect::<Vec<_>>()
+        // Each map shows its own PC's cursor on the other one.
+        let at = |e: &Device| {
+            let screens = e.input().overlay.map()?.screens;
+            screens.iter().find(|s| s.has_cursor).map(|s| s.device)
         };
-        assert_eq!(lit(&a), vec![layout_device(b.id())]);
-        assert_eq!(lit(&b), vec![layout_device(a.id())]);
+        assert_eq!(at(&a), Some(layout_device(b.id())));
+        assert_eq!(at(&b), Some(layout_device(a.id())));
     }
 
     /// An external monitor connected on the linked side: the PC it
@@ -5433,26 +5422,17 @@ mod tests {
         // `b`'s snapshot still names the earliest leg.
         assert_eq!(b.snap().control, ControlState::ControlledBy(a_id));
 
-        // The strip is up on the guest controller too — its cursor sits
-        // on b's screen — and b's strip counts the invaders: two lit
-        // dots, one per in-leg (a's and c's colours).
-        wait_for(|| c.input().overlay.is_visible().then_some(()));
-        assert!(c.input().overlay.strips().last().is_some_and(|dots| {
-            dots.iter()
-                .any(|d| d.lit && d.device == layout_device(b_id))
-        }));
+        // `c` sees its cursor on `b`; `b` sees both visitors.
         wait_for(|| {
-            b.input()
-                .overlay
-                .strips()
-                .last()
-                .is_some_and(|dots| {
-                    dots.len() == 2
-                        && dots.iter().all(|d| d.lit)
-                        && dots.iter().any(|d| d.device == layout_device(a_id))
-                        && dots.iter().any(|d| d.device == layout_device(c.id()))
-                })
+            let screens = c.input().overlay.map()?.screens;
+            screens
+                .iter()
+                .any(|s| s.has_cursor && s.device == layout_device(b_id))
                 .then_some(())
+        });
+        wait_for(|| {
+            let visitors = b.input().overlay.map()?.visitors;
+            (visitors.len() == 2).then_some(())
         });
 
         // `c`'s motion injects nothing: it lands as a labelled sprite
@@ -5740,12 +5720,11 @@ mod tests {
         );
         assert_eq!(a.input().capture.modes(), [CaptureMode::Observe]);
         assert_eq!(b.snap().control, ControlState::Local);
-        assert!(!b.input().badge.is_visible());
     }
 
     /// The panic hotkey mid-session (I2): both ends land on `Local` —
     /// capture restores, the cursor comes back at the recorded `home`,
-    /// the badge drops and the target's held input is released.
+    /// the target's held input is released.
     #[test]
     fn panic_hotkey_ends_the_session_on_both_sides() {
         use yoink_platform::CaptureEvent;
@@ -5758,7 +5737,7 @@ mod tests {
         a.wait(|s| s.control == ControlState::Local);
         b.wait(|s| s.control == ControlState::Local);
         // `end_all`'s restore ran on the controller; `end_controlled`
-        // released and dropped the badge on the target.
+        // released on the target.
         assert_eq!(
             a.input().capture.modes().last(),
             Some(&CaptureMode::Observe)
@@ -5769,103 +5748,74 @@ mod tests {
                 .calls()
                 .contains(&CursorCall::ShownAt(PxPoint { x: 1900, y: 100 }))
         );
-        assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
     }
 
-    /// The strip rides the session on BOTH sides — on the controlled PC
-    /// under the badge, and on the controller too (the whole point: the
-    /// user sees which screen their cursor travelled to). `b` is lit on
-    /// both ends while `a` controls it; the homeward crossing drops the
-    /// strip with the badge.
+    /// The owner's map: the PC whose cursor is away sees the room with a
+    /// dot that moves with it, its own screen marked; the visited one
+    /// sees only who is there; at home there is nothing.
     #[test]
-    fn strip_shown_on_controller_and_target_hidden_on_return() {
+    fn the_map_follows_the_cursor_and_goes_with_the_session() {
         use yoink_platform::{CaptureEvent, InputEvent, MapPlacement};
 
         let (a, b) = input_room();
+        assert_eq!(a.input().overlay.map(), None);
         start_session(&a, &b);
-
-        // Both overlays are up at the persisted top-centre placement.
-        wait_for(|| {
-            (a.input().overlay.is_visible() && b.input().overlay.is_visible()).then_some(())
-        });
-        assert!(b.input().badge.is_visible());
-        assert_eq!(b.input().overlay.placements(), [MapPlacement::TopCentre]);
-
-        // a's first push predates the grant: while `Entering` the lit
-        // circle is still a itself (the cursor is home); once `Remote`,
-        // it moves to b — the screen holding the real cursor.
-        let a_strips = a.input().overlay.strips();
-        assert_eq!(a_strips.len(), 2);
-        assert!(
-            a_strips[0]
-                .iter()
-                .any(|d| d.lit && d.device == layout_device(a.id()))
-        );
-        // b's strip is the invader headcount — a single lit dot in a's
-        // colour (who is inside b's screen), not the room's monitor
-        // map.
-        let b_strips = b.input().overlay.strips();
-        assert_eq!(b_strips.len(), 1);
-        assert_eq!(b_strips[0].len(), 1);
-        assert_eq!(b_strips[0][0].device, layout_device(a.id()));
-        assert!(b_strips[0][0].lit);
+        let on_a = wait_for(|| a.input().overlay.map());
+        assert_eq!(a.input().overlay.placements(), [MapPlacement::TopCentre]);
+        let screens: Vec<_> = on_a
+            .screens
+            .iter()
+            .map(|s| (s.device, s.own, s.has_cursor))
+            .collect();
         assert_eq!(
-            b_strips[0][0].color,
-            yoink_platform::guest_color(&layout_device(a.id()))
+            screens,
+            [
+                (layout_device(a.id()), true, false),
+                (layout_device(b.id()), false, true)
+            ]
         );
-        // a's strip keeps the member row — lit on b, in the room's
-        // left-to-right diagram order.
-        let a_last = a_strips.last().unwrap();
-        assert_eq!(a_last.len(), 2);
-        let lit: Vec<_> = a_last.iter().filter(|d| d.lit).collect();
-        assert_eq!(lit.len(), 1);
-        assert_eq!(lit[0].device, layout_device(b.id()));
-        assert_eq!(
-            lit[0].color,
-            yoink_platform::guest_color(&layout_device(b.id()))
-        );
-        let layout = b.snap().layout.clone();
-        let mut order: Vec<_> = layout.positions.keys().copied().collect();
-        order.sort_by(|x, y| {
-            layout.positions[x]
-                .x
-                .total_cmp(&layout.positions[y].x)
-                .then(x.cmp(y))
-        });
-        assert_eq!(a_last.iter().map(|d| d.device).collect::<Vec<_>>(), order);
+        assert!(on_a.visitors.is_empty());
 
-        // Home: inward to re-arm, then back over b1's left edge. The
-        // session ends on both sides and the strip drops with the badge.
-        let push = |event| a.input().capture.push_event(CaptureEvent::Input(event));
-        push(InputEvent::MouseDelta { dx: 30, dy: 0 });
+        let on_b = wait_for(|| b.input().overlay.map());
+        assert!(on_b.screens.is_empty() && on_b.cursor.is_none());
+        assert_eq!(on_b.visitors.len(), 1);
+        assert_eq!(on_b.visitors[0].device, layout_device(a.id()));
+        assert_eq!(on_b.visitors[0].color, on_a.color);
+
+        // From x 2000 to 2880: the middle of `b1` (1920 to 3840).
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
+                dx: 880,
+                dy: 440,
+            }));
         wait_for(|| {
-            b.input()
-                .injector
-                .injected()
-                .contains(&InputEvent::MouseMove { x: 2030, y: 100 })
-                .then_some(())
+            let (x, y) = a.input().overlay.map()?.cursor?;
+            ((x - 0.5).abs() < 0.01 && (y - 0.5).abs() < 0.01).then_some(())
         });
-        push(InputEvent::MouseDelta { dx: -200, dy: 0 });
-        a.wait(|s| s.control == ControlState::Local);
-        b.wait(|s| s.control == ControlState::Local);
-        assert!(!a.input().overlay.is_visible());
-        assert!(!b.input().overlay.is_visible());
-        assert!(!b.input().badge.is_visible());
+
+        // `b`'s cursor crosses too: each sees both.
+        cross_back(&b, &a);
+        let both = wait_for(|| b.input().overlay.map().filter(|m| !m.screens.is_empty()));
+        assert_eq!(both.visitors.len(), 1);
+        wait_for(|| a.input().overlay.map().filter(|m| m.visitors.len() == 1));
+
+        a.input().capture.push_event(CaptureEvent::PanicHotkey);
+        b.input().capture.push_event(CaptureEvent::PanicHotkey);
+        wait_for(|| {
+            let gone = a.input().overlay.map().is_none() && b.input().overlay.map().is_none();
+            gone.then_some(())
+        });
     }
 
-    /// A `ReplaceLayout` under a live session rebuilds the
-    /// controller's member-row strip — the re-ordered circles reach
-    /// its overlay. The target's headcount strip (one dot per in-leg)
-    /// is untouched: positions don't apply to it.
+    /// Rearranging the room under a live session rearranges the map.
     #[test]
-    fn strip_rebuilds_on_layout_change() {
+    fn the_map_follows_the_layout() {
         let (a, b) = input_room();
         start_session(&a, &b);
-        wait_for(|| a.input().overlay.is_visible().then_some(()));
-        let before = a.input().overlay.strips().last().unwrap().clone();
-
-        // Move a's node far past b: the circles swap order.
+        let first = || Some(a.input().overlay.map()?.screens.first()?.device);
+        assert_eq!(wait_for(first), layout_device(a.id()));
         let converged = a.snap();
         let mut moved = converged.layout.clone();
         moved.positions.get_mut(&layout_device(a.id())).unwrap().x += 2000.0;
@@ -5873,38 +5823,7 @@ mod tests {
             base_revision: converged.layout.revision,
             layout: moved,
         });
-        b.wait(|s| s.layout.revision > converged.layout.revision);
-        let after = wait_for(|| {
-            let strips = a.input().overlay.strips();
-            let last = strips.last().unwrap();
-            (*last != before).then(|| last.clone())
-        });
-        let layout = b.snap().layout.clone();
-        let mut order: Vec<_> = layout.positions.keys().copied().collect();
-        order.sort_by(|x, y| {
-            layout.positions[x]
-                .x
-                .total_cmp(&layout.positions[y].x)
-                .then(x.cmp(y))
-        });
-        assert_eq!(after.iter().map(|d| d.device).collect::<Vec<_>>(), order);
-        // a moved past b, so b's circle now leads; b is still lit.
-        assert_eq!(after[0].device, layout_device(b.id()));
-        assert!(
-            after
-                .iter()
-                .any(|d| d.lit && d.device == layout_device(b.id()))
-        );
-
-        // The controller's strip re-ordered the same way.
-        wait_for(|| {
-            a.input()
-                .overlay
-                .strips()
-                .last()
-                .is_some_and(|dots| *dots == after)
-                .then_some(())
-        });
+        wait_for(|| first().filter(|d| *d == layout_device(b.id())));
     }
 
     /// §1.6: the grant hides the cursor under the shim and parks it; a
@@ -6048,7 +5967,6 @@ mod tests {
 
         b.wait(|s| s.control == ControlState::Local);
         a.wait(|s| s.control == ControlState::Local);
-        assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
         assert_eq!(
             a.input().capture.modes().last(),
@@ -6059,7 +5977,7 @@ mod tests {
     /// A session notification on the controller (§1.14, I1): `Locked`
     /// while `Remote` ends the leg fail-open — capture back to
     /// `Observe`, the cursor shown at `home` — and the `Leave` it sends
-    /// releases the target's held input and drops its badge.
+    /// releases the target's held input.
     #[test]
     fn headless_session_event_ends_control_fail_open() {
         use yoink_platform::SessionEvent;
@@ -6079,7 +5997,6 @@ mod tests {
             a.input().cursor.calls().last(),
             Some(&CursorCall::ShownAt(PxPoint { x: 1900, y: 100 }))
         );
-        assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
     }
 
@@ -6268,7 +6185,6 @@ mod tests {
             a.input().capture.modes().last(),
             Some(&CaptureMode::Observe)
         );
-        assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
     }
 
@@ -6291,7 +6207,6 @@ mod tests {
             a.input().capture.modes().last(),
             Some(&CaptureMode::Observe)
         );
-        assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
         // Only the channel ended: both still see each other online.
         let online =
@@ -6499,7 +6414,6 @@ mod tests {
             a.input().capture.modes().last(),
             Some(&CaptureMode::Swallow)
         );
-        assert!(c.input().badge.is_visible());
         a.input()
             .capture
             .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
@@ -6550,7 +6464,6 @@ mod tests {
         a.wait(|s| s.control == ControlState::Controlling(c_id));
         c.wait(|s| s.control == ControlState::ControlledBy(a_id));
         b.wait(|s| s.control == ControlState::Local);
-        assert!(!b.input().badge.is_visible());
         assert!(b.input().injector.releases() > 0);
         // A never gave control up: still swallowing, cursor still hidden.
         assert_eq!(
