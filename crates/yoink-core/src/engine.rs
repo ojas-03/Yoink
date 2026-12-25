@@ -6987,6 +6987,31 @@ mod tests {
         });
     }
 
+    /// The host's program dies and is started again at once, before the
+    /// member has given up on it: the room goes on under the same host
+    /// without a click on either PC (found on two real PCs, where the
+    /// host stayed on its start page).
+    #[test]
+    fn headless_a_crashed_host_started_again_at_once_keeps_its_room() {
+        let host = host();
+        let member = Device::spawn("member");
+        join_and_approve(&host, &member, false);
+        host.wait(|s| {
+            s.saved_rooms
+                .iter()
+                .any(|r| r.host_device_id == host.id() && !r.fallback_hosts.is_empty())
+        });
+
+        let host = host.restart();
+        let hosting = host.wait(|s| {
+            s.room == RoomState::Hosting && s.roster.len() == 2 && s.roster.iter().all(|m| m.online)
+        });
+        assert_eq!(hosting.active_room_name.as_deref(), Some("Desk"));
+        assert!(hosting.notices.contains(&Notice::HostingAgain));
+        member.wait(|s| s.room == RoomState::Joined && s.roster.iter().all(|m| m.online));
+        assert!(member.snap().pending_joins.is_empty());
+    }
+
     /// The layout the acting host committed before handing the room
     /// back reaches the reclaiming original host — revision ≥ the
     /// acting host's last — and is persisted to its `layouts.json`

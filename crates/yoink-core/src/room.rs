@@ -858,10 +858,20 @@ impl RoomMachine {
         match self.state {
             RoomState::Hosting => self.host_message(from, msg),
             // Not hosting: a roster member that lost its host may knock
-            // here (ADR 0009 §1.6.5); a `JoinRequest` from the current
-            // target covers a host that restarted after a crash.
+            // here (ADR 0009 §1.6.5). So may the lost host itself, when
+            // it was started again after a crash: whoever knocks does not
+            // host, so waiting for it is over. A knock from any other
+            // target of ours means both sides are looking for a host.
             _ if matches!(msg, ControlMessage::JoinRequest { .. }) => {
-                if self.host == Some(from) {
+                let lost_host = self.state == RoomState::Reconnecting
+                    && self
+                        .walk
+                        .as_ref()
+                        .is_some_and(|w| w.origin == from && w.graceful.is_none());
+                if lost_host {
+                    self.host_link_up = false;
+                }
+                if self.host == Some(from) && !lost_host {
                     Vec::new()
                 } else {
                     self.member_join_request(from, msg)
@@ -1742,8 +1752,9 @@ impl RoomMachine {
     // ----- succession walk and promotion (ADR 0009 §1.6, §1.7) -----
 
     /// A `JoinRequest` while this device is not the host (ADR 0009
-    /// §1.6.5): a room member that lost its host knocks here. A member
-    /// that is next in line and really lost its host link promotes early
+    /// §1.6.5): a room member that lost its host knocks here, or that
+    /// host itself. A member that is next in line and really lost its
+    /// host link promotes early
     /// and answers the request; a member holding a live link to the host
     /// names it to a migration asker; everything else is denied as before.
     fn member_join_request(&mut self, from: DeviceId, msg: ControlMessage) -> Vec<RoomAction> {
@@ -1767,7 +1778,17 @@ impl RoomMachine {
             && let (Some(record), Some(walk)) = (&self.succession, &self.walk)
             && next_host(record, &self.roster, &walk.tried) == Some(self.me.id)
         {
+            // Promotion forgets the lost host, which may be the one that
+            // asks: what this link told about it still holds.
+            let caps = self.peer_caps.get(&from).copied();
+            let addrs = self.peer_addrs.get(&from).cloned();
             let mut actions = self.promote_self();
+            if let Some(caps) = caps {
+                self.peer_caps.insert(from, caps);
+            }
+            if let Some(addrs) = addrs {
+                self.peer_addrs.insert(from, addrs);
+            }
             actions.extend(self.host_join_request(from, room_id, device));
             return actions;
         }
@@ -5111,6 +5132,37 @@ mod tests {
         assert!(h.obs(host).notices.contains(&Notice::HostingAgain));
         assert_eq!(h.state(a), RoomState::Joined);
         assert!(h.member(a, host).is_host);
+    }
+
+    /// The host crashes and is started again before the members have
+    /// given up on it. Its knock shows that nobody hosts the room: the
+    /// next in line takes over at once and hands it straight back.
+    #[test]
+    fn a_host_started_again_right_after_a_crash_hosts_again() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let (a, b) = (ms[0], ms[1]);
+        let marker = h.obs(host).saved.last().unwrap().clone();
+        h.kill(host);
+        assert_eq!(h.state(a), RoomState::Reconnecting);
+        assert_eq!(h.state(b), RoomState::Reconnecting);
+
+        assert_eq!(h.add_with_caps(1, "Host", MIGRATING), host);
+        h.call(host, |m| m.begin_saved_join(&marker, true));
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert_eq!(h.m(host).room_id(), Some(marker.room_id));
+        assert_eq!(h.obs(host).notices, vec![Notice::HostingAgain]);
+        assert_eq!(h.state(a), RoomState::Joined);
+        assert!(h.member(a, host).is_host);
+        assert!(h.obs(a).prompts.is_empty() && h.obs(host).prompts.is_empty());
+
+        // The other member finds the way back by itself too.
+        for _ in 0..12 {
+            h.advance(1_000);
+        }
+        assert_eq!(h.state(b), RoomState::Joined);
+        assert!(h.member(b, host).is_host);
+        assert!(h.m(host).roster().iter().all(|m| m.online));
+        assert_eq!(h.ids(host).len(), 3);
     }
 
     /// Members write `fallback_hosts` from each new succession record:
