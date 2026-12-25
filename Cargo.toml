@@ -39,6 +39,9 @@ tokio = "1"
 # Yoink pins self-signed certificates and never uses WebPKI roots, and that
 # feature pulls `webpki-root-certs`, whose license is not allowed.
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring", "log", "bloom"] }
+# quinn's own core, named only to implement its congestion control trait:
+# quinn does not re-export one type in that signature.
+quinn-proto = { version = "0.11.19", default-features = false }
 # Custom certificate verifiers for fingerprint pinning. `ring` provider
 # only: default features would pull `aws-lc-rs`.
 rustls = { version = "0.23.48", default-features = false, features = ["ring", "std"] }

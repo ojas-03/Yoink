@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod congestion;
 pub mod connector;
 pub mod discovery;
 pub mod endpoint;
