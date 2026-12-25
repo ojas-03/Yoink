@@ -610,21 +610,8 @@ pub trait SessionEvents: Send {
     fn events(&self) -> async_channel::Receiver<SessionEvent>;
 }
 
-/// The "controlled by" badge window shown while this device is
-/// `ControlledBy` (phase-3 §1.15): a platform utility window behind a
-/// trait, not GPUI (spec §3.1 gives utility windows to the window-owning
-/// thread). Best-effort and cosmetic — the calls do not fail.
-pub trait SessionBadge: Send {
-    /// Shows the badge naming the controller.
-    fn show(&mut self, controller_name: &str);
-
-    /// Removes the badge.
-    fn hide(&mut self);
-}
-
-/// A rectangle in the mini-map's normalised scene space: every field is
-/// `0.0..=1.0`, so the overlay needs nothing but its own window size to
-/// place it (phase-3b §P3b-B).
+/// A monitor in the box around all of its PC's monitors, whose width and
+/// height count as 1.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MapRect {
     /// Left edge.
@@ -637,68 +624,61 @@ pub struct MapRect {
     pub h: f32,
 }
 
-/// One device's box in a [`MapScene`]: the node outline plus its
-/// monitors inside it.
+/// One PC in the [`RoomMap`].
 #[derive(Debug, Clone, PartialEq)]
-pub struct MapDevice {
-    /// The device the box stands for; also how a test recognises it.
+pub struct MapScreen {
+    /// The PC; how a test recognises it.
     pub device: yoink_layout::DeviceId,
-    /// The outer box.
-    pub rect: MapRect,
-    /// The device's monitors, inside `rect`.
+    /// Width of the box around its monitors divided by its height.
+    pub aspect: f32,
+    /// Its monitors.
     pub monitors: Vec<MapRect>,
-    /// The device currently holding the cursor — drawn highlighted.
-    pub held: bool,
+    /// It is this PC.
+    pub own: bool,
+    /// Our cursor is on it.
+    pub has_cursor: bool,
 }
 
-/// A link drawn as one segment between the two linked monitor edges
-/// (phase-3b §P3b-B), in scene space.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct MapLink {
-    /// One end.
-    pub x0: f32,
-    /// One end.
-    pub y0: f32,
-    /// The other end.
-    pub x1: f32,
-    /// The other end.
-    pub y1: f32,
-}
-
-/// What the topology mini-map draws (phase-3b §P3b-B): the room's
-/// devices as boxes with their monitors inside and the links between
-/// them, all in a normalised `0..1` space. Built by the engine once per
-/// layout revision — the overlay window only ever paints the newest
-/// scene it was given.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct MapScene {
-    /// The devices in the room.
-    pub devices: Vec<MapDevice>,
-    /// The links between them.
-    pub links: Vec<MapLink>,
-}
-
-/// One circle in the strip mini-map (which replaces the phase-3b box
-/// map): a room member device, drawn filled with `color` while `lit` —
-/// while its screen holds the real cursor — and as a muted outline
-/// otherwise. `color` is a 0xRRGGBB value from [`guest_color`], the
-/// same device-identity colour the guest sprites use.
+/// A PC whose cursor is here, drawn as a dot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StripDot {
-    /// The device the circle stands for; also how a test recognises it.
+pub struct MapVisitor {
+    /// The PC.
     pub device: yoink_layout::DeviceId,
-    /// The fill colour while lit, 0xRRGGBB.
+    /// Its [`guest_color`], 0xRRGGBB.
     pub color: u32,
-    /// Whether this device's screen currently holds the real cursor.
-    pub lit: bool,
 }
 
-/// Where the strip mini-map sits while shown: a persisted user
+/// The small map at the edge of the screen: who is visiting this PC and,
+/// while our own cursor is on another one, where in the room it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RoomMap {
+    /// The PCs whose cursors are here.
+    pub visitors: Vec<MapVisitor>,
+    /// Everyone's screens from left to right; empty while our cursor is
+    /// at home.
+    pub screens: Vec<MapScreen>,
+    /// Where our cursor is in the box of the screen that has it, `0..=1`
+    /// both ways.
+    pub cursor: Option<(f32, f32)>,
+    /// The colour others see our cursor in, 0xRRGGBB.
+    pub color: u32,
+}
+
+impl RoomMap {
+    /// The same map before the cursor is drawn.
+    pub fn without_cursor(&self) -> Self {
+        Self {
+            cursor: None,
+            ..self.clone()
+        }
+    }
+}
+
+/// Where the room map sits while shown: a persisted user
 /// preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum MapPlacement {
-    /// Top centre of the primary monitor, under the "controlled by"
-    /// badge.
+    /// Top centre of the primary monitor.
     #[default]
     TopCentre,
     /// The middle of the primary monitor's left edge.
@@ -753,37 +733,22 @@ pub fn guest_color(device: &yoink_layout::DeviceId) -> u32 {
     GUEST_PALETTE[(hash % GUEST_PALETTE.len() as u64) as usize]
 }
 
-/// The strip mini-map shown on every member's screen while it shares
-/// input — while `Entering`, `Remote` (controlling) or `ControlledBy`,
-/// on controller and target alike: a thin row of circles, one per room
-/// member device, the cursor-holding device lit. Same rules as
-/// [`SessionBadge`]: a utility window on its own thread, topmost,
-/// click-through, never focused — and purely cosmetic, so none of the
-/// calls fail and a window that cannot be created degrades to
-/// "no strip".
+/// The room map and the cursors of visiting PCs: utility windows on their
+/// own thread, topmost, click-through, never focused. Purely cosmetic, so
+/// none of the calls fail and a window that cannot be created means there
+/// is no overlay.
 pub trait TopologyOverlay: Send {
-    /// Shows the strip. Idempotent.
-    fn show(&mut self);
+    /// Shows this map, or none. Called at motion rate while our cursor is
+    /// on another PC.
+    fn set_map(&mut self, map: Option<RoomMap>);
 
-    /// Removes the strip. Idempotent.
-    fn hide(&mut self);
-
-    /// Replaces the dots the strip draws. The engine pushes one per
-    /// room member — left to right in layout order — while this
-    /// device controls, or one per in-leg session (who is inside this
-    /// screen) while it is controlled. Pushed on every phase and
-    /// layout change while the strip is up.
-    fn set_strip(&mut self, dots: Vec<StripDot>);
-
-    /// Where on screen the strip sits; may change while it is shown.
+    /// Where on screen the map sits; may change while it is shown.
     fn set_placement(&mut self, placement: MapPlacement);
 
     /// Replaces the whole set of drawn guest cursors (phase-3b §P3b-C):
-    /// one sprite per guest session, at its last motion position in
-    /// screen pixels. Called at motion rate — implementations must keep
-    /// it cheap (move the window, don't repaint). An empty list clears
-    /// every sprite. Default is a no-op so simpler overlays compile.
-    fn set_guests(&mut self, _guests: Vec<GuestSprite>) {}
+    /// one per guest session, at its last position in screen pixels.
+    /// Called at motion rate. An empty list clears every sprite.
+    fn set_guests(&mut self, guests: Vec<GuestSprite>);
 }
 
 /// Whether the foreground app occupies the screen exclusively (phase-3
@@ -797,7 +762,7 @@ pub trait ForegroundState: Send + Sync {
 }
 
 /// The platform input stack wired into `EngineConfig::input` (phase-3
-/// §1.15): the five phase-3 traits plus [`SessionBadge`] and the
+/// §1.15): the five phase-3 traits plus the
 /// phase-3b [`TopologyOverlay`]. `None` means the build never installs
 /// hooks and shares no input.
 pub struct InputDevices {
@@ -807,8 +772,6 @@ pub struct InputDevices {
     pub injector: Box<dyn InputInjector>,
     /// Hides, parks and restores the local cursor (T6).
     pub cursor: Box<dyn CursorPresenter>,
-    /// The "controlled by" badge window.
-    pub badge: Box<dyn SessionBadge>,
     /// The topology mini-map under the badge (phase-3b §P3b-B).
     pub overlay: Box<dyn TopologyOverlay>,
     /// Lock, suspend and remote-session notifications (T8).

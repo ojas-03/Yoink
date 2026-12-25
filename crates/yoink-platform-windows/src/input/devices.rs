@@ -4,38 +4,25 @@
 use std::path::PathBuf;
 
 use yoink_platform::{
-    InputDevices, InputError, MapPlacement, SessionBadge, StripDot, TopologyOverlay,
+    GuestSprite, InputDevices, InputError, MapPlacement, RoomMap, TopologyOverlay,
 };
 
 use super::{
-    WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputInjector, WinSessionBadge,
-    WinSessionEvents, WinTopologyOverlay,
+    WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputInjector, WinSessionEvents,
+    WinTopologyOverlay,
 };
 
-/// Stands in for the badge when its window cannot start. The badge is
-/// cosmetic (phase-3 §1.15); nothing else depends on it.
-#[derive(Debug, Default)]
-struct NoBadge;
-
-impl SessionBadge for NoBadge {
-    fn show(&mut self, _controller_name: &str) {}
-
-    fn hide(&mut self) {}
-}
-
-/// Stands in for the strip mini-map when its window cannot start. The
-/// strip is cosmetic; nothing else depends on it.
+/// Stands in for the overlay when its window cannot start. It is
+/// cosmetic; nothing else depends on it.
 #[derive(Debug, Default)]
 struct NoOverlay;
 
 impl TopologyOverlay for NoOverlay {
-    fn show(&mut self) {}
-
-    fn hide(&mut self) {}
-
-    fn set_strip(&mut self, _dots: Vec<StripDot>) {}
+    fn set_map(&mut self, _map: Option<RoomMap>) {}
 
     fn set_placement(&mut self, _placement: MapPlacement) {}
+
+    fn set_guests(&mut self, _guests: Vec<GuestSprite>) {}
 }
 
 /// Builds the input stack. `data_dir` holds the injector's held-key
@@ -43,15 +30,9 @@ impl TopologyOverlay for NoOverlay {
 ///
 /// `Err` when the session-events window cannot start: without lock and
 /// sleep notifications a session could outlive a locked desktop, so the
-/// caller must run with input sharing off rather than without them. A
-/// badge window that cannot start is not an error: a no-op badge stands
-/// in.
+/// caller must run with input sharing off rather than without them.
 pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
     let session_events = WinSessionEvents::new()?;
-    let badge: Box<dyn SessionBadge> = match WinSessionBadge::new() {
-        Ok(badge) => Box::new(badge),
-        Err(_) => Box::new(NoBadge),
-    };
     let overlay: Box<dyn TopologyOverlay> = match WinTopologyOverlay::new() {
         Ok(overlay) => Box::new(overlay),
         Err(_) => Box::new(NoOverlay),
@@ -65,7 +46,6 @@ pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
         capture: Box::new(WinInputCapture::new()),
         injector: Box::new(WinInputInjector::new(data_dir)),
         cursor: Box::new(WinCursorPresenter::new()),
-        badge,
         overlay,
         session_events: Box::new(session_events),
         foreground: Box::new(WinForegroundState::new()),

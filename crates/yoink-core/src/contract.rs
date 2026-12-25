@@ -150,7 +150,7 @@ pub struct EngineConfig {
     /// layout but this device never reports monitors.
     pub displays: Option<Arc<dyn Displays>>,
     /// The platform input stack (phase-3 §1.15): capture, injection,
-    /// cursor presentation, the "controlled by" badge, session events
+    /// cursor presentation, session events
     /// and foreground state. `None` means no hooks are installed and no
     /// input is shared.
     pub input: Option<InputDevices>,
@@ -214,7 +214,7 @@ pub enum ControlState {
     /// This device controls `0`'s input (capture `Swallow`, cursor
     /// hidden).
     Controlling(DeviceId),
-    /// `0` controls this device's input (the badge is shown).
+    /// `0` controls this device's input.
     ControlledBy(DeviceId),
     /// Both at once (ADR 0013): this device controls `controlling`'s
     /// input while `controlled_by` controls this device's.

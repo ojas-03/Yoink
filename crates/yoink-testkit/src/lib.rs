@@ -16,7 +16,7 @@ pub use clock::FakeClock;
 pub use displays::FakeDisplays;
 pub use input::{
     CursorCall, FakeCursorPresenter, FakeForegroundState, FakeInput, FakeInputCapture,
-    FakeInputHeartbeat, FakeInputInjector, FakeOverlay, FakeSessionBadge, FakeSessionEvents,
+    FakeInputHeartbeat, FakeInputInjector, FakeOverlay, FakeSessionEvents,
 };
 pub use secret_store::MemSecretStore;
 pub use sim_net::{SimNetwork, SimPacket};

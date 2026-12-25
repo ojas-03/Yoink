@@ -17,7 +17,7 @@ pub use displays::WinDisplays;
 pub use dpapi::DpapiSecretStore;
 pub use input::{
     WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputHeartbeat, WinInputInjector,
-    WinSessionBadge, WinSessionEvents, input_devices,
+    WinSessionEvents, input_devices,
 };
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
 pub use tray::{TrayError, TrayEvent, TrayIcon};

@@ -11,8 +11,8 @@ use yoink_layout::PxPoint;
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     GuestSprite, HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent,
-    InputHeartbeat, InputInjector, MapPlacement, MouseButton, SessionBadge, SessionEvent,
-    SessionEvents, StripDot, TopologyOverlay,
+    InputHeartbeat, InputInjector, MapPlacement, MouseButton, RoomMap, SessionEvent, SessionEvents,
+    TopologyOverlay,
 };
 
 /// Locks `mutex`, recovering it if a holder panicked: the scripted
@@ -424,83 +424,21 @@ impl CursorPresenter for FakeCursorPresenter {
     }
 }
 
-/// The scripted state of a [`FakeSessionBadge`].
-#[derive(Debug, Default)]
-struct BadgeState {
-    /// Every name `show` was called with, in order.
-    shown: Vec<String>,
-    /// `hide` calls.
-    hides: u32,
-    /// Whether `show` ran more recently than `hide`.
-    visible: bool,
-}
-
-/// A fake [`SessionBadge`]: records shown names and hide calls.
-/// `Arc`-shared, so a clone kept by the test observes the fake after it
-/// is boxed into [`InputDevices`].
-#[derive(Debug, Default, Clone)]
-pub struct FakeSessionBadge {
-    /// The shared record.
-    state: Arc<Mutex<BadgeState>>,
-}
-
-impl FakeSessionBadge {
-    /// A fake with nothing recorded.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Every name `show` was called with, in order.
-    pub fn shown_names(&self) -> Vec<String> {
-        lock(&self.state).shown.clone()
-    }
-
-    /// `hide` calls so far.
-    pub fn hide_count(&self) -> u32 {
-        lock(&self.state).hides
-    }
-
-    /// Whether the badge would be on screen.
-    pub fn is_visible(&self) -> bool {
-        lock(&self.state).visible
-    }
-}
-
-impl SessionBadge for FakeSessionBadge {
-    fn show(&mut self, controller_name: &str) {
-        let mut state = lock(&self.state);
-        state.shown.push(controller_name.to_owned());
-        state.visible = true;
-    }
-
-    fn hide(&mut self) {
-        let mut state = lock(&self.state);
-        state.hides += 1;
-        state.visible = false;
-    }
-}
-
 /// The scripted state of a [`FakeOverlay`].
 #[derive(Debug, Default)]
 struct OverlayState {
-    /// Every dot set `set_strip` was called with, in order.
-    strips: Vec<Vec<StripDot>>,
+    /// Every map `set_map` was called with, in order.
+    maps: Vec<Option<RoomMap>>,
     /// Every placement applied, in order.
     placements: Vec<MapPlacement>,
     /// Every guest-sprite set `set_guests` was called with, in order
     /// (phase-3b §P3b-C).
     guests: Vec<Vec<GuestSprite>>,
-    /// `show` calls.
-    shows: u32,
-    /// `hide` calls.
-    hides: u32,
-    /// Whether `show` ran more recently than `hide`.
-    visible: bool,
 }
 
-/// A fake [`TopologyOverlay`]: records strip dots, placements and
-/// guest sprites. `Arc`-shared, so a clone kept by the test observes
-/// the fake after it is boxed into [`InputDevices`].
+/// A fake [`TopologyOverlay`]: records maps, placements and guest
+/// sprites. `Arc`-shared, so a clone kept by the test observes the fake
+/// after it is boxed into [`InputDevices`].
 #[derive(Debug, Default, Clone)]
 pub struct FakeOverlay {
     /// The shared record.
@@ -513,10 +451,9 @@ impl FakeOverlay {
         Self::default()
     }
 
-    /// Every strip the fake was given, in order; the latest is what
-    /// would be drawn.
-    pub fn strips(&self) -> Vec<Vec<StripDot>> {
-        lock(&self.state).strips.clone()
+    /// The map on screen, if any.
+    pub fn map(&self) -> Option<RoomMap> {
+        lock(&self.state).maps.last().cloned().flatten()
     }
 
     /// Every placement applied, in order.
@@ -529,38 +466,11 @@ impl FakeOverlay {
     pub fn guests(&self) -> Vec<Vec<GuestSprite>> {
         lock(&self.state).guests.clone()
     }
-
-    /// `show` calls so far.
-    pub fn show_count(&self) -> u32 {
-        lock(&self.state).shows
-    }
-
-    /// `hide` calls so far.
-    pub fn hide_count(&self) -> u32 {
-        lock(&self.state).hides
-    }
-
-    /// Whether the strip would be on screen.
-    pub fn is_visible(&self) -> bool {
-        lock(&self.state).visible
-    }
 }
 
 impl TopologyOverlay for FakeOverlay {
-    fn show(&mut self) {
-        let mut state = lock(&self.state);
-        state.shows += 1;
-        state.visible = true;
-    }
-
-    fn hide(&mut self) {
-        let mut state = lock(&self.state);
-        state.hides += 1;
-        state.visible = false;
-    }
-
-    fn set_strip(&mut self, dots: Vec<StripDot>) {
-        lock(&self.state).strips.push(dots);
+    fn set_map(&mut self, map: Option<RoomMap>) {
+        lock(&self.state).maps.push(map);
     }
 
     fn set_placement(&mut self, placement: MapPlacement) {
@@ -667,8 +577,6 @@ pub struct FakeInput {
     pub injector: FakeInputInjector,
     /// Hides, parks and restores the local cursor.
     pub cursor: FakeCursorPresenter,
-    /// The "controlled by" badge window.
-    pub badge: FakeSessionBadge,
     /// The strip mini-map overlay.
     pub overlay: FakeOverlay,
     /// Lock, suspend and remote-session notifications.
@@ -692,7 +600,6 @@ impl FakeInput {
             capture: Box::new(self.capture),
             injector: Box::new(self.injector),
             cursor: Box::new(self.cursor),
-            badge: Box::new(self.badge),
             overlay: Box::new(self.overlay),
             session_events: Box::new(self.session_events),
             foreground: Box::new(self.foreground),
@@ -901,8 +808,6 @@ mod tests {
         input.cursor.hide().unwrap();
         input.cursor.park().unwrap();
         input.cursor.show_at(PxPoint { x: 100, y: 50 }).unwrap();
-        input.badge.show("peer");
-        input.badge.hide();
         // The scripted event survived the move into the bundle.
         assert_eq!(
             input.session_events.events().try_recv(),
@@ -920,7 +825,6 @@ mod tests {
         send_sync::<FakeInputHeartbeat>();
         send::<FakeInputInjector>();
         send::<FakeCursorPresenter>();
-        send::<FakeSessionBadge>();
         send::<FakeSessionEvents>();
         send_sync::<FakeForegroundState>();
         // The bundle moves to the engine thread.

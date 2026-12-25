@@ -231,7 +231,7 @@ impl Engine {
         if let Some(sink) = self.capture_sink.take() {
             sink.close();
         }
-        // I10: no swallow mode, hidden cursor or badge outlives the
+        // I10: no swallow mode, hidden cursor or overlay outlives the
         // engine.
         self.stop_capture();
         let _ = clipboard.await;
@@ -1985,8 +1985,8 @@ impl Engine {
         // (I9 check 3) and `vpos` re-anchors (§1.9).
         self.drive_control_ctx(|machine, ctx| machine.on_layout(ctx));
         // A `LayoutSync` or display report may also have moved the
-        // room's devices: re-sync a shown strip's dots.
-        self.sync_strip();
+        // room's devices: redraw a shown map.
+        self.sync_map();
         self.screens_changed();
         self.dirty = true;
     }
