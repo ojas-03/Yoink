@@ -3539,6 +3539,8 @@ mod tests {
         newer.send(Command::LeaveRoom);
         newer.wait(|s| s.room == RoomState::Idle);
         old.wait(|s| s.roster.len() == 2);
+        // The host may tell its members before its own snapshot says so.
+        host.wait(|s| s.roster.len() == 2);
         let late = Device::spawn("late");
         join_and_approve(&host, &late, false);
         let late_id = late.id();
@@ -4772,6 +4774,9 @@ mod tests {
     fn the_old_picture_is_gone_while_the_new_one_arrives() {
         let (a, b) = input_room();
         copies(&b, ClipboardFormat::Png, b"b's old picture");
+        // A copy is known long before a visitor gets the PC: people rest
+        // in between.
+        let_it_settle();
         start_session(&a, &b);
         // `b`'s fetch never reaches `a`.
         b.send(Command::SilenceControlTo { to: a.id() });
@@ -4919,6 +4924,9 @@ mod tests {
         };
         copies(&a, ClipboardFormat::Text, b"a's");
         b.input().clipboard.copy(own(b"b's"));
+        // A copy is known long before a visitor gets the PC: people rest
+        // in between.
+        let_it_settle();
         start_session(&a, &b);
         wait_paste(&b, ClipboardFormat::Text, b"a's");
 
@@ -4942,11 +4950,24 @@ mod tests {
 
         // `a` again: nothing of that is in its way, and its copy leaves
         // `b`'s alone.
-        b.clock.advance(Duration::from_secs(5));
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
-        wait_paste(&b, ClipboardFormat::Text, b"a's");
+        let move_a = || {
+            a.input()
+                .capture
+                .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 0 }));
+        };
+        // Its turn comes when `b`'s user has rested for three seconds. In
+        // steps, moving all the while: after one long jump of the clock
+        // the session can look dead.
+        for _ in 0..10 {
+            b.clock.advance(Duration::from_millis(350));
+            move_a();
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        wait_for(|| {
+            move_a();
+            let there = b.input().clipboard.paste(ClipboardFormat::Text);
+            (there.as_deref() == Some(b"a's")).then_some(())
+        });
         copies(&b, ClipboardFormat::Text, b"a's second");
         wait_paste(&a, ClipboardFormat::Text, b"a's second");
         press();
@@ -4983,6 +5004,9 @@ mod tests {
         b.input()
             .clipboard
             .copy_excluded(vec![(ClipboardFormat::Text, b"password".to_vec())]);
+        // A copy is known long before a visitor gets the PC: people rest
+        // in between.
+        let_it_settle();
         start_session(&a, &b);
         wait_for(|| b.input().clipboard.formats().is_empty().then_some(()));
         go_home(&a, &b);
@@ -5163,6 +5187,9 @@ mod tests {
         b.input()
             .clipboard
             .copy(vec![(ClipboardFormat::Text, b"b's".to_vec())]);
+        // A copy is known long before a visitor gets the PC: people rest
+        // in between.
+        let_it_settle();
         start_session(&a, &b);
         wait_for(|| {
             (b.input().clipboard.paste(ClipboardFormat::Text) == Some(b"a's".to_vec()))
