@@ -456,14 +456,6 @@ impl Engine {
         self.clipboard_sync.actor = if visitor { self.person_here() } else { None };
     }
 
-    /// The most one copy may hold: the setting, or the wire's hard bound
-    /// when that is smaller.
-    fn clipboard_cap(&self) -> u64 {
-        self.settings
-            .clipboard_max_bytes
-            .min(CLIPBOARD_FETCH_MAX as u64)
-    }
-
     /// The clipboard's share of the control tick, also run whenever the
     /// control state changes: carries the clipboard along on a crossing,
     /// shows the clipboard of whoever is using this PC, and drops what
@@ -563,18 +555,6 @@ impl Engine {
                 let offer_id = offer.clip.id;
                 self.send_control(key.0, ControlMessage::ClipboardRevoke { offer_id });
             }
-        }
-    }
-
-    /// A limit changed: what was too large may fit now.
-    pub(super) fn clipboard_limit_changed(&mut self) {
-        let sync = &mut self.clipboard_sync;
-        if sync.foreign
-            && sync.shows(None)
-            && let Some(own) = sync.slots.get_mut(&None)
-            && matches!(own.holding, Holding::Nothing)
-        {
-            own.holding = Holding::Unread;
         }
     }
 
@@ -834,7 +814,6 @@ impl Engine {
     /// Reads the clipboard on the worker, after `settle`: `person`'s
     /// copy, to be offered to `audience`.
     fn read_clipboard(&mut self, person: Person, audience: BTreeSet<DeviceId>, settle: Duration) {
-        let cap = self.clipboard_cap();
         let net = self.net_tx.clone();
         let sync = &mut self.clipboard_sync;
         let Some(worker) = &sync.worker else {
@@ -843,7 +822,9 @@ impl Engine {
         worker.run(move |clipboard| {
             thread::sleep(settle);
             let seq = clipboard.seq();
-            let result = clipboard.read(cap).map_err(|e| (e, seq));
+            let result = clipboard
+                .read(CLIPBOARD_FETCH_MAX as u64)
+                .map_err(|e| (e, seq));
             let _ = net.blocking_send(NetEvent::ClipboardRead(Box::new(ReadDone { result })));
         });
         sync.reading = Some(Reading {
@@ -966,7 +947,7 @@ impl Engine {
         if let (ClipboardError::TooLarge(_), Some(peer)) = (reason, audience.first()) {
             let notice = Notice::ClipboardTooLarge {
                 peer_name: self.clipboard_peer_name(*peer),
-                cap: self.clipboard_cap(),
+                cap: CLIPBOARD_FETCH_MAX as u64,
             };
             self.raise(notice);
         }

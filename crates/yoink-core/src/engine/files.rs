@@ -234,6 +234,19 @@ struct Running {
 }
 
 impl Running {
+    /// Someone pasted here and did not get everything, for a reason they
+    /// cannot know yet.
+    fn is_to_be_read(&self) -> bool {
+        use TransferEnd::{Broken, Finished, Gone, LinkLost};
+        let pasted = self.direction == ShareDirection::In && self.reader == Reader::Paste;
+        pasted
+            && match self.transfer.ended() {
+                Some(LinkLost | Gone | Broken) => true,
+                Some(Finished) => self.transfer.failed() > 0,
+                _ => false,
+            }
+    }
+
     /// Its state now, for the user.
     fn info(&mut self, id: u64, now: u64) -> TransferInfo {
         let (entry, done) = self.transfer.at();
@@ -584,6 +597,11 @@ impl Engine {
         transfer: &Arc<Transfer>,
     ) {
         self.files.last_id += 1;
+        // Trying again says that the last try has been noticed.
+        if direction == ShareDirection::In && reader == Reader::Paste {
+            let running = &mut self.files.running;
+            running.retain(|(_, r)| r.peer != peer || !r.is_to_be_read());
+        }
         let running = Running {
             transfer: Arc::clone(transfer),
             peer,
@@ -604,6 +622,13 @@ impl Engine {
             tracing::info!(peer = %running.peer.short_hex(), "copy of files cancelled here");
             running.transfer.end(TransferEnd::Cancelled);
         }
+    }
+
+    /// The user has read how a transfer went.
+    pub(super) fn dismiss_transfer(&mut self, id: u64) {
+        let running = &mut self.files.running;
+        running.retain(|(n, r)| *n != id || r.transfer.ended().is_none());
+        self.files_tick();
     }
 
     /// The files' share of the control tick: how far the transfers are, and
@@ -636,7 +661,9 @@ impl Engine {
                 transfers.push(info);
             }
         }
-        running.retain(|(_, r)| r.ended.is_none_or(|at| now - at < SHOWN_AFTER_MS));
+        running.retain(|(_, r)| {
+            r.is_to_be_read() || r.ended.is_none_or(|at| now - at < SHOWN_AFTER_MS)
+        });
         if self.view.transfers != transfers {
             self.view.transfers = transfers;
             self.dirty = true;

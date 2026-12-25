@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use yoink_core::{ControlState, DeviceInfo, Hotkey, MapPlacement, RoomState, Settings, Snapshot};
+use yoink_core::{
+    ControlState, DeviceInfo, Hotkey, MapPlacement, MemberInfo, RoomState, Settings, Snapshot,
+};
 use yoink_proto::{CertFingerprint, DeviceId};
 
 /// A device id whose bytes are all `n`.
@@ -54,8 +56,21 @@ pub(crate) fn snapshot() -> Snapshot {
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
-            clipboard_max_bytes: yoink_core::DEFAULT_CLIPBOARD_MAX_BYTES,
             clipboard_sharing: true,
         },
+    }
+}
+
+/// Someone in the room, without monitors.
+pub(crate) fn member(id: u8, name: &str, is_host: bool, online: bool) -> MemberInfo {
+    MemberInfo {
+        device_id: device(id),
+        cert_fp: cert(id),
+        name: name.to_owned(),
+        display_disambiguator: None,
+        is_host,
+        online,
+        addrs: Vec::new(),
+        monitors: Vec::new(),
     }
 }

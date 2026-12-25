@@ -105,11 +105,8 @@ pub struct PersistedSettings {
     /// Permissions per peer, keyed by the peer's `DeviceId` in lowercase
     /// hex.
     pub per_device: BTreeMap<String, DevicePermissions>,
-    /// Largest clipboard share offered to a peer, in bytes (phase-4
-    /// P4-T5).
-    pub clipboard_max_bytes: u64,
-    /// Clipboard sharing on/off (phase-4). Default on at the 32 MiB
-    /// cap; the Settings Clipboard card can switch it off.
+    /// Clipboard sharing on/off (phase-4). Default on; the Settings
+    /// Clipboard card can switch it off.
     pub clipboard_sharing: bool,
 }
 
@@ -126,7 +123,6 @@ impl Default for PersistedSettings {
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
-            clipboard_max_bytes: crate::contract::DEFAULT_CLIPBOARD_MAX_BYTES,
             clipboard_sharing: true,
         }
     }
@@ -783,10 +779,11 @@ mod tests {
         assert_eq!(loaded.value.panic_hotkey.to_string(), "ctrl+alt+shift+h");
         assert_eq!(loaded.value.lock_cursor_hotkey.to_string(), "ctrl+alt+l");
 
-        // An override parses through the same `ctrl+alt+shift+h` form.
+        // An override parses through the same `ctrl+alt+shift+h` form. What
+        // only an older build knew, such as a size limit, is ignored.
         plant(
             &paths.config_toml(),
-            b"schema_version = 1\nallow_control = false\npanic_hotkey = \"ctrl+shift+f9\"\nlock_cursor_hotkey = \"win+f2\"\n",
+            b"schema_version = 1\nallow_control = false\nclipboard_max_bytes = 4194304\npanic_hotkey = \"ctrl+shift+f9\"\nlock_cursor_hotkey = \"win+f2\"\n",
         );
         let loaded = load_settings(&paths, &clock).unwrap();
         assert_eq!(loaded.quarantined_corrupt, None);

@@ -106,38 +106,9 @@ impl YoinkView {
                     cx.notify();
                 })),
             ))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(space(theme::SPACE_2))
-                    .child(
-                        field("Share limit (MB)", self.clipboard_cap_input.clone())
-                            .w(space(120.0)),
-                    )
-                    .when(self.clipboard_cap_dirty, |row| {
-                        row.child(
-                            Button::new("save-clipboard-cap", "Save").on_press(cx.listener(
-                                |this, _: &(), _, cx| this.save_clipboard_cap(cx),
-                            )),
-                        )
-                    })
-                    .when(self.clipboard_cap_saved && !self.clipboard_cap_dirty, |row| {
-                        row.child(muted("Saved"))
-                    }),
-            )
-            .child(muted(format!(
-                "Copies larger than {} MB stay on this PC — a paste on another PC never waits for what cannot arrive. 1–256.{}",
-                vm.clipboard_max_mib,
-                if vm.clipboard_sharing_on {
-                    ""
-                } else {
-                    " Sharing is off."
-                }
-            )))
-            .when_some(self.clipboard_cap_error.clone(), |card, error| {
-                card.child(error_text(error))
-            });
+            .child(muted(
+                "Text, pictures, files and folders you copy come along when your cursor goes to another PC, and back home with it. Large files move when you paste them.",
+            ));
 
         let mut devices = card("Paired devices");
         if vm.trusted_devices.is_empty() {
