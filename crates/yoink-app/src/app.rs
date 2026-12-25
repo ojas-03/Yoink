@@ -905,7 +905,11 @@ impl Render for YoinkView {
         };
         self.update_focus(key, window, cx);
 
-        let root = root.child(self.render_header(&snapshot, cx));
+        let root = root
+            .child(self.render_header(&snapshot, cx))
+            .when(snapshot.settings.sharing_paused, |root| {
+                root.child(self.render_paused_bar(cx))
+            });
         let root = match (self.page, screen) {
             // Scrolls by itself, below its toolbar.
             (Page::Topology, _) => root.child(self.render_topology(&snapshot, cx)),
