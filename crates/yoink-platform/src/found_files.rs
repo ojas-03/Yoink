@@ -1,7 +1,9 @@
 //! Files and folders found on this PC for a copy (phase-5 plan P5-T2).
 
 use std::fmt;
+use std::fs::Metadata;
 use std::path::PathBuf;
+use std::time::{Duration, UNIX_EPOCH};
 
 /// One file or folder of a copy, and where it is on this PC.
 #[derive(Clone, PartialEq, Eq)]
@@ -26,6 +28,22 @@ impl fmt::Debug for FoundFile {
             .field("size", &self.size)
             .field("dir", &self.dir)
             .finish_non_exhaustive()
+    }
+}
+
+/// When a file was last changed, as [`FoundFile::modified`] counts; 0 when
+/// the system does not tell.
+pub fn file_time(meta: &Metadata) -> u64 {
+    /// From 1601 to 1970.
+    const TO_1970: u64 = 116_444_736_000_000_000;
+    let steps = |span: Duration| {
+        let whole = span.as_secs().saturating_mul(10_000_000);
+        whole.saturating_add(u64::from(span.subsec_nanos() / 100))
+    };
+    match meta.modified().map(|at| at.duration_since(UNIX_EPOCH)) {
+        Ok(Ok(after)) => TO_1970.saturating_add(steps(after)),
+        Ok(Err(before)) => TO_1970.saturating_sub(steps(before.duration())),
+        Err(_) => 0,
     }
 }
 

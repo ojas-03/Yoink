@@ -70,6 +70,10 @@ impl Capabilities {
     /// clipboard-fetch channel, and only then.
     pub const CLIPBOARD: Capabilities = Capabilities(0b10000);
 
+    /// The device copies files (phase 5): a file-transfer channel may be
+    /// opened to it, and only then.
+    pub const FILES: Capabilities = Capabilities(0b10_0000);
+
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0

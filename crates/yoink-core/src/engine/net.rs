@@ -858,6 +858,10 @@ pub(super) async fn channel_acceptor(
             Ok(AcceptedChannel::Clipboard(_tx, rx, _peer_hello)) => {
                 tokio::spawn(clipboard_fetch_channel(conn.clone(), rx, net.clone()));
             }
+            // No files are offered yet.
+            Ok(AcceptedChannel::Transfer(mut tx, _rx, _peer_hello)) => {
+                let _ = tx.finish();
+            }
             // A malformed channel attempt does not kill the acceptor;
             // the connection dying does. But a failure before any
             // stream was accepted — wrong ALPN, missing local capability

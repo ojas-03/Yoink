@@ -7,7 +7,7 @@ use std::os::windows::fs::MetadataExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use yoink_platform::{FindFilesError, FoundFile, FoundFiles};
+use yoink_platform::{FindFilesError, FoundFile, FoundFiles, file_time};
 
 /// Lists the files and folders `copied` and all that is in them, at most
 /// `most`. Setting `stop` ends it soon. It may take seconds and belongs
@@ -67,7 +67,7 @@ pub fn find_files(
                 path,
                 source,
                 size: if meta.is_dir() { 0 } else { meta.file_size() },
-                modified: meta.last_write_time(),
+                modified: file_time(&meta),
                 dir: meta.is_dir(),
             });
         }

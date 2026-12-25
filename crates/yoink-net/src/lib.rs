@@ -18,7 +18,8 @@ pub mod trust;
 pub use connector::{Direction, LinkRegistry, Offer, Redialer, RedialerHandle};
 pub use endpoint::{
     AcceptedChannel, Alpn, ClipboardReceiver, ClipboardSender, ERR_DUPLICATE, InputReceiver,
-    InputSender, PeerConnection, PinSet, TransportEndpoint, TransportError,
+    InputSender, PeerConnection, PinSet, TransferReceiver, TransferSender, TransportEndpoint,
+    TransportError,
 };
 pub use liveness::{BackoffSchedule, dial_candidates_parallel, should_keep_outgoing_on_tie};
 

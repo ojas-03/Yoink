@@ -10,6 +10,7 @@ pub mod contract;
 pub mod control;
 pub mod edge;
 mod engine;
+pub mod files;
 pub mod layout;
 pub mod layout_wire;
 pub mod minimap;

@@ -1,0 +1,430 @@
+//! The PC the files are pasted on.
+
+use std::collections::VecDeque;
+use std::convert::Infallible;
+use std::fmt;
+use std::io::Read;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use yoink_net::{PeerConnection, TransferReceiver, TransferSender};
+use yoink_proto::{FILE_BLOCK_BYTES, FileTrouble, Hello, Manifest, TransferMessage};
+
+use super::{Transfer, TransferEnd};
+
+/// Messages that wait here for the program that pastes: 8 MB of blocks.
+const WAITING: usize = 8 * 1024 * 1024 / FILE_BLOCK_BYTES;
+/// Requests on their way to the other PC.
+const ASKS: usize = 4;
+/// How long opening a channel may take.
+const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a piece of the list may take.
+const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Why reading a file of a copy failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileReadError {
+    /// Only this file cannot be had.
+    File(FileTrouble),
+    /// The whole transfer has ended.
+    Ended(TransferEnd),
+}
+
+/// Asks for a channel to the PC that has the files.
+type Dial = Box<dyn Fn(LaneTask) + Send + Sync>;
+
+/// A copy whose files are on another PC. They can be pasted as often as
+/// wanted; every paste reads through a channel of its own.
+///
+/// Reading waits for the network, so it belongs on threads of its own, such
+/// as those File Explorer calls on.
+pub struct RemoteFiles {
+    manifest: Manifest,
+    dial: Dial,
+    /// Channels between two files of their pastes.
+    idle: Mutex<Vec<Lane>>,
+}
+
+impl fmt::Debug for RemoteFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteFiles")
+            .field("manifest", &self.manifest)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteFiles {
+    /// The files in `manifest`. `dial` gets a [`LaneTask`] for every channel
+    /// needed; it must not wait, and [`fetch`] does the rest.
+    pub fn new(manifest: Manifest, dial: impl Fn(LaneTask) + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            manifest,
+            dial: Box::new(dial),
+            idle: Mutex::default(),
+        })
+    }
+
+    /// The list of files and folders.
+    pub fn manifest(&self) -> &Manifest {
+        &self.manifest
+    }
+
+    /// The file at `entry` of the list, or `None` for a folder. Nothing
+    /// moves before it is read.
+    pub fn open(self: &Arc<Self>, entry: usize) -> Option<RemoteFile> {
+        let file = self.manifest.entries().get(entry).filter(|e| !e.dir)?;
+        Some(RemoteFile {
+            size: file.size,
+            files: Arc::clone(self),
+            entry,
+            lane: None,
+        })
+    }
+
+    /// Ends pastes that have not read anything for `age`. A program that
+    /// gives up in the middle does not say so.
+    pub fn close_idle(&self, age: Duration) {
+        self.idle().retain(|lane| lane.since.elapsed() < age);
+    }
+
+    fn idle(&self) -> MutexGuard<'_, Vec<Lane>> {
+        self.idle.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The channel of the paste that comes to `entry` now, or a new one.
+    fn lane(&self, entry: usize) -> Lane {
+        let mut idle = self.idle();
+        // One that was cancelled between two files stays: its paste goes on
+        // asking until it is told.
+        idle.retain(|lane| {
+            matches!(
+                lane.transfer.ended(),
+                None | Some(TransferEnd::Cancelled | TransferEnd::EndedThere)
+            )
+        });
+        // A paste goes forwards. It may leave files out, or try the last one
+        // again. Anything else is another paste.
+        let mine = (0..idle.len())
+            .filter(|n| {
+                let lane = &idle[*n];
+                lane.last < entry || (lane.last == entry && lane.transfer.ended().is_none())
+            })
+            .max_by_key(|n| idle[*n].last);
+        if let Some(n) = mine {
+            return idle.swap_remove(n);
+        }
+        drop(idle);
+        let (asks, asked) = mpsc::channel(ASKS);
+        let (arrived, blocks) = mpsc::channel(WAITING);
+        let transfer = Arc::new(Transfer::default());
+        (self.dial)(LaneTask {
+            asked,
+            arrived,
+            transfer: Arc::clone(&transfer),
+        });
+        Lane {
+            transfer,
+            asks,
+            blocks,
+            next: None,
+            block: VecDeque::new(),
+            last: entry,
+            since: Instant::now(),
+        }
+    }
+}
+
+/// The reading end of a channel.
+struct Lane {
+    transfer: Arc<Transfer>,
+    asks: mpsc::Sender<(usize, u64)>,
+    blocks: mpsc::Receiver<TransferMessage>,
+    /// The place the other PC sends from next, as far as we have read. `None`
+    /// before the first request.
+    next: Option<(usize, u64)>,
+    /// What is left of the block that place lies in.
+    block: VecDeque<u8>,
+    /// The file last read.
+    last: usize,
+    since: Instant,
+}
+
+impl Drop for Lane {
+    fn drop(&mut self) {
+        self.transfer.end(TransferEnd::GivenUp);
+    }
+}
+
+impl Lane {
+    /// Reads a file that is not at its end at `at`.
+    fn read(
+        &mut self,
+        manifest: &Manifest,
+        (entry, at): (usize, u64),
+        size: u64,
+        buf: &mut [u8],
+    ) -> Result<usize, FileReadError> {
+        self.last = entry;
+        if self.next != Some((entry, at)) {
+            self.next = Some((entry, at));
+            self.block.clear();
+            if self.asks.blocking_send((entry, at)).is_err() {
+                return Err(self.over());
+            }
+        }
+        while self.block.is_empty() {
+            if self.transfer.ended() == Some(TransferEnd::Cancelled) {
+                return Err(self.over());
+            }
+            match self.blocks.blocking_recv() {
+                Some(TransferMessage::Block {
+                    entry: of,
+                    offset,
+                    bytes,
+                }) => {
+                    // Others were on their way when we asked for this place.
+                    if (of as usize, offset) == (entry, at) {
+                        if bytes.len() as u64 > size - at {
+                            return Err(self.broken());
+                        }
+                        self.block = bytes.into();
+                    }
+                }
+                Some(TransferMessage::Failed { entry: of, why }) => {
+                    if of as usize == entry {
+                        self.transfer.note_failed();
+                        self.go_on(manifest, entry + 1);
+                        return Err(FileReadError::File(why));
+                    }
+                }
+                Some(_) => return Err(self.broken()),
+                None => return Err(self.over()),
+            }
+        }
+        // Reading from memory cannot fail.
+        let got = self.block.read(buf).unwrap_or(0);
+        let now = at + got as u64;
+        self.transfer
+            .move_to(entry, manifest.bytes_before(entry) + now);
+        if now == size {
+            self.go_on(manifest, entry + 1);
+        } else {
+            self.next = Some((entry, now));
+        }
+        Ok(got)
+    }
+
+    /// The other PC goes on with the next file that has contents.
+    fn go_on(&mut self, manifest: &Manifest, entry: usize) {
+        self.next = manifest.file_from(entry).map(|next| (next, 0));
+        if self.next.is_none() {
+            self.transfer.end(TransferEnd::Finished);
+        }
+    }
+
+    fn over(&self) -> FileReadError {
+        FileReadError::Ended(self.transfer.ended().unwrap_or(TransferEnd::LinkLost))
+    }
+
+    fn broken(&self) -> FileReadError {
+        self.transfer.end(TransferEnd::Broken);
+        self.over()
+    }
+}
+
+/// One file of a copy, read for one paste.
+pub struct RemoteFile {
+    files: Arc<RemoteFiles>,
+    entry: usize,
+    size: u64,
+    lane: Option<Lane>,
+}
+
+impl fmt::Debug for RemoteFile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteFile")
+            .field("entry", &self.entry)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RemoteFile {
+    /// Its size in bytes.
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Reads from `at` on into `buf` and returns how many bytes: what is
+    /// here already, or else what comes next. 0 only at the end.
+    pub fn read(&mut self, at: u64, buf: &mut [u8]) -> Result<usize, FileReadError> {
+        if at >= self.size || buf.is_empty() {
+            return Ok(0);
+        }
+        // Reading again after the whole copy has arrived is a new transfer.
+        let running = |lane: &Lane| lane.transfer.ended() != Some(TransferEnd::Finished);
+        let mut lane = match self.lane.take().filter(running) {
+            Some(lane) => lane,
+            None => self.files.lane(self.entry),
+        };
+        let place = (self.entry, at);
+        let got = lane.read(&self.files.manifest, place, self.size, buf);
+        self.lane = Some(lane);
+        got
+    }
+}
+
+impl Drop for RemoteFile {
+    fn drop(&mut self) {
+        // The paste goes on with the next file.
+        if let Some(mut lane) = self.lane.take()
+            && lane.transfer.ended().is_none()
+        {
+            lane.since = Instant::now();
+            self.files.idle().push(lane);
+        }
+    }
+}
+
+/// The network's end of one paste's channel, for [`fetch`].
+pub struct LaneTask {
+    asked: mpsc::Receiver<(usize, u64)>,
+    arrived: mpsc::Sender<TransferMessage>,
+    transfer: Arc<Transfer>,
+}
+
+impl fmt::Debug for LaneTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LaneTask").finish_non_exhaustive()
+    }
+}
+
+impl LaneTask {
+    /// The transfer it is about.
+    pub fn transfer(&self) -> &Arc<Transfer> {
+        &self.transfer
+    }
+}
+
+/// Brings the paste of `lane` what it asks for of the copy offered on `conn`
+/// as `copy`. Returns when that transfer has ended.
+pub async fn fetch(conn: PeerConnection, hello: Hello, copy: u64, lane: LaneTask) {
+    let LaneTask {
+        mut asked,
+        arrived,
+        transfer,
+    } = lane;
+    let opened = tokio::select! {
+        how = transfer.wait() => Err(how),
+        opened = open(&conn, &hello, copy) => opened,
+    };
+    match opened {
+        Ok((mut tx, rx)) => {
+            let how = tokio::select! {
+                how = transfer.wait() => how,
+                Err(how) = bring(&mut tx, rx, &mut asked, &arrived) => how,
+            };
+            // A paste that has got everything says so before it closes its
+            // end, so its word counts, whichever of the two comes first here.
+            transfer.end(how);
+            if transfer.ended() == Some(TransferEnd::Finished) {
+                let _ = tx.finish();
+            } else {
+                tx.cancel();
+            }
+        }
+        // Before `arrived` goes: a paste that waits then sees why.
+        Err(how) => transfer.end(how),
+    }
+}
+
+async fn bring(
+    tx: &mut TransferSender,
+    mut rx: TransferReceiver,
+    asked: &mut mpsc::Receiver<(usize, u64)>,
+    arrived: &mpsc::Sender<TransferMessage>,
+) -> Result<Infallible, TransferEnd> {
+    let ask = async {
+        while let Some((entry, offset)) = asked.recv().await {
+            let entry = entry as u32;
+            say(tx, &TransferMessage::Get { entry, offset }).await;
+        }
+        Err(TransferEnd::GivenUp)
+    };
+    // On its own, because a message half read is lost when the other side of
+    // a `select!` wins.
+    let take = async {
+        loop {
+            match rx.recv().await.map_err(|e| TransferEnd::of(&e))? {
+                None | Some(TransferMessage::Gone) => return Err(TransferEnd::Gone),
+                Some(message) => {
+                    if arrived.send(message).await.is_err() {
+                        return Err(TransferEnd::GivenUp);
+                    }
+                }
+            }
+        }
+    };
+    tokio::select! {
+        ended = ask => ended,
+        ended = take => ended,
+    }
+}
+
+/// Gets the list of files of the copy offered on `conn` as `copy`.
+pub async fn fetch_list(
+    conn: &PeerConnection,
+    hello: &Hello,
+    copy: u64,
+) -> Result<Manifest, TransferEnd> {
+    let (mut tx, mut rx) = open(conn, hello, copy).await?;
+    say(&mut tx, &TransferMessage::GetList).await;
+    let mut manifest = Manifest::new();
+    loop {
+        let part = tokio::time::timeout(LIST_TIMEOUT, rx.recv()).await;
+        let part = part.map_err(|_| TransferEnd::LinkLost)?;
+        match part.map_err(|e| TransferEnd::of(&e))? {
+            Some(TransferMessage::List { entries, more }) if !(more && entries.is_empty()) => {
+                for entry in entries {
+                    manifest.push(entry).map_err(|_| TransferEnd::Broken)?;
+                }
+                if !more {
+                    return Ok(manifest);
+                }
+            }
+            None | Some(TransferMessage::Gone) => return Err(TransferEnd::Gone),
+            Some(_) => return Err(TransferEnd::Broken),
+        }
+    }
+}
+
+async fn open(
+    conn: &PeerConnection,
+    hello: &Hello,
+    copy: u64,
+) -> Result<(TransferSender, TransferReceiver), TransferEnd> {
+    let opened = tokio::time::timeout(OPEN_TIMEOUT, conn.open_transfer(hello)).await;
+    let opened = opened.map_err(|_| TransferEnd::LinkLost)?;
+    let (mut tx, rx, _) = opened.map_err(|e| TransferEnd::of(&e))?;
+    say(&mut tx, &TransferMessage::Open { copy }).await;
+    Ok((tx, rx))
+}
+
+/// Sends `message`. A peer that does not take it has ended the channel; what
+/// it says about that is read from the other direction.
+async fn say(tx: &mut TransferSender, message: &TransferMessage) {
+    if let Err(e) = tx.send(message).await {
+        tracing::debug!(error = %e, "a request for files was not taken");
+    }
+}
+
+#[cfg(test)]
+impl LaneTask {
+    /// Stands in for a peer that sends `message` and nothing else.
+    pub(super) fn pretend(self, message: TransferMessage) {
+        self.arrived.try_send(message).ok();
+        // Keeps the channel open.
+        std::mem::forget(self);
+    }
+}

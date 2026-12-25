@@ -1,5 +1,12 @@
 //! What a copy of files consists of (phase-5 plan P5-T2): one entry per
-//! file or folder, in an order in which each can be created.
+//! file or folder, in an order in which each can be created. And the
+//! messages that bring it to another PC (P5-T3).
+//!
+//! The PC that wants the files opens a channel, names the copy it was
+//! offered ([`TransferMessage::Open`]) and asks for the list, or for the
+//! contents from some place on. The other one sends everything from there
+//! to the end without being asked again: thousands of small files would
+//! each cost a round trip otherwise.
 //!
 //! A [`Manifest`] is built entry by entry and checked on the way, on the
 //! PC that offers it and again on the one that receives it (invariant
@@ -12,7 +19,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::CodecError;
+use crate::frame::{decode_within, encode_within, split_frame_within};
+use crate::messages::{check_name, sanitize_device};
+use crate::{CodecError, Hello, ProtocolVersion, WireErrorCode};
 
 /// Most files and folders in one copy.
 pub const MAX_FILE_ENTRIES: usize = 100_000;
@@ -20,6 +29,16 @@ pub const MAX_FILE_ENTRIES: usize = 100_000;
 /// Longest path inside a copy, in UTF-16 units: what Windows' own list of
 /// virtual files has room for.
 pub const MAX_FILE_PATH_UTF16: usize = 259;
+
+/// Largest piece of a file in one message.
+pub const FILE_BLOCK_BYTES: usize = 256 * 1024;
+
+/// Largest payload a frame on the transfer channel may carry: one block
+/// and the rest of its message.
+pub const MAX_TRANSFER_FRAME_BYTES: usize = FILE_BLOCK_BYTES + 1_024;
+
+/// Most bytes an entry takes in a message, apart from its path.
+const ENTRY_BYTES: usize = 24;
 
 /// One file or folder of a copy.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +70,8 @@ impl fmt::Debug for FileEntry {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     entries: Vec<FileEntry>,
+    /// How many bytes come before each entry.
+    starts: Vec<u64>,
     folders: HashSet<String>,
     total: u64,
 }
@@ -82,11 +103,13 @@ impl Manifest {
             return Err(CodecError::Invalid("file outside the copied folders"));
         }
         let total = self.total.checked_add(entry.size);
-        self.total = match total.filter(|_| !entry.dir || entry.size == 0) {
+        let total = match total.filter(|_| !entry.dir || entry.size == 0) {
             // Sizes and places in files are signed in Windows.
             Some(total) if i64::try_from(total).is_ok() => total,
             _ => return Err(CodecError::Invalid("impossible file size")),
         };
+        self.starts.push(self.total);
+        self.total = total;
         if entry.dir {
             self.folders.insert(entry.path.clone());
         }
@@ -103,6 +126,36 @@ impl Manifest {
     pub fn total_bytes(&self) -> u64 {
         self.total
     }
+
+    /// The sizes of all files before `entry` together.
+    pub fn bytes_before(&self, entry: usize) -> u64 {
+        self.starts.get(entry).copied().unwrap_or(self.total)
+    }
+
+    /// The first file from `entry` on that has contents. Both PCs go
+    /// through a copy this way.
+    pub fn file_from(&self, entry: usize) -> Option<usize> {
+        let rest = self.entries.get(entry..)?;
+        rest.iter().position(|e| e.size > 0).map(|n| entry + n)
+    }
+
+    /// The entries in pieces that fit into a message each, at least one.
+    pub fn parts(&self) -> impl Iterator<Item = &[FileEntry]> {
+        let mut rest = Some(&self.entries[..]);
+        std::iter::from_fn(move || {
+            let entries = rest?;
+            let mut bytes = 0;
+            let fits = entries.iter().take_while(|entry| {
+                bytes += entry.path.len() + ENTRY_BYTES;
+                bytes <= FILE_BLOCK_BYTES
+            });
+            // One path is far shorter than a block.
+            let fits = fits.count().max(1).min(entries.len());
+            let (part, after) = entries.split_at(fits);
+            rest = (!after.is_empty()).then_some(after);
+            Some(part)
+        })
+    }
 }
 
 impl TryFrom<Vec<FileEntry>> for Manifest {
@@ -116,6 +169,171 @@ impl TryFrom<Vec<FileEntry>> for Manifest {
                 Ok(manifest)
             })
     }
+}
+
+/// Why a file of a copy cannot be had.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FileTrouble {
+    /// It is gone, or another program does not let go of it.
+    Unreadable,
+    /// It is no longer the file that was copied.
+    Changed,
+}
+
+/// Messages on a file-transfer channel, `yoink/1` only. "Asks" are from
+/// the PC that wants the files, which opens the channel.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TransferMessage {
+    /// The first message in each direction, as on every channel.
+    Hello(Hello),
+    /// The sender refuses the peer's `Hello`.
+    HelloReject {
+        /// Why.
+        code: WireErrorCode,
+        /// The sender's version, so the peer can explain the mismatch.
+        local_version: ProtocolVersion,
+    },
+    /// Says which copy the channel is about, before anything is asked.
+    Open {
+        /// The unguessable id it was offered under (invariant I7).
+        copy: u64,
+    },
+    /// Asks for the list of files.
+    GetList,
+    /// A piece of that list.
+    List {
+        /// The next entries.
+        entries: Vec<FileEntry>,
+        /// Another piece follows.
+        more: bool,
+    },
+    /// Asks for the contents of a file from a place on, and of all files
+    /// after it. A later one replaces an earlier one.
+    Get {
+        /// The file's place in the list.
+        entry: u32,
+        /// How much of it to leave out.
+        offset: u64,
+    },
+    /// The next piece of contents.
+    Block {
+        /// The file.
+        entry: u32,
+        /// Where in the file.
+        offset: u64,
+        /// At most [`FILE_BLOCK_BYTES`], never none.
+        #[serde(with = "serde_bytes")]
+        bytes: Vec<u8>,
+    },
+    /// No more of this file; the next one follows.
+    Failed {
+        /// The file.
+        entry: u32,
+        /// Why.
+        why: FileTrouble,
+    },
+    /// There is no such copy, or not any more.
+    Gone,
+}
+
+impl TransferMessage {
+    /// Checks the protocol limits (invariant I8). The entries of a list
+    /// are checked when they go into a [`Manifest`].
+    pub fn check_limits(&self) -> Result<(), CodecError> {
+        match self {
+            Self::Hello(hello) => check_name(&hello.device.name),
+            Self::Block { offset, bytes, .. } => {
+                let end = offset.checked_add(bytes.len() as u64);
+                if bytes.is_empty() || bytes.len() > FILE_BLOCK_BYTES || end.is_none() {
+                    Err(CodecError::Invalid("impossible file block"))
+                } else {
+                    Ok(())
+                }
+            }
+            Self::HelloReject { .. }
+            | Self::Open { .. }
+            | Self::GetList
+            | Self::List { .. }
+            | Self::Get { .. }
+            | Self::Failed { .. }
+            | Self::Gone => Ok(()),
+        }
+    }
+
+    /// [`check_limits`](Self::check_limits), then sanitises the `Hello`
+    /// device name in place.
+    pub fn validate(&mut self) -> Result<(), CodecError> {
+        self.check_limits()?;
+        if let Self::Hello(hello) = self {
+            sanitize_device(&mut hello.device);
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for TransferMessage {
+    /// Neither names nor contents (invariant I6), nor the id.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Hello(hello) => f.debug_tuple("Hello").field(hello).finish(),
+            Self::HelloReject {
+                code,
+                local_version,
+            } => f
+                .debug_struct("HelloReject")
+                .field("code", code)
+                .field("local_version", local_version)
+                .finish(),
+            Self::Open { .. } => f.write_str("Open"),
+            Self::GetList => f.write_str("GetList"),
+            Self::List { entries, more } => f
+                .debug_struct("List")
+                .field("entries", &entries.len())
+                .field("more", more)
+                .finish(),
+            Self::Get { entry, offset } => f
+                .debug_struct("Get")
+                .field("entry", entry)
+                .field("offset", offset)
+                .finish(),
+            Self::Block {
+                entry,
+                offset,
+                bytes,
+            } => f
+                .debug_struct("Block")
+                .field("entry", entry)
+                .field("offset", offset)
+                .field("bytes", &format_args!("<{} bytes>", bytes.len()))
+                .finish(),
+            Self::Failed { entry, why } => f
+                .debug_struct("Failed")
+                .field("entry", entry)
+                .field("why", why)
+                .finish(),
+            Self::Gone => f.write_str("Gone"),
+        }
+    }
+}
+
+/// Encodes `msg` as one frame, header included, after checking its limits.
+pub fn encode_transfer(msg: &TransferMessage) -> Result<Vec<u8>, CodecError> {
+    msg.check_limits()?;
+    encode_within(msg, MAX_TRANSFER_FRAME_BYTES)
+}
+
+/// Decodes one transfer payload (without its header) and validates it.
+pub fn decode_transfer_payload(payload: &[u8]) -> Result<TransferMessage, CodecError> {
+    let mut msg: TransferMessage = decode_within(payload, MAX_TRANSFER_FRAME_BYTES)?;
+    msg.validate()?;
+    Ok(msg)
+}
+
+/// Decodes the first transfer frame in `framed` and returns it with the
+/// bytes that follow it.
+pub fn decode_transfer_frame(framed: &[u8]) -> Result<(TransferMessage, &[u8]), CodecError> {
+    let (payload, rest) = split_frame_within(framed, MAX_TRANSFER_FRAME_BYTES)?;
+    Ok((decode_transfer_payload(payload)?, rest))
 }
 
 /// Checks that `path` stays inside the folder it is pasted into and that
@@ -312,13 +530,112 @@ mod tests {
         assert!(manifest.push(file("one more", 1)).is_err());
     }
 
+    #[test]
+    fn files_with_contents_are_found_in_order() {
+        let mut manifest = Manifest::new();
+        for entry in [
+            folder("d"),
+            file("d/a", 3),
+            file("d/empty", 0),
+            folder("d/e"),
+            file("d/b", 4),
+            file("last", 0),
+        ] {
+            manifest.push(entry).unwrap();
+        }
+        let next: Vec<_> = (0..8).map(|n| manifest.file_from(n)).collect();
+        let (a, b) = (Some(1), Some(4));
+        assert_eq!(next, [a, a, b, b, b, None, None, None]);
+        let before: Vec<_> = (0..7).map(|n| manifest.bytes_before(n)).collect();
+        assert_eq!(before, [0, 0, 3, 3, 3, 7, 7]);
+    }
+
+    /// Even the longest names fit, and nothing is lost between pieces.
+    #[test]
+    fn a_long_list_goes_in_pieces_that_fit() {
+        let long = "日".repeat(MAX_FILE_PATH_UTF16 - 6);
+        let entries = (0..2_000).map(|n| FileEntry {
+            modified: u64::MAX,
+            ..file(&format!("{n:06}{long}"), 1 << 40)
+        });
+        let manifest = Manifest::try_from(entries.collect::<Vec<_>>()).unwrap();
+        let mut back = Vec::new();
+        for part in manifest.parts() {
+            let entries = part.to_vec();
+            let framed = encode_transfer(&TransferMessage::List {
+                entries,
+                more: true,
+            });
+            let framed = framed.unwrap();
+            let (message, rest) = decode_transfer_frame(&framed).unwrap();
+            assert!(rest.is_empty());
+            let TransferMessage::List { entries, .. } = message else {
+                panic!("{message:?}");
+            };
+            back.extend(entries);
+        }
+        assert_eq!(back, manifest.entries());
+        let empty = Manifest::new();
+        assert_eq!(empty.parts().map(<[_]>::len).collect::<Vec<_>>(), [0]);
+    }
+
+    #[test]
+    fn transfer_messages_roundtrip_within_their_limits() {
+        let block = |offset, len| TransferMessage::Block {
+            entry: 7,
+            offset,
+            bytes: vec![1; len],
+        };
+        for message in [
+            TransferMessage::Open { copy: u64::MAX },
+            TransferMessage::GetList,
+            TransferMessage::Get {
+                entry: u32::MAX,
+                offset: u64::MAX,
+            },
+            block(1 << 40, 1),
+            block(u64::MAX - FILE_BLOCK_BYTES as u64, FILE_BLOCK_BYTES),
+            TransferMessage::Failed {
+                entry: 3,
+                why: FileTrouble::Changed,
+            },
+            TransferMessage::Gone,
+        ] {
+            let framed = encode_transfer(&message).unwrap();
+            let (back, rest) = decode_transfer_frame(&framed).unwrap();
+            assert_eq!(back, message);
+            assert!(rest.is_empty());
+        }
+        let impossible = [
+            block(0, 0),
+            block(0, FILE_BLOCK_BYTES + 1),
+            block(u64::MAX, 1),
+        ];
+        for message in impossible {
+            assert!(encode_transfer(&message).is_err());
+            // Nor when a peer sends it all the same.
+            let payload = postcard::to_allocvec(&message).unwrap();
+            assert!(decode_transfer_payload(&payload).is_err());
+        }
+    }
+
     /// Names are personal and never logged (I6).
     #[test]
     fn debug_shows_no_names() {
         let mut manifest = Manifest::new();
         manifest.push(folder("salary")).unwrap();
         manifest.push(file("salary/2026.xlsx", 5)).unwrap();
-        let dump = format!("{manifest:?}");
+        let list = TransferMessage::List {
+            entries: manifest.entries().to_vec(),
+            more: false,
+        };
+        let block = TransferMessage::Block {
+            entry: 1,
+            offset: 0,
+            bytes: b"salary 2026".to_vec(),
+        };
+        let open = TransferMessage::Open { copy: 2026 };
+        let dump = format!("{manifest:?} {list:?} {block:?} {open:?}");
         assert!(!dump.contains("salary") && !dump.contains("2026"), "{dump}");
     }
 
