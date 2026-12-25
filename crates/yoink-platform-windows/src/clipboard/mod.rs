@@ -1,203 +1,272 @@
-//! The system clipboard (phase-4 P4-T1): one `yoink-clipboard` thread
-//! owns a hidden window that listens for `WM_CLIPBOARDUPDATE` and
-//! serves `WM_RENDERFORMAT`. Every trait call is a command posted to
-//! that thread — `OpenClipboard`, `GetClipboardData` and friends all
-//! run there — so `SetClipboardData` ownership and deferred renders
-//! live where Windows requires them.
+//! The system clipboard (phase-4 P4-T1, ADR 0015): one
+//! `yoink-clipboard` thread owns a hidden window that listens for
+//! `WM_CLIPBOARDUPDATE` and makes every clipboard call, because Windows
+//! ties clipboard ownership to a window.
 //!
-//! The thread is an STA in spirit: plain user32 clipboard calls need
-//! no COM apartment, and no COM object is created here. Callback
-//! discipline matches the other utility windows: `catch_unwind` around
-//! the wndproc (I5), non-blocking event send only (I4), and every
-//! blocking wait has a bound — a render parks the proc for at most
-//! [`RENDER_TIMEOUT`].
+//! That thread never waits. While another app holds the clipboard open
+//! the next command is retried from a timer, and slow work — encoding a
+//! screenshot, reading the copied files — runs on the calling thread.
+//! Callback discipline matches the other utility windows:
+//! `catch_unwind` around the wndproc (I5) and non-blocking event sends
+//! only (I4).
 
+mod files;
 mod formats;
+mod picture;
+#[cfg(test)]
+mod tests;
 
+use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_TIMEOUT, GetLastError, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+    ERROR_TIMEOUT, GetLastError, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT,
+    WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
     GetClipboardData, GetClipboardFormatNameW, GetClipboardOwner, GetClipboardSequenceNumber,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener, SetClipboardData,
+    OpenClipboard, RegisterClipboardFormatW, RemoveClipboardFormatListener, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock};
+use windows::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+};
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, RegisterClassW, TranslateMessage,
-    UnregisterClassW, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_DESTROYCLIPBOARD,
-    WM_QUIT, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WNDCLASSW, WS_EX_TOOLWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
+    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer,
+    TranslateMessage, UnregisterClassW, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE,
+    WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
 use yoink_platform::{
-    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardOffer, ClipboardWrite,
-    RenderRequest, RenderTicket,
+    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardSnapshot, ClipboardWrite,
+    decode_image_files, encode_image_files,
 };
 
+use files::FileCache;
 use formats::{
-    FormatIds, candidates_for, excluded, logical_for_os, names, payload_to_text, text_to_payload,
+    CF_DIB, CF_HDROP, CF_UNICODETEXT, FormatIds, excluded, fit, logical_for_os, names,
+    payload_to_text, text_to_payload,
 };
+use picture::{MAX_FILE_BITMAP_PIXELS, MAX_PICTURE_PIXELS, dib_to_png, image_to_dib, is_png};
 
 /// Window class of the listener window.
 const CLASS: PCWSTR = w!("Yoink.Clipboard");
-/// Wakes the pump to drain the command queue.
+/// Posted when a command was queued.
 const WM_COMMAND: u32 = WM_APP;
+/// Retries the front command while another app holds the clipboard.
+const RETRY_TIMER: usize = 1;
+/// How often that is.
+const RETRY_MS: u32 = 15;
+/// How long a command is retried before it fails as busy.
+const OPEN_DEADLINE: Duration = Duration::from_secs(4);
+/// Bound on a call's round trip to the clipboard thread; above
+/// [`OPEN_DEADLINE`], so the thread's own verdict normally arrives.
+const CALL_TIMEOUT: Duration = Duration::from_secs(6);
+/// Bound on thread setup and on the teardown wait in `Drop`.
+const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
 /// Changes buffered for the engine; past this they drop rather than
 /// block the window proc (a burst of copies just loses its middle).
 const EVENT_QUEUE: usize = 64;
-/// Text rides the offer inline at or under this many UTF-16 bytes
-/// (phase-4 P4-T3's inline cap).
-const INLINE_TEXT_MAX_BYTES: usize = 16 * 1024;
-/// `OpenClipboard` retries while another app holds the clipboard —
-/// then the call gives up quietly (phase-4 edge case).
-const OPEN_RETRIES: u32 = 10;
-/// The wait between `OpenClipboard` retries.
-const OPEN_BACKOFF: Duration = Duration::from_millis(50);
-/// Bound on a trait call's round trip to the clipboard thread.
-const CALL_TIMEOUT: Duration = Duration::from_secs(5);
-/// Bound on a `WM_RENDERFORMAT` wait for the engine's bytes — a paste
-/// must never hang past this (phase-4 edge case).
-const RENDER_TIMEOUT: Duration = Duration::from_secs(9);
-/// Bound on thread setup and on the teardown wait in `Drop`.
-const THREAD_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest format copied out of the clipboard before it is made smaller:
+/// room for the raw bitmap of an 8K screen.
+const MAX_RAW_BYTES: u64 = 256 * 1024 * 1024;
+/// `Preferred DropEffect` for received files: always a copy.
+const DROPEFFECT_COPY: u32 = 1;
 
-/// A call routed to the clipboard thread; the reply channel carries
-/// the answer.
+/// What the clipboard thread answers a call with.
+type Reply<T> = Sender<Result<T, ClipboardError>>;
+
+/// A call routed to the clipboard thread.
 enum Cmd {
-    /// `read()` — snapshot the clipboard.
-    Read(Sender<Result<ClipboardOffer, ClipboardError>>),
-    /// `read_format()` — one format's bytes.
-    ReadFormat(ClipboardFormat, Sender<Result<Vec<u8>, ClipboardError>>),
-    /// `write()` — immediate payloads.
-    Write(ClipboardWrite, Sender<Result<u64, ClipboardError>>),
-    /// `write_deferred()` — advertised formats rendered on paste.
-    WriteDeferred(
-        Vec<ClipboardFormat>,
-        Sender<Result<(Receiver<RenderRequest>, u64), ClipboardError>>,
-    ),
+    /// Copy out every format Yoink carries, unconverted, with the
+    /// sequence number they stand for. A single format over the byte
+    /// limit is refused; `fit` judges the whole.
+    Read(u64, Reply<(u64, Vec<Raw>)>),
+    /// Empty the clipboard and own it.
+    Claim(Reply<()>),
+    /// Replace the content with these OS payloads; with the flag set,
+    /// only while the clipboard is still ours.
+    Write(Vec<(u32, Vec<u8>)>, bool, Reply<u64>),
+}
+
+/// One format as found on the clipboard.
+enum Raw {
+    /// A payload in the form Windows stores it.
+    Bytes(ClipboardFormat, Vec<u8>),
+    /// Copied files, all of them images.
+    Files(Vec<PathBuf>),
+}
+
+/// The clipboard thread's state; only that thread touches it.
+struct Sink {
+    /// Change events for the engine.
+    tx: async_channel::Sender<ClipboardChange>,
+    /// New commands, announced by `WM_COMMAND`.
+    commands: Receiver<Cmd>,
+    /// Commands waiting for the clipboard, each with its deadline.
+    queue: VecDeque<(Cmd, Instant)>,
+    /// Resolved registered-format ids.
+    ids: FormatIds,
+    /// The sequence number our latest write settled at.
+    last_write_seq: u64,
+    /// Our latest write named files in the cache.
+    holds_files: bool,
+    /// The listener window, which owns what we write.
+    hwnd: HWND,
+}
+
+/// The Win32 [`Clipboard`]: watches and edits the system clipboard
+/// from its own window thread (phase-4 P4-T1). Dropping it stops the
+/// thread and removes the received files; the event channel closes once
+/// the thread exits.
+#[derive(Debug)]
+pub struct WinClipboard {
+    /// The single event queue every `events()` call clones.
+    changes: async_channel::Receiver<ClipboardChange>,
+    /// The command queue, announced with `WM_COMMAND`.
+    commands: Sender<Cmd>,
+    /// The listener window as an integer: `HWND` is not `Send`.
+    hwnd: isize,
+    /// The clipboard thread's Win32 id for `WM_QUIT`.
+    tid: u32,
+    /// Disconnects when the thread exits.
+    exited: Receiver<Result<Started, u32>>,
+    handle: Option<JoinHandle<()>>,
+    /// The registered formats' ids.
+    ids: FormatIds,
+    /// Received files, while they may be pasted.
+    cache: FileCache,
+}
+
+/// What the clipboard thread reports once it runs.
+struct Started {
+    tid: u32,
+    hwnd: isize,
+    ids: FormatIds,
 }
 
 impl std::fmt::Debug for Cmd {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Read(_) => "Read",
-            Self::ReadFormat(..) => "ReadFormat",
+            Self::Read(..) => "Read",
+            Self::Claim(_) => "Claim",
             Self::Write(..) => "Write",
-            Self::WriteDeferred(..) => "WriteDeferred",
         })
     }
 }
 
-/// What the window proc and command handler share. Everything here
-/// lives on the clipboard thread.
-struct Sink {
-    /// Change events for the engine.
-    tx: async_channel::Sender<ClipboardChange>,
-    /// The command queue `WM_COMMAND` drains.
-    commands: Receiver<Cmd>,
-    /// Resolved registered-format ids.
-    ids: FormatIds,
-    /// `GetClipboardSequenceNumber` after our most recent write — a
-    /// change with this seq is our own.
-    last_write_seq: u32,
-    /// Whether the current clipboard content is ours.
-    we_own: bool,
-    /// OS format ids the live deferred write promised.
-    promised: Vec<u32>,
-    /// The live deferred write's render-ask queue.
-    asks: Option<Sender<RenderRequest>>,
-    /// The listener window (kept for `OpenClipboard` ownership).
-    hwnd: HWND,
-}
-
-impl Sink {
-    /// Records the sequence number our write settled at and returns it.
-    /// Read only once the clipboard is closed: `CloseClipboard`
-    /// synthesises `CF_TEXT`/`CF_OEMTEXT`/`CF_LOCALE` and each bumps the
-    /// sequence (measured: +3 past the last `SetClipboardData`), so a
-    /// seq taken while still open never matches the update that
-    /// follows — every write of ours read as a foreign copy and was
-    /// offered straight back (alpha build 18: a 441-offer ping-pong in
-    /// five seconds).
-    fn settle_seq(&mut self) -> u64 {
-        // SAFETY: read-only.
-        let seq = unsafe { GetClipboardSequenceNumber() };
-        self.last_write_seq = seq;
-        u64::from(seq)
-    }
-}
-
-/// The Win32 [`Clipboard`]: watches and edits the system clipboard
-/// from its own window thread (phase-4 P4-T1). Dropping it stops the
-/// thread; the channel closes once the thread exits.
-#[derive(Debug)]
-pub struct WinClipboard {
-    /// The single event queue every `events()` call clones.
-    changes: async_channel::Receiver<ClipboardChange>,
-    /// The command queue — paired with the pump wakeup.
-    commands: Sender<Cmd>,
-    /// The clipboard thread's Win32 id for `PostThreadMessageW`.
-    tid: u32,
-    /// Reports setup results, then disconnects when the thread exits.
-    exited: Receiver<Result<u32, u32>>,
-    handle: Option<JoinHandle<()>>,
-}
-
 impl WinClipboard {
-    /// Starts the clipboard thread. `Err` carries `GetLastError` from
-    /// the failed setup step (`ERROR_TIMEOUT` for a thread that never
-    /// reported); nothing stays registered.
-    pub fn new() -> Result<Self, ClipboardError> {
+    /// Starts the clipboard thread. Received files are kept under
+    /// `cache_dir`, which is emptied now and removed on drop (I10).
+    /// `Err` carries `GetLastError` from the failed setup step
+    /// (`ERROR_TIMEOUT` for a thread that never reported); nothing stays
+    /// registered.
+    pub fn new(cache_dir: PathBuf) -> Result<Self, ClipboardError> {
         let (tx, changes) = async_channel::bounded(EVENT_QUEUE);
-        let (commands, inbox) = mpsc::channel::<Cmd>();
-        let (ready_tx, ready) = mpsc::channel::<Result<u32, u32>>();
+        let (commands, inbox) = mpsc::channel();
+        let (ready, exited) = mpsc::channel();
         let handle = thread::Builder::new()
             .name("yoink-clipboard".to_string())
-            .spawn(move || run(ready_tx, tx, inbox))
+            .spawn(move || run(ready, tx, inbox))
             .map_err(|e| {
                 ClipboardError::Os(e.raw_os_error().map_or(ERROR_TIMEOUT.0, |c| c as u32))
             })?;
-        let Ok(Ok(tid)) = ready.recv_timeout(THREAD_TIMEOUT) else {
-            return Err(ClipboardError::Os(ERROR_TIMEOUT.0));
-        };
-        let this = Self {
+        let started = exited
+            .recv_timeout(THREAD_TIMEOUT)
+            .unwrap_or(Err(ERROR_TIMEOUT.0))
+            .map_err(ClipboardError::Os)?;
+        Ok(Self {
             changes,
             commands,
-            tid,
-            exited: ready,
+            hwnd: started.hwnd,
+            tid: started.tid,
+            exited,
             handle: Some(handle),
-        };
-        match this.exited.recv_timeout(THREAD_TIMEOUT) {
-            Ok(Ok(_)) => Ok(this),
-            Ok(Err(code)) => Err(ClipboardError::Os(code)),
-            Err(_) => Err(ClipboardError::Os(ERROR_TIMEOUT.0)),
-        }
+            ids: started.ids,
+            cache: FileCache::new(cache_dir),
+        })
     }
 
-    /// Sends `cmd` to the clipboard thread and waits for its reply —
-    /// the one round trip every trait call takes.
-    fn call<T>(&self, build: impl FnOnce(Sender<T>) -> Cmd) -> Result<T, ClipboardError> {
+    /// Sends a command to the clipboard thread and waits for its reply.
+    fn call<T>(&self, build: impl FnOnce(Reply<T>) -> Cmd) -> Result<T, ClipboardError> {
         let (tx, rx) = mpsc::channel();
         if self.commands.send(build(tx)).is_err() {
             return Err(ClipboardError::Closed);
         }
-        // SAFETY: `tid` names our live thread; a dead queue fails
-        // harmlessly and the recv below still times out.
-        let _ = unsafe { PostThreadMessageW(self.tid, WM_COMMAND, WPARAM(0), LPARAM(0)) };
-        rx.recv_timeout(CALL_TIMEOUT).map_err(|e| match e {
-            mpsc::RecvTimeoutError::Disconnected => ClipboardError::Closed,
-            mpsc::RecvTimeoutError::Timeout => ClipboardError::Busy,
+        // SAFETY: `hwnd` is our thread's window; if it is gone the post
+        // fails harmlessly and the recv below ends the call.
+        let _ =
+            unsafe { PostMessageW(Some(HWND(self.hwnd as _)), WM_COMMAND, WPARAM(0), LPARAM(0)) };
+        rx.recv_timeout(CALL_TIMEOUT).unwrap_or_else(|e| {
+            Err(match e {
+                mpsc::RecvTimeoutError::Disconnected => ClipboardError::Closed,
+                mpsc::RecvTimeoutError::Timeout => ClipboardError::Busy,
+            })
         })
+    }
+
+    /// The OS payloads one received format becomes, most useful first.
+    /// Empty when a peer's payload makes no sense.
+    fn os_payloads(&self, format: ClipboardFormat, bytes: Vec<u8>) -> Vec<(u32, Vec<u8>)> {
+        match format {
+            ClipboardFormat::Text => text_to_payload(&bytes)
+                .map(|text| (CF_UNICODETEXT, text))
+                .into_iter()
+                .collect(),
+            ClipboardFormat::Html => vec![(self.ids.html, bytes)],
+            ClipboardFormat::Rtf => vec![(self.ids.rtf, bytes)],
+            ClipboardFormat::Png => {
+                let dib = image_to_dib(&bytes, MAX_PICTURE_PIXELS).map(|dib| (CF_DIB, dib));
+                [(self.ids.png, bytes)].into_iter().chain(dib).collect()
+            }
+            // From an older build, or a bitmap its sender could not
+            // encode.
+            ClipboardFormat::Image => match dib_to_png(&bytes) {
+                Some(png) => self.os_payloads(ClipboardFormat::Png, png),
+                None => vec![(CF_DIB, bytes)],
+            },
+            ClipboardFormat::ImageFiles => self.received_files(&bytes),
+        }
+    }
+
+    /// Received image files as Explorer would have copied them here. One
+    /// file also gets its picture, for apps such as Paint that do not
+    /// paste files; browsers still see a single item.
+    fn received_files(&self, bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
+        let Some(mut images) = decode_image_files(bytes) else {
+            tracing::warn!("received image files are malformed; dropped");
+            return Vec::new();
+        };
+        let paths = match self.cache.store(&images) {
+            Ok(paths) => paths,
+            Err(e) => {
+                tracing::warn!(error = %e, "received image files could not be stored");
+                return Vec::new();
+            }
+        };
+        let mut out = vec![
+            (CF_HDROP, files::drop_list(&paths)),
+            (self.ids.drop_effect, DROPEFFECT_COPY.to_le_bytes().into()),
+        ];
+        if images.len() == 1
+            && let Some(image) = images.pop()
+            && let Some(dib) = image_to_dib(&image.bytes, MAX_FILE_BITMAP_PIXELS)
+        {
+            if is_png(&image.bytes) {
+                out.push((self.ids.png, image.bytes));
+            }
+            out.push((CF_DIB, dib));
+        }
+        out
     }
 }
 
@@ -206,24 +275,57 @@ impl Clipboard for WinClipboard {
         self.changes.clone()
     }
 
-    fn read(&self) -> Result<ClipboardOffer, ClipboardError> {
-        self.call(Cmd::Read)?
+    fn read(&self, max_bytes: u64) -> Result<ClipboardSnapshot, ClipboardError> {
+        let (seq, raw) = self.call(|reply| Cmd::Read(max_bytes, reply))?;
+        // The receiver makes the picture from the file itself, so a
+        // bitmap beside a file it can decode would only travel twice.
+        let file_is_picture = raw.iter().any(|raw| match raw {
+            Raw::Files(paths) => paths.iter().all(|path| {
+                let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+                !["heic", "heif", "avif"].iter().any(|e| ext == *e)
+            }),
+            Raw::Bytes(..) => false,
+        });
+        let mut formats = Vec::new();
+        for raw in raw {
+            formats.push(match raw {
+                Raw::Files(paths) => {
+                    let images = files::read_images(paths, max_bytes)?;
+                    (ClipboardFormat::ImageFiles, encode_image_files(&images))
+                }
+                Raw::Bytes(format, _) if format.is_picture() && file_is_picture => continue,
+                Raw::Bytes(ClipboardFormat::Image, dib) => match dib_to_png(&dib) {
+                    Some(png) => (ClipboardFormat::Png, png),
+                    None => (ClipboardFormat::Image, dib),
+                },
+                Raw::Bytes(ClipboardFormat::Text, bytes) => match payload_to_text(&bytes) {
+                    Some(text) => (ClipboardFormat::Text, text.into_bytes()),
+                    None => continue,
+                },
+                Raw::Bytes(format, bytes) => (format, bytes),
+            });
+        }
+        if formats.is_empty() {
+            return Err(ClipboardError::Empty);
+        }
+        fit(&mut formats, max_bytes).map_err(ClipboardError::TooLarge)?;
+        Ok(ClipboardSnapshot { seq, formats })
     }
 
-    fn read_format(&self, format: ClipboardFormat) -> Result<Vec<u8>, ClipboardError> {
-        self.call(|tx| Cmd::ReadFormat(format, tx))?
+    fn claim(&self) -> Result<(), ClipboardError> {
+        self.call(Cmd::Claim)
     }
 
     fn write(&self, write: ClipboardWrite) -> Result<u64, ClipboardError> {
-        self.call(|tx| Cmd::Write(write, tx))?
-    }
-
-    fn write_deferred(
-        &self,
-        formats: Vec<ClipboardFormat>,
-    ) -> Result<(RenderTicket, u64), ClipboardError> {
-        let (requests, seq) = self.call(|tx| Cmd::WriteDeferred(formats, tx))??;
-        Ok((RenderTicket::new(requests), seq))
+        let payloads: Vec<(u32, Vec<u8>)> = write
+            .formats
+            .into_iter()
+            .flat_map(|(format, bytes)| self.os_payloads(format, bytes))
+            .collect();
+        if payloads.is_empty() {
+            return Err(ClipboardError::Empty);
+        }
+        self.call(|reply| Cmd::Write(payloads, write.claimed, reply))
     }
 }
 
@@ -232,22 +334,22 @@ impl Drop for WinClipboard {
         // SAFETY: `tid` names our thread, kept unique by the open
         // `handle`; a gone queue fails harmlessly.
         let _ = unsafe { PostThreadMessageW(self.tid, WM_QUIT, WPARAM(0), LPARAM(0)) };
-        let exited = loop {
-            match self.exited.recv_timeout(THREAD_TIMEOUT) {
-                Ok(_) => {}
-                Err(e) => break e == mpsc::RecvTimeoutError::Disconnected,
-            }
-        };
+        let exited = matches!(
+            self.exited.recv_timeout(THREAD_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
         if exited && let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+        // The thread took our files off the clipboard before it ended.
+        self.cache.clear();
     }
 }
 
-/// Thread body: queue, tid, window, listener, pump, teardown. `ready`
-/// is held to the end so its disconnect marks the exit.
+/// Thread body: window, listener, pump, teardown. `ready` is held to
+/// the end so its disconnect marks the exit.
 fn run(
-    ready: Sender<Result<u32, u32>>,
+    ready: Sender<Result<Started, u32>>,
     tx: async_channel::Sender<ClipboardChange>,
     commands: Receiver<Cmd>,
 ) {
@@ -255,9 +357,6 @@ fn run(
     // SAFETY: `msg` is live; the peek forces this thread's message
     // queue into existence before the tid goes out.
     let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
-    // SAFETY: `GetCurrentThreadId` has no preconditions.
-    let _ = ready.send(Ok(unsafe { GetCurrentThreadId() }));
-
     let (hinst, hwnd, ids) = match create_window() {
         Ok(created) => created,
         Err(code) => {
@@ -269,33 +368,23 @@ fn run(
         *cell.borrow_mut() = Some(Sink {
             tx,
             commands,
+            queue: VecDeque::new(),
             ids,
             last_write_seq: 0,
-            we_own: false,
-            promised: Vec::new(),
-            asks: None,
+            holds_files: false,
             hwnd,
         });
     });
-    let _ = ready.send(Ok(0));
+    let _ = ready.send(Ok(Started {
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        tid: unsafe { GetCurrentThreadId() },
+        hwnd: hwnd.0 as isize,
+        ids,
+    }));
 
     // SAFETY: `msg` is a live, writable MSG; `None` retrieves every
     // message of this thread. 0 is WM_QUIT, -1 an error.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        // Thread-posted messages (hwnd = null) never reach a wndproc —
-        // commands are handled here, before dispatch.
-        if msg.hwnd.0.is_null() && msg.message == WM_COMMAND {
-            SINK.with(|cell| {
-                if let Ok(mut sink) = cell.try_borrow_mut()
-                    && let Some(sink) = sink.as_mut()
-                {
-                    while let Ok(cmd) = sink.commands.try_recv() {
-                        handle(sink, cmd);
-                    }
-                }
-            });
-            continue;
-        }
         // SAFETY: `msg` was just filled in.
         unsafe {
             let _ = TranslateMessage(&msg);
@@ -303,25 +392,38 @@ fn run(
         }
     }
 
-    // Phase-4 exit rule: we exit while owning promised-but-deferred
-    // data — the formats cannot be rendered any more, so the clipboard
-    // is cleared rather than left promising bytes that cannot arrive.
-    let unrendered = SINK.with(|cell| {
-        cell.borrow()
-            .as_ref()
-            .map(|s| s.we_own && !s.promised.is_empty())
-            .unwrap_or(false)
-    });
-    if unrendered && let Ok(_open) = open(hwnd) {
-        // SAFETY: clipboard open on this thread; no deferred owner
-        // work runs past this point.
-        let _ = unsafe { EmptyClipboard() };
+    // Closes the engine's channel, and answers queued commands with
+    // "closed", once this scope ends.
+    let sink = SINK.with(|cell| cell.borrow_mut().take());
+    if sink.is_some_and(|sink| sink.holds_files) && owned_by(hwnd) {
+        retract_files(hwnd, &ids);
     }
     // SAFETY: `hwnd` was registered on this thread.
     let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
     destroy_window(hinst, hwnd);
-    // Closes the engine's channel once every receiver clone is dropped.
-    SINK.with(|cell| cell.borrow_mut().take());
+}
+
+/// Our files are about to be deleted: takes them off the clipboard, so
+/// no paste points at nothing, and leaves the picture that came along.
+fn retract_files(hwnd: HWND, ids: &FormatIds) {
+    let give_up = Instant::now() + Duration::from_millis(500);
+    let _open = loop {
+        match Open::new(hwnd) {
+            Some(open) => break open,
+            None if Instant::now() >= give_up => return,
+            None => thread::sleep(Duration::from_millis(u64::from(RETRY_MS))),
+        }
+    };
+    let kept: Vec<(u32, Vec<u8>)> = [ids.png, CF_DIB]
+        .into_iter()
+        .filter_map(|id| read_handle(id).map(|bytes| (id, bytes)))
+        .collect();
+    // SAFETY: the clipboard is open on this thread and ours.
+    if unsafe { EmptyClipboard() }.is_ok() {
+        for (id, bytes) in kept {
+            let _ = set_bytes(id, &bytes);
+        }
+    }
 }
 
 thread_local! {
@@ -334,346 +436,317 @@ thread_local! {
 /// access on the thread goes through it — the lock never escapes.
 struct Open;
 
+impl Open {
+    /// Opens the clipboard for `hwnd`; `None` while another app has it.
+    fn new(hwnd: HWND) -> Option<Self> {
+        // SAFETY: `hwnd` is this thread's window; the guard closes the
+        // clipboard on drop.
+        unsafe { OpenClipboard(Some(hwnd)) }.ok().map(|()| Self)
+    }
+}
+
 impl Drop for Open {
     fn drop(&mut self) {
-        // SAFETY: pairs with the `OpenClipboard` in `open` on the same
-        // thread.
+        // SAFETY: pairs with the `OpenClipboard` in `new` on this thread.
         let _ = unsafe { CloseClipboard() };
     }
 }
 
-/// Opens the clipboard owned by `hwnd`, retrying a busy clipboard with
-/// backoff (phase-4 edge case: another app holds it — bounded retries,
-/// then give up quietly).
-fn open(hwnd: HWND) -> Result<Open, ClipboardError> {
-    for _ in 0..OPEN_RETRIES {
-        // SAFETY: `hwnd` is this thread's window; the returned guard
-        // closes the clipboard on drop.
-        match unsafe { OpenClipboard(Some(hwnd)) } {
-            Ok(()) => return Ok(Open),
-            Err(_) => thread::sleep(OPEN_BACKOFF),
+impl Sink {
+    /// Runs every waiting command in order. While another app has the
+    /// clipboard open the front one waits for the retry timer, and past
+    /// its deadline fails as busy.
+    fn drain(&mut self) {
+        let deadline = Instant::now() + OPEN_DEADLINE;
+        while let Ok(cmd) = self.commands.try_recv() {
+            self.queue.push_back((cmd, deadline));
+        }
+        while let Some((cmd, deadline)) = self.queue.pop_front() {
+            match Open::new(self.hwnd) {
+                Some(open) => self.execute(cmd, open),
+                None if Instant::now() >= deadline => cmd.fail(ClipboardError::Busy),
+                None => {
+                    self.queue.push_front((cmd, deadline));
+                    // SAFETY: our own live window; a repeated id
+                    // restarts the timer.
+                    unsafe { SetTimer(Some(self.hwnd), RETRY_TIMER, RETRY_MS, None) };
+                    return;
+                }
+            }
+        }
+        // SAFETY: as above; stopping a timer that is not set fails
+        // harmlessly.
+        let _ = unsafe { KillTimer(Some(self.hwnd), RETRY_TIMER) };
+    }
+
+    /// Runs one command with the clipboard open, and answers it once the
+    /// clipboard is closed again.
+    fn execute(&mut self, cmd: Cmd, open: Open) {
+        match cmd {
+            Cmd::Read(max_bytes, reply) => {
+                let raw = if owned_by(self.hwnd) {
+                    Err(ClipboardError::Ours)
+                } else {
+                    // Taken while the clipboard is still open, so it
+                    // covers what reading made the owner render, and no
+                    // copy made after it.
+                    read_raw(max_bytes, &self.ids).map(|raw| (sequence_number(), raw))
+                };
+                drop(open);
+                let _ = reply.send(raw);
+            }
+            Cmd::Claim(reply) => {
+                let done = empty();
+                self.settle(open, false);
+                let _ = reply.send(done);
+            }
+            Cmd::Write(_, true, reply) if !owned_by(self.hwnd) => {
+                drop(open);
+                let _ = reply.send(Err(ClipboardError::Superseded));
+            }
+            Cmd::Write(payloads, _, reply) => {
+                let done = empty().and_then(|()| write_all(&payloads));
+                self.settle(open, payloads.iter().any(|(id, _)| *id == CF_HDROP));
+                let _ = reply.send(done.map(|()| self.last_write_seq));
+            }
         }
     }
-    Err(ClipboardError::Busy)
+
+    /// Closes the clipboard after a write of ours and records the
+    /// sequence number it settled at. Read only now: `CloseClipboard`
+    /// adds the synthesised text formats and each bumps the number, so
+    /// one taken while open never matches the update that follows, and
+    /// our own write would read as the user's copy (alpha build 18: 441
+    /// offers bounced between two PCs in five seconds).
+    fn settle(&mut self, open: Open, holds_files: bool) {
+        drop(open);
+        self.last_write_seq = sequence_number();
+        self.holds_files = holds_files;
+    }
 }
 
-/// Reads `count` bytes from a clipboard handle — copies out of the
-/// global memory block. `None` on a missing or empty handle.
-fn read_handle(format: u32) -> Option<Vec<u8>> {
-    // SAFETY: the clipboard is open on this thread; the returned handle
-    // is borrowed (not freed) and valid until `CloseClipboard`.
-    let mem = unsafe { GetClipboardData(format) }.ok()?;
-    let hglobal = HGLOBAL(mem.0);
-    let size = unsafe { GlobalSize(hglobal) };
-    if size == 0 {
-        return None;
-    }
-    // SAFETY: `hglobal` is a valid clipboard-owned block; the pointer is
-    // used only inside the lock.
-    let ptr = unsafe { GlobalLock(hglobal) };
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: `ptr` points at `size` readable bytes owned by the
-    // clipboard for the lock's duration.
-    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), size) }.to_vec();
-    // SAFETY: unlocks the block locked above.
-    let _ = unsafe { GlobalUnlock(hglobal) };
-    Some(bytes)
-}
-
-/// The `DWORD` payload of a registered privacy flag, when present.
-fn flag_dword(format: u32) -> Option<u32> {
-    read_handle(format).and_then(|b| {
-        if b.len() >= 4 {
-            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        } else {
-            None
+impl Cmd {
+    /// Answers the command without running it.
+    fn fail(self, error: ClipboardError) {
+        match self {
+            Self::Read(_, reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Claim(reply) => {
+                let _ = reply.send(Err(error));
+            }
+            Self::Write(_, _, reply) => {
+                let _ = reply.send(Err(error));
+            }
         }
-    })
-}
-
-/// The byte size of a clipboard handle's block without copying it —
-/// an offer only advertises sizes, and copying a screenshot's DIB on
-/// every change cost the clipboard thread (and the engine waiting on
-/// it) tens of milliseconds. `None` on a missing or empty handle.
-fn handle_size(format: u32) -> Option<usize> {
-    // SAFETY: the clipboard is open on this thread; the handle is
-    // borrowed and only measured.
-    let mem = unsafe { GetClipboardData(format) }.ok()?;
-    let size = unsafe { GlobalSize(HGLOBAL(mem.0)) };
-    (size > 0).then_some(size)
-}
-
-/// Builds the offer snapshot: requires the clipboard open on this
-/// thread.
-fn read_offer(seq: u64, ids: &FormatIds) -> Result<ClipboardOffer, ClipboardError> {
-    // SAFETY: only probes; the clipboard is open on this thread.
-    let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
-    let excluded = excluded(
-        has(ids.exclude_monitor),
-        if has(ids.can_history) {
-            flag_dword(ids.can_history)
-        } else {
-            None
-        },
-        if has(ids.can_cloud) {
-            flag_dword(ids.can_cloud)
-        } else {
-            None
-        },
-    );
-    let mut formats = Vec::new();
-    let mut text = None;
-    for format in [
-        ClipboardFormat::Text,
-        ClipboardFormat::Html,
-        ClipboardFormat::Rtf,
-        ClipboardFormat::Image,
-        ClipboardFormat::Png,
-    ] {
-        // Every candidate in turn: a present id whose data cannot be
-        // produced (a screenshot tool's empty bitmap) must not hide a
-        // later one that can.
-        let Some((os_id, size)) = candidates_for(format, ids)
-            .into_iter()
-            .filter(|f| has(*f))
-            .find_map(|f| handle_size(f).map(|size| (f, size)))
-        else {
-            continue;
-        };
-        if format == ClipboardFormat::Text
-            && size <= INLINE_TEXT_MAX_BYTES
-            && let Some(s) = read_handle(os_id).and_then(|bytes| payload_to_text(&bytes))
-        {
-            text = Some(s);
-        }
-        formats.push((format, size as u64));
     }
-    if formats.is_empty() {
+}
+
+/// Copies out what Yoink carries, in the order the copying app placed
+/// it. The clipboard must be open on this thread.
+fn read_raw(max_bytes: u64, ids: &FormatIds) -> Result<Vec<Raw>, ClipboardError> {
+    let present = present_formats();
+    let flag = |id: u32| {
+        present.contains(&id).then(|| read_handle(id)).flatten()?[..]
+            .first_chunk::<4>()
+            .map(|dword| u32::from_le_bytes(*dword))
+    };
+    if excluded(
+        present.contains(&ids.exclude_monitor),
+        flag(ids.can_history),
+        flag(ids.can_cloud),
+    ) {
+        return Err(ClipboardError::Private);
+    }
+    let mut out: Vec<Raw> = Vec::new();
+    let has = |out: &[Raw], format: ClipboardFormat| {
+        out.iter()
+            .any(|raw| matches!(raw, Raw::Bytes(f, _) if *f == format))
+    };
+    // An app's own PNG is the same picture as its bitmap, already small.
+    let png = present.contains(&ids.png) && handle_size(ids.png).is_some();
+    for id in present.iter().copied() {
+        match logical_for_os(id, ids) {
+            None => {}
+            Some(ClipboardFormat::ImageFiles) => {
+                let paths = dropped_files(id);
+                if files::all_images(&paths) {
+                    out.push(Raw::Files(paths));
+                } else {
+                    tracing::info!(
+                        files = paths.len(),
+                        "copied files are not all images; not carried"
+                    );
+                }
+            }
+            Some(ClipboardFormat::Image) if png => {}
+            Some(format) if has(&out, format) => {}
+            Some(format) => {
+                // What the limit applies to is made from these.
+                let limit = match format {
+                    ClipboardFormat::Image | ClipboardFormat::Html | ClipboardFormat::Rtf => {
+                        MAX_RAW_BYTES
+                    }
+                    _ => max_bytes,
+                };
+                match handle_size(id) {
+                    Some(size) if size > limit => return Err(ClipboardError::TooLarge(size)),
+                    Some(_) => out.extend(read_handle(id).map(|bytes| Raw::Bytes(format, bytes))),
+                    None => {}
+                }
+            }
+        }
+    }
+    if out.is_empty() {
         // Metadata only (I6): which formats were there, never content.
-        tracing::info!(formats = ?present_formats(), "clipboard holds nothing offerable");
+        let names: Vec<String> = present.iter().map(|id| format_name(*id)).collect();
+        tracing::info!(formats = ?names, "clipboard holds nothing Yoink carries");
         return Err(ClipboardError::Empty);
     }
-    Ok(ClipboardOffer {
-        seq,
-        excluded,
-        formats,
-        text,
-    })
+    Ok(out)
 }
 
-/// The ids and names of every format on the open clipboard — for the
-/// "nothing offerable" diagnostic (names and ids only, never data).
-fn present_formats() -> Vec<(u32, String)> {
-    let mut out = Vec::new();
-    let mut format = 0u32;
-    loop {
-        // SAFETY: the clipboard is open on this thread; enumeration only.
-        format = unsafe { EnumClipboardFormats(format) };
-        if format == 0 || out.len() >= 32 {
-            break;
-        }
-        let mut name = [0u16; 64];
-        // SAFETY: `name` is a live, writable buffer of the given length.
-        let len = unsafe { GetClipboardFormatNameW(format, &mut name) };
-        let name = if len > 0 {
-            String::from_utf16_lossy(&name[..len as usize])
-        } else {
-            "(standard)".to_string()
-        };
-        out.push((format, name));
+/// Every format on the open clipboard, in the order it was placed.
+fn present_formats() -> Vec<u32> {
+    // SAFETY: the clipboard is open on this thread; enumeration only.
+    let next = |id: u32| match unsafe { EnumClipboardFormats(id) } {
+        0 => None,
+        id => Some(id),
+    };
+    std::iter::successors(next(0), |id| next(*id))
+        .take(64)
+        .collect()
+}
+
+/// A format's registered name, or its number for the standard ones.
+fn format_name(id: u32) -> String {
+    let mut name = [0u16; 64];
+    // SAFETY: `name` is a live, writable buffer of the given length.
+    match unsafe { GetClipboardFormatNameW(id, &mut name) } {
+        1.. => String::from_utf16_lossy(&name)
+            .trim_end_matches('\0')
+            .into(),
+        _ => format!("#{id}"),
     }
-    out
+}
+
+/// The paths a `CF_HDROP` on the open clipboard names.
+fn dropped_files(id: u32) -> Vec<PathBuf> {
+    // SAFETY: the clipboard is open on this thread; the handle is
+    // borrowed until it closes.
+    let Ok(handle) = (unsafe { GetClipboardData(id) }) else {
+        return Vec::new();
+    };
+    let drop = HDROP(handle.0);
+    // SAFETY: `drop` is a valid file list; index -1 asks for the count.
+    let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
+    (0..count)
+        .map(|index| {
+            // SAFETY: a valid index; no buffer asks for the length.
+            let len = unsafe { DragQueryFileW(drop, index, None) } as usize;
+            let mut path = vec![0u16; len + 1];
+            // SAFETY: `path` has room for the name and its terminator.
+            unsafe { DragQueryFileW(drop, index, Some(&mut path)) };
+            PathBuf::from(
+                <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&path[..len]),
+            )
+        })
+        .collect()
+}
+
+/// The clipboard's sequence number, which grows with every change.
+fn sequence_number() -> u64 {
+    // SAFETY: read-only, no preconditions.
+    u64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
 /// Whether `hwnd` owns the clipboard right now — the ground truth for
-/// "this content is our own write". A foreign copy empties the
-/// clipboard and takes ownership whether or not our window got to
-/// process the WM_DESTROYCLIPBOARD it was sent.
+/// "this content is our own write": whoever empties the clipboard owns
+/// it, and a copy always empties it first.
 fn owned_by(hwnd: HWND) -> bool {
     // SAFETY: no preconditions; a null owner simply differs.
     unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == hwnd)
 }
 
+/// Empties the open clipboard, which makes our window its owner.
+fn empty() -> Result<(), ClipboardError> {
+    // SAFETY: the clipboard is open on this thread.
+    unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Os(e.code().0 as u32))
+}
+
+/// Places every payload on the open, emptied clipboard. One that Windows
+/// refuses loses only that format; the call fails when none lands.
+fn write_all(payloads: &[(u32, Vec<u8>)]) -> Result<(), ClipboardError> {
+    let mut landed = Err(ClipboardError::Empty);
+    for (id, bytes) in payloads {
+        match set_bytes(*id, bytes) {
+            Ok(()) => landed = Ok(()),
+            Err(e) => {
+                tracing::warn!(format = %format_name(*id), bytes = bytes.len(), error = %e, "a clipboard format was refused");
+                landed = landed.or(Err(e));
+            }
+        }
+    }
+    landed
+}
+
 /// Allocates a clipboard-owned block holding `bytes` and hands it to
-/// `SetClipboardData` — ownership moves to the clipboard on success.
+/// `SetClipboardData`; ownership moves to the clipboard on success.
 fn set_bytes(format: u32, bytes: &[u8]) -> Result<(), ClipboardError> {
-    // SAFETY: allocates a moveable block for the clipboard.
-    let hglobal =
-        unsafe { GlobalAlloc(windows::Win32::System::Memory::GMEM_MOVEABLE, bytes.len()) }
-            .map_err(|e| ClipboardError::Os(e.code().0 as u32))?;
-    // SAFETY: `hglobal` is a fresh block of `bytes.len()` bytes.
-    let ptr = unsafe { GlobalLock(hglobal) };
-    if ptr.is_null() {
-        return Err(ClipboardError::Os(last_error()));
+    let os = |e: windows::core::Error| ClipboardError::Os(e.code().0 as u32);
+    // SAFETY: allocates a moveable block, as the clipboard requires.
+    let block = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }.map_err(os)?;
+    // SAFETY: `block` is a fresh block of `bytes.len()` bytes; the
+    // pointer is used only while it is locked.
+    let filled = unsafe {
+        let ptr = GlobalLock(block);
+        if ptr.is_null() {
+            Err(ClipboardError::Os(last_error()))
+        } else {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(block);
+            Ok(())
+        }
+    };
+    // SAFETY: the clipboard is open on this thread and ours.
+    let placed = filled.and_then(|()| {
+        unsafe { SetClipboardData(format, Some(HANDLE(block.0))) }
+            .map(|_| ())
+            .map_err(os)
+    });
+    if placed.is_err() {
+        // SAFETY: the clipboard did not take the block, so it is still
+        // ours to free, once.
+        let _ = unsafe { GlobalFree(Some(block)) };
     }
-    // SAFETY: `ptr` points at `bytes.len()` writable bytes.
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len()) };
-    // SAFETY: unlocks the block locked above.
-    let _ = unsafe { GlobalUnlock(hglobal) };
-    // SAFETY: clipboard open on this thread; on success the block is
-    // owned by the clipboard and must not be freed here. A deferred
-    // render does the same call outside the open window (allowed for
-    // WM_RENDERFORMAT).
-    unsafe { SetClipboardData(format, Some(windows::Win32::Foundation::HANDLE(hglobal.0))) }
-        .map_err(|e| ClipboardError::Os(e.code().0 as u32))?;
-    Ok(())
+    placed
 }
 
-/// The raw payload a [`ClipboardFormat`] stores for `bytes`, or `None`
-/// when the payload cannot be built (bad text encoding).
-fn payload_for(format: ClipboardFormat, bytes: &[u8]) -> Option<Vec<u8>> {
-    match format {
-        ClipboardFormat::Text => text_to_payload(bytes),
-        _ => Some(bytes.to_vec()),
-    }
+/// The byte size of a format's block; `None` when its data cannot be
+/// produced.
+fn handle_size(format: u32) -> Option<u64> {
+    // SAFETY: the clipboard is open on this thread; the handle is
+    // borrowed and only measured.
+    let size = unsafe { GlobalSize(HGLOBAL(GetClipboardData(format).ok()?.0)) };
+    (size > 0).then_some(size as u64)
 }
 
-/// Handles one command. Runs on the clipboard thread inside the pump.
-fn handle(sink: &mut Sink, cmd: Cmd) {
-    match cmd {
-        Cmd::Read(reply) => {
-            // While we own the clipboard it holds what the engine wrote
-            // — a peer's offer or its settle — never a local copy, and
-            // reading our own delayed formats would render to
-            // ourselves. Nothing to offer.
-            if owned_by(sink.hwnd) {
-                let _ = reply.send(Err(ClipboardError::Empty));
-                return;
-            }
-            let out = open(sink.hwnd).and_then(|_open| {
-                // SAFETY: read-only; clipboard open on this thread.
-                let seq = unsafe { GetClipboardSequenceNumber() } as u64;
-                read_offer(seq, &sink.ids)
-            });
-            let _ = reply.send(out);
+/// A copy of a format's block; `None` when its data cannot be produced.
+fn read_handle(format: u32) -> Option<Vec<u8>> {
+    // SAFETY: the clipboard is open on this thread; the handle is
+    // borrowed (not freed) and valid until it closes.
+    let block = HGLOBAL(unsafe { GetClipboardData(format) }.ok()?.0);
+    // SAFETY: `block` is a clipboard-owned block; the pointer covers
+    // `GlobalSize` bytes and is used only while it is locked.
+    unsafe {
+        let ptr = GlobalLock(block);
+        if ptr.is_null() {
+            return None;
         }
-        Cmd::ReadFormat(format, reply) => {
-            let out = open(sink.hwnd).and_then(|_open| {
-                let has = |f: u32| unsafe { IsClipboardFormatAvailable(f) }.is_ok();
-                candidates_for(format, &sink.ids)
-                    .into_iter()
-                    .filter(|f| has(*f))
-                    .find_map(read_handle)
-                    .map(|bytes| {
-                        if format == ClipboardFormat::Text {
-                            payload_to_text(&bytes)
-                                .map(|s| s.into_bytes())
-                                .unwrap_or(bytes)
-                        } else {
-                            bytes
-                        }
-                    })
-                    .ok_or(ClipboardError::Empty)
-            });
-            let _ = reply.send(out);
-        }
-        Cmd::Write(write, reply) => {
-            let out = open(sink.hwnd).and_then(|_open| {
-                // SAFETY: clipboard open on this thread.
-                unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Os(e.code().0 as u32))?;
-                for (format, bytes) in &write.formats {
-                    let Some(payload) = payload_for(*format, bytes) else {
-                        continue;
-                    };
-                    // A format goes under every candidate id; one id
-                    // failing loses only that form, not the write.
-                    for os_id in candidates_for(*format, &sink.ids) {
-                        let _ = set_bytes(os_id, &payload);
-                    }
-                }
-                sink.we_own = true;
-                sink.promised.clear();
-                sink.asks = None;
-                Ok(())
-            });
-            let _ = reply.send(out.map(|()| sink.settle_seq()));
-        }
-        Cmd::WriteDeferred(formats, reply) => {
-            let out = open(sink.hwnd).and_then(|_open| {
-                unsafe { EmptyClipboard() }.map_err(|e| ClipboardError::Os(e.code().0 as u32))?;
-                let mut promised = Vec::new();
-                for format in &formats {
-                    for os_id in candidates_for(*format, &sink.ids) {
-                        // SAFETY: a null handle advertises the format for
-                        // delayed rendering; `WM_RENDERFORMAT` answers it.
-                        // An id that refuses the promise loses only that
-                        // form — the rest of the offer still lands.
-                        if unsafe { SetClipboardData(os_id, None) }.is_ok() {
-                            promised.push(os_id);
-                        }
-                    }
-                }
-                let (tx, rx) = mpsc::channel::<RenderRequest>();
-                sink.we_own = true;
-                sink.promised = promised;
-                sink.asks = Some(tx);
-                Ok(rx)
-            });
-            let _ = reply.send(out.map(|rx| (rx, sink.settle_seq())));
-        }
+        let bytes = std::slice::from_raw_parts(ptr.cast::<u8>(), GlobalSize(block)).to_vec();
+        let _ = GlobalUnlock(block);
+        (!bytes.is_empty()).then_some(bytes)
     }
-}
-
-/// Answers one `WM_RENDERFORMAT`/`WM_RENDERALLFORMATS` ask: sends the
-/// engine a [`RenderRequest`] and waits for its bytes at most
-/// [`RENDER_TIMEOUT`]. Returns whether the format was supplied.
-///
-/// The wait services queued [`Cmd`]s between slices: a remote fetch
-/// can hold this ask for the full timeout and a bare wait would park
-/// the pump — and every engine call queued behind it — that long
-/// (alpha build 15: a paste ask during a session stalled the engine
-/// long enough to lag the cursor).
-fn render(sink: &mut Sink, os_id: u32) -> bool {
-    let Some(asks) = sink.asks.clone() else {
-        return false;
-    };
-    let Some(format) = logical_for_os(os_id, &sink.ids) else {
-        return false;
-    };
-    let (reply, wait) = mpsc::sync_channel::<Option<Vec<u8>>>(1);
-    if asks.send(RenderRequest::new(format, reply)).is_err() {
-        return false;
-    }
-    let deadline = Instant::now() + RENDER_TIMEOUT;
-    let bytes = loop {
-        match wait.recv_timeout(Duration::from_millis(15)) {
-            Ok(bytes) => break bytes,
-            Err(mpsc::RecvTimeoutError::Disconnected) => return false,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                if Instant::now() >= deadline {
-                    return false;
-                }
-                while let Ok(cmd) = sink.commands.try_recv() {
-                    handle(sink, cmd);
-                }
-            }
-        }
-    };
-    let Some(bytes) = bytes else { return false };
-    // Replies carry the engine's payload convention (Text is UTF-8);
-    // `SetClipboardData` wants the OS form, so the same transcode
-    // `Cmd::Write` performs applies here too — UTF-8 dropped verbatim
-    // into `CF_UNICODETEXT` pastes as mojibake or nothing (alpha build
-    // 17: deferred text renders produced unreadable pastes).
-    let Some(payload) = payload_for(format, &bytes) else {
-        return false;
-    };
-    // WM_RENDERFORMAT answers go straight to SetClipboardData — no
-    // OpenClipboard, no EmptyClipboard (per the API contract).
-    let ok = set_bytes(os_id, &payload).is_ok();
-    if ok {
-        // The render is OUR write: refresh the write seq so the
-        // listener marks the coming update `ours`. Without this the
-        // render's seq bump looks like a foreign copy and the engine
-        // re-offers the peer's own content back — an offer/apply
-        // ping-pong (alpha build 16: shares feed spammed "text 50 B",
-        // clipboards thrashing, engine lagging).
-        // SAFETY: read-only.
-        sink.last_write_seq = unsafe { GetClipboardSequenceNumber() };
-    }
-    ok
 }
 
 /// Creates the class, the hidden window, the format listener and the
@@ -731,8 +804,9 @@ fn create_window() -> Result<(HINSTANCE, HWND, FormatIds), u32> {
     };
     let ids = FormatIds {
         html: reg(names::HTML),
-        png: reg(names::PNG),
         rtf: reg(names::RTF),
+        png: reg(names::PNG),
+        drop_effect: reg(names::DROP_EFFECT),
         exclude_monitor: reg(names::EXCLUDE_MONITOR),
         can_history: reg(names::CAN_HISTORY),
         can_cloud: reg(names::CAN_CLOUD),
@@ -765,54 +839,22 @@ unsafe extern "system" fn clipboard_wnd_proc(
         if msg == WM_CLOSE {
             return LRESULT(0);
         }
+        // A message Windows sends while a command runs (our own window
+        // losing the clipboard to our own write) finds the sink taken;
+        // none of those matter here.
         SINK.with(|cell| {
             if let Ok(mut sink) = cell.try_borrow_mut()
                 && let Some(sink) = sink.as_mut()
             {
                 match msg {
-                    WM_COMMAND => {
-                        while let Ok(cmd) = sink.commands.try_recv() {
-                            handle(sink, cmd);
-                        }
-                    }
+                    WM_COMMAND => sink.drain(),
+                    WM_TIMER if wparam.0 == RETRY_TIMER => sink.drain(),
                     WM_CLIPBOARDUPDATE => {
-                        // SAFETY: read-only.
-                        let seq = unsafe { GetClipboardSequenceNumber() };
-                        // Ours while we still own the clipboard: a
-                        // foreign copy empties it first, which sends us
-                        // WM_DESTROYCLIPBOARD (clearing `we_own`) before
-                        // this posted update arrives — so sequence bumps
-                        // from synthesised formats or render-time writes
-                        // never pass for a copy.
+                        let seq = sequence_number();
                         let _ = sink.tx.try_send(ClipboardChange {
-                            seq: seq as u64,
+                            seq,
                             ours: owned_by(hwnd) || seq == sink.last_write_seq,
                         });
-                    }
-                    WM_RENDERFORMAT => {
-                        let _ = render(sink, wparam.0 as u32);
-                    }
-                    WM_RENDERALLFORMATS => {
-                        let promised = sink.promised.clone();
-                        let mut failed = Vec::new();
-                        for os_id in promised {
-                            if !render(sink, os_id) {
-                                failed.push(os_id);
-                            }
-                        }
-                        if !failed.is_empty()
-                            && let Ok(_open) = open(hwnd)
-                        {
-                            // SAFETY: clipboard open on this thread —
-                            // undeliverable promised formats are cleared,
-                            // not left to hang a paste.
-                            let _ = unsafe { EmptyClipboard() };
-                        }
-                    }
-                    WM_DESTROYCLIPBOARD => {
-                        sink.we_own = false;
-                        sink.promised.clear();
-                        sink.asks = None;
                     }
                     _ => {}
                 }
@@ -822,219 +864,4 @@ unsafe extern "system" fn clipboard_wnd_proc(
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     }))
     .unwrap_or(LRESULT(0))
-}
-
-#[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-
-    use super::*;
-
-    /// Real end-to-end roundtrip through the system clipboard — it
-    /// replaces the user's clipboard, so it runs only on demand:
-    /// `cargo test -p yoink-platform-windows -- --ignored`.
-    #[test]
-    #[ignore = "touches the real system clipboard"]
-    fn write_then_read_roundtrips() {
-        let clip = WinClipboard::new().unwrap();
-        let events = clip.events();
-        let seq = clip
-            .write(ClipboardWrite {
-                formats: vec![(ClipboardFormat::Text, b"yoink-e2e".to_vec())],
-            })
-            .unwrap();
-        assert!(seq > 0);
-        // Another app's copy can bump the sequence before our update
-        // is delivered, so drain for a bounded time and check the
-        // event that actually carries our seq (if it survives).
-        let deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while std::time::Instant::now() < deadline {
-            match events.try_recv() {
-                Ok(change) if change.seq == seq => assert!(change.ours),
-                Ok(_) => continue,
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-        // While we own the clipboard a read offers nothing: the content
-        // is the engine's own write, never a local copy.
-        assert_eq!(clip.read(), Err(ClipboardError::Empty));
-        // Another process pastes exactly what we wrote.
-        assert_eq!(powershell("Get-Clipboard"), "yoink-e2e");
-    }
-
-    /// Runs a PowerShell snippet in an STA (WinForms clipboard needs it)
-    /// and returns its trimmed stdout.
-    fn powershell(script: &str) -> String {
-        let out = std::process::Command::new("powershell")
-            .args(["-NoProfile", "-STA", "-Command", script])
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    /// Every update our own write causes reads `ours` — including the
-    /// sequence bumps `CloseClipboard`'s synthesised formats add (alpha
-    /// build 18: they made each write look foreign and ping-pong).
-    #[test]
-    #[ignore = "touches the real system clipboard"]
-    fn own_write_updates_all_read_ours() {
-        let clip = WinClipboard::new().unwrap();
-        let events = clip.events();
-        while events.try_recv().is_ok() {}
-        clip.write(ClipboardWrite {
-            formats: vec![(ClipboardFormat::Text, b"yoink-ours".to_vec())],
-        })
-        .unwrap();
-        let deadline = std::time::Instant::now() + Duration::from_millis(800);
-        let mut seen = 0;
-        while std::time::Instant::now() < deadline {
-            match events.try_recv() {
-                Ok(change) => {
-                    seen += 1;
-                    assert!(change.ours, "our write read as foreign: {change:?}");
-                }
-                Err(_) => std::thread::sleep(Duration::from_millis(20)),
-            }
-        }
-        assert!(seen > 0, "no update arrived for our write");
-    }
-
-    /// A screenshot-like image on the clipboard offers `Image` with its
-    /// size, and `read_format` returns exactly that many bytes.
-    #[test]
-    #[ignore = "touches the real system clipboard"]
-    fn foreign_image_offers_and_reads() {
-        let clip = WinClipboard::new().unwrap();
-        powershell(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;              $b = New-Object System.Drawing.Bitmap 64,32;              [System.Windows.Forms.Clipboard]::SetImage($b)",
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        let offer = clip.read().unwrap();
-        let size = offer
-            .formats
-            .iter()
-            .find(|(f, _)| *f == ClipboardFormat::Image)
-            .map(|(_, s)| *s)
-            .expect("an Image format");
-        let bytes = clip.read_format(ClipboardFormat::Image).unwrap();
-        assert_eq!(bytes.len() as u64, size);
-    }
-
-    /// The paste side end to end: a deferred `Image` write renders for
-    /// another process's paste from the bytes the ticket answers.
-    #[test]
-    #[ignore = "touches the real system clipboard"]
-    fn deferred_image_renders_for_another_process() {
-        let clip = WinClipboard::new().unwrap();
-        powershell(
-            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;              $b = New-Object System.Drawing.Bitmap 64,32;              [System.Windows.Forms.Clipboard]::SetImage($b)",
-        );
-        std::thread::sleep(Duration::from_millis(300));
-        let dib = clip.read_format(ClipboardFormat::Image).unwrap();
-        let (ticket, _) = clip.write_deferred(vec![ClipboardFormat::Image]).unwrap();
-        let answered = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = answered.clone();
-        let responder = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                if let Some(ask) = ticket.next_timeout(Duration::from_millis(100)) {
-                    assert_eq!(ask.format, ClipboardFormat::Image);
-                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    ask.reply(Some(dib.clone()));
-                }
-            }
-        });
-        let width = powershell(
-            "Add-Type -AssemblyName System.Windows.Forms;              $i = [System.Windows.Forms.Clipboard]::GetImage();              if ($i) { $i.Width } else { 'none' }",
-        );
-        assert_eq!(width, "64");
-        assert!(answered.load(std::sync::atomic::Ordering::SeqCst) > 0);
-        drop(clip);
-        let _ = responder.join();
-    }
-
-    /// A 1x1 PNG — the payload only has to round-trip, not decode.
-    const PNG_1X1: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
-        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
-        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
-        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
-        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
-    ];
-
-    /// Places what Windows' screenshot tool (Win+Shift+S) leaves: the
-    /// image as `PNG`, a `CF_BITMAP` nobody can render, the history and
-    /// cloud allow-flags set — owned by no window of ours.
-    fn place_snip_style(png: &[u8]) {
-        let reg = |name: &str| -> u32 {
-            let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
-            // SAFETY: a NUL-terminated name.
-            unsafe { RegisterClipboardFormatW(PCWSTR(wide.as_ptr())) }
-        };
-        // SAFETY: a null owner opens the clipboard for this thread only.
-        unsafe { OpenClipboard(None) }.unwrap();
-        // SAFETY: the clipboard is open on this thread.
-        unsafe { EmptyClipboard() }.unwrap();
-        set_bytes(reg(names::PNG), png).unwrap();
-        set_bytes(reg(names::CAN_HISTORY), &1u32.to_le_bytes()).unwrap();
-        set_bytes(reg(names::CAN_CLOUD), &1u32.to_le_bytes()).unwrap();
-        // SAFETY: a delayed CF_BITMAP with no owner to render it.
-        let _ = unsafe { SetClipboardData(2, None) };
-        // SAFETY: pairs with the OpenClipboard above.
-        unsafe { CloseClipboard() }.unwrap();
-    }
-
-    /// A snip-style clipboard offers `Png` — the unrenderable bitmap
-    /// hides nothing — and even right after our own write it reads as a
-    /// foreign copy (alpha build 20: screenshots never left the PC).
-    #[test]
-    #[ignore = "touches the real system clipboard"]
-    fn snip_style_png_is_offered_after_own_write() {
-        let clip = WinClipboard::new().unwrap();
-        let events = clip.events();
-        clip.write(ClipboardWrite {
-            formats: vec![(ClipboardFormat::Text, b"from the peer".to_vec())],
-        })
-        .unwrap();
-        std::thread::sleep(Duration::from_millis(300));
-        while events.try_recv().is_ok() {}
-        place_snip_style(PNG_1X1);
-        std::thread::sleep(Duration::from_millis(300));
-        let mut foreign = false;
-        while let Ok(change) = events.try_recv() {
-            foreign |= !change.ours;
-        }
-        assert!(foreign, "the snip's update read as our own");
-        let offer = clip.read().unwrap();
-        assert!(!offer.excluded);
-        assert!(
-            offer
-                .formats
-                .contains(&(ClipboardFormat::Png, PNG_1X1.len() as u64))
-        );
-        assert_eq!(clip.read_format(ClipboardFormat::Png).unwrap(), PNG_1X1);
-    }
-
-    /// The paste side for `Png`: a deferred `PNG` renders for another
-    /// process's paste from the bytes the ticket answers.
-    #[test]
-    #[ignore = "touches the real system clipboard"]
-    fn deferred_png_renders_for_another_process() {
-        let clip = WinClipboard::new().unwrap();
-        let (ticket, _) = clip.write_deferred(vec![ClipboardFormat::Png]).unwrap();
-        let responder = std::thread::spawn(move || {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while std::time::Instant::now() < deadline {
-                if let Some(ask) = ticket.next_timeout(Duration::from_millis(100)) {
-                    ask.reply(Some(PNG_1X1.to_vec()));
-                }
-            }
-        });
-        let len = powershell(
-            "Add-Type -AssemblyName System.Windows.Forms;              $s = [System.Windows.Forms.Clipboard]::GetDataObject().GetData('PNG');              if ($s) { $s.Length } else { 'none' }",
-        );
-        assert_eq!(len, PNG_1X1.len().to_string());
-        drop(clip);
-        let _ = responder.join();
-    }
 }

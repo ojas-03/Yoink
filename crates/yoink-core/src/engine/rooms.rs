@@ -218,6 +218,10 @@ impl Engine {
         if let Some(task) = self.displays_task.take() {
             task.abort();
         }
+        // I10: received files leave the clipboard and the disk. Off this
+        // thread, as another app may be holding the clipboard.
+        let worker = self.clipboard_sync.worker.take();
+        let clipboard = tokio::task::spawn_blocking(move || drop(worker));
         let endpoint = self.endpoint.clone();
         self.stop_endpoint();
         if let Some(endpoint) = endpoint {
@@ -230,6 +234,7 @@ impl Engine {
         // I10: no swallow mode, hidden cursor or badge outlives the
         // engine.
         self.stop_capture();
+        let _ = clipboard.await;
     }
 
     /// Our `Hello` for every channel.
@@ -686,7 +691,7 @@ impl Engine {
     }
 
     /// A roster member's display name for the sync report.
-    fn member_name(&self, id: DeviceId) -> Option<String> {
+    pub(super) fn member_name(&self, id: DeviceId) -> Option<String> {
         self.room.as_ref().and_then(|room| {
             room.roster()
                 .iter()
@@ -1020,13 +1025,8 @@ impl Engine {
             NetEvent::LocalDisplays(result) => self.on_local_displays(result),
             NetEvent::DiscoveryChanged => self.refresh_discovered(),
             NetEvent::ClipboardChanged(change) => self.on_clipboard_change(change),
-            NetEvent::ClipboardRender(ask) => self.on_clipboard_render(ask),
-            NetEvent::ClipboardRead {
-                peer,
-                session,
-                result,
-            } => self.on_clipboard_read(peer, session, result),
-            NetEvent::ClipboardApplied(done) => self.on_clipboard_applied(*done),
+            NetEvent::ClipboardRead(done) => self.on_clipboard_read(*done),
+            NetEvent::ClipboardWritten(done) => self.on_clipboard_written(*done),
             NetEvent::ClipboardFetchDone {
                 peer,
                 stable_id,

@@ -717,6 +717,9 @@ impl Engine {
         }
         self.sync_strip();
         self.reap_input_channels();
+        if !quiet {
+            self.clipboard_tick();
+        }
         if !quiet || self.control_view() != (self.view.control, self.view.floor) {
             self.dirty = true;
         }

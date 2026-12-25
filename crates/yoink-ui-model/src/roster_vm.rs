@@ -268,13 +268,14 @@ fn share_peer_name(s: &Snapshot, peer: DeviceId) -> String {
 }
 
 /// A clipboard wire format id as a short label (proto 1.5: 1 text,
-/// 2 HTML, 3 RTF, 4 image; anything newer shows as "data").
+/// 2 HTML, 3 RTF, 4 and 5 image, 6 image files; anything newer shows as
+/// "data").
 fn share_kind(wire_id: u8) -> &'static str {
     match wire_id {
         1 => "text",
         2 => "HTML",
         3 => "RTF",
-        4 | 5 => "image",
+        4..=6 => "image",
         _ => "data",
     }
 }
@@ -427,7 +428,8 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::DisplaysUnavailable
         | Notice::InputBlocked { .. }
         | Notice::RemoteSessionUnsupported
-        | Notice::ClipboardTooLarge { .. } => Severity::Warning,
+        | Notice::ClipboardTooLarge { .. }
+        | Notice::ClipboardNotArrived { .. } => Severity::Warning,
         Notice::AlreadyInRoom
         | Notice::AuthenticationRequired
         | Notice::JoinDenied
@@ -546,6 +548,10 @@ pub fn render_notice_text(notice: &Notice) -> String {
             display_name(peer_name, DEFAULT_DEVICE_NAME),
             format_size(*cap)
         ),
+        Notice::ClipboardNotArrived { peer_name } => format!(
+            "What you copied on {} didn't arrive here. Please copy it again.",
+            display_name(peer_name, DEFAULT_DEVICE_NAME)
+        ),
     }
 }
 
@@ -639,6 +645,9 @@ mod tests {
                 peer_name: "Office PC".to_owned(),
                 cap: 33_554_432,
             },
+            Notice::ClipboardNotArrived {
+                peer_name: "Office PC".to_owned(),
+            },
         ]
     }
 
@@ -678,6 +687,7 @@ mod tests {
             Notice::FloorRegained { .. } => 32,
             Notice::LayoutSynced { .. } => 30,
             Notice::ClipboardTooLarge { .. } => 33,
+            Notice::ClipboardNotArrived { .. } => 34,
         }
     }
 
@@ -721,7 +731,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 34);
+        assert_eq!(covered.len(), 35);
 
         let mut texts = HashSet::new();
         for notice in &notices {

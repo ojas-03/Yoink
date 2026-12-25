@@ -29,9 +29,7 @@ use yoink_net::liveness::dial_candidates_parallel;
 use yoink_net::pairing::{
     HostPairingGate, PairingCode, PairingError, run_host_pairing, run_joiner_pairing,
 };
-use yoink_platform::clipboard::{
-    ClipboardChange, ClipboardError, ClipboardOffer, RenderRequest, RenderTicket,
-};
+use yoink_platform::clipboard::ClipboardChange;
 use yoink_platform::{
     CaptureEvent, Clock, Displays, DisplaysError, InputEvent, InputHeartbeat, SessionEvent,
 };
@@ -317,26 +315,13 @@ pub(super) enum NetEvent {
     LocalDisplays(Result<Vec<yoink_layout::Monitor>, DisplaysError>),
     /// The mDNS browser's room list changed.
     DiscoveryChanged,
-    /// A local clipboard change (phase-4 P4-T3): `forward_clipboard`
-    /// pumps the platform's event channel so `read` stays on the engine
-    /// thread, which the trait's serial-calls contract wants.
+    /// A local clipboard change (phase-4 P4-T3), pumped off the
+    /// platform's event channel by `forward_clipboard`.
     ClipboardChanged(ClipboardChange),
-    /// A paste of a deferred format we advertised asked for its bytes
-    /// (phase-4): pumped off `RenderTicket::next_timeout` so the engine
-    /// can answer or send a `ClipboardFetch`.
-    ClipboardRender(RenderRequest),
-    /// The clipboard worker's `read` for an offer returned (phase-4):
-    /// the offer goes out if `peer`'s session is still the sync peer.
-    ClipboardRead {
-        /// The peer the read was for.
-        peer: DeviceId,
-        /// Its session tag.
-        session: u32,
-        /// The snapshot, or why there is none.
-        result: Result<ClipboardOffer, ClipboardError>,
-    },
-    /// The clipboard worker finished applying a peer's offer.
-    ClipboardApplied(Box<super::clipboard::ApplyDone>),
+    /// The clipboard worker finished a read (phase-4).
+    ClipboardRead(Box<super::clipboard::ReadDone>),
+    /// The clipboard worker finished writing a peer's copy.
+    ClipboardWritten(Box<super::clipboard::WriteDone>),
     /// A clipboard-fetch channel the offerer opened answered one fetch
     /// (phase-4): `Head`+`Data` became `Some(bytes)`; `Gone`, a failed
     /// open or a malformed answer became `None`.
@@ -349,7 +334,7 @@ pub(super) enum NetEvent {
         offer_id: u64,
         /// The format it serves.
         format: u8,
-        /// The payload; `None` means the paste yields nothing.
+        /// The payload; `None` when the offerer had none to give.
         result: Option<Vec<u8>>,
     },
 }
@@ -1136,39 +1121,6 @@ pub(super) async fn forward_clipboard(
     }
 }
 
-/// Pumps one deferred write's [`RenderRequest`]s into
-/// [`NetEvent::ClipboardRender`] (phase-4): `RenderTicket::next_timeout`
-/// blocks, so the pump is a std thread; dropping the handle ends it when
-/// the applied offer is replaced or the session peer is lost — asks
-/// after that get no reply, which the paste side reads as `None`.
-pub(super) fn spawn_render_pump(ticket: RenderTicket, net: mpsc::Sender<NetEvent>) -> RenderPump {
-    let stop = Arc::new(AtomicU32::new(0));
-    let flag = Arc::clone(&stop);
-    std::thread::spawn(move || {
-        while flag.load(Ordering::Relaxed) == 0 {
-            if let Some(ask) = ticket.next_timeout(Duration::from_millis(200))
-                && net.blocking_send(NetEvent::ClipboardRender(ask)).is_err()
-            {
-                return;
-            }
-        }
-    });
-    RenderPump { stop }
-}
-
-/// Ends a deferred write's render pump (phase-4): dropping it does not
-/// un-advertise the formats — unrendered pastes simply yield nothing.
-pub(super) struct RenderPump {
-    /// Set to end the pump thread.
-    stop: Arc<AtomicU32>,
-}
-
-impl Drop for RenderPump {
-    fn drop(&mut self) {
-        self.stop.store(1, Ordering::Relaxed);
-    }
-}
-
 /// Fetcher side of one accepted clipboard channel (dispatched by
 /// [`channel_acceptor`]): a `Head` naming the offer+format, then `Data`
 /// or `Gone`; the answer lands as [`NetEvent::ClipboardFetchDone`].
@@ -1206,37 +1158,37 @@ pub(super) async fn clipboard_fetch_channel(
 }
 
 /// Offerer side of a `ClipboardFetch`: opens a clipboard channel to the
-/// fetcher and answers it — `Head`, then `Data` or `Gone` — then
-/// finishes. Fire-and-forget: a failure means the fetcher's render ask
-/// times out, which already yields nothing (phase-4 edge cases).
+/// fetcher and answers it from `clip` — `Head`, then `Data` or `Gone` —
+/// then finishes. Fire-and-forget: if it fails, the fetcher gives up on
+/// its own deadline.
 pub(super) async fn clipboard_opener(
     conn: PeerConnection,
     hello: Hello,
-    offer_id: u64,
+    clip: Arc<super::clipboard::Clip>,
     format: u8,
-    payload: Option<Vec<u8>>,
 ) {
+    let peer = conn.peer_fp.prefix_hex();
     let opened = tokio::time::timeout(CHANNEL_OPEN_TIMEOUT, conn.open_clipboard(&hello)).await;
-    match opened {
-        Ok(Ok((mut tx, _rx, _peer_hello))) => {
-            if tx
-                .send(&ClipboardMessage::Head { offer_id, format })
-                .await
-                .is_err()
-            {
-                return;
-            }
-            let answer = match payload {
-                Some(bytes) => ClipboardMessage::Data { bytes },
-                None => ClipboardMessage::Gone,
-            };
-            let _ = tx.send(&answer).await;
-            let _ = tx.finish();
-        }
-        _ => {
-            tracing::debug!(peer = %conn.peer_fp.prefix_hex(), "clipboard fetch channel could not open");
+    let Ok(Ok((mut tx, _rx, _peer_hello))) = opened else {
+        tracing::warn!(peer = %peer, format, "clipboard fetch channel could not open");
+        return;
+    };
+    let head = ClipboardMessage::Head {
+        offer_id: clip.id,
+        format,
+    };
+    let answer = clip
+        .payload(format)
+        .map_or(ClipboardMessage::Gone, |bytes| ClipboardMessage::Data {
+            bytes: bytes.clone(),
+        });
+    for message in [head, answer] {
+        if let Err(e) = tx.send(&message).await {
+            tracing::warn!(peer = %peer, format, error = %e, "clipboard payload was not sent");
+            return;
         }
     }
+    let _ = tx.finish();
 }
 
 #[cfg(test)]

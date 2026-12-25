@@ -1,51 +1,73 @@
-//! Clipboard sync policy (phase-4 plan P4-T3): the clipboard follows
-//! the cursor — offers flow only to the one live session peer, never
-//! broadcast to the room (assumption A3).
+//! Clipboard sync policy (phase-4 plan P4-T3, ADR 0015): the clipboard
+//! follows the cursor, never the room (assumption A3).
 //!
-//! Offering: a local `ClipboardChanged` while `Remote` (or while an
-//! in-leg holds the floor) reads the clipboard and sends a bounded
-//! `ClipboardOffer` to that peer — never when the copy was privacy-
-//! flagged (`excluded`), when `sharing_paused` is on, when the peer's
-//! `allow_clipboard` is off, or when its negotiated `Hello` lacks
-//! `Capabilities::CLIPBOARD`.
+//! **Out.** A copy made here goes to every PC we are in a session with:
+//! the one our cursor is on and those whose cursors are here. Crossing
+//! into another PC carries the current clipboard along, including a copy
+//! picked up on a third PC. Never when the copy is marked private, too
+//! large, or sharing with that peer is off.
 //!
-//! Echo prevention: the platform marks changes our own writes caused
-//! (`ClipboardChange::ours`); those are never offered back — an applied
-//! offer cannot loop A→B→A.
+//! **In.** A peer's offer names formats and sizes; short text rides
+//! along. Everything else is fetched at once, and until it is here the
+//! clipboard is empty: a paste must not produce the previous picture.
+//! Then it is written as real data. If the user copied something in the
+//! meantime, theirs wins.
 //!
-//! Serving (I7): a `ClipboardFetch` is answered only for the offer id
-//! we currently have live; anything else gets `ClipboardGone`. The
-//! payload travels on the fetcher's acceptor channel, not the control
-//! stream (the 64 KiB frame cap).
+//! **Serving (I7).** What is offered is a snapshot, and only that is
+//! served: to the peer it was offered to, by its unguessable id, for
+//! [`SERVE_AFTER_MS`] past the last session with that peer. Going home
+//! right after copying therefore loses nothing.
 //!
-//! Applying: an offer with inline text writes it at once; a deferred
-//! write advertises every offered format and its pastes ask us for the
-//! bytes — `Text` answers locally from the inlined payload, other
-//! formats send `ClipboardFetch` and wait at most
-//! [`FETCH_TIMEOUT_MS`], so a paste after the peer left yields nothing
-//! without hanging.
+//! **Echo.** The platform tells our own writes from a user's copy, and a
+//! copy keeps its id wherever it travels, so none can bounce between PCs.
 //!
-//! I6: no content is logged or stored beyond the session — the
-//! [`crate::contract::ShareRecord`] feed carries format ids and sizes
-//! only.
+//! I6: no content is logged; the [`ShareRecord`] feed carries format ids
+//! and sizes only.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::sync::{Arc, mpsc};
+use std::thread;
+use std::time::Duration;
 
-use yoink_platform::clipboard::{
-    Clipboard, ClipboardError, ClipboardFormat, ClipboardOffer, ClipboardWrite, RenderTicket,
+use yoink_platform::{
+    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardSnapshot, ClipboardWrite,
 };
-use yoink_proto::{Capabilities, ClipboardText, ControlMessage, DeviceId};
+use yoink_proto::{
+    CLIPBOARD_FETCH_MAX, CLIPBOARD_TEXT_INLINE_MAX, Capabilities, ClipboardText, ControlMessage,
+    DeviceId,
+};
 
 use super::Engine;
-use super::net;
+use super::net::{self, NetEvent};
 use crate::contract::{MAX_ACTIVITY, Notice, ShareDirection, ShareRecord};
 use crate::control::ControlPhase;
 
-/// How long a paste-side render waits on the peer's fetch channel
-/// before the paste yields nothing (phase-4 edge cases). A screenshot
-/// is several MiB — over Wi-Fi it needs seconds, not the 2 s a text
-/// fetch does; the platform's render wait sits just above this.
-const FETCH_TIMEOUT_MS: u64 = 8_000;
+/// How long an offer stays fetchable after the last session with its
+/// peer ended.
+const SERVE_AFTER_MS: u64 = 30_000;
+/// A copy made here this soon after a peer's cursor left still belongs
+/// to its visit: a screenshot reaches the clipboard a moment after the
+/// click that took it.
+const LATE_COPY_MS: u64 = 3_000;
+/// Offers are accepted this long after a session: [`LATE_COPY_MS`] plus
+/// the time to read and encode a large picture.
+const LATE_OFFER_MS: u64 = 15_000;
+/// How long the fetches of one offer may take, plus
+/// [`FETCH_PER_MIB_MS`]. No app waits on them, so slow Wi-Fi gets time.
+const FETCH_BASE_MS: u64 = 10_000;
+/// See [`FETCH_BASE_MS`].
+const FETCH_PER_MIB_MS: u64 = 1_000;
+/// Programs announce one copy up to six times, most of them within
+/// milliseconds. Waiting this long before reading makes that one offer.
+const SETTLE: Duration = Duration::from_millis(60);
+/// The same content copied again this soon is not a new copy: a program
+/// finishing its own, or a clipboard manager putting back what a peer
+/// sent.
+const REWRITE_MS: u64 = 3_000;
+/// How many of our own copies' ids are remembered.
+const OWN_IDS: usize = 64;
+/// How long shutdown waits for the worker to put the clipboard in order.
+const WORKER_EXIT: Duration = Duration::from_secs(3);
 
 /// One clipboard call run on the [`ClipWorker`] thread.
 type ClipJob = Box<dyn FnOnce(&dyn Clipboard) + Send>;
@@ -54,891 +76,324 @@ type ClipJob = Box<dyn FnOnce(&dyn Clipboard) + Send>;
 /// there in order: a clipboard another app holds open (bounded retries)
 /// or a multi-MiB read must never park the engine loop, which also
 /// carries the cursor (alpha build 18: the cursor dropped to 20–30 fps
-/// while the clipboard was busy). Results come back as `NetEvent`s;
-/// FIFO keeps latest-wins for writes. Dropping it ends the thread,
-/// which drops the clipboard.
+/// while the clipboard was busy). Results come back as [`NetEvent`]s;
+/// FIFO keeps latest-wins for writes. Dropping it waits, briefly, until
+/// the clipboard is dropped too, which removes received files (I10).
 pub(super) struct ClipWorker {
-    jobs: std::sync::mpsc::Sender<ClipJob>,
+    /// `None` only while dropping.
+    jobs: Option<mpsc::Sender<ClipJob>>,
+    /// Disconnects once the thread has dropped the clipboard.
+    ended: mpsc::Receiver<()>,
 }
 
 impl ClipWorker {
     /// Moves `clip` onto a new worker thread.
     pub(super) fn spawn(clip: Box<dyn Clipboard>) -> Self {
-        let (jobs, rx) = std::sync::mpsc::channel::<ClipJob>();
-        let spawned = std::thread::Builder::new()
+        let (jobs, queue) = mpsc::channel::<ClipJob>();
+        let (end, ended) = mpsc::channel();
+        let spawned = thread::Builder::new()
             .name("yoink-clipboard-jobs".to_string())
             .spawn(move || {
-                while let Ok(job) = rx.recv() {
+                while let Ok(job) = queue.recv() {
                     job(clip.as_ref());
                 }
+                drop(clip);
+                drop(end);
             });
         if let Err(e) = spawned {
             tracing::warn!(error = %e, "clipboard worker could not start; sharing is off");
         }
-        Self { jobs }
+        Self {
+            jobs: Some(jobs),
+            ended,
+        }
     }
 
     /// Queues `job`; a gone worker drops it (sharing simply stops).
     fn run(&self, job: impl FnOnce(&dyn Clipboard) + Send + 'static) {
-        let _ = self.jobs.send(Box::new(job));
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Box::new(job));
+        }
     }
 }
 
-/// What an apply's write produced on the worker.
-pub(super) enum AppliedWrite {
-    /// A text-only offer written at once; its sequence number.
-    Immediate(u64),
-    /// A deferred write: its render-ask ticket and sequence number.
-    Deferred(RenderTicket, u64),
+impl Drop for ClipWorker {
+    fn drop(&mut self) {
+        self.jobs = None;
+        let _ = self.ended.recv_timeout(WORKER_EXIT);
+    }
 }
 
-/// A finished apply write, reported back to the engine.
-pub(super) struct ApplyDone {
-    /// The offerer.
-    pub(super) peer: DeviceId,
-    /// The session the offer came under.
-    pub(super) session: u32,
-    /// The offer's id.
-    pub(super) offer_id: u64,
-    /// `(wire format id, byte size)` pairs it advertised.
-    pub(super) formats: Vec<(u8, u64)>,
-    /// Its inlined text.
-    pub(super) text: Option<String>,
-    /// The write's outcome.
-    pub(super) result: Result<AppliedWrite, ClipboardError>,
+/// One copy: what a clipboard held at one moment. It keeps its id on
+/// every PC it travels to.
+pub(super) struct Clip {
+    /// Unguessable; what fetches name.
+    pub(super) id: u64,
+    /// The peer it came from; `None` when it was made here.
+    from: Option<DeviceId>,
+    /// Payloads in the order the copying app placed them.
+    formats: Vec<(ClipboardFormat, Vec<u8>)>,
 }
 
-/// The offer we currently serve to the session peer: only its id is
-/// fetchable — a fetch naming anything else gets `ClipboardGone` (I7,
-/// latest-wins).
-pub(super) struct LiveOffer {
-    /// The session peer it was sent to.
-    peer: DeviceId,
-    /// The session it belongs to.
+impl Clip {
+    /// `(wire format id, byte size)` pairs: what offers advertise and
+    /// what may be logged.
+    fn sizes(&self) -> Vec<(u8, u64)> {
+        self.formats
+            .iter()
+            .map(|(format, bytes)| (format.wire_id(), bytes.len() as u64))
+            .collect()
+    }
+
+    /// The payload of wire format `wire`.
+    pub(super) fn payload(&self, wire: u8) -> Option<&Vec<u8>> {
+        self.formats
+            .iter()
+            .find(|(format, _)| format.wire_id() == wire)
+            .map(|(_, bytes)| bytes)
+    }
+
+    /// Whether `snapshot` is this copy again, perhaps with some formats
+    /// left out.
+    fn covers(&self, snapshot: &ClipboardSnapshot) -> bool {
+        snapshot.formats.iter().all(|f| self.formats.contains(f))
+    }
+}
+
+/// What this PC's clipboard holds, as far as sharing goes.
+#[derive(Default)]
+enum Holding {
+    /// It changed since we last looked.
+    #[default]
+    Unread,
+    /// This copy.
+    Clip(Arc<Clip>),
+    /// Nothing that may be shared.
+    Nothing,
+}
+
+/// The newest offer made to one peer: all it may fetch (I7).
+struct Offer {
+    clip: Arc<Clip>,
+    /// The session it went out under.
     session: u32,
-    /// Its unguessable id.
-    id: u64,
-    /// `(wire format id, byte size)` pairs it advertised.
-    formats: Vec<(u8, u64)>,
 }
 
-/// The session peer's offer placed on the local clipboard.
-struct AppliedOffer {
-    /// Who offered it.
+/// A read running on the worker.
+struct Reading {
+    /// Who the copy goes to.
+    audience: BTreeSet<DeviceId>,
+    /// The clipboard changed again since the read was asked for.
+    again: bool,
+    /// A peer's copy took the clipboard over since then.
+    overtaken: bool,
+}
+
+/// A peer's copy on its way here.
+struct Incoming {
     peer: DeviceId,
-    /// The session it was offered under — a new leg to the same peer
-    /// makes this offer's fetches unanswerable too.
-    session: u32,
-    /// Its id — fetches name it.
     id: u64,
-    /// `(wire format id, byte size)` pairs it advertised; renders for
-    /// formats outside this set fail without a fetch.
-    formats: Vec<(u8, u64)>,
-    /// The clipboard sequence our apply write got. A session-start
-    /// offer that reads this seq back is the peer's own content coming
-    /// home — an echo, not a copy — and must not be offered back.
-    seq: u64,
-    /// The inlined text payload, kept so a deferred `Text` render
-    /// answers locally without a fetch.
-    text: Option<Vec<u8>>,
-    /// Payloads already fetched, by wire format id — renders answer
-    /// from here and the materialising write carries them.
-    cache: HashMap<u8, Vec<u8>>,
-    /// Wire format ids still being prefetched.
-    pending: Vec<u8>,
-    /// The deferred write's render pump; `None` after an immediate
-    /// write (a text-only offer, or once materialised). Dropping it
-    /// ends the pump.
-    _pump: Option<net::RenderPump>,
-}
-
-/// A `ClipboardFetch` we sent, waiting for the peer's channel answer.
-struct FetchWait {
-    /// Render asks parked on these bytes — none for a prefetch nobody
-    /// has pasted yet.
-    asks: Vec<yoink_platform::clipboard::RenderRequest>,
-    /// When the fetch gives up (engine clock ms).
+    /// The offered formats we carry, with what has arrived so far.
+    formats: Vec<(ClipboardFormat, Option<Vec<u8>>)>,
+    /// Wire ids of the fetches still out.
+    waiting: BTreeSet<u8>,
+    /// When the fetches give up (engine clock ms).
     deadline_ms: u64,
+    /// We cleared the clipboard for it: a user's copy since then wins.
+    claimed: bool,
+    /// Our own cursor was over there, so the copy travels on with it.
+    picked_up: bool,
+}
+
+/// When we last had a session with a peer (engine clock ms).
+#[derive(Default)]
+struct Contact {
+    /// Our cursor was there.
+    out_ms: Option<u64>,
+    /// Its cursor was here.
+    inside_ms: Option<u64>,
+    /// The tag its build expects on an offer.
+    session: u32,
+}
+
+impl Contact {
+    /// Whether there was a session either way at most `span` ago.
+    fn within(&self, span: u64, now: u64) -> bool {
+        within(self.out_ms.max(self.inside_ms), span, now)
+    }
+}
+
+/// Whether `at` lies at most `span` before `now`.
+fn within(at: Option<u64>, span: u64, now: u64) -> bool {
+    at.is_some_and(|at| now.saturating_sub(at) <= span)
+}
+
+/// The live sessions with peers we share the clipboard with, each with
+/// its tag.
+#[derive(Default)]
+struct Legs {
+    /// The PC our cursor is on.
+    out: Option<(DeviceId, u32)>,
+    /// The PCs whose cursors are here.
+    inside: Vec<(DeviceId, u32)>,
+}
+
+/// A finished read, reported back to the engine.
+pub(super) struct ReadDone {
+    /// The snapshot and, when it only repeats a copy we know, that copy.
+    result: Result<(ClipboardSnapshot, Option<Arc<Clip>>), ClipboardError>,
+}
+
+/// A finished write of a peer's copy, reported back to the engine.
+pub(super) struct WriteDone {
+    clip: Arc<Clip>,
+    /// See [`Incoming::picked_up`].
+    picked_up: bool,
+    /// The sequence number the clipboard settled at.
+    result: Result<u64, ClipboardError>,
 }
 
 /// Clipboard sharing state: the worker owning the platform clipboard
-/// plus the session-scoped book-keeping.
+/// plus the book-keeping.
 #[derive(Default)]
 pub(super) struct ClipboardSync {
     /// The platform clipboard's worker; `None` shares nothing.
     pub(super) worker: Option<ClipWorker>,
-    /// A `read` for an offer is on the worker.
-    reading: bool,
-    /// A newer change landed while `reading`: re-read for this peer
-    /// once the in-flight result returns (it may be stale).
-    read_again: Option<(DeviceId, u32)>,
-    /// The peer+session tag we currently sync with — recomputed by
-    /// `reconcile`, which also spots it changing (leg end, floor loss,
-    /// link down).
-    peer: Option<(DeviceId, u32)>,
-    /// Our live offer to `peer`.
-    live: Option<LiveOffer>,
-    /// `peer`'s offer applied locally.
-    applied: Option<AppliedOffer>,
-    /// An applied offer whose session ended while its prefetch was
-    /// still in flight: it finishes and materialises anyway, so a copy
-    /// carried home outlives the leg it arrived on.
-    settling: Option<AppliedOffer>,
-    /// The newest offer id queued for apply — a materialising write
-    /// for anything older would clobber it.
-    latest_offer: Option<u64>,
-    /// `(offer_id, format)` → the fetch in flight and its parked asks.
-    outstanding: HashMap<(u64, u8), FetchWait>,
+    /// What the clipboard holds.
+    holding: Holding,
+    /// The clipboard's sequence number when `holding` was last known.
+    seq: u64,
+    /// The newest change that was not ours.
+    changed_seq: u64,
+    /// The copy last read or received here, and when.
+    latest: Option<(Arc<Clip>, u64)>,
+    /// The read on the worker.
+    reading: Option<Reading>,
+    /// The newest offer to each peer.
+    offers: HashMap<DeviceId, Offer>,
+    /// The peer's copy being fetched.
+    incoming: Option<Incoming>,
+    /// Peers we have had sessions with lately.
+    contacts: HashMap<DeviceId, Contact>,
+    /// The leg the clipboard was last carried on.
+    carried: Option<(DeviceId, u32)>,
+    /// Ids of copies made here: one that comes back is old news.
+    own_ids: VecDeque<u64>,
 }
 
+/// Who shares, and the clock.
 impl Engine {
-    /// The clipboard worker, or `None` (no input stack, or the backend
-    /// failed to start — sharing is simply off).
-    fn clipboard(&self) -> Option<&ClipWorker> {
-        self.clipboard_sync.worker.as_ref()
+    /// Whether the clipboard is shared with `peer`: switched on here,
+    /// not paused, allowed for that device (default on, spec 4.6) and
+    /// supported by its build.
+    fn shares_clipboard_with(&self, peer: DeviceId) -> bool {
+        self.settings.clipboard_sharing
+            && !self.settings.sharing_paused
+            && self
+                .settings
+                .per_device
+                .get(&peer.to_hex())
+                .is_none_or(|perms| perms.allow_clipboard)
+            && self
+                .sessions
+                .get(&peer)
+                .is_some_and(|s| s.capabilities.contains(Capabilities::CLIPBOARD))
     }
 
-    /// The peer's `allow_clipboard` setting (default on, spec 4.6).
-    fn allows_clipboard(&self, peer: DeviceId) -> bool {
-        self.settings
-            .per_device
-            .get(&peer.to_hex())
-            .map(|perms| perms.allow_clipboard)
-            .unwrap_or(true)
-    }
-
-    /// Who the clipboard syncs with: the `Remote` target while we
-    /// control, else the floor-holding controller while controlled
-    /// (A3 — at most one peer). Gated on an established session whose
-    /// negotiated caps carry CLIPBOARD, the peer's toggle and
-    /// `sharing_paused`.
-    fn clipboard_peer(&self) -> Option<(DeviceId, u32)> {
-        let control = self.control.as_ref()?;
-        let (peer, session) = match control.phase() {
+    /// The sessions the clipboard follows right now.
+    fn clipboard_legs(&self) -> Legs {
+        let Some(control) = &self.control else {
+            return Legs::default();
+        };
+        let out = match control.phase() {
             ControlPhase::Remote {
                 target, session, ..
-            } => (target, session),
-            _ => {
-                // The floor holder while controlled — or the only
-                // in-leg when our own input holds the floor: a copy
-                // made with our own hands belongs to the session just
-                // as much (alpha build 16: a local copy on the target
-                // never reached the controller).
-                let holder = control.floor_holder().or_else(|| {
-                    let legs = control.in_leg_peers();
-                    (legs.len() == 1).then(|| legs[0])
-                })?;
-                (holder, control.in_leg_session(holder)?)
-            }
+            } => Some((target, session)),
+            _ => None,
         };
-        // Sharing is on by default; a PC that switched it off neither
-        // offers nor applies — sharing needs it on at both ends.
-        if !self.settings.clipboard_sharing {
-            return None;
-        }
-        if self.settings.sharing_paused || !self.allows_clipboard(peer) {
-            return None;
-        }
-        let session_row = self.sessions.get(&peer)?;
-        if !session_row.capabilities.contains(Capabilities::CLIPBOARD) {
-            return None;
-        }
-        Some((peer, session))
-    }
-
-    /// Recomputes the sync peer (leg end, floor change, link down,
-    /// toggle flip, pause): on a change the old peer's live offer is
-    /// revoked, the applied write's parked asks fail, and fetches for
-    /// the torn-down peer answer `Gone`. Driven by the control tick so
-    /// no transition can be missed.
-    fn reconcile_clipboard(&mut self) {
-        let now = self.clipboard_peer();
-        // `peer` alone can miss a leg that both started and ended
-        // between two ticks — a transition too short to ever have
-        // been observed. The pieces are checked on their own instead:
-        // a live offer or applied write whose peer+session no longer
-        // matches the current sync peer is stale however briefly it
-        // lived.
-        let live_stale = self
-            .clipboard_sync
-            .live
-            .as_ref()
-            .is_some_and(|live| Some((live.peer, live.session)) != now);
-        let applied_stale = self
-            .clipboard_sync
-            .applied
-            .as_ref()
-            .is_some_and(|applied| Some((applied.peer, applied.session)) != now);
-        if self.clipboard_sync.peer == now && !live_stale && !applied_stale {
-            return;
-        }
-        if live_stale && let Some(live) = self.clipboard_sync.live.take() {
-            self.send_control(
-                live.peer,
-                ControlMessage::ClipboardRevoke { offer_id: live.id },
-            );
-        }
-        if applied_stale {
-            self.expire_applied();
-        }
-        self.clipboard_sync.peer = now;
-        // The cursor carries its owner's clipboard: only the
-        // controlling side offers on a peer transition — what was
-        // copied before crossing is part of what the user carries
-        // (A3). The controlled side must not: its grant goes out
-        // before the controller knows the session started, so its
-        // carry-over would always land first, apply on the
-        // controller, and get the controller's own offer echo-skipped
-        // — the target's clipboard would win every session and the
-        // controller's contents would never ride across (alpha build
-        // 15: "pc1's copy into pc2 wasn't working").
-        if let Some((peer, session)) = now
-            && self
-                .control
-                .as_ref()
-                .is_some_and(|c| matches!(c.phase(), ControlPhase::Remote { .. }))
-        {
-            self.offer_current(peer, session);
+        Legs {
+            out: out.filter(|(peer, _)| self.shares_clipboard_with(*peer)),
+            inside: control
+                .in_leg_peers()
+                .into_iter()
+                .filter(|peer| self.shares_clipboard_with(*peer))
+                .filter_map(|peer| Some((peer, control.in_leg_session(peer)?)))
+                .collect(),
         }
     }
 
-    /// A local clipboard change: offer it to the session peer unless it
-    /// is our own applied write (echo), privacy-flagged, gated, or
-    /// carrying nothing we can express.
-    pub(super) fn on_clipboard_change(
-        &mut self,
-        change: yoink_platform::clipboard::ClipboardChange,
-    ) {
-        // Echo suppression: a write we performed (applying the peer's
-        // offer, or a stale ticket's render) is never offered back.
-        if change.ours {
-            return;
-        }
-        let Some((peer, session)) = self.clipboard_peer() else {
-            return;
-        };
-        self.offer_current(peer, session);
-    }
-
-    /// Offers the local clipboard's current contents to `peer` under
-    /// `session`: the shared body of a change-driven offer and the
-    /// session-start "carry it with you" offer. Privacy-flagged,
-    /// over-cap or empty contents are never offered.
-    fn offer_current(&mut self, peer: DeviceId, session: u32) {
-        let Some(worker) = self.clipboard() else {
-            return;
-        };
-        if self.clipboard_sync.reading {
-            self.clipboard_sync.read_again = Some((peer, session));
-            return;
-        }
-        let net = self.net_tx.clone();
-        worker.run(move |clip| {
-            let result = clip.read();
-            let _ = net.blocking_send(net::NetEvent::ClipboardRead {
-                peer,
-                session,
-                result,
-            });
-        });
-        self.clipboard_sync.reading = true;
-    }
-
-    /// The worker's `read` for [`Engine::offer_current`] returned: offer
-    /// it if the session it was read for is still the sync peer and no
-    /// newer change superseded it.
-    pub(super) fn on_clipboard_read(
-        &mut self,
-        peer: DeviceId,
-        session: u32,
-        result: Result<ClipboardOffer, ClipboardError>,
-    ) {
-        self.clipboard_sync.reading = false;
-        if let Some((peer, session)) = self.clipboard_sync.read_again.take() {
-            self.offer_current(peer, session);
-            return;
-        }
-        if self.clipboard_peer() != Some((peer, session)) {
-            return;
-        }
-        let mut read = match result {
-            Ok(read) => read,
-            // Our own write (or an unrecognised copy) holds the
-            // clipboard: nothing to offer, nothing wrong.
-            Err(ClipboardError::Empty) => return,
-            Err(e) => {
-                tracing::info!(error = %e, "clipboard read failed; nothing offered");
-                return;
-            }
-        };
-        // The clipboard still holds exactly what `peer` offered and we
-        // applied — a transition (or delayed event) trying to hand it
-        // straight back is an echo, not a copy.
-        if self.clipboard_sync.applied.as_ref().is_some_and(|applied| {
-            applied.peer == peer && applied.session == session && applied.seq == read.seq
-        }) {
-            return;
-        }
-        // Privacy flags (password managers): never synced (phase-4).
-        if read.excluded {
-            tracing::info!("clipboard copy marked private by its app; not offered");
-            return;
-        }
-        // The share cap (P4-T5): a copy advertising more than the
-        // setting — or the wire's hard bound, whichever is smaller —
-        // is never offered; the user hears it once per burst.
-        let cap = self
-            .settings
+    /// The most one copy may hold: the setting, or the wire's hard bound
+    /// when that is smaller.
+    fn clipboard_cap(&self) -> u64 {
+        self.settings
             .clipboard_max_bytes
-            .min(yoink_proto::CLIPBOARD_FETCH_MAX as u64);
-        let total = |formats: &[(ClipboardFormat, u64)]| -> u64 {
-            formats.iter().map(|(_, size)| size).sum()
-        };
-        // A screenshot's bitmap is several times its PNG: over the cap,
-        // the PNG alone still carries the picture.
-        if total(&read.formats) > cap
-            && read.formats.iter().any(|(f, _)| *f == ClipboardFormat::Png)
-        {
-            read.formats.retain(|(f, _)| *f != ClipboardFormat::Image);
-        }
-        if total(&read.formats) > cap {
-            tracing::info!(
-                bytes = total(&read.formats),
-                cap,
-                "clipboard copy over the share limit; not offered"
-            );
-            let peer_name = self
-                .control_owned()
-                .names
-                .get(&peer)
-                .cloned()
-                .unwrap_or_else(|| peer.to_hex());
-            self.raise(Notice::ClipboardTooLarge { peer_name, cap });
-            return;
-        }
-        let formats: Vec<(u8, u64)> = read
-            .formats
-            .iter()
-            .map(|(format, size)| (format.wire_id(), *size))
-            .collect();
-        if formats.is_empty() {
-            return;
-        }
-        let offer_id = rand::random();
-        let text = read.text.clone().map(ClipboardText);
-        self.send_control(
-            peer,
-            ControlMessage::ClipboardOffer {
-                offer_id,
-                session,
-                formats: formats.clone(),
-                text,
-            },
-        );
-        tracing::info!(peer = %peer.short_hex(), formats = ?formats, "clipboard offer sent");
-        self.clipboard_sync.live = Some(LiveOffer {
-            peer,
-            session,
-            id: offer_id,
-            formats: formats.clone(),
-        });
-        self.record_share(ShareDirection::Out, peer, &formats);
+            .min(CLIPBOARD_FETCH_MAX as u64)
     }
 
-    /// A `ClipboardOffer`/`Revoke`/`Fetch`/`Gone` on the control stream.
-    pub(super) fn on_clipboard_wire(&mut self, peer: DeviceId, msg: ControlMessage) {
-        match msg {
-            ControlMessage::ClipboardOffer {
-                offer_id,
-                session,
-                formats,
-                text,
-            } => self.on_offer(peer, offer_id, session, formats, text),
-            ControlMessage::ClipboardRevoke { offer_id } => {
-                if self
-                    .clipboard_sync
-                    .applied
-                    .as_ref()
-                    .is_some_and(|a| a.id == offer_id)
-                {
-                    self.expire_applied();
-                }
-            }
-            ControlMessage::ClipboardFetch { offer_id, format } => {
-                self.serve_fetch(peer, offer_id, format);
-            }
-            ControlMessage::ClipboardGone { offer_id } => {
-                let dead: Vec<u8> = self
-                    .clipboard_sync
-                    .outstanding
-                    .keys()
-                    .filter(|(id, _)| *id == offer_id)
-                    .map(|(_, format)| *format)
-                    .collect();
-                for format in dead {
-                    self.fetch_result(offer_id, format, None);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Applies a peer's offer: inline text writes at once; otherwise a
-    /// deferred write advertises the formats and pastes fetch. Replaces
-    /// the previously applied offer (latest-wins).
-    fn on_offer(
-        &mut self,
-        peer: DeviceId,
-        offer_id: u64,
-        session: u32,
-        formats: Vec<(u8, u64)>,
-        text: Option<ClipboardText>,
-    ) {
-        // Only the current sync peer, only its live session's tag.
-        if self.clipboard_peer() != Some((peer, session)) {
-            tracing::info!(
-                peer = %peer.short_hex(),
-                session,
-                "clipboard offer dropped: no live session with the offerer"
-            );
-            return;
-        }
-        let local: Vec<ClipboardFormat> = formats
-            .iter()
-            .filter_map(|(id, _)| ClipboardFormat::from_wire_id(*id))
-            .collect();
-        if local.is_empty() {
-            return;
-        }
-        let text = text.map(|t| t.0);
-        let Some(worker) = self.clipboard() else {
-            tracing::info!("clipboard offer dropped: no clipboard backend");
-            return;
-        };
-        // A text-only offer writes its payload at once — no deferred
-        // formats to render. Either write runs on the worker; the
-        // bookkeeping finishes in `on_clipboard_applied`.
-        let immediate = (local == [ClipboardFormat::Text])
-            .then(|| text.clone())
-            .flatten();
-        let net = self.net_tx.clone();
-        worker.run(move |clip| {
-            let result = match immediate {
-                Some(body) => clip
-                    .write(ClipboardWrite {
-                        formats: vec![(ClipboardFormat::Text, body.into_bytes())],
-                    })
-                    .map(AppliedWrite::Immediate),
-                None => clip
-                    .write_deferred(local)
-                    .map(|(ticket, seq)| AppliedWrite::Deferred(ticket, seq)),
-            };
-            let _ = net.blocking_send(net::NetEvent::ClipboardApplied(Box::new(ApplyDone {
-                peer,
-                session,
-                offer_id,
-                formats,
-                text,
-                result,
-            })));
-        });
-        self.clipboard_sync.latest_offer = Some(offer_id);
-    }
-
-    /// An apply write finished on the worker: the applied offer takes
-    /// over (latest-wins) — unless its session ended meanwhile, when a
-    /// deferred write nobody can serve is settled at once.
-    pub(super) fn on_clipboard_applied(&mut self, done: ApplyDone) {
-        let ApplyDone {
-            peer,
-            session,
-            offer_id,
-            formats,
-            text,
-            result,
-        } = done;
-        let written = match result {
-            Ok(written) => written,
-            Err(e) => {
-                tracing::warn!(error = %e, "clipboard apply failed");
-                return;
-            }
-        };
-        let live = self.clipboard_peer() == Some((peer, session));
-        match written {
-            // Real bytes survive the peer; only a live session records
-            // the apply.
-            AppliedWrite::Immediate(_) if !live => {}
-            AppliedWrite::Immediate(seq) => {
-                self.drop_applied();
-                self.clipboard_sync.applied = Some(AppliedOffer {
-                    peer,
-                    session,
-                    id: offer_id,
-                    formats,
-                    seq,
-                    text: None,
-                    cache: HashMap::new(),
-                    pending: Vec::new(),
-                    _pump: None,
-                });
-                tracing::info!(peer = %peer.short_hex(), "clipboard offer applied (text)");
-                self.record_share(ShareDirection::In, peer, &self.applied_formats());
-            }
-            AppliedWrite::Deferred(..) if !live => self.settle(text.map(String::into_bytes)),
-            AppliedWrite::Deferred(ticket, seq) => {
-                self.drop_applied();
-                let pump = net::spawn_render_pump(ticket, self.net_tx.clone());
-                let text = text.map(String::into_bytes);
-                // Everything the inline text does not already cover is
-                // fetched now, not at paste time: the bytes then land
-                // as a real write that outlives the session — copy,
-                // cross home, paste (alpha build 19: images never
-                // pasted because the leg ended first and its deferred
-                // promise was cleared).
-                let pending: Vec<u8> = formats
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .filter(|id| !(*id == ClipboardFormat::Text.wire_id() && text.is_some()))
-                    .collect();
-                self.clipboard_sync.applied = Some(AppliedOffer {
-                    peer,
-                    session,
-                    id: offer_id,
-                    formats: formats.clone(),
-                    seq,
-                    text,
-                    cache: HashMap::new(),
-                    pending: pending.clone(),
-                    _pump: Some(pump),
-                });
-                tracing::info!(
-                    peer = %peer.short_hex(),
-                    formats = ?formats,
-                    "clipboard offer applied (deferred); prefetching"
-                );
-                self.record_share(ShareDirection::In, peer, &formats);
-                let deadline = self.clock.now_ms() + FETCH_TIMEOUT_MS;
-                for format in pending {
-                    self.send_control(peer, ControlMessage::ClipboardFetch { offer_id, format });
-                    self.clipboard_sync.outstanding.insert(
-                        (offer_id, format),
-                        FetchWait {
-                            asks: Vec::new(),
-                            deadline_ms: deadline,
-                        },
-                    );
-                }
-            }
-        }
-    }
-
-    /// `applied`'s formats for the activity record — kept a helper so
-    /// the borrow ends before `record_share` mutates.
-    fn applied_formats(&self) -> Vec<(u8, u64)> {
-        self.clipboard_sync
-            .applied
-            .as_ref()
-            .map(|a| a.formats.clone())
-            .unwrap_or_default()
-    }
-
-    /// Clears the applied offer: the pump ends, its fetches and parked
-    /// asks fail. A settling offer's fetches are left alone.
-    fn drop_applied(&mut self) {
-        if let Some(applied) = self.clipboard_sync.applied.take() {
-            self.fail_fetches(applied.id);
-        }
-    }
-
-    /// Resolves every fetch of `offer_id` `None` and forgets it.
-    fn fail_fetches(&mut self, offer_id: u64) {
-        let dead: Vec<(u64, u8)> = self
-            .clipboard_sync
-            .outstanding
-            .keys()
-            .filter(|(id, _)| *id == offer_id)
-            .copied()
-            .collect();
-        for key in dead {
-            if let Some(wait) = self.clipboard_sync.outstanding.remove(&key) {
-                for ask in wait.asks {
-                    ask.reply(None);
-                }
-            }
-        }
-    }
-
-    /// The applied offer's session is over (phase-4 render-or-clear).
-    /// Real bytes survive. A prefetch still in flight keeps running in
-    /// the `settling` slot and materialises when it lands. Otherwise
-    /// the deferred write cannot be served any more: it is rendered
-    /// from the cached inline text and fetched bytes when there are
-    /// any, and cleared outright otherwise — no later paste may hang
-    /// for the platform's render timeout.
-    fn expire_applied(&mut self) {
-        let Some(applied) = self.clipboard_sync.applied.take() else {
-            return;
-        };
-        if applied._pump.is_none() {
-            self.fail_fetches(applied.id);
-            return;
-        }
-        if !applied.pending.is_empty() {
-            if let Some(old) = self.clipboard_sync.settling.take() {
-                self.fail_fetches(old.id);
-            }
-            self.clipboard_sync.settling = Some(applied);
-            return;
-        }
-        self.fail_fetches(applied.id);
-        self.materialize(applied);
-    }
-
-    /// Writes `offer`'s inline text and fetched payloads as one real
-    /// write — unless a newer offer is queued or applied, which must
-    /// not be clobbered. With nothing to write the clipboard is
-    /// cleared (an unservable promise must not linger). Returns the
-    /// offer, now without its pump, when the write was queued.
-    fn materialize(&mut self, mut offer: AppliedOffer) -> Option<AppliedOffer> {
-        if self.clipboard_sync.latest_offer != Some(offer.id) {
-            return None;
-        }
-        let mut formats: Vec<(ClipboardFormat, Vec<u8>)> = offer
-            .text
-            .clone()
-            .map(|text| vec![(ClipboardFormat::Text, text)])
-            .unwrap_or_default();
-        for (id, bytes) in &offer.cache {
-            if let Some(format) = ClipboardFormat::from_wire_id(*id)
-                && !(format == ClipboardFormat::Text && offer.text.is_some())
-            {
-                formats.push((format, bytes.clone()));
-            }
-        }
-        tracing::info!(
-            formats = formats.len(),
-            "clipboard offer materialised as a real write"
-        );
-        let worker = self.clipboard()?;
-        worker.run(move |clip| {
-            if let Err(e) = clip.write(ClipboardWrite { formats }) {
-                tracing::warn!(error = %e, "clipboard materialising write failed");
-            }
-        });
-        offer._pump = None;
-        Some(offer)
-    }
-
-    /// Replaces an unservable deferred write: the cached inline text
-    /// when there is one, an empty clipboard otherwise.
-    fn settle(&self, text: Option<Vec<u8>>) {
-        if let Some(worker) = self.clipboard() {
-            let formats = text
-                .map(|text| vec![(ClipboardFormat::Text, text)])
-                .unwrap_or_default();
-            worker.run(move |clip| {
-                let _ = clip.write(ClipboardWrite { formats });
-            });
-        }
-    }
-
-    /// Answers a peer's `ClipboardFetch`: only for the live offer and
-    /// only an advertised format (I7) — the payload rides a
-    /// `clipboard` channel back to the fetcher.
-    fn serve_fetch(&mut self, peer: DeviceId, offer_id: u64, format: u8) {
-        let live = self.clipboard_sync.live.as_ref();
-        let serve = live.is_some_and(|live| {
-            live.peer == peer
-                && live.id == offer_id
-                && live.formats.iter().any(|(id, _)| *id == format)
-                && self.clipboard_peer() == Some((peer, live.session))
-        });
-        tracing::info!(peer = %peer.short_hex(), format, served = serve, "clipboard fetch asked");
-        let Some(fmt) = ClipboardFormat::from_wire_id(format) else {
-            self.send_control(peer, ControlMessage::ClipboardGone { offer_id });
-            return;
-        };
-        if !serve {
-            self.send_control(peer, ControlMessage::ClipboardGone { offer_id });
-            return;
-        }
-        let (Some(worker), Some(conn), Some(hello)) = (
-            self.clipboard(),
-            self.links.get(&peer).cloned(),
-            self.local_hello(),
-        ) else {
-            return;
-        };
-        // The bytes are read on the worker (a screenshot is MiBs), then
-        // the answer channel opens from the runtime.
-        let runtime = tokio::runtime::Handle::current();
-        worker.run(move |clip| {
-            let payload = match clip.read_format(fmt) {
-                Ok(bytes) => Some(bytes),
-                Err(e) => {
-                    tracing::warn!(error = %e, format = ?fmt, "clipboard fetch: local read failed");
-                    None
-                }
-            };
-            runtime.spawn(net::clipboard_opener(
-                conn, hello, offer_id, format, payload,
-            ));
-        });
-    }
-
-    /// A paste of a deferred format asked for its bytes: fetched bytes
-    /// and inline `Text` answer at once; a format still prefetching
-    /// parks the ask on that fetch; anything else fetches from the
-    /// offering peer, parked until the answer or [`FETCH_TIMEOUT_MS`].
-    pub(super) fn on_clipboard_render(&mut self, ask: yoink_platform::clipboard::RenderRequest) {
-        let format = ask.format;
-        let wire = format.wire_id();
-        let sync = &mut self.clipboard_sync;
-        // The pump of a settling offer still feeds asks here.
-        let Some(offer) = sync.applied.as_ref().or(sync.settling.as_ref()) else {
-            tracing::info!(format = ?format, "clipboard render declined: no applied offer");
-            ask.reply(None);
-            return;
-        };
-        if !offer.formats.iter().any(|(id, _)| *id == wire) {
-            tracing::info!(format = ?format, "clipboard render declined: format not advertised");
-            ask.reply(None);
-            return;
-        }
-        if let Some(bytes) = offer.cache.get(&wire) {
-            ask.reply(Some(bytes.clone()));
-            return;
-        }
-        if format == ClipboardFormat::Text
-            && let Some(text) = &offer.text
-        {
-            ask.reply(Some(text.clone()));
-            return;
-        }
-        let (peer, offer_id, live) = (
-            offer.peer,
-            offer.id,
-            sync.applied.as_ref().is_some_and(|a| a.id == offer.id),
-        );
-        if let Some(wait) = sync.outstanding.get_mut(&(offer_id, wire)) {
-            wait.asks.push(ask);
-            return;
-        }
-        if !live {
-            ask.reply(None);
-            return;
-        }
-        tracing::info!(
-            peer = %peer.short_hex(),
-            format = ?format,
-            "clipboard render: fetching from the offerer"
-        );
-        self.send_control(
-            peer,
-            ControlMessage::ClipboardFetch {
-                offer_id,
-                format: wire,
-            },
-        );
-        let deadline = self.clock.now_ms() + FETCH_TIMEOUT_MS;
-        self.clipboard_sync.outstanding.insert(
-            (offer_id, wire),
-            FetchWait {
-                asks: vec![ask],
-                deadline_ms: deadline,
-            },
-        );
-    }
-
-    /// The offerer's fetch channel answered (or failed to).
-    pub(super) fn on_clipboard_fetch_done(
-        &mut self,
-        peer: DeviceId,
-        offer_id: u64,
-        format: u8,
-        result: Option<Vec<u8>>,
-    ) {
-        let sync = &self.clipboard_sync;
-        let ours = [sync.applied.as_ref(), sync.settling.as_ref()]
-            .into_iter()
-            .flatten()
-            .any(|offer| offer.id == offer_id && offer.peer == peer);
-        if ours {
-            self.fetch_result(offer_id, format, result);
-        }
-    }
-
-    /// One fetch of `offer_id` finished (`None`: failed, gone or timed
-    /// out): parked asks get the answer, the bytes join the offer's
-    /// cache, and once nothing is pending the offer materialises as a
-    /// real write.
-    fn fetch_result(&mut self, offer_id: u64, format: u8, result: Option<Vec<u8>>) {
-        let Some(wait) = self.clipboard_sync.outstanding.remove(&(offer_id, format)) else {
-            return;
-        };
-        match &result {
-            Some(bytes) => tracing::info!(format, bytes = bytes.len(), "clipboard fetch landed"),
-            None => tracing::info!(format, "clipboard fetch came back empty"),
-        }
-        for ask in wait.asks {
-            ask.reply(result.clone());
-        }
-        let sync = &mut self.clipboard_sync;
-        let (offer, settling) = match (&mut sync.applied, &mut sync.settling) {
-            (Some(a), _) if a.id == offer_id => (a, false),
-            (_, Some(s)) if s.id == offer_id => (s, true),
-            _ => return,
-        };
-        offer.pending.retain(|f| *f != format);
-        if let Some(bytes) = result {
-            offer.cache.insert(format, bytes);
-        }
-        if !offer.pending.is_empty() {
-            return;
-        }
-        let taken = if settling {
-            sync.settling.take()
-        } else {
-            sync.applied.take()
-        };
-        let Some(taken) = taken else {
-            return;
-        };
-        let has_bytes = !taken.cache.is_empty();
-        if settling {
-            self.materialize(taken);
-            return;
-        }
-        // Live: materialise once something real arrived; with nothing
-        // fetched the deferred promise stays for paste-time retries.
-        if has_bytes {
-            let back = match self.materialize(taken) {
-                Some(done) => done,
-                None => return,
-            };
-            self.clipboard_sync.applied = Some(back);
-        } else {
-            self.clipboard_sync.applied = Some(taken);
-        }
-    }
-
-    /// The control tick's clipboard work: recompute the sync peer, then
-    /// fail fetches that outlived [`FETCH_TIMEOUT_MS`].
+    /// The clipboard's share of the control tick, also run whenever the
+    /// control state changes: carries the clipboard along on a crossing
+    /// and drops what has run out of time.
     pub(super) fn clipboard_tick(&mut self) {
-        self.reconcile_clipboard();
         let now = self.clock.now_ms();
-        let due: Vec<(u64, u8)> = self
-            .clipboard_sync
-            .outstanding
-            .iter()
-            .filter(|(_, wait)| wait.deadline_ms <= now)
-            .map(|(key, _)| *key)
-            .collect();
-        for (offer_id, format) in due {
-            tracing::info!(format, "clipboard fetch timed out");
-            self.fetch_result(offer_id, format, None);
+        let legs = self.clipboard_legs();
+        let sync = &mut self.clipboard_sync;
+        if let Some((peer, session)) = legs.out {
+            let contact = sync.contacts.entry(peer).or_default();
+            contact.out_ms = Some(now);
+            contact.session = session;
         }
+        // Second, so that its tag stays: while both cursors have
+        // crossed, builds before 22 only take offers under their own.
+        for (peer, session) in legs.inside {
+            let contact = sync.contacts.entry(peer).or_default();
+            contact.inside_ms = Some(now);
+            contact.session = session;
+        }
+        sync.contacts.retain(|_, c| c.within(SERVE_AFTER_MS, now));
+        if sync.carried != legs.out {
+            sync.carried = legs.out;
+            if let Some((peer, _)) = legs.out {
+                self.carry_clipboard_to(peer);
+            }
+        }
+        self.drop_stale_offers();
+        let incoming = self.clipboard_sync.incoming.as_ref();
+        if let Some((peer, late)) = incoming.map(|i| (i.peer, i.deadline_ms <= now))
+            && (late || !self.shares_clipboard_with(peer))
+        {
+            tracing::info!(peer = %peer.short_hex(), late, "clipboard fetch gave up");
+            self.finish_incoming();
+        }
+    }
+
+    /// Takes back every offer whose peer had no session for a while or
+    /// is no longer shared with.
+    fn drop_stale_offers(&mut self) {
+        let sync = &self.clipboard_sync;
+        let stale: Vec<DeviceId> = sync
+            .offers
+            .keys()
+            .copied()
+            .filter(|peer| !sync.contacts.contains_key(peer) || !self.shares_clipboard_with(*peer))
+            .collect();
+        for peer in stale {
+            if let Some(offer) = self.clipboard_sync.offers.remove(&peer) {
+                let offer_id = offer.clip.id;
+                self.send_control(peer, ControlMessage::ClipboardRevoke { offer_id });
+            }
+        }
+    }
+
+    /// A limit changed: what was too large may fit now.
+    pub(super) fn clipboard_limit_changed(&mut self) {
+        if matches!(self.clipboard_sync.holding, Holding::Nothing) {
+            self.clipboard_sync.holding = Holding::Unread;
+        }
+    }
+
+    /// `peer`'s display name for a notice.
+    fn clipboard_peer_name(&self, peer: DeviceId) -> String {
+        self.member_name(peer).unwrap_or_else(|| peer.to_hex())
     }
 
     /// Records one share in the activity feed (I6: ids and sizes only).
@@ -955,5 +410,469 @@ impl Engine {
         );
         self.view.activity.truncate(MAX_ACTIVITY);
         self.dirty = true;
+    }
+}
+
+/// Out: copies made here, and those carried along.
+impl Engine {
+    /// The clipboard changed. A copy by the user goes to every session
+    /// peer, and to one whose cursor has only just left.
+    pub(super) fn on_clipboard_change(&mut self, change: ClipboardChange) {
+        let sync = &mut self.clipboard_sync;
+        // At or below `seq`: a read has already seen this content, or a
+        // write of ours has replaced it.
+        if change.ours || change.seq <= sync.seq {
+            return;
+        }
+        sync.changed_seq = sync.changed_seq.max(change.seq);
+        sync.holding = Holding::Unread;
+        if let Some(reading) = &mut sync.reading {
+            reading.again = true;
+        }
+        let now = self.clock.now_ms();
+        let legs = self.clipboard_legs();
+        let live = legs.inside.iter().chain(&legs.out).map(|(peer, _)| *peer);
+        let late = self
+            .clipboard_sync
+            .contacts
+            .iter()
+            .filter(|(_, contact)| within(contact.inside_ms, LATE_COPY_MS, now))
+            .map(|(peer, _)| *peer);
+        let audience: BTreeSet<DeviceId> = live.chain(late).collect();
+        if !audience.is_empty() {
+            self.read_clipboard(audience, SETTLE);
+        }
+    }
+
+    /// Our cursor arrived on `peer`: this PC's clipboard comes along.
+    /// Only the arriving side offers. If the visited PC did too, both
+    /// clipboards would swap and the visitor would lose what it carried
+    /// (alpha build 15).
+    fn carry_clipboard_to(&mut self, peer: DeviceId) {
+        match &self.clipboard_sync.holding {
+            Holding::Unread => self.read_clipboard(BTreeSet::from([peer]), Duration::ZERO),
+            Holding::Clip(clip) => {
+                let clip = Arc::clone(clip);
+                self.offer_clip(&clip, peer);
+            }
+            Holding::Nothing => {}
+        }
+    }
+
+    /// Reads the clipboard on the worker, after `settle`, and offers it
+    /// to `audience`. Joins a read already running.
+    fn read_clipboard(&mut self, audience: BTreeSet<DeviceId>, settle: Duration) {
+        let (cap, now) = (self.clipboard_cap(), self.clock.now_ms());
+        let sync = &mut self.clipboard_sync;
+        if let Some(reading) = &mut sync.reading {
+            reading.audience.extend(audience);
+            return;
+        }
+        let Some(worker) = &sync.worker else {
+            return;
+        };
+        let known = sync
+            .latest
+            .as_ref()
+            .filter(|(_, at)| within(Some(*at), REWRITE_MS, now))
+            .map(|(clip, _)| Arc::clone(clip));
+        let net = self.net_tx.clone();
+        worker.run(move |clipboard| {
+            thread::sleep(settle);
+            let result = clipboard.read(cap).map(|snapshot| {
+                let known = known.filter(|clip| clip.covers(&snapshot));
+                (snapshot, known)
+            });
+            let _ = net.blocking_send(NetEvent::ClipboardRead(Box::new(ReadDone { result })));
+        });
+        sync.reading = Some(Reading {
+            audience,
+            again: false,
+            overtaken: false,
+        });
+    }
+
+    /// The worker's read returned: offers the copy, unless something
+    /// newer replaced it while it was read.
+    pub(super) fn on_clipboard_read(&mut self, done: ReadDone) {
+        let now = self.clock.now_ms();
+        let sync = &mut self.clipboard_sync;
+        let Some(reading) = sync.reading.take() else {
+            return;
+        };
+        let outdated = match &done.result {
+            Ok((snapshot, _)) => sync.changed_seq > snapshot.seq,
+            Err(_) => reading.again,
+        };
+        if outdated {
+            self.read_clipboard(reading.audience, SETTLE);
+            return;
+        }
+        if reading.overtaken {
+            return;
+        }
+        let (snapshot, known) = match done.result {
+            Ok(read) => read,
+            Err(reason) => {
+                self.clipboard_not_shared(reason, &reading.audience);
+                return;
+            }
+        };
+        let clip = known.unwrap_or_else(|| {
+            let id = rand::random();
+            sync.own_ids.push_back(id);
+            if sync.own_ids.len() > OWN_IDS {
+                sync.own_ids.pop_front();
+            }
+            Arc::new(Clip {
+                id,
+                from: None,
+                formats: snapshot.formats,
+            })
+        });
+        sync.seq = snapshot.seq;
+        sync.latest = Some((Arc::clone(&clip), now));
+        sync.holding = Holding::Clip(Arc::clone(&clip));
+        for peer in reading.audience {
+            self.offer_clip(&clip, peer);
+        }
+    }
+
+    /// The clipboard holds nothing to share, or could not be read: the
+    /// log says why, and a copy over the limit tells the user.
+    fn clipboard_not_shared(&mut self, reason: ClipboardError, audience: &BTreeSet<DeviceId>) {
+        tracing::info!(reason = %reason, "clipboard not shared");
+        // Any other reason may be gone by the next crossing.
+        if matches!(
+            reason,
+            ClipboardError::Empty | ClipboardError::Private | ClipboardError::TooLarge(_)
+        ) {
+            self.clipboard_sync.holding = Holding::Nothing;
+        }
+        if let (ClipboardError::TooLarge(_), Some(peer)) = (reason, audience.first()) {
+            let notice = Notice::ClipboardTooLarge {
+                peer_name: self.clipboard_peer_name(*peer),
+                cap: self.clipboard_cap(),
+            };
+            self.raise(notice);
+        }
+    }
+
+    /// Offers `clip` to `peer`, unless it came from there or was already
+    /// offered in this session.
+    fn offer_clip(&mut self, clip: &Arc<Clip>, peer: DeviceId) {
+        let sync = &self.clipboard_sync;
+        let session = sync.contacts.get(&peer).map_or(0, |c| c.session);
+        let last = sync.offers.get(&peer).filter(|o| o.clip.id == clip.id);
+        if clip.from == Some(peer)
+            || last.is_some_and(|o| o.session == session)
+            || !self.shares_clipboard_with(peer)
+        {
+            return;
+        }
+        let repeat = last.is_some();
+        let formats = clip.sizes();
+        let text = clip
+            .payload(ClipboardFormat::Text.wire_id())
+            .filter(|text| text.len() <= CLIPBOARD_TEXT_INLINE_MAX)
+            .and_then(|text| String::from_utf8(text.clone()).ok())
+            .map(ClipboardText);
+        self.send_control(
+            peer,
+            ControlMessage::ClipboardOffer {
+                offer_id: clip.id,
+                session,
+                formats: formats.clone(),
+                text,
+            },
+        );
+        tracing::info!(peer = %peer.short_hex(), formats = ?formats, repeat, "clipboard offer sent");
+        let clip = Arc::clone(clip);
+        self.clipboard_sync
+            .offers
+            .insert(peer, Offer { clip, session });
+        if !repeat {
+            self.record_share(ShareDirection::Out, peer, &formats);
+        }
+    }
+
+    /// Answers a peer's `ClipboardFetch` from the snapshot it was
+    /// offered, or not at all (I7). The payload rides its own channel.
+    fn serve_fetch(&mut self, peer: DeviceId, offer_id: u64, format: u8) {
+        let clip = self
+            .clipboard_sync
+            .offers
+            .get(&peer)
+            .map(|offer| Arc::clone(&offer.clip))
+            .filter(|clip| clip.id == offer_id && clip.payload(format).is_some())
+            .filter(|_| self.shares_clipboard_with(peer));
+        tracing::info!(peer = %peer.short_hex(), format, served = clip.is_some(), "clipboard fetch asked");
+        let conn = self.links.get(&peer).cloned();
+        match (clip, conn, self.local_hello()) {
+            (Some(clip), Some(conn), Some(hello)) => {
+                tokio::spawn(net::clipboard_opener(conn, hello, clip, format));
+            }
+            _ => self.send_control(peer, ControlMessage::ClipboardGone { offer_id }),
+        }
+    }
+}
+
+/// In: copies from peers.
+impl Engine {
+    /// A clipboard message on the control stream.
+    pub(super) fn on_clipboard_wire(&mut self, peer: DeviceId, msg: ControlMessage) {
+        match msg {
+            ControlMessage::ClipboardOffer {
+                offer_id,
+                formats,
+                text,
+                // Informational since ADR 0015: with both cursors
+                // crossed the two sessions carry different tags.
+                session: _,
+            } => self.on_clipboard_offer(peer, offer_id, &formats, text),
+            ControlMessage::ClipboardFetch { offer_id, format } => {
+                self.serve_fetch(peer, offer_id, format);
+            }
+            // The rest is not coming: make do with what is here.
+            ControlMessage::ClipboardRevoke { offer_id }
+            | ControlMessage::ClipboardGone { offer_id } => {
+                let incoming = self.clipboard_sync.incoming.as_ref();
+                if incoming.is_some_and(|i| i.peer == peer && i.id == offer_id) {
+                    tracing::info!(peer = %peer.short_hex(), "clipboard copy withdrawn by its peer");
+                    self.finish_incoming();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Why an offer from `peer` is not taken; `None` to take it.
+    fn refuse_clipboard_offer(
+        &self,
+        peer: DeviceId,
+        id: u64,
+        wanted: &[(ClipboardFormat, u64)],
+    ) -> Option<&'static str> {
+        let sync = &self.clipboard_sync;
+        let now = self.clock.now_ms();
+        let met = sync
+            .contacts
+            .get(&peer)
+            .is_some_and(|contact| contact.within(LATE_OFFER_MS, now));
+        let total: u64 = wanted.iter().map(|(_, size)| size).sum();
+        let here = matches!(&sync.holding, Holding::Clip(clip) if clip.id == id)
+            || sync.incoming.as_ref().is_some_and(|i| i.id == id);
+        [
+            (!self.shares_clipboard_with(peer), "sharing with it is off"),
+            (!met, "no session with it"),
+            (wanted.is_empty(), "no format we carry"),
+            (total > CLIPBOARD_FETCH_MAX as u64, "too large"),
+            (sync.own_ids.contains(&id), "our own older copy"),
+            (here, "already here"),
+        ]
+        .into_iter()
+        .find_map(|(refused, why)| refused.then_some(why))
+    }
+
+    /// A peer offers a copy: the clipboard's old content goes at once
+    /// and everything not sent along is fetched. The newest offer wins.
+    fn on_clipboard_offer(
+        &mut self,
+        peer: DeviceId,
+        id: u64,
+        offered: &[(u8, u64)],
+        text: Option<ClipboardText>,
+    ) {
+        let mut wanted: Vec<(ClipboardFormat, u64)> = Vec::new();
+        for (wire, size) in offered {
+            if let Some(format) = ClipboardFormat::from_wire_id(*wire)
+                && !wanted.iter().any(|(f, _)| *f == format)
+            {
+                wanted.push((format, *size));
+            }
+        }
+        let refused = self.refuse_clipboard_offer(peer, id, &wanted);
+        tracing::info!(peer = %peer.short_hex(), formats = ?offered, refused, "clipboard offer received");
+        if refused.is_some() {
+            return;
+        }
+        let size: u64 = wanted.iter().map(|(_, size)| size).sum();
+        let text = text.map(|text| text.0.into_bytes());
+        let formats: Vec<(ClipboardFormat, Option<Vec<u8>>)> = wanted
+            .iter()
+            .map(|(format, _)| {
+                let inline = text.clone().filter(|_| *format == ClipboardFormat::Text);
+                (*format, inline)
+            })
+            .collect();
+        let waiting: BTreeSet<u8> = formats
+            .iter()
+            .filter(|(_, bytes)| bytes.is_none())
+            .map(|(format, _)| format.wire_id())
+            .collect();
+        let claimed = !waiting.is_empty();
+        let now = self.clock.now_ms();
+        let sync = &mut self.clipboard_sync;
+        let Some(worker) = &sync.worker else {
+            return;
+        };
+        if claimed {
+            worker.run(move |clipboard| {
+                let formats = text.map(|text| vec![(ClipboardFormat::Text, text)]);
+                let cleared = match formats {
+                    Some(formats) => clipboard
+                        .write(ClipboardWrite {
+                            formats,
+                            claimed: false,
+                        })
+                        .map(|_| ()),
+                    None => clipboard.claim(),
+                };
+                if let Err(e) = cleared {
+                    tracing::warn!(error = %e, "the clipboard's old content could not be cleared");
+                }
+            });
+        }
+        sync.holding = Holding::Nothing;
+        if let Some(reading) = &mut sync.reading {
+            reading.overtaken = true;
+        }
+        let picked_up = sync
+            .contacts
+            .get(&peer)
+            .is_some_and(|c| within(c.out_ms, LATE_OFFER_MS, now));
+        sync.incoming = Some(Incoming {
+            peer,
+            id,
+            formats,
+            waiting: waiting.clone(),
+            deadline_ms: now + FETCH_BASE_MS + (size >> 20) * FETCH_PER_MIB_MS,
+            claimed,
+            picked_up,
+        });
+        if !claimed {
+            self.finish_incoming();
+        }
+        for format in waiting {
+            let fetch = ControlMessage::ClipboardFetch {
+                offer_id: id,
+                format,
+            };
+            self.send_control(peer, fetch);
+        }
+    }
+
+    /// The offerer answered one fetch; `None` when it could not.
+    pub(super) fn on_clipboard_fetch_done(
+        &mut self,
+        peer: DeviceId,
+        offer_id: u64,
+        format: u8,
+        result: Option<Vec<u8>>,
+    ) {
+        let bytes = result.as_ref().map(Vec::len);
+        tracing::info!(peer = %peer.short_hex(), format, bytes, "clipboard fetch answered");
+        let Some(incoming) = &mut self.clipboard_sync.incoming else {
+            return;
+        };
+        if incoming.peer != peer || incoming.id != offer_id || !incoming.waiting.remove(&format) {
+            return;
+        }
+        if let Some((_, slot)) = incoming
+            .formats
+            .iter_mut()
+            .find(|(wanted, _)| wanted.wire_id() == format)
+        {
+            *slot = result;
+        }
+        if incoming.waiting.is_empty() {
+            self.finish_incoming();
+        }
+    }
+
+    /// Nothing more of the incoming copy is to come: what arrived goes
+    /// on the clipboard.
+    fn finish_incoming(&mut self) {
+        let Some(incoming) = self.clipboard_sync.incoming.take() else {
+            return;
+        };
+        let formats: Vec<(ClipboardFormat, Vec<u8>)> = incoming
+            .formats
+            .into_iter()
+            .filter_map(|(format, bytes)| Some((format, bytes?)))
+            .collect();
+        if formats.is_empty() {
+            self.clipboard_not_arrived(incoming.peer);
+            return;
+        }
+        let Some(worker) = &self.clipboard_sync.worker else {
+            return;
+        };
+        let clip = Arc::new(Clip {
+            id: incoming.id,
+            from: Some(incoming.peer),
+            formats,
+        });
+        let (claimed, picked_up) = (incoming.claimed, incoming.picked_up);
+        let net = self.net_tx.clone();
+        worker.run(move |clipboard| {
+            let result = clipboard.write(ClipboardWrite {
+                formats: clip.formats.clone(),
+                claimed,
+            });
+            let done = WriteDone {
+                clip,
+                picked_up,
+                result,
+            };
+            let _ = net.blocking_send(NetEvent::ClipboardWritten(Box::new(done)));
+        });
+    }
+
+    /// A peer's copy is on the clipboard, or the write failed.
+    pub(super) fn on_clipboard_written(&mut self, done: WriteDone) {
+        let WriteDone {
+            clip,
+            picked_up,
+            result,
+        } = done;
+        let Some(peer) = clip.from else {
+            return;
+        };
+        let seq = match result {
+            Ok(seq) => seq,
+            Err(ClipboardError::Superseded) => {
+                tracing::info!(peer = %peer.short_hex(), "a newer copy was made here; the peer's is dropped");
+                return;
+            }
+            Err(e) => {
+                tracing::warn!(peer = %peer.short_hex(), error = %e, "clipboard copy could not be written");
+                self.clipboard_not_arrived(peer);
+                return;
+            }
+        };
+        let formats = clip.sizes();
+        tracing::info!(peer = %peer.short_hex(), formats = ?formats, "clipboard copy applied");
+        self.record_share(ShareDirection::In, peer, &formats);
+        let now = self.clock.now_ms();
+        let sync = &mut self.clipboard_sync;
+        // Something newer is here, or on its way, already.
+        if sync.changed_seq > seq || sync.incoming.is_some() {
+            return;
+        }
+        sync.seq = seq;
+        sync.latest = Some((Arc::clone(&clip), now));
+        sync.holding = Holding::Clip(Arc::clone(&clip));
+        if picked_up && let Some((target, _)) = self.clipboard_legs().out {
+            self.offer_clip(&clip, target);
+        }
+    }
+
+    /// A peer's copy was announced but never made it here. The clipboard
+    /// was cleared for it, so the user is told why a paste gives nothing.
+    fn clipboard_not_arrived(&mut self, peer: DeviceId) {
+        tracing::warn!(peer = %peer.short_hex(), "clipboard copy did not arrive");
+        let peer_name = self.clipboard_peer_name(peer);
+        self.raise(Notice::ClipboardNotArrived { peer_name });
     }
 }

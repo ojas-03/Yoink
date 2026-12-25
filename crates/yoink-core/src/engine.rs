@@ -69,16 +69,21 @@ const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Starts the engine thread and returns once it has published its first
 /// snapshot, or once it has failed to start. A failed start drops
 /// `commands` and `events`, so the handle sees a stopped engine.
+/// `running` is dropped when the thread ends.
 pub(crate) fn start(
     config: EngineConfig,
     commands: async_channel::Receiver<Command>,
     events: async_channel::Sender<Event>,
     snapshot: SharedSnapshot,
+    running: async_channel::Sender<()>,
 ) {
     let (ready_tx, ready_rx) = std_mpsc::sync_channel::<()>(1);
     let spawned = thread::Builder::new()
         .name("yoink-core".into())
-        .spawn(move || run_thread(config, commands, events, snapshot, ready_tx));
+        .spawn(move || {
+            run_thread(config, commands, events, snapshot, ready_tx);
+            drop(running);
+        });
     match spawned {
         // An error means the thread ended without signalling: it already
         // logged why, and the handle shows a stopped engine.
@@ -118,7 +123,7 @@ fn run_thread(
     engine.publish();
     let _ = ready.send(());
     runtime.block_on(engine.run(commands));
-    tracing::info!("engine stopped: every handle was dropped");
+    tracing::info!("engine stopped");
 }
 
 /// The current control session with one peer.
@@ -757,6 +762,7 @@ impl Engine {
                     crate::contract::CLIPBOARD_LIMIT_MAX_MIB << 20,
                 );
                 self.update_settings(|s| s.clipboard_max_bytes = clamped);
+                self.clipboard_limit_changed();
             }
             Command::SetClipboardSharing(on) => {
                 self.update_settings(|s| s.clipboard_sharing = on);
@@ -887,6 +893,7 @@ impl Engine {
                 | Notice::InputBlocked { .. }
                 // An over-cap copy burst says it once per 6 s banner.
                 | Notice::ClipboardTooLarge { .. }
+                | Notice::ClipboardNotArrived { .. }
         );
         if control && notices.contains(&notice) {
             return;
@@ -1158,6 +1165,7 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::FloorChanged { .. } => "FloorChanged",
         Notice::FloorRegained { .. } => "FloorRegained",
         Notice::ClipboardTooLarge { .. } => "ClipboardTooLarge",
+        Notice::ClipboardNotArrived { .. } => "ClipboardNotArrived",
     }
 }
 
@@ -1176,7 +1184,7 @@ mod tests {
     use yoink_net::identity::{IdentityStore, default_device_name};
     use yoink_net::pairing::PairingCode;
     use yoink_net::trust::{TrustStore, TrustedPeer};
-    use yoink_platform::{AppPaths, Displays};
+    use yoink_platform::{AppPaths, ClipboardFormat, Displays};
     use yoink_proto::{
         Capabilities, CertFingerprint, ControlMessage, DeviceId, RoomId, WireDeviceInfo,
     };
@@ -1771,6 +1779,19 @@ mod tests {
         drop(clone);
         wait_closed(&events);
         assert_eq!(events.try_recv(), Err(TryRecvEventError::Closed));
+    }
+
+    /// The end of the app: `stop` ends the engine although other handles
+    /// are alive, and returns once it is gone.
+    #[test]
+    fn headless_stop_waits_for_the_engine_to_end() {
+        let device = Device::spawn_with_input("stop", vec![monitor("m", 0, 0, 1920, 1080)]);
+        let other = device.core.clone();
+        assert!(device.core.stop(HANG_GUARD));
+        wait_closed(&device.events);
+        other.send(Command::SetSharingPaused(true));
+        assert!(!other.snapshot().settings.sharing_paused);
+        assert!(other.stop(Duration::ZERO), "stopping twice is fine");
     }
 
     // ----- headless networking (real loopback QUIC) -----
@@ -4284,36 +4305,30 @@ mod tests {
         b.wait(|s| s.control == ControlState::ControlledBy(a.id()));
     }
 
-    /// The offering half on the real Windows clipboard: a screenshot-
-    /// sized image copied on `a` (real clipboard) is offered on crossing
-    /// and pastes on `b` with the exact bytes `a`'s clipboard holds —
-    /// the read, the size, the fetch and the multi-MiB answer channel.
+    /// The offering half on the real Windows clipboard: what the user
+    /// copied on `a` is offered on crossing and arrives on `b` — a plain
+    /// bitmap (as PNG) and an image file (as the file).
     #[cfg(windows)]
     #[test]
     #[ignore = "touches the real system clipboard"]
     fn real_clipboard_image_reaches_the_peer() {
-        use yoink_platform::clipboard::{Clipboard, ClipboardFormat};
-
-        let probe = yoink_platform_windows::WinClipboard::new().unwrap();
-        let out = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-STA",
-                "-Command",
-                "Add-Type -AssemblyName System.Windows.Forms,System.Drawing;                  $b = New-Object System.Drawing.Bitmap 2560,1600;                  [System.Windows.Forms.Clipboard]::SetImage($b)",
-            ])
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        std::thread::sleep(Duration::from_millis(300));
-        let expected = probe.read_format(ClipboardFormat::Image).unwrap();
-        assert!(expected.len() > 10 << 20, "a screenshot-sized DIB");
-        drop(probe);
-
+        let copy = |script: &str| {
+            let out = std::process::Command::new("powershell")
+                .args(["-NoProfile", "-STA", "-Command", script])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        let dir = TestDir::new("real-clip");
+        let cache = |name: &str| dir.0.join(name);
+        copy(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             [System.Windows.Forms.Clipboard]::SetImage((New-Object System.Drawing.Bitmap 2560,1600))",
+        );
         let a = Device::spawn_with_clipboard(
             "real-a",
             vec![monitor("a1", 0, 0, 1920, 1080)],
-            Box::new(yoink_platform_windows::WinClipboard::new().unwrap()),
+            Box::new(yoink_platform_windows::WinClipboard::new(cache("a")).unwrap()),
         );
         a.send(Command::CreateRoom {
             name: "Desk".into(),
@@ -4323,15 +4338,26 @@ mod tests {
         linked_room(&a, &b);
         start_session(&a, &b);
 
-        // The carry-over offers the image already on `a`'s clipboard.
-        b.wait(|s| {
-            s.activity.first().is_some_and(|r| {
-                r.direction == crate::contract::ShareDirection::In
-                    && r.formats.contains(&ClipboardFormat::Image.wire_id())
-            })
-        });
-        let pasted = b.input().clipboard.paste(ClipboardFormat::Image);
-        assert_eq!(pasted.map(|p| p.len()), Some(expected.len()));
+        // The carry-over offers the picture already on `a`'s clipboard.
+        let png = wait_for(|| b.input().clipboard.paste(ClipboardFormat::Png));
+        let side = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap());
+        assert_eq!((side(16), side(20)), (2560, 1600));
+
+        // Copied in File Explorer, during the session.
+        fs::create_dir_all(&dir.0).unwrap();
+        let file = dir.0.join("holiday.png");
+        fs::write(&file, &png).unwrap();
+        copy(&format!(
+            "Add-Type -AssemblyName System.Windows.Forms; \
+             $l = New-Object System.Collections.Specialized.StringCollection; \
+             [void]$l.Add('{}'); [System.Windows.Forms.Clipboard]::SetFileDropList($l)",
+            file.display()
+        ));
+        let files = wait_for(|| b.input().clipboard.paste(ClipboardFormat::ImageFiles));
+        let files = yoink_platform::decode_image_files(&files).unwrap();
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "holiday.png");
+        assert_eq!(files[0].bytes, png);
     }
 
     /// Motion is the hot path: a burst of cursor motion through a live
@@ -4531,13 +4557,356 @@ mod tests {
 
     // ----- phase-4 clipboard sync -----
 
+    /// Puts `bytes` on `device`'s clipboard as its user's copy.
+    fn copies(device: &Device, format: ClipboardFormat, bytes: &[u8]) {
+        let formats = vec![(format, bytes.to_vec())];
+        device.input().clipboard.copy(formats);
+    }
+
+    /// Waits until pasting `format` on `device` gives `bytes`.
+    fn wait_paste(device: &Device, format: ClipboardFormat, bytes: &[u8]) {
+        wait_for(|| {
+            (device.input().clipboard.paste(format).as_deref() == Some(bytes)).then_some(())
+        });
+    }
+
+    /// `a`'s cursor leaves `b` the way users do it, back over the edge.
+    fn go_home(a: &Device, b: &Device) {
+        use yoink_platform::{CaptureEvent, InputEvent};
+        // Inward first: the edge only opens again after that. Apart, or
+        // the capture queue merges the two into one push.
+        for dx in [30, -230] {
+            a.input()
+                .capture
+                .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx, dy: 0 }));
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        a.wait(|s| s.control == ControlState::Local);
+        b.wait(|s| s.control == ControlState::Local);
+    }
+
+    /// `b`'s cursor crosses into `a`.
+    fn cross_back(b: &Device, a: &Device) {
+        b.send(Command::SimulateCrossing {
+            target: a.id(),
+            entry: PxPoint { x: 100, y: 100 },
+            at: PxPoint { x: 2000, y: 100 },
+        });
+    }
+
+    /// How many shares went `direction` on `device`.
+    fn shares(device: &Device, direction: crate::contract::ShareDirection) -> usize {
+        let activity = &device.snap().activity;
+        activity.iter().filter(|r| r.direction == direction).count()
+    }
+
+    /// Long enough for anything still on its way to have arrived.
+    fn let_it_settle() {
+        std::thread::sleep(Duration::from_millis(700));
+    }
+
+    /// A picture is fetched and written as real data without any paste
+    /// asking for it, and outlives the session (alpha build 19).
+    #[test]
+    fn a_picture_lands_as_real_data_and_survives_the_leg() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        copies(&a, ClipboardFormat::Png, &[0xCC; 200_000]);
+        wait_paste(&b, ClipboardFormat::Png, &[0xCC; 200_000]);
+        go_home(&a, &b);
+        let_it_settle();
+        wait_paste(&b, ClipboardFormat::Png, &[0xCC; 200_000]);
+    }
+
+    /// Copy something on the other PC and go straight home: the session
+    /// is over before a screenshot is even read. It arrives all the same
+    /// (ADR 0015; every picture copied this way was lost before).
+    #[test]
+    fn a_picture_copied_just_before_going_home_arrives() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        let picture = vec![0xC1; 4 << 20];
+        b.input()
+            .clipboard
+            .set_read_delay(Duration::from_millis(400));
+        copies(&b, ClipboardFormat::Png, &picture);
+        go_home(&a, &b);
+        assert_eq!(a.input().clipboard.paste(ClipboardFormat::Png), None);
+        wait_paste(&a, ClipboardFormat::Png, &picture);
+    }
+
+    /// The screenshot tool fills the clipboard a moment after the click.
+    /// A copy that lands just after the visitor left is still its copy;
+    /// one made later is the local user's own business.
+    #[test]
+    fn a_copy_lands_with_the_visitor_only_shortly_after_it_left() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        go_home(&a, &b);
+        copies(&b, ClipboardFormat::Png, &[1; 64]);
+        wait_paste(&a, ClipboardFormat::Png, &[1; 64]);
+
+        b.clock.advance(Duration::from_secs(4));
+        copies(&b, ClipboardFormat::Png, &[2; 64]);
+        let_it_settle();
+        wait_paste(&a, ClipboardFormat::Png, &[1; 64]);
+        // And the visitor's own copies at home stay at home.
+        copies(&a, ClipboardFormat::Text, b"at home");
+        let_it_settle();
+        wait_paste(&b, ClipboardFormat::Png, &[2; 64]);
+    }
+
+    /// With each cursor in the other's PC there are two sessions with
+    /// different tags, and copies still go both ways (ADR 0015; each side
+    /// used to drop the other's offers).
+    #[test]
+    fn copies_go_both_ways_while_both_cursors_have_crossed() {
+        use yoink_platform::CaptureEvent;
+
+        let (a, b) = input_room();
+        // `b` has been to `a` before, so the two tags differ.
+        for _ in 0..2 {
+            cross_back(&b, &a);
+            a.wait(|s| s.control == ControlState::ControlledBy(b.id()));
+            b.input().capture.push_event(CaptureEvent::PanicHotkey);
+            b.wait(|s| s.control == ControlState::Local);
+            a.wait(|s| s.control == ControlState::Local);
+        }
+        start_session(&a, &b);
+        cross_back(&b, &a);
+        a.wait(|s| matches!(s.control, ControlState::Mutual { .. }));
+        b.wait(|s| matches!(s.control, ControlState::Mutual { .. }));
+
+        copies(&a, ClipboardFormat::Png, &[0xA1; 5000]);
+        wait_paste(&b, ClipboardFormat::Png, &[0xA1; 5000]);
+        copies(&b, ClipboardFormat::Text, b"and back");
+        wait_paste(&a, ClipboardFormat::Text, b"and back");
+    }
+
+    /// What the user copies while a peer's picture is still arriving is
+    /// newer, so it stays (ADR 0015; the picture used to overwrite it).
+    #[test]
+    fn a_copy_made_while_a_picture_arrives_wins() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        copies(&a, ClipboardFormat::Png, &[0xC3; 24 << 20]);
+        // The clipboard is taken over; the bytes are on their way.
+        wait_for(|| (b.input().clipboard.seq() == 1).then_some(()));
+        copies(&b, ClipboardFormat::Text, b"b's own newer copy");
+        std::thread::sleep(Duration::from_secs(3));
+        wait_paste(&b, ClipboardFormat::Text, b"b's own newer copy");
+        wait_paste(&a, ClipboardFormat::Text, b"b's own newer copy");
+    }
+
+    /// From the moment a picture is announced a paste gives nothing —
+    /// never the picture that was there before (the owner's report on
+    /// builds 20 and 21). If it never arrives, the user is told.
+    #[test]
+    fn the_old_picture_is_gone_while_the_new_one_arrives() {
+        let (a, b) = input_room();
+        copies(&b, ClipboardFormat::Png, b"b's old picture");
+        start_session(&a, &b);
+        // `b`'s fetch never reaches `a`.
+        b.send(Command::SilenceControlTo { to: a.id() });
+        copies(&a, ClipboardFormat::Png, b"a's new picture");
+        wait_for(|| b.input().clipboard.formats().is_empty().then_some(()));
+
+        b.clock.advance(Duration::from_secs(12));
+        let notice = wait_for(|| {
+            drain(&b.events).into_iter().find_map(|e| match e {
+                Event::Notice(n @ Notice::ClipboardNotArrived { .. }) => Some(n),
+                _ => None,
+            })
+        });
+        assert!(
+            matches!(notice, Notice::ClipboardNotArrived { peer_name } if !peer_name.is_empty())
+        );
+        assert!(b.input().clipboard.formats().is_empty());
+    }
+
+    /// Text that came along with the offer is there at once and stays
+    /// when the rest of the copy never arrives.
+    #[test]
+    fn inline_text_pastes_even_if_the_rest_never_arrives() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        b.send(Command::SilenceControlTo { to: a.id() });
+        a.input().clipboard.copy(vec![
+            (ClipboardFormat::Html, vec![b'<'; 300]),
+            (ClipboardFormat::Text, b"keep me".to_vec()),
+        ]);
+        wait_paste(&b, ClipboardFormat::Text, b"keep me");
+        b.clock.advance(Duration::from_secs(12));
+        b.wait(|s| !s.activity.is_empty());
+        wait_paste(&b, ClipboardFormat::Text, b"keep me");
+        assert_eq!(b.input().clipboard.formats(), [ClipboardFormat::Text]);
+    }
+
+    /// The offered snapshot is what gets served, never what the
+    /// clipboard holds by then (I7): here a password copied right after.
+    #[test]
+    fn a_fetch_gets_the_offered_copy_not_the_current_one() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        let picture = vec![0x77; 8 << 20];
+        copies(&a, ClipboardFormat::Png, &picture);
+        a.wait(|s| !s.activity.is_empty());
+        a.input()
+            .clipboard
+            .copy_excluded(vec![(ClipboardFormat::Text, b"password".to_vec())]);
+        wait_paste(&b, ClipboardFormat::Png, &picture);
+        let_it_settle();
+        assert_eq!(b.input().clipboard.paste(ClipboardFormat::Text), None);
+    }
+
+    /// Rapid copies: the newest one ends up on the other PC.
+    #[test]
+    fn the_latest_copy_wins() {
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        for n in 1..=5u8 {
+            copies(&a, ClipboardFormat::Png, &[n; 300_000]);
+            std::thread::sleep(Duration::from_millis(u64::from(n) * 25));
+        }
+        wait_paste(&b, ClipboardFormat::Png, &[5; 300_000]);
+        let_it_settle();
+        wait_paste(&b, ClipboardFormat::Png, &[5; 300_000]);
+    }
+
+    /// Crossing again with the same copy moves no data and leaves the
+    /// clipboard alone.
+    #[test]
+    fn crossing_again_with_the_same_copy_sends_nothing() {
+        use crate::contract::ShareDirection;
+
+        let (a, b) = input_room();
+        copies(&a, ClipboardFormat::Png, &[9; 9_000]);
+        start_session(&a, &b);
+        wait_paste(&b, ClipboardFormat::Png, &[9; 9_000]);
+        let seq = b.input().clipboard.seq();
+        for _ in 0..2 {
+            go_home(&a, &b);
+            start_session(&a, &b);
+            let_it_settle();
+        }
+        assert_eq!(b.input().clipboard.seq(), seq);
+        assert_eq!(shares(&a, ShareDirection::Out), 1);
+        assert_eq!(shares(&b, ShareDirection::In), 1);
+        assert_eq!(a.input().clipboard.reads(), 1);
+    }
+
+    /// Programs announce one copy several times (Word: six). It is one
+    /// offer all the same.
+    #[test]
+    fn one_copy_announced_several_times_is_one_offer() {
+        use crate::contract::ShareDirection;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        for pause in [2, 2, 300, 2, 0] {
+            copies(&a, ClipboardFormat::Png, &[4; 4_000]);
+            std::thread::sleep(Duration::from_millis(pause));
+        }
+        wait_paste(&b, ClipboardFormat::Png, &[4; 4_000]);
+        let_it_settle();
+        assert_eq!(shares(&a, ShareDirection::Out), 1);
+        assert_eq!(shares(&b, ShareDirection::In), 1);
+    }
+
+    /// Neither our own write nor a clipboard manager putting a received
+    /// copy back, stripped to plain text, is offered again (alpha build
+    /// 18: 441 offers bounced between two PCs in five seconds).
+    #[test]
+    fn a_received_copy_starts_no_loop() {
+        use crate::contract::ShareDirection;
+
+        let (a, b) = input_room();
+        start_session(&a, &b);
+        a.input().clipboard.copy(vec![
+            (ClipboardFormat::Html, b"<b>hi</b>".to_vec()),
+            (ClipboardFormat::Text, b"hi".to_vec()),
+        ]);
+        wait_paste(&b, ClipboardFormat::Html, b"<b>hi</b>");
+        let_it_settle();
+        copies(&b, ClipboardFormat::Text, b"hi");
+        let_it_settle();
+        assert_eq!(shares(&b, ShareDirection::Out), 0);
+        assert_eq!(a.input().clipboard.seq(), 1);
+        // A real new copy still goes out.
+        copies(&b, ClipboardFormat::Text, b"new");
+        wait_paste(&a, ClipboardFormat::Text, b"new");
+    }
+
+    /// `b` still holds what `a` copied earlier. Its cursor entering `a`
+    /// must not undo the newer copy made there.
+    #[test]
+    fn a_received_copy_never_goes_home_over_a_newer_one() {
+        let (a, b) = input_room();
+        copies(&a, ClipboardFormat::Png, b"earlier");
+        start_session(&a, &b);
+        wait_paste(&b, ClipboardFormat::Png, b"earlier");
+        go_home(&a, &b);
+        copies(&a, ClipboardFormat::Png, b"newer");
+        cross_back(&b, &a);
+        a.wait(|s| s.control == ControlState::ControlledBy(b.id()));
+        let_it_settle();
+        wait_paste(&a, ClipboardFormat::Png, b"newer");
+        wait_paste(&b, ClipboardFormat::Png, b"earlier");
+    }
+
+    /// Three PCs in a row: `a`'s cursor copies on `b`, moves on into `c`
+    /// and pastes there, even when it got to `c` before the copy had
+    /// reached `a`. Later copies on `a` skip nobody either.
+    #[test]
+    fn a_copy_picked_up_on_one_pc_travels_to_the_next() {
+        let (a, b) = input_room();
+        let c = Device::spawn_with_input("ctl-c", vec![monitor("c1", 3840, 0, 5760, 1080)]);
+        join_and_approve(&a, &c, false);
+        a.wait(|s| reported_monitors(s, c.id()) == ["c1"]);
+        let snap = a.snap();
+        let mut layout = snap.layout.clone();
+        layout.links.push(link(
+            2,
+            b.id(),
+            "b1",
+            yoink_layout::Side::Right,
+            c.id(),
+            "c1",
+            yoink_layout::Side::Left,
+        ));
+        a.send(Command::ReplaceLayout {
+            base_revision: snap.layout.revision,
+            layout,
+        });
+        for device in [&a, &b, &c] {
+            device.wait(|s| s.layout.links.len() == 2 && s.broken_links.is_empty());
+            device.wait(|s| s.roster.iter().filter(|m| m.online).count() == 3);
+        }
+
+        start_session(&a, &b);
+        b.input()
+            .clipboard
+            .set_read_delay(Duration::from_millis(400));
+        copies(&b, ClipboardFormat::Png, &[0xBB; 70_000]);
+        a.send(Command::SimulateCrossing {
+            target: c.id(),
+            entry: PxPoint { x: 3900, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+        a.wait(|s| s.control == ControlState::Controlling(c.id()));
+        wait_paste(&c, ClipboardFormat::Png, &[0xBB; 70_000]);
+        wait_paste(&a, ClipboardFormat::Png, &[0xBB; 70_000]);
+
+        copies(&c, ClipboardFormat::Text, b"made on c");
+        wait_paste(&a, ClipboardFormat::Text, b"made on c");
+        wait_paste(&b, ClipboardFormat::Png, &[0xBB; 70_000]);
+    }
+
     /// A copy on the controller is offered to the target, which applies
     /// it — the activity feed records both directions' ends (I6: ids
     /// and sizes, never content).
     #[test]
     fn clipboard_offer_flows_during_session() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let (a, b) = input_room();
 
         // No session yet: a copy stays local (A3 — clipboard follows
@@ -4579,8 +4948,6 @@ mod tests {
     /// to stay behind).
     #[test]
     fn copy_made_before_crossing_arrives_on_session_start() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let (a, b) = input_room();
         a.input()
             .clipboard
@@ -4600,8 +4967,6 @@ mod tests {
     #[test]
     fn carry_over_after_sessions_both_ways() {
         use yoink_platform::CaptureEvent;
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let (a, b) = input_room();
         // `b` crosses first, so `a`'s first outgoing tag equals the tag
         // `b`'s leg into `a` carried (both counters start at 1).
@@ -4636,8 +5001,6 @@ mod tests {
     /// (alpha build 15: "pc1's copy into pc2 wasn't working").
     #[test]
     fn the_controllers_clipboard_wins_at_session_start() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let (a, b) = input_room();
         a.input()
             .clipboard
@@ -4665,7 +5028,6 @@ mod tests {
     /// reached pc1").
     #[test]
     fn a_local_copy_on_the_target_reaches_the_controller() {
-        use yoink_platform::clipboard::ClipboardFormat;
         use yoink_platform::{CaptureEvent, InputEvent};
 
         let (a, b) = input_room();
@@ -4696,8 +5058,6 @@ mod tests {
     /// back on — the flag alone gates it, no size entry required.
     #[test]
     fn sharing_toggles_off_on_either_side() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         // Default settings: sharing on. `input_room` devices start
         // with the default, so a copy crosses without any setup.
         let (a, b) = input_room();
@@ -4743,7 +5103,6 @@ mod tests {
     /// `a`'s applied write back (echo).
     #[test]
     fn clipboard_flows_back_from_the_target() {
-        use yoink_platform::clipboard::ClipboardFormat;
         use yoink_platform::{CaptureEvent, InputEvent};
 
         let (a, b) = input_room();
@@ -4785,96 +5144,10 @@ mod tests {
         assert_eq!(b.input().clipboard.seq(), b_seq);
     }
 
-    /// A deferred (non-text) format pastes through a real fetch channel
-    /// back to the offerer — the `Head`+`Data` answer on loopback.
-    #[test]
-    fn deferred_paste_fetches_from_the_offerer() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-
-        let image = vec![0xAAu8; 4_096];
-        // Retried: under parallel-test CPU contention a starved ping
-        // run can end the leg mid-fetch and resolve the parked ask
-        // `None` — correct engine behavior, but this test proves the
-        // fetch lands, so the copy+paste cycle retries (re-crossing
-        // when the leg died).
-        for _ in 0..4 {
-            if b.snap().control != ControlState::ControlledBy(a.id()) {
-                start_session(&a, &b);
-            }
-            let seq = b.input().clipboard.seq();
-            a.input()
-                .clipboard
-                .copy(vec![(ClipboardFormat::Image, image.clone())]);
-            for _ in 0..100 {
-                if b.input().clipboard.seq() != seq {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if b.input().clipboard.paste(ClipboardFormat::Image) == Some(image.clone()) {
-                return;
-            }
-        }
-        panic!("deferred paste never fetched the offerer's bytes");
-    }
-
-    /// A fulfilled render bumps the clipboard seq as OUR write — the
-    /// change is never re-offered to the peer, or every paste (or a
-    /// clipboard viewer's poll) would bounce the content back and
-    /// forth forever (alpha build 16: shares feed spammed "text 50 B"
-    /// and clipboards thrashed).
-    #[test]
-    fn a_rendered_paste_is_not_re_offered() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-
-        // Same retry as deferred_paste_fetches_from_the_offerer: a
-        // lease blip under parallel load can resolve the parked paste.
-        let mut rendered = false;
-        for _ in 0..4 {
-            if b.snap().control != ControlState::ControlledBy(a.id()) {
-                start_session(&a, &b);
-            }
-            let seq = b.input().clipboard.seq();
-            a.input()
-                .clipboard
-                .copy(vec![(ClipboardFormat::Image, vec![0xAA; 8])]);
-            for _ in 0..100 {
-                if b.input().clipboard.seq() != seq {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if b.input().clipboard.paste(ClipboardFormat::Image) == Some(vec![0xAA; 8]) {
-                rendered = true;
-                break;
-            }
-        }
-        assert!(rendered, "the deferred paste never fetched");
-        // Give any would-be echo a beat: a must never apply an offer
-        // back — its seq stays where its own copies left it.
-        let a_seq = a.input().clipboard.seq();
-        std::thread::sleep(Duration::from_millis(400));
-        assert_eq!(a.input().clipboard.seq(), a_seq);
-        assert!(
-            a.snap()
-                .activity
-                .iter()
-                .all(|r| r.direction == crate::contract::ShareDirection::Out)
-        );
-    }
-
     /// The per-device "share the clipboard" toggle gates offers:
     /// sessions stay up but nothing is offered while it is off.
     #[test]
     fn clipboard_offer_respects_the_peer_toggle() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let (a, b) = input_room();
         a.send(Command::UpdateDevicePermissions {
             device: b.id(),
@@ -4903,8 +5176,6 @@ mod tests {
     /// are gated on the bit, not just the toggle.
     #[test]
     fn clipboard_offer_needs_the_capability() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let a = Device::spawn_with_input("cap-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
         a.send(Command::CreateRoom {
             name: "Desk".into(),
@@ -4933,8 +5204,6 @@ mod tests {
     /// offered, even mid-session.
     #[test]
     fn excluded_copy_is_never_offered() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let (a, b) = input_room();
         start_session(&a, &b);
         a.input()
@@ -4958,230 +5227,12 @@ mod tests {
         assert!(activity.iter().all(|r| r.total_bytes == 7));
     }
 
-    /// Latest-wins: rapid copies supersede — only the newest offer is
-    /// live, and ending the leg leaves the deferred paste empty (no
-    /// hang, no stale bytes).
-    #[test]
-    fn latest_copy_wins_and_survives_leg_end() {
-        use yoink_platform::clipboard::ClipboardFormat;
-        use yoink_platform::{CaptureEvent, InputEvent};
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-
-        // Retried like deferred_paste_fetches_from_the_offerer: a
-        // lease blip under parallel-test load can resolve the parked
-        // paste `None` — correct behavior, but this test needs the
-        // fetch to land first.
-        let mut pasted = false;
-        for _ in 0..4 {
-            if b.snap().control != ControlState::ControlledBy(a.id()) {
-                start_session(&a, &b);
-            }
-            let seq = b.input().clipboard.seq();
-            a.input()
-                .clipboard
-                .copy(vec![(ClipboardFormat::Image, vec![0xAA; 8])]);
-            a.input()
-                .clipboard
-                .copy(vec![(ClipboardFormat::Image, vec![0xBB; 8])]);
-            for _ in 0..100 {
-                if b.input().clipboard.seq() != seq {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            if b.input().clipboard.paste(ClipboardFormat::Image) == Some(vec![0xBB; 8]) {
-                pasted = true;
-                break;
-            }
-        }
-        assert!(pasted, "latest copy never landed in the paste");
-
-        // Leg ends: the fetched bytes were materialised as a real
-        // write, so the latest copy outlives the leg — never the stale
-        // one.
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
-                dx: -200,
-                dy: 0,
-            }));
-        a.wait(|s| s.control == ControlState::Local);
-        b.wait(|s| s.control == ControlState::Local);
-        // Reconcile runs on the 250 ms control tick.
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(
-            b.input().clipboard.paste(ClipboardFormat::Image),
-            Some(vec![0xBB; 8])
-        );
-    }
-
-    /// An offered image is fetched as soon as it is applied and lands
-    /// as a real write — no paste needed, and it survives the leg
-    /// ending (copy, cross home, paste: alpha build 19's image bug).
-    #[test]
-    fn image_is_prefetched_and_survives_the_leg() {
-        use yoink_platform::clipboard::ClipboardFormat;
-        use yoink_platform::{CaptureEvent, InputEvent};
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-        a.input()
-            .clipboard
-            .copy(vec![(ClipboardFormat::Image, vec![0xCC; 4096])]);
-        // Materialised without any paste asking: the fake holds real
-        // bytes, so a paste reads them without a render.
-        wait_for(|| {
-            let snap = yoink_platform::clipboard::Clipboard::read(&b.input().clipboard).ok()?;
-            (snap.formats == vec![(ClipboardFormat::Image, 4096)]).then_some(())
-        });
-        assert!(b.input().clipboard.rendered().is_empty());
-
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
-                dx: -200,
-                dy: 0,
-            }));
-        a.wait(|s| s.control == ControlState::Local);
-        b.wait(|s| s.control == ControlState::Local);
-        std::thread::sleep(Duration::from_millis(600));
-        assert_eq!(
-            b.input().clipboard.paste(ClipboardFormat::Image),
-            Some(vec![0xCC; 4096])
-        );
-    }
-
-    /// Render-or-clear on leg end: a format whose prefetch never lands
-    /// is dropped once the fetch times out, while the inline text is
-    /// kept — no paste may hang on a promise nobody can serve.
-    #[test]
-    fn leg_end_keeps_text_and_drops_undelivered_formats() {
-        use yoink_platform::clipboard::ClipboardFormat;
-        use yoink_platform::{CaptureEvent, InputEvent};
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-        // `b`'s prefetch never reaches `a`.
-        b.send(Command::SilenceControlTo { to: a.id() });
-        std::thread::sleep(Duration::from_millis(200));
-
-        a.input().clipboard.copy(vec![
-            (ClipboardFormat::Text, b"keep me".to_vec()),
-            (ClipboardFormat::Image, vec![0xAA; 64]),
-        ]);
-        b.wait(|s| {
-            s.activity
-                .first()
-                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
-        });
-        let seq = b.input().clipboard.seq();
-
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
-                dx: -200,
-                dy: 0,
-            }));
-        a.wait(|s| s.control == ControlState::Local);
-        b.wait(|s| s.control == ControlState::Local);
-        // The settling prefetch times out on the next control tick.
-        b.clock.advance(Duration::from_secs(10));
-        wait_for(|| (b.input().clipboard.seq() > seq).then_some(()));
-
-        assert_eq!(
-            b.input().clipboard.paste(ClipboardFormat::Text),
-            Some(b"keep me".to_vec())
-        );
-        assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
-    }
-
-    /// A paste parked on a fetch that never lands stays parked across
-    /// the leg's end (the bytes may still arrive) and resolves `None`
-    /// once the fetch times out — the fake's 5 s wait is out of play.
-    #[test]
-    fn parked_paste_resolves_none_once_the_fetch_times_out() {
-        use yoink_platform::clipboard::ClipboardFormat;
-        use yoink_platform::{CaptureEvent, InputEvent};
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-        // `b`'s fetches never reach `a` — the paste stays parked.
-        b.send(Command::SilenceControlTo { to: a.id() });
-        std::thread::sleep(Duration::from_millis(200));
-
-        a.input()
-            .clipboard
-            .copy(vec![(ClipboardFormat::Image, vec![0xAA; 64])]);
-        b.wait(|s| {
-            s.activity
-                .first()
-                .is_some_and(|r| r.direction == crate::contract::ShareDirection::In)
-        });
-        let clip = b.input().clipboard.clone();
-        let paste = std::thread::spawn(move || clip.paste(ClipboardFormat::Image));
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!paste.is_finished());
-
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(InputEvent::MouseDelta {
-                dx: -200,
-                dy: 0,
-            }));
-        b.wait(|s| s.control == ControlState::Local);
-        std::thread::sleep(Duration::from_millis(300));
-        assert!(!paste.is_finished());
-
-        b.clock.advance(Duration::from_secs(10));
-        let started = std::time::Instant::now();
-        while !paste.is_finished() && started.elapsed() < Duration::from_secs(2) {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(
-            paste.is_finished(),
-            "the parked paste outlived the fetch timeout"
-        );
-        assert_eq!(paste.join().unwrap(), None);
-    }
-
-    /// A screenshot (Win+Shift+S keeps its image as PNG) crosses as
-    /// PNG; over the share limit its bulky bitmap is dropped and the
-    /// PNG alone still carries the picture — no "too large" notice.
-    #[test]
-    fn screenshot_png_crosses_and_survives_the_cap() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
-        let (a, b) = input_room();
-        start_session(&a, &b);
-        a.send(Command::SetClipboardMaxBytes(0));
-        wait_for(|| (a.snap().settings.clipboard_max_bytes == (1 << 20)).then_some(()));
-
-        let png = vec![0x89; 4096];
-        a.input().clipboard.copy(vec![
-            (ClipboardFormat::Image, vec![0x55; (1 << 20) + 8]),
-            (ClipboardFormat::Png, png.clone()),
-        ]);
-        wait_for(|| {
-            (b.input().clipboard.paste(ClipboardFormat::Png) == Some(png.clone())).then_some(())
-        });
-        assert_eq!(b.input().clipboard.paste(ClipboardFormat::Image), None);
-        assert!(
-            !drain(&a.events)
-                .iter()
-                .any(|e| matches!(e, Event::Notice(Notice::ClipboardTooLarge { .. })))
-        );
-    }
-
     /// P4-T5: a copy advertising more than `clipboard_max_bytes` is
     /// never offered — the controller hears `ClipboardTooLarge` once
     /// while that banner is up, and the target's clipboard never
     /// moves. `SetClipboardMaxBytes` clamps into 1–256 MiB.
     #[test]
     fn over_cap_copy_notifies_once_per_burst() {
-        use yoink_platform::clipboard::ClipboardFormat;
-
         let (a, b) = input_room();
         start_session(&a, &b);
 

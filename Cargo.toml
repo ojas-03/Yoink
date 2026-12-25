@@ -62,6 +62,10 @@ async-channel = "2.5"
 tracing = "0.1"
 # Opt-in log file for the app binary (spec 4.4).
 tracing-subscriber = { version = "=0.3.23", default-features = false, features = ["fmt", "env-filter", "std"] }
+# Turning clipboard bitmaps into PNG and back (ADR 0015): memory-safe
+# decoding of pictures that come from a peer. GPUI already builds it with
+# these formats, so nothing new enters the tree.
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 # Property tests (spec 4.3). Dev-dependency only.
 proptest = "1"
 # Release zip for `cargo xtask release` (xtask only). Deflate via flate2

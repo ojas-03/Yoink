@@ -1,18 +1,18 @@
-//! Clipboard watching, reading and writing (spec §3.4, phase-4 P4-T1).
+//! Clipboard watching, reading and writing (spec §3.4, phase-4 P4-T1,
+//! ADR 0015).
 //!
 //! The backend watches the system clipboard and surfaces every change
-//! as a [`ClipboardChange`]; the engine then [`Clipboard::read`]s an
-//! offer describing the formats present — never content until it must
-//! be (I6). Incoming offers land through [`Clipboard::write`] for
-//! immediately available payloads and [`Clipboard::write_deferred`] for
-//! formats fetched only when something pastes.
+//! as a [`ClipboardChange`]. [`Clipboard::read`] returns a snapshot with
+//! its payloads, so what is offered to a peer is exactly what is served
+//! later, whatever happens to the clipboard in between. Copies from a
+//! peer land through [`Clipboard::write`] as real data, never as
+//! delayed-render promises.
 //!
 //! All of this is platform-callable from any thread; the implementation
-//! owns its OLE/clipboard thread internally. Every call has a bounded
-//! wait and a typed error — the engine never hangs on a busy clipboard.
+//! owns its clipboard thread internally. Every call has a bounded wait
+//! and a typed error — the engine never hangs on a busy clipboard.
 
 use std::fmt;
-use std::sync::mpsc;
 
 /// The formats Yoink carries (phase-4 P4-T1). The wire mapping lives in
 /// `yoink-proto`; unknown or unhandled formats are simply not offered.
@@ -25,15 +25,14 @@ pub enum ClipboardFormat {
     Html,
     /// `Rich Text Format` — raw RTF bytes.
     Rtf,
-    /// A device-independent bitmap (`CF_DIB`/`CF_DIBV5`), passed
-    /// through verbatim — Windows synthesises `CF_BITMAP` for apps that
-    /// want it.
+    /// A raw device-independent bitmap (`CF_DIB`). Builds up to 21 sent
+    /// these; now only a bitmap that cannot be turned into a PNG is.
     Image,
-    /// A PNG file's bytes (the registered `PNG` format). Windows' own
-    /// screenshot tool (Win+Shift+S) keeps its image only here — its
-    /// bitmap form can be empty — so an image without it never left
-    /// the PC (alpha build 20).
+    /// A picture as PNG bytes — screenshots and "copy image".
     Png,
+    /// Image files copied in File Explorer, packed by
+    /// [`encode_image_files`](crate::image_files::encode_image_files).
+    ImageFiles,
 }
 
 impl ClipboardFormat {
@@ -45,6 +44,7 @@ impl ClipboardFormat {
             Self::Rtf => 3,
             Self::Image => 4,
             Self::Png => 5,
+            Self::ImageFiles => 6,
         }
     }
 
@@ -56,40 +56,42 @@ impl ClipboardFormat {
             3 => Some(Self::Rtf),
             4 => Some(Self::Image),
             5 => Some(Self::Png),
+            6 => Some(Self::ImageFiles),
             _ => None,
         }
     }
+
+    /// Whether this format is a picture: the clipboard is cleared while
+    /// one is on its way, so a paste never gives the previous picture.
+    pub const fn is_picture(self) -> bool {
+        matches!(self, Self::Image | Self::Png | Self::ImageFiles)
+    }
 }
 
-/// What a clipboard change exposed, produced by [`Clipboard::read`]:
-/// the recognised formats with their sizes, the text payload when it is
-/// small enough to inline, and whether the owner marked it do-not-sync.
+/// What the clipboard held when [`Clipboard::read`] looked: every
+/// format Yoink carries with its payload, in the order the copying app
+/// placed them (`Text` is UTF-8).
 #[derive(Clone, PartialEq, Eq)]
-pub struct ClipboardOffer {
-    /// The clipboard sequence number this snapshot belongs to — lets
-    /// the engine tell a change it already handled from a newer one.
+pub struct ClipboardSnapshot {
+    /// The clipboard's sequence number for this content: a
+    /// [`ClipboardChange`] up to it reports nothing newer.
     pub seq: u64,
-    /// The change's owner asked that it not be watched or synced —
-    /// password managers mark copies this way. The engine must never
-    /// offer or fetch such content.
-    pub excluded: bool,
-    /// Every recognised format present, with its byte size.
-    pub formats: Vec<(ClipboardFormat, u64)>,
-    /// The text payload, present only when `Text` is offered and it fit
-    /// under the implementation's inline cap.
-    pub text: Option<String>,
+    /// `(format, bytes)` pairs, each format at most once.
+    pub formats: Vec<(ClipboardFormat, Vec<u8>)>,
 }
 
 // I6: clipboard content never lands in a `Debug` dump.
-impl fmt::Debug for ClipboardOffer {
+impl fmt::Debug for ClipboardSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ClipboardOffer")
-            .field("seq", &self.seq)
-            .field("excluded", &self.excluded)
-            .field("formats", &self.formats)
-            .field("text", &self.text.as_ref().map(|t| t.len()))
+        f.debug_struct("ClipboardSnapshot")
+            .field("formats", &sizes(&self.formats))
             .finish()
     }
+}
+
+/// `(format, size)` pairs: what may be logged about a payload list.
+fn sizes(formats: &[(ClipboardFormat, Vec<u8>)]) -> Vec<(ClipboardFormat, usize)> {
+    formats.iter().map(|(f, bytes)| (*f, bytes.len())).collect()
 }
 
 /// One clipboard-change notification: the new content's sequence number
@@ -100,118 +102,62 @@ impl fmt::Debug for ClipboardOffer {
 pub struct ClipboardChange {
     /// The clipboard's sequence number for the new content.
     pub seq: u64,
-    /// Whether the change came from a [`Clipboard::write`] or
-    /// [`Clipboard::write_deferred`] this process performed.
+    /// Whether the change came from this process's own
+    /// [`Clipboard::write`] or [`Clipboard::claim`].
     pub ours: bool,
 }
 
-/// Payloads to place on the clipboard immediately (phase-4 P4-T3).
-/// One entry per format; the implementation empties the clipboard first.
+/// Payloads to place on the clipboard (phase-4 P4-T3), in the order they
+/// are written. The implementation empties the clipboard first.
 #[derive(Clone)]
 pub struct ClipboardWrite {
-    /// `(format, bytes)` pairs, all available now. A `Text` payload is
-    /// UTF-8; the implementation transcodes.
+    /// `(format, bytes)` pairs. A `Text` payload is UTF-8; the
+    /// implementation transcodes.
     pub formats: Vec<(ClipboardFormat, Vec<u8>)>,
+    /// Write only while the clipboard is still ours since
+    /// [`Clipboard::claim`]: a copy the user made in the meantime wins
+    /// and the call fails with [`ClipboardError::Superseded`].
+    pub claimed: bool,
 }
 
 impl fmt::Debug for ClipboardWrite {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClipboardWrite")
-            .field(
-                "formats",
-                &self
-                    .formats
-                    .iter()
-                    .map(|(fmt, bytes)| (*fmt, bytes.len()))
-                    .collect::<Vec<_>>(),
-            )
+            .field("formats", &sizes(&self.formats))
+            .field("claimed", &self.claimed)
             .finish()
     }
 }
 
-/// Why a clipboard call failed. `Busy` and `Timeout` are expected under
-/// contention — the engine gives up quietly (phase-4 edge case), only
-/// `Os` and `Closed` are logged.
+/// Why a clipboard call did not deliver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ClipboardError {
     /// Another app held the clipboard open past the retry bound, or the
     /// backend's reply never arrived within the call's budget.
     #[error("the clipboard was busy")]
     Busy,
-    /// The clipboard had no content for the call (a `read` on an empty
-    /// or unrecognised clipboard).
+    /// Nothing on the clipboard is a format Yoink carries.
     #[error("the clipboard has nothing to read")]
     Empty,
+    /// The clipboard still holds what Yoink itself put there.
+    #[error("the clipboard holds Yoink's own write")]
+    Ours,
+    /// The copying app asked that this content not be synced — password
+    /// managers mark copies this way. Its payload was not read.
+    #[error("the clipboard content is marked private")]
+    Private,
+    /// The content is this many bytes, more than the caller's limit.
+    #[error("the clipboard content is too large ({0} bytes)")]
+    TooLarge(u64),
+    /// Another copy took the clipboard after [`Clipboard::claim`].
+    #[error("a newer copy is on the clipboard")]
+    Superseded,
     /// A Win32 error code from the failing call.
     #[error("clipboard call failed: os error {0}")]
     Os(u32),
     /// The backend's thread exited; no further calls will succeed.
     #[error("the clipboard backend is gone")]
     Closed,
-}
-
-/// A paste-side render ask for one deferred format (phase-4 P4-T4): the
-/// implementation is parked waiting for an answer; answer it through
-/// [`RenderRequest::reply`] — `None` means the data could not be
-/// fetched and the paste yields nothing.
-pub struct RenderRequest {
-    /// The format being rendered.
-    pub format: ClipboardFormat,
-    reply: mpsc::SyncSender<Option<Vec<u8>>>,
-}
-
-impl fmt::Debug for RenderRequest {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RenderRequest")
-            .field("format", &self.format)
-            .finish()
-    }
-}
-
-impl RenderRequest {
-    /// One ask — for fake/test backends that synthesise pastes.
-    pub fn new(format: ClipboardFormat, reply: mpsc::SyncSender<Option<Vec<u8>>>) -> Self {
-        Self { format, reply }
-    }
-
-    /// Supplies the bytes (`Some`) or declines (`None`). Dropping the
-    /// request without calling `reply` counts as `None`.
-    pub fn reply(self, data: Option<Vec<u8>>) {
-        let _ = self.reply.send(data);
-    }
-}
-
-/// Handle for a live deferred write (phase-4 P4-T4): every paste of a
-/// promised format arrives here as a [`RenderRequest`]. Dropping the
-/// ticket does not un-advertise the formats — a paste after that yields
-/// nothing.
-pub struct RenderTicket {
-    requests: mpsc::Receiver<RenderRequest>,
-}
-
-impl fmt::Debug for RenderTicket {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RenderTicket").finish_non_exhaustive()
-    }
-}
-
-impl RenderTicket {
-    /// Wraps a request queue — for fake/test backends.
-    pub fn new(requests: mpsc::Receiver<RenderRequest>) -> Self {
-        Self { requests }
-    }
-
-    /// The next render ask, or `None` once the backend is gone. Single
-    /// consumer: the engine's clipboard task.
-    pub fn next(&self) -> Option<RenderRequest> {
-        self.requests.recv().ok()
-    }
-
-    /// The next render ask within `wait`; `None` on timeout or once the
-    /// backend is gone — the timeout lets a pump check a stop flag.
-    pub fn next_timeout(&self, wait: std::time::Duration) -> Option<RenderRequest> {
-        self.requests.recv_timeout(wait).ok()
-    }
 }
 
 /// The system clipboard as the engine sees it (spec §3.4, phase-4
@@ -223,26 +169,19 @@ pub trait Clipboard: Send {
     /// single consumer.
     fn events(&self) -> async_channel::Receiver<ClipboardChange>;
 
-    /// A snapshot of the current clipboard: recognised formats and
-    /// sizes, privacy flags, and small text inlined. `Empty` on an
-    /// empty or unrecognised clipboard.
-    fn read(&self) -> Result<ClipboardOffer, ClipboardError>;
+    /// A snapshot of the current clipboard, payloads included, of at
+    /// most `max_bytes` in total. Private content is reported without
+    /// reading it.
+    fn read(&self, max_bytes: u64) -> Result<ClipboardSnapshot, ClipboardError>;
 
-    /// One format's bytes. `Empty` when the format is not present.
-    fn read_format(&self, format: ClipboardFormat) -> Result<Vec<u8>, ClipboardError>;
+    /// Empties the clipboard and takes it over, because its replacement
+    /// is on the way from a peer: a paste in between must give nothing
+    /// rather than the old content.
+    fn claim(&self) -> Result<(), ClipboardError>;
 
-    /// Replaces the clipboard with `write`'s payloads; returns the new
-    /// content's sequence number so the engine can match the change
-    /// event that follows.
+    /// Replaces the clipboard with `write`'s payloads and returns the
+    /// sequence number it settled at.
     fn write(&self, write: ClipboardWrite) -> Result<u64, ClipboardError>;
-
-    /// Replaces the clipboard with `formats` advertised but not yet
-    /// populated; each paste comes back as a [`RenderRequest`] on the
-    /// ticket. Returns the ticket and the new sequence number.
-    fn write_deferred(
-        &self,
-        formats: Vec<ClipboardFormat>,
-    ) -> Result<(RenderTicket, u64), ClipboardError>;
 }
 
 #[cfg(test)]
@@ -255,16 +194,16 @@ mod tests {
     /// requires the assertion on every sensitive type).
     #[test]
     fn debug_output_is_redacted() {
-        let offer = ClipboardOffer {
-            seq: 7,
-            excluded: false,
-            formats: vec![(ClipboardFormat::Text, 12)],
-            text: Some("hunter2 password".to_string()),
+        let formats = vec![(ClipboardFormat::Text, b"hunter2 password".to_vec())];
+        let snapshot = ClipboardSnapshot {
+            seq: 1,
+            formats: formats.clone(),
         };
         let write = ClipboardWrite {
-            formats: vec![(ClipboardFormat::Text, b"hunter2 password".to_vec())],
+            formats,
+            claimed: true,
         };
-        for dump in [format!("{offer:?}"), format!("{write:?}")] {
+        for dump in [format!("{snapshot:?}"), format!("{write:?}")] {
             assert!(!dump.contains("hunter2"), "{dump}");
             assert!(!dump.contains("password"), "{dump}");
         }
@@ -278,6 +217,7 @@ mod tests {
             ClipboardFormat::Rtf,
             ClipboardFormat::Image,
             ClipboardFormat::Png,
+            ClipboardFormat::ImageFiles,
         ] {
             assert_eq!(
                 ClipboardFormat::from_wire_id(format.wire_id()),

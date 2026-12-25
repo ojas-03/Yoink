@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use yoink_net::discovery::DiscoveredRoom;
 use yoink_net::pairing::PairingCode;
@@ -590,6 +591,12 @@ pub enum Notice {
         /// The cap the copy exceeded, in bytes.
         cap: u64,
     },
+    /// A copy a peer offered did not make it here (ADR 0015). The
+    /// clipboard was cleared for it, so a paste gives nothing.
+    ClipboardNotArrived {
+        /// The peer the copy was coming from.
+        peer_name: String,
+    },
 }
 
 impl Notice {
@@ -647,7 +654,8 @@ impl Notice {
             | Self::DisplaysUnavailable
             | Self::InputBlocked { .. }
             | Self::RemoteSessionUnsupported
-            | Self::ClipboardTooLarge { .. } => Some(NOTICE_WARNING_MS),
+            | Self::ClipboardTooLarge { .. }
+            | Self::ClipboardNotArrived { .. } => Some(NOTICE_WARNING_MS),
             Self::AlreadyInRoom
             | Self::AuthenticationRequired
             | Self::JoinDenied
@@ -880,6 +888,8 @@ pub struct CoreHandle {
     snapshot: SharedSnapshot,
     /// The shared event queue.
     events: EventReceiver,
+    /// Closed once the engine thread has ended.
+    stopped: async_channel::Receiver<()>,
 }
 
 impl CoreHandle {
@@ -901,12 +911,37 @@ impl CoreHandle {
         let (commands_tx, commands_rx) = async_channel::unbounded();
         let (events_tx, events_rx) = async_channel::bounded(EVENT_QUEUE_CAPACITY);
         let snapshot: SharedSnapshot = Arc::new(RwLock::new(Arc::new(Snapshot::placeholder())));
-        crate::engine::start(config, commands_rx, events_tx, Arc::clone(&snapshot));
+        let (running, stopped) = async_channel::bounded(1);
+        crate::engine::start(
+            config,
+            commands_rx,
+            events_tx,
+            Arc::clone(&snapshot),
+            running,
+        );
         Self {
             commands: commands_tx,
             snapshot,
             events: EventReceiver::new(events_rx),
+            stopped,
         }
+    }
+
+    /// Stops the engine, whoever else holds a handle, and waits until it
+    /// has cleaned up after itself (I10): input released, connections
+    /// closed, received files off the clipboard and the disk. For the end
+    /// of the process, which would cut that short. Returns whether it was
+    /// done within `limit`.
+    pub fn stop(&self, limit: Duration) -> bool {
+        self.commands.close();
+        let give_up = Instant::now() + limit;
+        while !self.stopped.is_closed() {
+            if Instant::now() >= give_up {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
     }
 
     /// Queues a command for the engine. Never blocks and never panics; a

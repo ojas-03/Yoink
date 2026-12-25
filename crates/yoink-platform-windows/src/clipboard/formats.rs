@@ -1,16 +1,17 @@
-//! Clipboard format bookkeeping for [`super::WinClipboard`]: the
-//! mapping between [`ClipboardFormat`] and OS format ids, the
-//! privacy-flag evaluation, and the text transcoding. All pure —
-//! the OS ids are resolved once at thread start (registered formats
-//! have runtime ids) and passed in.
+//! Clipboard format bookkeeping for [`super::WinClipboard`]: which OS
+//! format carries which [`ClipboardFormat`], the privacy flags, and the
+//! text transcoding. All pure — registered formats have runtime ids,
+//! resolved once at thread start and passed in.
 
 use yoink_platform::ClipboardFormat;
 
-/// `CF_UNICODETEXT` — `CLIPBOARD_FORMAT(13)`.
-pub const CF_UNICODETEXT: u32 = 13;
-/// `CF_DIB` — `CLIPBOARD_FORMAT(8)`.
+/// `CF_DIB`.
 pub const CF_DIB: u32 = 8;
-/// `CF_DIBV5` — `CLIPBOARD_FORMAT(17)`.
+/// `CF_UNICODETEXT`.
+pub const CF_UNICODETEXT: u32 = 13;
+/// `CF_HDROP`: files copied in File Explorer.
+pub const CF_HDROP: u32 = 15;
+/// `CF_DIBV5`.
 pub const CF_DIBV5: u32 = 17;
 
 /// Registered clipboard format names, resolved with
@@ -20,9 +21,11 @@ pub mod names {
     pub const HTML: &str = "HTML Format";
     /// Standard `Rich Text Format` (CF_RTF).
     pub const RTF: &str = "Rich Text Format";
-    /// A PNG file's bytes — browsers, Office and Windows' screenshot
-    /// tool all use this name.
+    /// A PNG file's bytes — browsers, Office and the Snipping Tool all
+    /// use this name.
     pub const PNG: &str = "PNG";
+    /// Whether pasted files are copied or moved.
+    pub const DROP_EFFECT: &str = "Preferred DropEffect";
     /// Its presence marks content do-not-sync (the Emacs convention
     /// Windows password managers adopted).
     pub const EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
@@ -43,6 +46,8 @@ pub struct FormatIds {
     pub rtf: u32,
     /// `PNG`.
     pub png: u32,
+    /// `Preferred DropEffect`.
+    pub drop_effect: u32,
     /// `ExcludeClipboardContentFromMonitorProcessing`.
     pub exclude_monitor: u32,
     /// `CanIncludeInClipboardHistory`.
@@ -51,52 +56,16 @@ pub struct FormatIds {
     pub can_cloud: u32,
 }
 
-/// The OS format ids a [`ClipboardFormat`] writes under, promised-first
-/// order. `Image` advertises both DIB flavours: sources store V5 when
-/// they have it, and Windows synthesises `CF_BITMAP` from either.
-/// Registered formats live in [`registered_os_ids`].
-pub fn os_ids_for(format: ClipboardFormat) -> &'static [u32] {
-    match format {
-        ClipboardFormat::Text => &[CF_UNICODETEXT],
-        ClipboardFormat::Image => &[CF_DIBV5, CF_DIB],
-        ClipboardFormat::Html | ClipboardFormat::Rtf | ClipboardFormat::Png => &[],
-    }
-}
-
-/// The OS ids for the registered formats — separate from
-/// [`os_ids_for`] because the ids are runtime values.
-pub fn registered_os_ids(format: ClipboardFormat, ids: &FormatIds) -> Option<u32> {
-    match format {
-        ClipboardFormat::Html => Some(ids.html),
-        ClipboardFormat::Rtf => Some(ids.rtf),
-        ClipboardFormat::Png => Some(ids.png),
-        _ => None,
-    }
-}
-
-/// Every OS id a logical format may occupy, in preference order: the
-/// read path scans them and takes the first present.
-pub fn candidates_for(format: ClipboardFormat, ids: &FormatIds) -> Vec<u32> {
-    let mut out = os_ids_for(format).to_vec();
-    out.extend(registered_os_ids(format, ids));
-    out
-}
-
-/// The logical format an OS id belongs to, for `WM_RENDERFORMAT` —
-/// both DIB flavours map to `Image`.
+/// The logical format an OS id carries, if it is one we read.
 pub fn logical_for_os(id: u32, ids: &FormatIds) -> Option<ClipboardFormat> {
-    if id == CF_UNICODETEXT {
-        Some(ClipboardFormat::Text)
-    } else if id == CF_DIB || id == CF_DIBV5 {
-        Some(ClipboardFormat::Image)
-    } else if id == ids.html {
-        Some(ClipboardFormat::Html)
-    } else if id == ids.rtf {
-        Some(ClipboardFormat::Rtf)
-    } else if id == ids.png {
-        Some(ClipboardFormat::Png)
-    } else {
-        None
+    match id {
+        CF_UNICODETEXT => Some(ClipboardFormat::Text),
+        CF_DIB | CF_DIBV5 => Some(ClipboardFormat::Image),
+        CF_HDROP => Some(ClipboardFormat::ImageFiles),
+        _ if id == ids.html => Some(ClipboardFormat::Html),
+        _ if id == ids.rtf => Some(ClipboardFormat::Rtf),
+        _ if id == ids.png => Some(ClipboardFormat::Png),
+        _ => None,
     }
 }
 
@@ -112,6 +81,25 @@ pub fn excluded(
     has_exclude_monitor || can_history == Some(0) || can_cloud == Some(0)
 }
 
+/// Makes a copy fit `max_bytes`. Formatted text says what the plain text
+/// beside it says, and with pictures inside it can be enormous: it is
+/// left out before the whole copy stays behind. `Err` is the size of a
+/// copy that is too large even so.
+pub fn fit(formats: &mut Vec<(ClipboardFormat, Vec<u8>)>, max_bytes: u64) -> Result<(), u64> {
+    let total = |formats: &[(ClipboardFormat, Vec<u8>)]| -> u64 {
+        formats.iter().map(|(_, bytes)| bytes.len() as u64).sum()
+    };
+    for bulky in [ClipboardFormat::Rtf, ClipboardFormat::Html] {
+        if total(formats) > max_bytes && formats.iter().any(|(f, _)| *f == ClipboardFormat::Text) {
+            formats.retain(|(format, _)| *format != bulky);
+        }
+    }
+    match total(formats) {
+        size if size > max_bytes => Err(size),
+        _ => Ok(()),
+    }
+}
+
 /// UTF-8 clipboard text → the `CF_UNICODETEXT` payload (UTF-16LE with a
 /// terminating nul, byte-exact line endings kept).
 pub fn text_to_payload(text: &[u8]) -> Option<Vec<u8>> {
@@ -124,23 +112,19 @@ pub fn text_to_payload(text: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// A `CF_UNICODETEXT` payload → `String`. A trailing nul is stripped;
-/// lone surrogates become the replacement character — a malformed
-/// payload cannot fail a paste.
+/// A `CF_UNICODETEXT` payload → `String`. The text ends at the first
+/// nul: the block behind it may be larger than the text. Lone surrogates
+/// become the replacement character — a malformed payload cannot fail a
+/// paste. `None` when there is no text.
 pub fn payload_to_text(bytes: &[u8]) -> Option<String> {
-    if bytes.is_empty() || !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let mut units: Vec<u16> = bytes
+    let units: Vec<u16> = bytes
         .as_chunks::<2>()
         .0
         .iter()
         .map(|c| u16::from_le_bytes(*c))
+        .take_while(|unit| *unit != 0)
         .collect();
-    if units.last() == Some(&0) {
-        units.pop();
-    }
-    Some(String::from_utf16_lossy(&units))
+    (!units.is_empty()).then(|| String::from_utf16_lossy(&units))
 }
 
 #[cfg(test)]
@@ -149,33 +133,31 @@ mod tests {
 
     use super::*;
 
-    fn ids() -> FormatIds {
-        FormatIds {
+    #[test]
+    fn os_ids_map_to_what_they_carry() {
+        let ids = FormatIds {
             html: 0xC001,
             rtf: 0xC002,
-            exclude_monitor: 0xC003,
-            can_history: 0xC004,
-            can_cloud: 0xC005,
-            png: 0xC006,
+            png: 0xC003,
+            drop_effect: 0xC004,
+            exclude_monitor: 0xC005,
+            can_history: 0xC006,
+            can_cloud: 0xC007,
+        };
+        for (id, format) in [
+            (13, Some(ClipboardFormat::Text)),
+            (8, Some(ClipboardFormat::Image)),
+            (17, Some(ClipboardFormat::Image)),
+            (15, Some(ClipboardFormat::ImageFiles)),
+            (0xC001, Some(ClipboardFormat::Html)),
+            (0xC002, Some(ClipboardFormat::Rtf)),
+            (0xC003, Some(ClipboardFormat::Png)),
+            (0xC004, None),
+            (0xC005, None),
+            (2, None),
+        ] {
+            assert_eq!(logical_for_os(id, &ids), format, "{id:#x}");
         }
-    }
-
-    #[test]
-    fn os_id_mapping_is_bidirectional() {
-        let ids = ids();
-        assert_eq!(candidates_for(ClipboardFormat::Text, &ids), vec![13]);
-        assert_eq!(candidates_for(ClipboardFormat::Image, &ids), vec![17, 8]);
-        assert_eq!(candidates_for(ClipboardFormat::Html, &ids), vec![0xC001]);
-        assert_eq!(candidates_for(ClipboardFormat::Rtf, &ids), vec![0xC002]);
-        assert_eq!(logical_for_os(13, &ids), Some(ClipboardFormat::Text));
-        assert_eq!(logical_for_os(8, &ids), Some(ClipboardFormat::Image));
-        assert_eq!(logical_for_os(17, &ids), Some(ClipboardFormat::Image));
-        assert_eq!(logical_for_os(0xC001, &ids), Some(ClipboardFormat::Html));
-        assert_eq!(logical_for_os(0xC002, &ids), Some(ClipboardFormat::Rtf));
-        assert_eq!(candidates_for(ClipboardFormat::Png, &ids), vec![0xC006]);
-        assert_eq!(logical_for_os(0xC006, &ids), Some(ClipboardFormat::Png));
-        assert_eq!(logical_for_os(0xC003, &ids), None);
-        assert_eq!(logical_for_os(42, &ids), None);
     }
 
     #[test]
@@ -188,15 +170,40 @@ mod tests {
     }
 
     #[test]
+    fn only_formatted_text_is_left_out_to_fit() {
+        use ClipboardFormat::{Html, Png, Rtf, Text};
+        let fitted = |sizes: &[(ClipboardFormat, usize)]| {
+            let mut formats: Vec<_> = sizes.iter().map(|(f, n)| (*f, vec![0; *n])).collect();
+            fit(&mut formats, 100).map(|()| formats.iter().map(|(f, _)| *f).collect::<Vec<_>>())
+        };
+        assert_eq!(fitted(&[(Rtf, 60), (Text, 40)]), Ok(vec![Rtf, Text]));
+        assert_eq!(
+            fitted(&[(Rtf, 900), (Html, 50), (Text, 5)]),
+            Ok(vec![Html, Text])
+        );
+        assert_eq!(fitted(&[(Rtf, 9), (Html, 900), (Text, 5)]), Ok(vec![Text]));
+        // Never the picture itself, and nothing that has no plain twin.
+        assert_eq!(fitted(&[(Html, 5), (Png, 900)]), Err(905));
+        assert_eq!(fitted(&[(Rtf, 900)]), Err(900));
+        assert_eq!(fitted(&[(Html, 5), (Text, 900)]), Err(900));
+    }
+
+    #[test]
     fn text_payload_roundtrip() {
         let payload = text_to_payload("héllo\r\nwörld".as_bytes()).unwrap();
         assert_eq!(payload_to_text(&payload).as_deref(), Some("héllo\r\nwörld"));
+        // The block may be larger than the text; what follows the nul
+        // is not text.
+        let mut roomy = payload;
+        roomy.extend_from_slice(&[0, 0, 0x41, 0x00, 0x42]);
+        assert_eq!(payload_to_text(&roomy).as_deref(), Some("héllo\r\nwörld"));
     }
 
     #[test]
     fn payload_rejects_garbage() {
         assert_eq!(payload_to_text(&[]), None);
-        assert_eq!(payload_to_text(&[0x61]), None); // odd length
+        assert_eq!(payload_to_text(&[0x61]), None); // half a character
+        assert_eq!(payload_to_text(&[0, 0]), None); // empty text
         // Lone surrogate: replaced, not an error.
         let s = payload_to_text(&[0x00, 0xD8]).unwrap();
         assert_eq!(s, "\u{FFFD}");

@@ -7,17 +7,20 @@
 
 pub mod clipboard;
 pub mod displays;
+pub mod image_files;
 pub mod input;
 pub mod persistence;
 pub mod secret_store;
 pub mod time;
 
 pub use clipboard::{
-    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardOffer, ClipboardWrite,
-    RenderRequest, RenderTicket,
+    Clipboard, ClipboardChange, ClipboardError, ClipboardFormat, ClipboardSnapshot, ClipboardWrite,
 };
 pub use displays::{
     Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,
+};
+pub use image_files::{
+    ImageFile, MAX_IMAGE_FILES, decode_image_files, encode_image_files, is_image_name,
 };
 pub use input::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
