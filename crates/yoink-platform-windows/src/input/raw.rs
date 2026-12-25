@@ -33,9 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use yoink_platform::{CaptureEvent, InputEvent};
-
-use super::state::{self, INJECT_MAGIC, PROBE_KEY_MAGIC, PROBE_MAGIC, RAW_MOTION_RING};
+use super::blend::RawReport;
+use super::state::{self, INJECT_MAGIC, PROBE_KEY_MAGIC, PROBE_MAGIC, RAW_MOTION_RING, STATE};
 
 /// HID usage page for the generic desktop controls.
 const HID_USAGE_PAGE_GENERIC: u16 = 0x01;
@@ -272,10 +271,11 @@ fn handle_input(lparam: LPARAM) {
     if !moved {
         return;
     }
-    RAW_MOTION_RING.push_overwrite(CaptureEvent::Input(InputEvent::MouseDelta {
+    RAW_MOTION_RING.push_overwrite(RawReport {
+        seen: STATE.last_hook_move(),
         dx: m.lLastX,
         dy: m.lLastY,
-    }));
+    });
 }
 
 /// The largest movement recognised in a report that claims to be a

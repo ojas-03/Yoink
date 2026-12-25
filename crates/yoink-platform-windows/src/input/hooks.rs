@@ -41,6 +41,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use yoink_layout::PxPoint;
 use yoink_platform::{CaptureEvent, InputEvent, MouseButton};
 
+use super::blend::HookMove;
 use super::hotkey::{self, Matched};
 use super::probe::{ProbeState, ProbeVerdict};
 use super::state::{
@@ -557,7 +558,8 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 let known = unsafe { GetCursorPos(&mut cursor) }.is_ok();
                 let (dx, dy) = (at.x - cursor.x, at.y - cursor.y);
                 if known && (dx != 0 || dy != 0) {
-                    HOOK_DELTA_RING.push_overwrite((dx, dy));
+                    let seq = STATE.next_hook_move();
+                    HOOK_DELTA_RING.push_overwrite(HookMove { seq, dx, dy });
                 }
             }
             MOTION_RING.push_overwrite(CaptureEvent::Input(InputEvent::MouseMove {

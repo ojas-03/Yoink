@@ -13,12 +13,13 @@
 //! `SharedState`s.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use yoink_layout::PxPoint;
 use yoink_platform::{CaptureEvent, CaptureMode, Hotkey};
 
+use super::blend::{HookMove, RawReport};
 use super::hotkey;
 use super::ringbuf::Ring;
 
@@ -173,6 +174,8 @@ pub struct SharedState {
     /// The hidden cursor rests in the middle of a screen, so the hook
     /// sees every movement in full.
     parked: AtomicBool,
+    /// The number of the last movement of the parked cursor.
+    hook_moves: AtomicU32,
 }
 
 impl SharedState {
@@ -192,7 +195,21 @@ impl SharedState {
             jump_to: AtomicU64::new(0),
             jump_ms: AtomicU64::new(0),
             parked: AtomicBool::new(false),
+            hook_moves: AtomicU32::new(0),
         }
+    }
+
+    /// The number for the movement the hook sees now. Called before
+    /// Windows writes the raw report on it.
+    pub fn next_hook_move(&self) -> u32 {
+        self.hook_moves
+            .fetch_add(1, Ordering::AcqRel)
+            .wrapping_add(1)
+    }
+
+    /// The number of the last movement the hook has seen.
+    pub fn last_hook_move(&self) -> u32 {
+        self.hook_moves.load(Ordering::Acquire)
     }
 
     /// Whether what the hook sees is the hand and nothing but the hand.
@@ -391,12 +408,12 @@ pub static MOTION_RING: Ring<CaptureEvent> = Ring::new();
 
 /// Droppable relative deltas from the raw-input sink (latest-wins).
 /// Producer: the raw thread; consumer: the drain thread.
-pub static RAW_MOTION_RING: Ring<CaptureEvent> = Ring::new();
+pub static RAW_MOTION_RING: Ring<RawReport> = Ring::new();
 
 /// Movements of the parked cursor in pixels, as the mouse hook sees them
 /// (see `blend.rs`). Producer: the hook thread; consumer: the drain
 /// thread.
-pub static HOOK_DELTA_RING: Ring<(i32, i32)> = Ring::new();
+pub static HOOK_DELTA_RING: Ring<HookMove> = Ring::new();
 
 /// Non-droppable keys, buttons, wheel and control events. Producer:
 /// the hook thread (callbacks and control events alike); consumer: the
