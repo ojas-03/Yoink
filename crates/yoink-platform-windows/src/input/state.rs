@@ -114,14 +114,14 @@ pub const fn is_made_up(scan_code: u32) -> bool {
 
 /// Shorter jumps are not watched: a late report does little harm there,
 /// and a quick hand could cover the distance itself.
-const JUMP_MIN_PX: i64 = 200;
+pub const JUMP_MIN_PX: i64 = 200;
 /// A report from before a jump turns up within this time.
 const JUMP_LATE_MS: u64 = 100;
 /// After this long, one report from the new place ends the watch.
 const JUMP_SETTLED_MS: u64 = 8;
 
 /// The distance between two points along the longer axis.
-fn apart(a: PxPoint, b: PxPoint) -> i64 {
+pub fn apart(a: PxPoint, b: PxPoint) -> i64 {
     let along = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs();
     along(a.x, b.x).max(along(a.y, b.y))
 }
