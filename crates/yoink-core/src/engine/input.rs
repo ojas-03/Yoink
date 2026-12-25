@@ -379,6 +379,7 @@ impl Engine {
             cannot_enter: &cannot_enter,
         };
         let Some(crossing) = self.edge.on_move(&ctx, pos, delta, now) else {
+            self.edge_watch.held(&self.edge, &ctx, pos, delta, now);
             return;
         };
         self.last_crossing = Some(proto_device(crossing.to));

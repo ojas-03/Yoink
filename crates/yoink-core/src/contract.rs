@@ -597,6 +597,15 @@ pub enum Notice {
         /// The peer the copy was coming from.
         peer_name: String,
     },
+    /// Another monitor of this PC stands on the side that leads to a
+    /// linked PC, so the cursor cannot get there: the layout has to use
+    /// another side or that monitor.
+    EdgeObstructed {
+        /// The PC the edge leads to.
+        peer_name: String,
+        /// The side of this PC.
+        side: yoink_layout::Side,
+    },
 }
 
 impl Notice {
@@ -655,7 +664,8 @@ impl Notice {
             | Self::InputBlocked { .. }
             | Self::RemoteSessionUnsupported
             | Self::ClipboardTooLarge { .. }
-            | Self::ClipboardNotArrived { .. } => Some(NOTICE_WARNING_MS),
+            | Self::ClipboardNotArrived { .. }
+            | Self::EdgeObstructed { .. } => Some(NOTICE_WARNING_MS),
             Self::AlreadyInRoom
             | Self::AuthenticationRequired
             | Self::JoinDenied

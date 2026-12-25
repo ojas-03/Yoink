@@ -12,6 +12,7 @@
 //! run loop selects over commands, network events and a one-second tick.
 
 mod clipboard;
+mod edges;
 mod input;
 mod mesh;
 mod net;
@@ -311,6 +312,8 @@ struct Engine {
     /// The §1.10 edge trigger fed by raw capture deltas; its crossings
     /// drive the control machine.
     edge: crate::edge::EdgeTrigger,
+    /// What was already said about edges that do not let a cursor out.
+    edge_watch: edges::EdgeWatch,
     /// The target of the last crossing the edge trigger fired.
     last_crossing: Option<DeviceId>,
     /// A target that just refused (or was busy) and when it may be asked
@@ -563,6 +566,7 @@ impl Engine {
             cursor_pos: yoink_layout::PxPoint::default(),
             strip: None,
             edge: crate::edge::EdgeTrigger::new(),
+            edge_watch: edges::EdgeWatch::default(),
             last_crossing: None,
             cross_cooldown: None,
             pending_sync: None,
@@ -1166,6 +1170,7 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::FloorRegained { .. } => "FloorRegained",
         Notice::ClipboardTooLarge { .. } => "ClipboardTooLarge",
         Notice::ClipboardNotArrived { .. } => "ClipboardNotArrived",
+        Notice::EdgeObstructed { .. } => "EdgeObstructed",
     }
 }
 
@@ -4553,6 +4558,42 @@ mod tests {
         };
         assert_eq!(lit(&a), vec![layout_device(b.id())]);
         assert_eq!(lit(&b), vec![layout_device(a.id())]);
+    }
+
+    /// An external monitor connected on the linked side: the PC it
+    /// belongs to is told once, by name, and again only if it comes back.
+    #[test]
+    fn an_obstructed_edge_is_reported_once() {
+        let (a, b) = input_room();
+        let main = monitor("a1", 0, 0, 1920, 1080);
+        let external = monitor("a2", 1920, 0, 3840, 1080);
+        let told = |device: &Device| {
+            let_it_settle();
+            let notices = drain(&device.events).into_iter().filter_map(|e| match e {
+                Event::Notice(Notice::EdgeObstructed { side, peer_name }) => {
+                    Some((side, !peer_name.is_empty()))
+                }
+                _ => None,
+            });
+            notices.collect::<Vec<_>>()
+        };
+        assert_eq!(told(&a), []);
+        for _ in 0..2 {
+            a.displays()
+                .set_monitors(vec![main.clone(), external.clone()]);
+            a.wait(|s| reported_monitors(s, a.id()).len() == 2);
+            assert_eq!(told(&a), [(yoink_layout::Side::Right, true)]);
+            // Another report with the same problem repeats nothing.
+            b.displays()
+                .set_monitors(vec![monitor("b1", 1920, 0, 4480, 1440)]);
+            assert_eq!(told(&a), []);
+            assert_eq!(told(&b), [], "its own edge is free");
+            a.displays().set_monitors(vec![main.clone()]);
+            b.displays()
+                .set_monitors(vec![monitor("b1", 1920, 0, 3840, 1080)]);
+            a.wait(|s| reported_monitors(s, a.id()).len() == 1);
+            assert_eq!(told(&a), []);
+        }
     }
 
     // ----- phase-4 clipboard sync -----

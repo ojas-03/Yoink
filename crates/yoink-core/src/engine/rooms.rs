@@ -1987,6 +1987,7 @@ impl Engine {
         // A `LayoutSync` or display report may also have moved the
         // room's devices: re-sync a shown strip's dots.
         self.sync_strip();
+        self.screens_changed();
         self.dirty = true;
     }
 

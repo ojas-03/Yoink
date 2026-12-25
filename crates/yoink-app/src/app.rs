@@ -22,20 +22,18 @@
 //! messages to the window synchronously and GPUI's handlers would find the
 //! app already borrowed.
 
-use std::cell::Cell;
-use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AsyncApp, Bounds, Context, Entity, FocusHandle, HitboxId, IntoElement, Pixels, Point,
-    Size, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions,
-    div, point, prelude::*, px, size,
+    App, AsyncApp, Bounds, Context, Entity, FocusHandle, IntoElement, Pixels, SharedString,
+    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
+    prelude::*, px, size,
 };
 use yoink_core::{Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget};
 use yoink_platform_windows::{SingleInstance, TrayEvent, TrayIcon, show_own_window};
 use yoink_ui_model::{
-    EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, ScreenKind,
+    EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, SLOT_COUNT, ScreenKind,
     active_modal_from_snapshot, validate_pairing_code,
 };
 
@@ -52,6 +50,10 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Digits in a pairing code.
 const CODE_DIGITS: usize = 6;
+/// How long the layout page says why it cannot be saved.
+const SNACKBAR_TIME: Duration = Duration::from_secs(7);
+/// The window's size to start with, unless the screen is smaller.
+const WINDOW_SIZE: (f32, f32) = (1120.0, 720.0);
 /// Longest hotkey field input; `ctrl+alt+shift+win+scrolllock` fits.
 const MAX_HOTKEY_CHARS: usize = 40;
 
@@ -68,7 +70,15 @@ pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow:
                 None
             }
         };
-        let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+        let screen = cx.primary_display().map(|display| display.bounds().size);
+        let fit = |wanted: f32, screen: Option<Pixels>| {
+            px(screen.map_or(wanted, |screen| wanted.min(f32::from(screen) * 0.85)))
+        };
+        let window_size = size(
+            fit(WINDOW_SIZE.0, screen.map(|s| s.width)),
+            fit(WINDOW_SIZE.1, screen.map(|s| s.height)),
+        );
+        let bounds = Bounds::centered(None, window_size, cx);
         let view_title = title.clone();
         let window_task = cx.open_window(
             WindowOptions {
@@ -180,6 +190,14 @@ pub(crate) struct Lockout {
     since: Instant,
 }
 
+/// A message at the bottom of the page that goes away by itself.
+pub(crate) struct Snackbar {
+    /// What it says.
+    pub(crate) text: SharedString,
+    /// Takes it down; dropped, and so cancelled, with it.
+    _timer: Task<()>,
+}
+
 /// What keyboard focus was last moved for; when it changes the root view
 /// moves focus into the new dialog or back to the page.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -206,37 +224,28 @@ pub(crate) struct YoinkView {
     /// Root focus: keeps the root on the key dispatch path before anything
     /// else has focus, so Tab reaches the traversal handlers.
     focus_handle: FocusHandle,
-    /// The topology scene: focused while the page is open so editor keys
-    /// (Tab, arrows, Space) reach it.
+    /// The layout page's scene: focused while the page is open.
     pub(crate) topology_focus: FocusHandle,
-    /// The topology editor's state machine (spec P2-T5); still feeds the
-    /// members' read-only canvas.
-    pub(crate) editor: EditorModel,
-    /// The five-slot editor the host drafts layouts in.
+    /// The layout page's model: the row of PCs the host arranges.
     pub(crate) linear: LinearEditor,
     /// Which picker pop-up the linear editor has open.
     pub(crate) topology_popup: Option<TopologyPopup>,
-    /// The slot gap a card drag currently hovers over (0..=SLOT_COUNT):
-    /// the insert marker that lights up, and the drop's target.
+    /// Where a dragged card would land: the gap before this slot
+    /// (0..=SLOT_COUNT). `None` when it would not move.
     pub(crate) linear_insert_at: Option<usize>,
-    /// The state the editor last synced from, kept for the monitor data
-    /// the paint needs (scale, primary) that `EditorView` omits.
+    /// The slot a card is being dragged from.
+    pub(crate) linear_dragging: Option<usize>,
+    /// Where the cards stand (window x of their centers), as of the last
+    /// pointer move of a drag.
+    pub(crate) card_centers: [f32; SLOT_COUNT],
+    /// The message at the bottom of the layout page, if any.
+    pub(crate) snackbar: Option<Snackbar>,
+    /// The latest room state the editor may load: members see it on
+    /// Refresh.
     pub(crate) editor_state: EditorState,
     /// False until the editor has seen room state once: the very first
     /// sync loads whatever layout exists regardless of role.
     pub(crate) editor_seeded: bool,
-    /// Window-space origin of the topology scene, captured in canvas
-    /// prepaint so mouse events (window coords) map to scene-local units.
-    pub(crate) scene_origin: Rc<Cell<Point<Pixels>>>,
-    /// The scene's size, for the "Fit to view" viewport.
-    pub(crate) scene_size: Rc<Cell<Size<Pixels>>>,
-    /// The hitbox the scene's canvas inserts each prepaint; captured on
-    /// pointer-down so drags track outside the window.
-    pub(crate) scene_hitbox: Rc<Cell<Option<HitboxId>>>,
-    /// Buttons currently held on the scene (`PointerButton::bit`) —
-    /// `MouseMoveEvent` reports only one pressed button, so the view
-    /// tracks the set itself.
-    pub(crate) held_buttons: u8,
     /// Marks the extent of the open dialog for its Tab trap.
     pub(crate) modal_focus: FocusHandle,
     /// The "Deny" button of the join approval dialog (focused first).
@@ -423,16 +432,14 @@ impl YoinkView {
             page: Page::Main,
             focus_handle,
             topology_focus: cx.focus_handle(),
-            editor: EditorModel::new(),
             linear: LinearEditor::new(),
             topology_popup: None,
             linear_insert_at: None,
+            linear_dragging: None,
+            card_centers: [0.0; SLOT_COUNT],
+            snackbar: None,
             editor_state,
             editor_seeded: false,
-            scene_origin: Rc::new(Cell::new(point(px(0.0), px(0.0)))),
-            scene_size: Rc::new(Cell::new(size(px(0.0), px(0.0)))),
-            scene_hitbox: Rc::new(Cell::new(None)),
-            held_buttons: 0,
             modal_focus: cx.focus_handle(),
             deny_focus: cx.focus_handle(),
             reset_focus: cx.focus_handle(),
@@ -509,13 +516,10 @@ impl YoinkView {
             .notices
             .iter()
             .any(|n| matches!(n, Notice::LayoutUpdateRejected));
-        if self.editor.publish_pending() && layout_rejected {
-            self.editor.note_publish_rejected();
-        }
         if self.linear.publish_pending() && layout_rejected {
             self.linear.note_publish_rejected();
         }
-        // Host edits stay in the draft until Sync; members see the room
+        // Host edits stay in the draft until Save; members see the room
         // layout at join and on Refresh (or when the roster or their
         // role changes — a handover hands over the new truth either
         // way). A newer room revision in between flags the toolbar
@@ -525,7 +529,6 @@ impl YoinkView {
         let roster_changed = self.editor_state.members != editor_state.members;
         let role_changed = self.editor_state.editable != editor_state.editable;
         if editor_state.editable || role_changed || roster_changed || !self.editor_seeded {
-            self.editor.sync(&editor_state);
             self.linear.sync(&editor_state);
             self.editor_seeded = true;
         }
@@ -630,11 +633,31 @@ impl YoinkView {
         cx.quit();
     }
 
+    /// Shows `text` at the bottom of the layout page for a few seconds.
+    pub(crate) fn show_snackbar(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SNACKBAR_TIME).await;
+            let _ = this.update(cx, |view, cx| {
+                view.snackbar = None;
+                cx.notify();
+            });
+        });
+        self.snackbar = Some(Snackbar {
+            text: text.into(),
+            _timer: timer,
+        });
+        cx.notify();
+    }
+
     /// Opens settings or goes back.
     pub(crate) fn navigate(&mut self, nav: Nav, cx: &mut Context<Self>) {
         let page = self.page.navigate(nav);
         if page != Page::Topology {
             self.topology_popup = None;
+            self.snackbar = None;
+        } else if !self.editor_state.editable {
+            // Opening the page is as good as pressing Refresh.
+            self.linear.sync(&self.editor_state);
         }
         if page == Page::Settings && self.page != Page::Settings {
             let settings = self.core.snapshot().settings.clone();
@@ -828,7 +851,6 @@ impl YoinkView {
             FocusKey::Modal(ModalKey::Code(true)) => self.modal_focus.clone(),
             FocusKey::Modal(ModalKey::Approve(_)) => self.deny_focus.clone(),
             FocusKey::Modal(ModalKey::Reset) => self.reset_focus.clone(),
-            // The topology scene takes focus so its keys reach the editor.
             FocusKey::Page(Page::Topology, _) => self.topology_focus.clone(),
             FocusKey::Page(..) => self.focus_handle.clone(),
         };
@@ -885,8 +907,7 @@ impl Render for YoinkView {
 
         let root = root.child(self.render_header(&snapshot, cx));
         let root = match (self.page, screen) {
-            // The canvas needs exact bounds; a scroll container would
-            // size it to content instead of the window.
+            // Scrolls by itself, below its toolbar.
             (Page::Topology, _) => root.child(self.render_topology(&snapshot, cx)),
             (Page::Settings, _) => root.child(
                 div()

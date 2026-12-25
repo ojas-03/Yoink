@@ -5,6 +5,7 @@
 use std::fmt;
 
 use yoink_core::{ControlState, MemberInfo, Notice, RoomState, Snapshot};
+use yoink_layout::Side;
 use yoink_proto::{DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, MAX_ROOM_DEVICES};
 
 use crate::display_name;
@@ -429,7 +430,8 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::InputBlocked { .. }
         | Notice::RemoteSessionUnsupported
         | Notice::ClipboardTooLarge { .. }
-        | Notice::ClipboardNotArrived { .. } => Severity::Warning,
+        | Notice::ClipboardNotArrived { .. }
+        | Notice::EdgeObstructed { .. } => Severity::Warning,
         Notice::AlreadyInRoom
         | Notice::AuthenticationRequired
         | Notice::JoinDenied
@@ -552,6 +554,17 @@ pub fn render_notice_text(notice: &Notice) -> String {
             "What you copied on {} didn't arrive here. Please copy it again.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
+        Notice::EdgeObstructed { peer_name, side } => format!(
+            "Your cursor can't get to {} {}: another monitor of this PC is connected there. \
+             The host can change that on the Layout page.",
+            display_name(peer_name, DEFAULT_DEVICE_NAME),
+            match side {
+                Side::Left => "on the left",
+                Side::Right => "on the right",
+                Side::Top => "at the top",
+                Side::Bottom => "at the bottom",
+            }
+        ),
     }
 }
 
@@ -648,6 +661,10 @@ mod tests {
             Notice::ClipboardNotArrived {
                 peer_name: "Office PC".to_owned(),
             },
+            Notice::EdgeObstructed {
+                peer_name: "Office PC".to_owned(),
+                side: Side::Left,
+            },
         ]
     }
 
@@ -688,6 +705,7 @@ mod tests {
             Notice::LayoutSynced { .. } => 30,
             Notice::ClipboardTooLarge { .. } => 33,
             Notice::ClipboardNotArrived { .. } => 34,
+            Notice::EdgeObstructed { .. } => 35,
         }
     }
 
@@ -731,7 +749,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 35);
+        assert_eq!(covered.len(), 36);
 
         let mut texts = HashSet::new();
         for notice in &notices {
