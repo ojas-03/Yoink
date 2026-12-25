@@ -4626,13 +4626,17 @@ mod tests {
     fn go_home(a: &Device, b: &Device) {
         use yoink_platform::{CaptureEvent, InputEvent};
         // Inward first: the edge only opens again after that. Apart, or
-        // the capture queue merges the two into one push.
-        for dx in [30, -230] {
-            a.input()
-                .capture
-                .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx, dy: 0 }));
-            std::thread::sleep(Duration::from_millis(40));
-        }
+        // the capture queue merges the two into one push; on a busy PC it
+        // may do so all the same, and the push is repeated.
+        wait_for(|| {
+            for dx in [30, -230] {
+                a.input()
+                    .capture
+                    .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx, dy: 0 }));
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            (a.snap().control == ControlState::Local).then_some(())
+        });
         a.wait(|s| s.control == ControlState::Local);
         b.wait(|s| s.control == ControlState::Local);
     }

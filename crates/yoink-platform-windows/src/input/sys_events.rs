@@ -56,6 +56,8 @@ use windows::core::{PCWSTR, w};
 
 use yoink_platform::{InputError, SessionEvent, SessionEvents};
 
+use super::awake::Awake;
+
 /// Window class of the notification window.
 const CLASS: PCWSTR = w!("Yoink.SessionEvents");
 /// Notifications buffered for the engine; past this they drop rather
@@ -173,6 +175,7 @@ pub struct WinSessionEvents {
     /// Disconnects once the thread has torn its window down.
     exited: mpsc::Receiver<Result<u32, u32>>,
     handle: Option<JoinHandle<()>>,
+    awake: Awake,
 }
 
 impl WinSessionEvents {
@@ -198,6 +201,7 @@ impl WinSessionEvents {
             tid,
             exited: ready,
             handle: Some(handle),
+            awake: Awake::default(),
         };
         // On failure `this` drops: WM_QUIT plus a bounded join.
         match this.exited.recv_timeout(THREAD_TIMEOUT) {
@@ -218,6 +222,10 @@ impl SessionEvents for WinSessionEvents {
 
     fn events(&self) -> async_channel::Receiver<SessionEvent> {
         self.events.clone()
+    }
+
+    fn keep_awake(&self, on: bool) {
+        self.awake.set(on);
     }
 }
 

@@ -490,6 +490,8 @@ impl TopologyOverlay for FakeOverlay {
 pub struct FakeSessionEvents {
     /// What `remote_session()` reports.
     remote: Arc<AtomicBool>,
+    /// The last `keep_awake()`.
+    awake: Arc<AtomicBool>,
     /// Produces session events.
     tx: async_channel::Sender<SessionEvent>,
     /// The single queue every `events()` call clones.
@@ -502,6 +504,7 @@ impl FakeSessionEvents {
         let (tx, rx) = async_channel::unbounded();
         Self {
             remote: Arc::new(AtomicBool::new(remote)),
+            awake: Arc::default(),
             tx,
             rx,
         }
@@ -510,6 +513,11 @@ impl FakeSessionEvents {
     /// Changes what `remote_session()` reports.
     pub fn set_remote(&self, remote: bool) {
         self.remote.store(remote, Ordering::SeqCst);
+    }
+
+    /// Whether the PC may not go to sleep by itself right now.
+    pub fn is_kept_awake(&self) -> bool {
+        self.awake.load(Ordering::SeqCst)
     }
 
     /// Queues a session event, as a `WTS_SESSION_*` notification or
@@ -532,6 +540,10 @@ impl SessionEvents for FakeSessionEvents {
 
     fn events(&self) -> async_channel::Receiver<SessionEvent> {
         self.rx.clone()
+    }
+
+    fn keep_awake(&self, on: bool) {
+        self.awake.store(on, Ordering::SeqCst);
     }
 }
 

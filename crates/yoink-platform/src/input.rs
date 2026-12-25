@@ -608,6 +608,10 @@ pub trait SessionEvents: Send {
     /// event channels, clones share one queue rather than broadcast:
     /// use a single consumer.
     fn events(&self) -> async_channel::Receiver<SessionEvent>;
+
+    /// Keeps the PC from going to sleep by itself while `on`: files are on
+    /// their way, and nobody may be touching it.
+    fn keep_awake(&self, on: bool);
 }
 
 /// A monitor in the box around all of its PC's monitors, whose width and

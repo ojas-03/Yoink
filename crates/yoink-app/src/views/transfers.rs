@@ -157,7 +157,7 @@ pub(crate) struct Copies {
 impl Copies {
     fn closed(&mut self, rows: Vec<CopyRow>) {
         self.window = None;
-        self.unwatched = rows.iter().map(|row| row.id).collect();
+        self.unwatched.extend(rows.iter().map(|row| row.id));
     }
 }
 

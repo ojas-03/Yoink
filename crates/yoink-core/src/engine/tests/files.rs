@@ -499,6 +499,7 @@ fn a_paste_that_gets_nothing_is_reported() {
     for _ in 0..2 {
         assert_eq!(paste(&files), Err(VirtualReadError::Ended));
     }
+    let_it_settle();
     let lost = |t: &&TransferInfo| t.state == TransferState::Ended(TransferEnd::LinkLost);
     let id = wait_for(|| Some(a.snap().transfers.iter().find(lost)?.id));
     // For as long as it takes to be read.
@@ -557,4 +558,78 @@ fn a_copy_that_is_not_whole_says_so() {
     assert_eq!(wait_ended(&b, TransferEnd::Finished).failed, 1);
     drop(locked);
     assert_eq!(paste(&files).unwrap(), copied.contents);
+}
+
+/// Neither PC goes to sleep in the middle of a copy, and both may again
+/// when it is over.
+#[test]
+fn the_pcs_stay_awake_during_a_copy() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-awake").with_large();
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let ClipboardFiles::Away(files) = files_on(&b) else {
+        panic!("fetched before anyone pasted");
+    };
+    let awake = || [&a, &b].map(|d| d.input().session_events.is_kept_awake());
+    assert_eq!(awake(), [false; 2]);
+    let large = files.list().iter().position(|f| f.size == LARGE).unwrap();
+    let mut file = files.open(large).unwrap();
+    let mut at = 0;
+    // The clocks stand still in tests, and speed takes time.
+    let some_time = || {
+        for device in [&a, &b] {
+            device.clock.advance(Duration::from_millis(250));
+        }
+    };
+    wait_for(|| {
+        at += file.read(at, &mut vec![0; 1 << 20]).unwrap() as u64;
+        some_time();
+        (awake() == [true; 2]).then_some(())
+    });
+    // Nobody reads on.
+    wait_for(|| {
+        some_time();
+        (awake() == [false; 2]).then_some(())
+    });
+}
+
+/// A program that has crashed, or waits for an answer: its paste does not
+/// stay on the screen, and can still go on.
+#[test]
+fn a_paste_nobody_reads_is_given_up() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-resting").with_large();
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let ClipboardFiles::Away(files) = files_on(&b) else {
+        panic!("fetched before anyone pasted");
+    };
+    let large = files.list().iter().position(|f| f.size == LARGE).unwrap();
+    let mut file = files.open(large).unwrap();
+    let mut buf = vec![0; 1 << 20];
+    let mut at = file.read(0, &mut buf).unwrap() as u64;
+    b.wait(|s| {
+        s.transfers
+            .iter()
+            .any(|t| t.state == TransferState::Running)
+    });
+    let_it_settle();
+    for device in [&a, &b] {
+        device.clock.advance(Duration::from_secs(25));
+    }
+    let_it_settle();
+    let running = |t: &TransferInfo| t.state == TransferState::Running;
+    assert!(transfers(&b).iter().any(running));
+    b.clock.advance(Duration::from_secs(10));
+    wait_ended(&b, TransferEnd::GivenUp);
+    wait_ended(&a, TransferEnd::EndedThere);
+    while at < LARGE {
+        at += file.read(at, &mut buf).unwrap() as u64;
+    }
+    drop(file);
+    for (n, about) in files.list().iter().enumerate().skip(large + 1) {
+        assert!(about.dir || files.open(n).unwrap().read(0, &mut buf).is_ok());
+    }
+    wait_ended(&b, TransferEnd::Finished);
 }

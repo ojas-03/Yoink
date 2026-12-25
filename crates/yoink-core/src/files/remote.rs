@@ -5,7 +5,7 @@ use std::convert::Infallible;
 use std::fmt;
 use std::io::Read;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use tokio::sync::mpsc;
 use yoink_net::{PeerConnection, TransferReceiver, TransferSender};
@@ -105,6 +105,7 @@ impl RemoteFiles {
     /// come that far. It is told once.
     fn ended_before(&self, entry: usize) -> Option<TransferEnd> {
         let mut idle = self.idle();
+        idle.retain(|lane| !lane.is_over());
         // A paste that still runs and has come as far may be the one.
         let last = |ended: bool| {
             let lanes = idle.iter().enumerate();
@@ -120,10 +121,17 @@ impl RemoteFiles {
         idle.swap_remove(n).transfer.ended()
     }
 
-    /// Ends pastes that have not read anything for `age`. A program that
-    /// gives up in the middle does not say so.
-    pub fn close_idle(&self, age: Duration) {
-        self.idle().retain(|lane| lane.since.elapsed() < age);
+    /// Frees what pastes that have ended between two files still hold.
+    pub fn tidy(&self) {
+        let mut idle = self.idle();
+        idle.retain(|lane| !lane.is_over());
+        for lane in idle.iter_mut() {
+            if lane.transfer.ended().is_some() {
+                lane.blocks.close();
+                while lane.blocks.try_recv().is_ok() {}
+                lane.block = VecDeque::new();
+            }
+        }
     }
 
     fn idle(&self) -> MutexGuard<'_, Vec<Lane>> {
@@ -157,7 +165,6 @@ impl RemoteFiles {
             next: None,
             block: VecDeque::new(),
             last: entry,
-            since: Instant::now(),
         }
     }
 }
@@ -174,7 +181,6 @@ struct Lane {
     block: VecDeque<u8>,
     /// The file last read.
     last: usize,
-    since: Instant,
 }
 
 impl Drop for Lane {
@@ -184,6 +190,13 @@ impl Drop for Lane {
 }
 
 impl Lane {
+    /// Whether whoever reads on needs a new one: all of the copy has arrived,
+    /// or it was given up after a long rest.
+    fn is_over(&self) -> bool {
+        let ended = self.transfer.ended();
+        matches!(ended, Some(TransferEnd::Finished | TransferEnd::GivenUp))
+    }
+
     /// Reads a file that is not at its end at `at`.
     fn read(
         &mut self,
@@ -293,26 +306,29 @@ impl RemoteFile {
         if at >= self.size || buf.is_empty() {
             return Ok(0);
         }
-        // Reading again after the whole copy has arrived is a new transfer.
-        let running = |lane: &Lane| lane.transfer.ended() != Some(TransferEnd::Finished);
-        let mut lane = match self.lane.take().filter(running) {
-            Some(lane) => lane,
-            None => self.files.lane(self.entry),
-        };
-        let place = (self.entry, at);
-        let got = lane.read(&self.files.manifest, place, self.size, buf);
-        self.lane = Some(lane);
-        got
+        loop {
+            let mut lane = match self.lane.take().filter(|lane| !lane.is_over()) {
+                Some(lane) => lane,
+                None => self.files.lane(self.entry),
+            };
+            lane.transfer.set_awaited(true);
+            let got = lane.read(&self.files.manifest, (self.entry, at), self.size, buf);
+            lane.transfer.set_awaited(false);
+            // Given up in this very moment: someone does read on.
+            if got != Err(FileReadError::Ended(TransferEnd::GivenUp)) {
+                self.lane = Some(lane);
+                return got;
+            }
+        }
     }
 }
 
 impl Drop for RemoteFile {
     fn drop(&mut self) {
         // The paste goes on with the next file, or is told that it ended.
-        if let Some(mut lane) = self.lane.take()
-            && lane.transfer.ended() != Some(TransferEnd::Finished)
+        if let Some(lane) = self.lane.take()
+            && !lane.is_over()
         {
-            lane.since = Instant::now();
             self.files.idle().push(lane);
         }
     }

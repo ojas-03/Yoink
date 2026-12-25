@@ -557,21 +557,52 @@ async fn a_cancelled_paste_gets_no_further_file() {
     }
 }
 
-/// Explorer does not say when it gives up between two files.
+/// Windows does not say when a program gives up, so a paste that does not
+/// read on is ended after a while. File Explorer may only have been asking
+/// whether to replace a file: then it goes on where it was.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_paste_that_stopped_is_closed() {
+async fn a_paste_that_was_given_up_can_go_on() {
     let dir = Folder::new();
-    let found = ["a", "b"].map(|name| dir.file(name, name.as_bytes()));
-    let link = Link::new(found.to_vec()).await;
+    let long = noise(5, 3_000_000);
+    let found = vec![
+        dir.file("a", b"a"),
+        dir.file("long", &long),
+        dir.file("b", b"b"),
+    ];
+    let link = Link::new(found).await;
     let (files, pastes) = link.files(COPY).await.unwrap();
+    let give_up = move |n: usize| {
+        let paste = Arc::clone(&pastes.lock().unwrap()[n]);
+        assert!(!paste.is_awaited());
+        paste.end(TransferEnd::GivenUp);
+        paste
+    };
     let reader = Arc::clone(&files);
-    paste(move || read_all(&reader, 0)).await.unwrap();
-    let here = Arc::clone(&pastes.lock().unwrap()[0]);
-    files.close_idle(Duration::from_secs(60));
-    assert_eq!(here.ended(), None);
-    files.close_idle(Duration::ZERO);
-    assert_eq!(end_of(&here).await, TransferEnd::GivenUp);
-    assert_eq!(end_of(&link.sending(1)).await, TransferEnd::EndedThere);
+    let last = paste(move || {
+        // Between two files.
+        assert_eq!(read_all(&reader, 0), Ok(b"a".to_vec()));
+        give_up(0);
+        reader.tidy();
+        // In the middle of one.
+        let mut file = reader.open(1).unwrap();
+        let mut got = vec![0; long.len()];
+        let mut at = file.read(0, &mut got).unwrap();
+        give_up(1);
+        while at < long.len() {
+            at += file.read(at as u64, &mut got[at..]).unwrap();
+        }
+        assert!(got == long);
+        drop(file);
+        assert_eq!(read_all(&reader, 2), Ok(b"b".to_vec()));
+        give_up(2)
+    })
+    .await;
+    assert_eq!(last.ended(), Some(TransferEnd::Finished));
+    // One for the list.
+    for (n, how) in [(1, TransferEnd::EndedThere), (2, TransferEnd::EndedThere)] {
+        assert_eq!(end_of(&link.sending(n)).await, how);
+    }
+    assert_eq!(end_of(&link.sending(3)).await, TransferEnd::Finished);
 }
 
 #[test]
