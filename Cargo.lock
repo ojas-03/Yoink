@@ -6393,7 +6393,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "flate2",
  "ring",
@@ -6436,7 +6436,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6451,7 +6451,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "proptest",
@@ -6473,7 +6473,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-layout"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "proptest",
@@ -6483,11 +6483,11 @@ dependencies = [
 
 [[package]]
 name = "yoink-media"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "yoink-net"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "mdns-sd",
  "postcard",
@@ -6510,7 +6510,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-platform"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "dirs",
@@ -6521,7 +6521,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-platform-windows"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "image",
@@ -6535,7 +6535,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-proto"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "postcard",
  "proptest",
@@ -6547,7 +6547,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-testkit"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "async-channel",
  "yoink-core",
@@ -6559,7 +6559,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-ui-model"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "yoink-core",
  "yoink-layout",

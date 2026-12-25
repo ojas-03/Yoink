@@ -12,8 +12,8 @@ description = "Win32, COM and WinRT implementations of yoink-platform traits."
 workspace = true
 
 [dependencies]
-yoink-platform = { path = "../yoink-platform", version = "0.1.0" }
-yoink-layout = { path = "../yoink-layout", version = "0.1.0" }
+yoink-platform = { path = "../yoink-platform", version = "0.2.0" }
+yoink-layout = { path = "../yoink-layout", version = "0.2.0" }
 async-channel.workspace = true
 image.workspace = true
 thiserror.workspace = true
@@ -40,4 +40,4 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 # The I1 watchdog tests drive the same fake-clock path engine tests use.
-yoink-testkit = { path = "../yoink-testkit", version = "0.1.0" }
+yoink-testkit = { path = "../yoink-testkit", version = "0.2.0" }
