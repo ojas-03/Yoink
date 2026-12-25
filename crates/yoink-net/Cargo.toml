@@ -25,6 +25,7 @@ spake2.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
 quinn.workspace = true
+quinn-proto.workspace = true
 mdns-sd.workspace = true
 tokio = { workspace = true, features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 

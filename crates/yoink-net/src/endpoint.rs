@@ -37,6 +37,7 @@ use yoink_proto::{
     encode_clipboard, encode_control, encode_input, encode_pair,
 };
 
+use crate::congestion::ShortQueueConfig;
 use crate::identity::DeviceIdentity;
 use crate::tls::{self, LocalCert, cert_fingerprint_of, device_id_of_cert};
 
@@ -309,6 +310,7 @@ fn transport_config() -> Result<Arc<quinn::TransportConfig>, TransportError> {
         .max_idle_timeout(Some(idle))
         .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER_BYTES))
         .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER_BYTES)
+        .congestion_controller_factory(Arc::new(ShortQueueConfig))
         .max_concurrent_bidi_streams(VarInt::from_u32(MAX_CONCURRENT_BIDI_STREAMS))
         .max_concurrent_uni_streams(VarInt::from_u32(MAX_CONCURRENT_UNI_STREAMS));
     Ok(Arc::new(t))

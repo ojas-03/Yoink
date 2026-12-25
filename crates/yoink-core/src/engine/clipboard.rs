@@ -56,7 +56,7 @@ const LATE_OFFER_MS: u64 = 15_000;
 /// [`FETCH_PER_MIB_MS`]. No app waits on them, so slow Wi-Fi gets time.
 const FETCH_BASE_MS: u64 = 10_000;
 /// See [`FETCH_BASE_MS`].
-const FETCH_PER_MIB_MS: u64 = 1_000;
+const FETCH_PER_MIB_MS: u64 = 3_000;
 /// Programs announce one copy up to six times, most of them within
 /// milliseconds. Waiting this long before reading makes that one offer.
 const SETTLE: Duration = Duration::from_millis(60);
