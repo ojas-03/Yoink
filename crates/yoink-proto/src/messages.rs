@@ -236,6 +236,12 @@ impl fmt::Debug for PairMessage {
     }
 }
 
+/// Set in a `ClipboardOffer`'s `session`: the receiver's user, whose
+/// cursor is or was on the sender's PC, made this copy there (ADR 0017).
+/// Without it the copy is the sender's user's own. Builds up to 22 ignore
+/// the field.
+pub const CLIPBOARD_OFFER_YOURS: u32 = 1 << 31;
+
 /// Text inlined in a `ClipboardOffer`. `Debug` is redacted (I6):
 /// clipboard contents are never logged.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -363,7 +369,9 @@ pub enum ControlMessage {
     ClipboardOffer {
         /// The offer's unguessable id.
         offer_id: u64,
-        /// The control session the offer belongs to.
+        /// The control session the offer belongs to, with
+        /// [`CLIPBOARD_OFFER_YOURS`] set when the receiver's own user
+        /// made the copy here.
         session: u32,
         /// `(wire format id, byte size)` pairs, at most
         /// [`CLIPBOARD_OFFER_FORMATS_MAX`], each size at most

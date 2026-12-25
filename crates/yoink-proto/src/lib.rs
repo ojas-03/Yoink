@@ -41,8 +41,8 @@ pub use layout_wire::{
     WireSpan, check_layout, check_monitors,
 };
 pub use messages::{
-    ClipboardText, ControlMessage, Hello, JoinDecision, PairMessage, PairOutcome, WireDeviceInfo,
-    WireErrorCode, WireMember, WireRememberedDevice, WireSuccession,
+    CLIPBOARD_OFFER_YOURS, ClipboardText, ControlMessage, Hello, JoinDecision, PairMessage,
+    PairOutcome, WireDeviceInfo, WireErrorCode, WireMember, WireRememberedDevice, WireSuccession,
 };
 pub use sanitize::{
     DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, sanitize_name, sanitize_name_or_default,
