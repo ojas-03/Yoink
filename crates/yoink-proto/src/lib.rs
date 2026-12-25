@@ -71,6 +71,12 @@ pub const CLIPBOARD_TEXT_INLINE_MAX: usize = 16 * 1024;
 /// Most formats one `ClipboardOffer` may advertise.
 pub const CLIPBOARD_OFFER_FORMATS_MAX: usize = 8;
 
+/// The wire format id that stands for copied files in a `ClipboardOffer`
+/// (phase 5). They have no payload: the list and the contents come over a
+/// file-transfer channel, named by the offer's id. The size is that of all
+/// files together, 0 while it is not known.
+pub const CLIPBOARD_FILES: u8 = 7;
+
 /// Largest payload the clipboard-fetch channel serves for one format:
 /// the default sync cap (phase-4 plan P4-T2; the engine's setting may
 /// tighten it, never loosen it past this).

@@ -70,9 +70,10 @@ impl fmt::Debug for FileEntry {
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Manifest {
     entries: Vec<FileEntry>,
-    /// How many bytes come before each entry.
-    starts: Vec<u64>,
+    /// How many files and bytes come before each entry.
+    starts: Vec<(usize, u64)>,
     folders: HashSet<String>,
+    files: usize,
     total: u64,
 }
 
@@ -108,7 +109,8 @@ impl Manifest {
             Some(total) if i64::try_from(total).is_ok() => total,
             _ => return Err(CodecError::Invalid("impossible file size")),
         };
-        self.starts.push(self.total);
+        self.starts.push((self.files, self.total));
+        self.files += usize::from(!entry.dir);
         self.total = total;
         if entry.dir {
             self.folders.insert(entry.path.clone());
@@ -127,9 +129,19 @@ impl Manifest {
         self.total
     }
 
+    /// How many files there are, folders not counted.
+    pub fn files(&self) -> usize {
+        self.files
+    }
+
     /// The sizes of all files before `entry` together.
     pub fn bytes_before(&self, entry: usize) -> u64 {
-        self.starts.get(entry).copied().unwrap_or(self.total)
+        self.starts.get(entry).map_or(self.total, |start| start.1)
+    }
+
+    /// How many files come before `entry`.
+    pub fn files_before(&self, entry: usize) -> usize {
+        self.starts.get(entry).map_or(self.files, |start| start.0)
     }
 
     /// The first file from `entry` on that has contents. Both PCs go
@@ -548,6 +560,9 @@ mod tests {
         assert_eq!(next, [a, a, b, b, b, None, None, None]);
         let before: Vec<_> = (0..7).map(|n| manifest.bytes_before(n)).collect();
         assert_eq!(before, [0, 0, 3, 3, 3, 7, 7]);
+        let before: Vec<_> = (0..7).map(|n| manifest.files_before(n)).collect();
+        assert_eq!(before, [0, 0, 1, 2, 2, 3, 4]);
+        assert_eq!(manifest.files(), 4);
     }
 
     /// Even the longest names fit, and nothing is lost between pieces.

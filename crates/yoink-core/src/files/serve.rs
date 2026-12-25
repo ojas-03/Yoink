@@ -3,7 +3,7 @@
 use std::convert::Infallible;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use yoink_net::{TransferReceiver, TransferSender};
 use yoink_platform::{FoundFiles, file_time};
 use yoink_proto::{FILE_BLOCK_BYTES, FileEntry, FileTrouble, Manifest, TransferMessage};
 
-use super::{Transfer, TransferEnd};
+use super::{FileReadError, RemoteFile, RemoteFiles, Transfer, TransferEnd};
 
 /// Blocks read ahead of the network.
 const READ_AHEAD: usize = 4;
@@ -26,20 +26,26 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// copied.
 #[derive(Debug)]
 pub struct OfferedFiles {
-    manifest: Manifest,
-    /// Where each entry is on this PC.
-    sources: Vec<PathBuf>,
+    manifest: Arc<Manifest>,
+    sources: Sources,
     left_out: usize,
+}
+
+/// Where offered files are.
+#[derive(Debug)]
+enum Sources {
+    /// On this PC, one path for each entry.
+    Here(Vec<PathBuf>),
+    /// On yet another one: they only pass through.
+    Away(Arc<RemoteFiles>),
 }
 
 impl OfferedFiles {
     /// Offers what was `found`, without what another PC could not create.
     pub fn new(found: FoundFiles) -> Self {
-        let mut files = Self {
-            manifest: Manifest::new(),
-            sources: Vec::with_capacity(found.files.len()),
-            left_out: found.links + found.unreadable + found.unnamed,
-        };
+        let mut manifest = Manifest::new();
+        let mut sources = Vec::with_capacity(found.files.len());
+        let mut left_out = found.links + found.unreadable + found.unnamed;
         for file in found.files {
             let entry = FileEntry {
                 path: file.path,
@@ -47,16 +53,29 @@ impl OfferedFiles {
                 modified: file.modified,
                 dir: file.dir,
             };
-            match files.manifest.push(entry) {
-                Ok(()) => files.sources.push(file.source),
-                Err(_) => files.left_out += 1,
+            match manifest.push(entry) {
+                Ok(()) => sources.push(file.source),
+                Err(_) => left_out += 1,
             }
         }
-        files
+        Self {
+            manifest: Arc::new(manifest),
+            sources: Sources::Here(sources),
+            left_out,
+        }
+    }
+
+    /// Passes on files that are on another PC.
+    pub fn relay(files: Arc<RemoteFiles>) -> Self {
+        Self {
+            manifest: Arc::clone(files.manifest()),
+            sources: Sources::Away(files),
+            left_out: 0,
+        }
     }
 
     /// The list of files and folders.
-    pub fn manifest(&self) -> &Manifest {
+    pub fn manifest(&self) -> &Arc<Manifest> {
         &self.manifest
     }
 
@@ -87,42 +106,30 @@ impl OfferedFiles {
         }
     }
 
-    /// Sends one file from `at` on, exactly as long as it was when it was
-    /// copied. `false` when nobody takes it any more.
+    /// Sends one file from `at` on. `false` when nobody takes it any more.
     fn read_file(
         &self,
         entry: usize,
         mut at: u64,
         out: &mpsc::Sender<TransferMessage>,
     ) -> Result<bool, FileTrouble> {
-        let (Some(wanted), Some(source)) =
-            (self.manifest.entries().get(entry), self.sources.get(entry))
-        else {
+        let Some(wanted) = self.manifest.entries().get(entry) else {
             return Err(FileTrouble::Unreadable);
         };
-        let same = |file: &File| {
-            file.metadata().is_ok_and(|meta| {
-                meta.is_file() && meta.len() == wanted.size && file_time(&meta) == wanted.modified
-            })
+        let mut file: Box<dyn Source> = match &self.sources {
+            Sources::Here(paths) => {
+                let path = paths.get(entry).ok_or(FileTrouble::Unreadable)?;
+                Box::new(Copied::open(path, wanted, at)?)
+            }
+            Sources::Away(files) => {
+                let file = files.open(entry).map_err(|_| FileTrouble::Unreadable)?;
+                Box::new(file)
+            }
         };
-        let mut file = File::open(source).map_err(|_| FileTrouble::Unreadable)?;
-        if !same(&file) {
-            return Err(FileTrouble::Changed);
-        }
-        let start = file.seek(SeekFrom::Start(at));
-        start.map_err(|_| FileTrouble::Unreadable)?;
         while at < wanted.size {
             let len = (wanted.size - at).min(FILE_BLOCK_BYTES as u64);
             let mut bytes = vec![0; len as usize];
-            file.read_exact(&mut bytes).map_err(|e| match e.kind() {
-                ErrorKind::UnexpectedEof => FileTrouble::Changed,
-                _ => FileTrouble::Unreadable,
-            })?;
-            // The last block makes the file complete over there, so it only
-            // goes out if the file is still the same.
-            if at + len == wanted.size && !same(&file) {
-                return Err(FileTrouble::Changed);
-            }
+            file.fill(at, &mut bytes, at + len == wanted.size)?;
             let block = TransferMessage::Block {
                 entry: entry as u32,
                 offset: at,
@@ -134,6 +141,68 @@ impl OfferedFiles {
             at += len;
         }
         Ok(true)
+    }
+}
+
+/// A file to send, read from front to back.
+trait Source {
+    /// Fills `buf` from `at` on, up to the end of the file if `last`.
+    fn fill(&mut self, at: u64, buf: &mut [u8], last: bool) -> Result<(), FileTrouble>;
+}
+
+/// A file on this PC, sent only while it is the one that was copied.
+struct Copied {
+    file: File,
+    size: u64,
+    modified: u64,
+}
+
+impl Copied {
+    fn open(path: &Path, wanted: &FileEntry, at: u64) -> Result<Self, FileTrouble> {
+        let mut file = File::open(path).map_err(|_| FileTrouble::Unreadable)?;
+        let start = file.seek(SeekFrom::Start(at));
+        start.map_err(|_| FileTrouble::Unreadable)?;
+        let copied = Self {
+            file,
+            size: wanted.size,
+            modified: wanted.modified,
+        };
+        copied.check()?;
+        Ok(copied)
+    }
+
+    fn check(&self) -> Result<(), FileTrouble> {
+        let same = self.file.metadata().is_ok_and(|meta| {
+            meta.is_file() && meta.len() == self.size && file_time(&meta) == self.modified
+        });
+        same.then_some(()).ok_or(FileTrouble::Changed)
+    }
+}
+
+impl Source for Copied {
+    fn fill(&mut self, _: u64, buf: &mut [u8], last: bool) -> Result<(), FileTrouble> {
+        self.file.read_exact(buf).map_err(|e| match e.kind() {
+            ErrorKind::UnexpectedEof => FileTrouble::Changed,
+            _ => FileTrouble::Unreadable,
+        })?;
+        // The last block makes the file complete over there, so it only goes
+        // out if the file is still the same.
+        if last { self.check() } else { Ok(()) }
+    }
+}
+
+impl Source for RemoteFile {
+    fn fill(&mut self, at: u64, buf: &mut [u8], _: bool) -> Result<(), FileTrouble> {
+        let mut read = 0;
+        while read < buf.len() {
+            match self.read(at + read as u64, &mut buf[read..]) {
+                Ok(0) => return Err(FileTrouble::Changed),
+                Ok(got) => read += got,
+                Err(FileReadError::File(why)) => return Err(why),
+                Err(FileReadError::Ended(_)) => return Err(FileTrouble::Unreadable),
+            }
+        }
+        Ok(())
     }
 }
 

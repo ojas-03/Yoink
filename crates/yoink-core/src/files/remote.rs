@@ -40,7 +40,7 @@ type Dial = Box<dyn Fn(LaneTask) + Send + Sync>;
 /// Reading waits for the network, so it belongs on threads of its own, such
 /// as those File Explorer calls on.
 pub struct RemoteFiles {
-    manifest: Manifest,
+    manifest: Arc<Manifest>,
     dial: Dial,
     /// Channels between two files of their pastes, and those that ended
     /// before their paste knew.
@@ -58,16 +58,19 @@ impl fmt::Debug for RemoteFiles {
 impl RemoteFiles {
     /// The files in `manifest`. `dial` gets a [`LaneTask`] for every channel
     /// needed; it must not wait, and [`fetch`] does the rest.
-    pub fn new(manifest: Manifest, dial: impl Fn(LaneTask) + Send + Sync + 'static) -> Arc<Self> {
+    pub fn new(
+        manifest: impl Into<Arc<Manifest>>,
+        dial: impl Fn(LaneTask) + Send + Sync + 'static,
+    ) -> Arc<Self> {
         Arc::new(Self {
-            manifest,
+            manifest: manifest.into(),
             dial: Box::new(dial),
             idle: Mutex::default(),
         })
     }
 
     /// The list of files and folders.
-    pub fn manifest(&self) -> &Manifest {
+    pub fn manifest(&self) -> &Arc<Manifest> {
         &self.manifest
     }
 

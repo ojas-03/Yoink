@@ -80,6 +80,12 @@ impl AppPaths {
         self.config_dir.join("layouts.json")
     }
 
+    /// Files from other PCs that may still be pasted. Emptied on start and
+    /// removed on exit.
+    pub fn files_cache(&self) -> PathBuf {
+        self.local_data_dir.join("files")
+    }
+
     /// The rolling log directory.
     pub fn logs_dir(&self) -> PathBuf {
         self.local_data_dir.join("logs")

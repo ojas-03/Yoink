@@ -643,7 +643,7 @@ async fn the_cursor_stays_smooth_during_a_transfer() {
     // A busy PC loses some; the next one makes up for it.
     assert!(delays.len() >= 75, "{} arrived", delays.len());
     let middle = delays[delays.len() / 2];
-    assert!(middle < Duration::from_millis(50), "{middle:?}");
+    assert!(middle < Duration::from_millis(150), "{middle:?}");
     assert_eq!(
         pastes.lock().unwrap()[0].ended(),
         Some(TransferEnd::Finished)

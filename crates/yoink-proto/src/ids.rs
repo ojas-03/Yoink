@@ -35,11 +35,12 @@ pub struct ProtocolVersion {
 }
 
 impl ProtocolVersion {
-    /// The first protocol version, now 1.5: minor 1 adds layout sync
+    /// The first protocol version, now 1.6: minor 1 adds layout sync
     /// (phase 2), minor 2 host migration, minor 3 input sharing
     /// (phase 3), minor 4 floor control (phase 3b, ADR 0011), minor 5
-    /// clipboard sharing (phase 4); minor differences stay compatible.
-    pub const V1: Self = Self { major: 1, minor: 5 };
+    /// clipboard sharing (phase 4), minor 6 files (phase 5); minor
+    /// differences stay compatible.
+    pub const V1: Self = Self { major: 1, minor: 6 };
 }
 
 /// A bit set of optional protocol features a device supports (spec 3.6).
@@ -453,11 +454,13 @@ mod tests {
     }
 
     #[test]
-    fn protocol_minor_5_advertises_input_floor_and_clipboard() {
+    fn protocol_minor_6_advertises_input_floor_clipboard_and_files() {
         use crate::{Hello, WireDeviceInfo};
 
-        // Clipboard sharing (phase 4) made minor 5.
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 5 });
+        // Clipboard sharing (phase 4) made minor 5, files (phase 5) minor 6.
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 6 });
+        assert_eq!(Capabilities::CLIPBOARD, Capabilities(0b1_0000));
+        assert_eq!(Capabilities::FILES, Capabilities(0b10_0000));
         // The next free flags after LAYOUT, MIGRATION and INPUT.
         assert_eq!(Capabilities::INPUT, Capabilities(0b100));
         assert_eq!(Capabilities::FLOOR, Capabilities(0b1000));

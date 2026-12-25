@@ -327,6 +327,8 @@ pub(super) enum NetEvent {
     ClipboardRead(Box<super::clipboard::ReadDone>),
     /// The clipboard worker finished writing a peer's copy.
     ClipboardWritten(Box<super::clipboard::WriteDone>),
+    /// Something happened to copied files (phase 5).
+    Files(Box<super::files::FilesEvent>),
     /// A clipboard-fetch channel the offerer opened answered one fetch
     /// (phase-4): `Head`+`Data` became `Some(bytes)`; `Gone`, a failed
     /// open or a malformed answer became `None`.
@@ -858,9 +860,16 @@ pub(super) async fn channel_acceptor(
             Ok(AcceptedChannel::Clipboard(_tx, rx, _peer_hello)) => {
                 tokio::spawn(clipboard_fetch_channel(conn.clone(), rx, net.clone()));
             }
-            // No files are offered yet.
-            Ok(AcceptedChannel::Transfer(mut tx, _rx, _peer_hello)) => {
-                let _ = tx.finish();
+            Ok(AcceptedChannel::Transfer(tx, mut rx, _peer_hello)) => {
+                let (peer, net) = (conn.peer_device_id, net.clone());
+                tokio::spawn(async move {
+                    // The engine knows what was offered to whom.
+                    if let Some(id) = crate::files::opened(&mut rx).await {
+                        let channel = (tx, rx);
+                        let asked = super::files::FilesEvent::Asked { peer, id, channel };
+                        report(&net, NetEvent::Files(Box::new(asked))).await;
+                    }
+                });
             }
             // A malformed channel attempt does not kill the acceptor;
             // the connection dying does. But a failure before any

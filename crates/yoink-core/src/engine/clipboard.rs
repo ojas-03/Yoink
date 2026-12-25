@@ -20,6 +20,10 @@
 //! [`SERVE_AFTER_MS`] past the last session with that peer. Going home
 //! right after copying therefore loses nothing.
 //!
+//! **Files (ADR 0018).** They are only announced: the PC that gets an offer
+//! fetches the list instead of a payload, and `files` does the rest. Such an
+//! offer stands until something newer is copied.
+//!
 //! **Echo.** The platform tells our own writes from a user's copy, and a
 //! copy only ever goes to its owner's PC, so none can bounce.
 //!
@@ -32,18 +36,20 @@ use std::thread;
 use std::time::Duration;
 
 use yoink_platform::{
-    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFormat,
+    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFiles, ClipboardFormat,
     ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard,
 };
 use yoink_proto::{
-    CLIPBOARD_FETCH_MAX, CLIPBOARD_OFFER_YOURS, CLIPBOARD_TEXT_INLINE_MAX, Capabilities,
-    ClipboardText, ControlMessage, DeviceId,
+    CLIPBOARD_FETCH_MAX, CLIPBOARD_FILES, CLIPBOARD_OFFER_YOURS, CLIPBOARD_TEXT_INLINE_MAX,
+    Capabilities, ClipboardText, ControlMessage, DeviceId, Manifest,
 };
 
 use super::Engine;
+use super::files::ClipFiles;
 use super::net::{self, NetEvent};
 use crate::contract::{MAX_ACTIVITY, Notice, ShareDirection, ShareRecord};
 use crate::control::ControlPhase;
+use crate::files::TransferEnd;
 
 /// How long an offer stays fetchable after the last session with its
 /// peer ended.
@@ -60,6 +66,9 @@ const LATE_OFFER_MS: u64 = 15_000;
 const FETCH_BASE_MS: u64 = 10_000;
 /// See [`FETCH_BASE_MS`].
 const FETCH_PER_MIB_MS: u64 = 3_000;
+/// How long the list of files may take: a peer may have to look through
+/// thousands of them first.
+const LIST_MS: u64 = 60_000;
 /// Programs announce one copy up to six times, most of them within
 /// milliseconds. Waiting this long before reading makes that one offer.
 const SETTLE: Duration = Duration::from_millis(60);
@@ -134,16 +143,19 @@ pub(super) struct Clip {
     from: Option<DeviceId>,
     /// Payloads in the order the copying app placed them.
     formats: Vec<(ClipboardFormat, Vec<u8>)>,
+    /// Copied files and folders.
+    pub(super) files: Option<ClipFiles>,
 }
 
 impl Clip {
     /// `(wire format id, byte size)` pairs: what offers advertise and
     /// what may be logged.
     fn sizes(&self) -> Vec<(u8, u64)> {
-        self.formats
-            .iter()
-            .map(|(format, bytes)| (format.wire_id(), bytes.len() as u64))
-            .collect()
+        let formats = self.formats.iter();
+        let formats = formats.map(|(format, bytes)| (format.wire_id(), bytes.len() as u64));
+        let files = self.files.as_ref();
+        let files = files.map(|files| (CLIPBOARD_FILES, files.bytes()));
+        formats.chain(files).collect()
     }
 
     /// The payload of wire format `wire`.
@@ -157,7 +169,23 @@ impl Clip {
     /// Whether `snapshot` is this copy again, perhaps with some formats
     /// left out.
     fn covers(&self, snapshot: &ClipboardSnapshot) -> bool {
+        let files = || self.files.as_ref().and_then(ClipFiles::paths);
         snapshot.formats.iter().all(|f| self.formats.contains(f))
+            && (snapshot.files.is_empty() || files().is_some_and(|f| f == snapshot.files))
+    }
+
+    /// What to put on the clipboard for it.
+    fn content(&self) -> ClipboardContent {
+        match &self.files {
+            Some(files) => ClipboardContent::Files(files.shown(), self.formats.clone()),
+            None => ClipboardContent::Formats(self.formats.clone()),
+        }
+    }
+
+    /// Its files are on the PC it came from.
+    fn files_away(&self) -> bool {
+        let files = self.files.as_ref();
+        files.is_some_and(|files| matches!(files.shown(), ClipboardFiles::Away(_)))
     }
 }
 
@@ -217,6 +245,8 @@ struct Incoming {
     id: u64,
     /// The offered formats we carry, with what has arrived so far.
     formats: Vec<(ClipboardFormat, Option<Vec<u8>>)>,
+    /// The offered files, once their list is here.
+    files: Option<ClipFiles>,
     /// Wire ids of the fetches still out.
     waiting: BTreeSet<u8>,
     /// When the fetches give up (engine clock ms).
@@ -330,6 +360,35 @@ impl ClipboardSync {
         self.slots.insert(person, slot)
     }
 
+    /// The copy with this id, wherever it is still in use.
+    pub(super) fn clip(&self, id: u64) -> Option<Arc<Clip>> {
+        let held = self.slots.values().filter_map(|slot| match &slot.holding {
+            Holding::Clip(clip) => Some(clip),
+            _ => None,
+        });
+        held.chain(self.offers.values().map(|offer| &offer.clip))
+            .find(|clip| clip.id == id)
+            .cloned()
+    }
+
+    /// The copy with this id, if it is on offer to `peer`.
+    pub(super) fn offered_to(&self, peer: DeviceId, id: u64) -> Option<Arc<Clip>> {
+        let offers = [true, false].map(|yours| self.offers.get(&(peer, yours)));
+        let mut clips = offers.into_iter().flatten().map(|offer| &offer.clip);
+        clips.find(|clip| clip.id == id).cloned()
+    }
+
+    /// The copy with this id is to be put on the clipboard anew where it is
+    /// shown.
+    pub(super) fn changed(&mut self, id: u64) {
+        for slot in self.slots.values_mut() {
+            if matches!(&slot.holding, Holding::Clip(clip) if clip.id == id) {
+                self.versions += 1;
+                slot.version = self.versions;
+            }
+        }
+    }
+
     /// Whether the Windows clipboard holds `person`'s newest content.
     fn shows(&self, person: Person) -> bool {
         self.on_os.0 == person
@@ -342,17 +401,20 @@ impl ClipboardSync {
 
 /// Who shares, and the clock.
 impl Engine {
-    /// Whether the clipboard is shared with `peer`: switched on here,
-    /// not paused, allowed for that device (default on, spec 4.6) and
-    /// supported by its build.
-    fn shares_clipboard_with(&self, peer: DeviceId) -> bool {
+    /// Whether the user shares the clipboard with `peer`, connected or not:
+    /// switched on, not paused, and allowed for that device (default on,
+    /// spec 4.6).
+    pub(super) fn may_share_clipboard_with(&self, peer: DeviceId) -> bool {
+        let allowed = self.settings.per_device.get(&peer.to_hex());
         self.settings.clipboard_sharing
             && !self.settings.sharing_paused
-            && self
-                .settings
-                .per_device
-                .get(&peer.to_hex())
-                .is_none_or(|perms| perms.allow_clipboard)
+            && allowed.is_none_or(|perms| perms.allow_clipboard)
+    }
+
+    /// Whether the clipboard is shared with `peer`: allowed here, and
+    /// supported by its build.
+    pub(super) fn shares_clipboard_with(&self, peer: DeviceId) -> bool {
+        self.may_share_clipboard_with(peer)
             && self
                 .sessions
                 .get(&peer)
@@ -448,6 +510,7 @@ impl Engine {
             self.clipboard_sync.carried = legs.out;
         }
         self.drop_stale_offers();
+        self.drop_files_of_the_gone();
         let ended: Vec<(Person, DeviceId, bool)> = self
             .clipboard_sync
             .incoming
@@ -460,6 +523,26 @@ impl Engine {
             self.finish_incoming(person);
         }
         self.show_clipboard();
+        self.files_tick();
+    }
+
+    /// Takes files off the clipboards here whose PC has left the room or
+    /// may not give us any: they could not be pasted any more.
+    fn drop_files_of_the_gone(&mut self) {
+        let slots = self.clipboard_sync.slots.iter();
+        let gone: Vec<Person> = slots
+            .filter(|(_, slot)| match &slot.holding {
+                Holding::Clip(clip) if clip.files_away() => clip
+                    .from
+                    .is_none_or(|peer| !self.keeps_offering_files_to(peer)),
+                _ => false,
+            })
+            .map(|(person, _)| *person)
+            .collect();
+        for person in gone {
+            tracing::info!("copied files are out of reach; taken off the clipboard");
+            self.clipboard_sync.put(person, Holding::Nothing);
+        }
     }
 
     /// Takes back every offer whose peer had no session for a while or
@@ -468,11 +551,12 @@ impl Engine {
         let sync = &self.clipboard_sync;
         let stale: Vec<(DeviceId, bool)> = sync
             .offers
-            .keys()
-            .copied()
-            .filter(|(peer, _)| {
-                !sync.contacts.contains_key(peer) || !self.shares_clipboard_with(*peer)
+            .iter()
+            .filter(|((peer, _), offer)| {
+                let lately = sync.contacts.contains_key(peer) && self.shares_clipboard_with(*peer);
+                !lately && !(offer.clip.files.is_some() && self.keeps_offering_files_to(*peer))
             })
+            .map(|(key, _)| *key)
             .collect();
         for key in stale {
             if let Some(offer) = self.clipboard_sync.offers.remove(&key) {
@@ -521,7 +605,7 @@ impl Engine {
     /// Puts the clipboard of whoever is using this PC on the Windows
     /// clipboard, unless it is there. What it displaces is read first if
     /// nobody has yet, and the user's own copy is kept whole.
-    fn show_clipboard(&mut self) {
+    pub(super) fn show_clipboard(&mut self) {
         let person = self.person_here();
         let sync = &mut self.clipboard_sync;
         if sync.worker.is_none() || sync.reading.is_some() || sync.writing || sync.shows(person) {
@@ -657,7 +741,7 @@ impl ClipboardSync {
         };
         let formats = match (&slot.kept, &slot.holding) {
             (Some(kept), _) => return (ClipboardContent::Kept(kept.clone()), slot.version),
-            (None, Holding::Clip(clip)) => clip.formats.clone(),
+            (None, Holding::Clip(clip)) => return (clip.content(), slot.version),
             (None, Holding::Arriving(formats)) => formats.clone(),
             (None, Holding::Unread | Holding::Nothing) => Vec::new(),
         };
@@ -834,6 +918,8 @@ impl Engine {
                             id: rand::random(),
                             from: None,
                             formats: snapshot.formats,
+                            files: (!snapshot.files.is_empty())
+                                .then(|| ClipFiles::here(snapshot.files)),
                         })
                     },
                     |(clip, _)| clip,
@@ -905,7 +991,14 @@ impl Engine {
             return;
         }
         let repeat = last.is_some();
-        let formats = clip.sizes();
+        let mut formats = clip.sizes();
+        if !self.shares_files_with(peer) {
+            formats.retain(|(id, _)| *id != CLIPBOARD_FILES);
+        }
+        if formats.is_empty() {
+            tracing::info!(peer = %peer.short_hex(), "copied files stay here: not shared with it");
+            return;
+        }
         let text = clip
             .payload(ClipboardFormat::Text.wire_id())
             .filter(|text| text.len() <= CLIPBOARD_TEXT_INLINE_MAX)
@@ -922,24 +1015,38 @@ impl Engine {
             },
         );
         tracing::info!(peer = %peer.short_hex(), formats = ?formats, repeat, yours, "clipboard offer sent");
-        let clip = Arc::clone(clip);
-        self.clipboard_sync
-            .offers
-            .insert((peer, yours), Offer { clip, session });
-        if !repeat {
+        let offer = Offer {
+            clip: Arc::clone(clip),
+            session,
+        };
+        self.clipboard_sync.offers.insert((peer, yours), offer);
+        self.look_through(clip, peer);
+        // How much copied files are is only known later.
+        if !repeat && clip.files.as_ref().is_none_or(ClipFiles::known) {
             self.record_share(ShareDirection::Out, peer, &formats);
+        }
+    }
+
+    /// Records the shares of a copy whose files have now been looked
+    /// through.
+    pub(super) fn record_files(&mut self, id: u64) {
+        let offers = self.clipboard_sync.offers.iter();
+        let shares: Vec<(DeviceId, Vec<(u8, u64)>)> = offers
+            .filter(|(_, offer)| offer.clip.id == id)
+            .map(|((peer, _), offer)| (*peer, offer.clip.sizes()))
+            .collect();
+        for (peer, sizes) in shares {
+            self.record_share(ShareDirection::Out, peer, &sizes);
         }
     }
 
     /// Answers a peer's `ClipboardFetch` from the snapshot it was
     /// offered, or not at all (I7). The payload rides its own channel.
     fn serve_fetch(&mut self, peer: DeviceId, offer_id: u64, format: u8) {
-        let offers = &self.clipboard_sync.offers;
-        let clip = [true, false]
-            .iter()
-            .filter_map(|yours| offers.get(&(peer, *yours)))
-            .map(|offer| Arc::clone(&offer.clip))
-            .find(|clip| clip.id == offer_id && clip.payload(format).is_some())
+        let clip = self
+            .clipboard_sync
+            .offered_to(peer, offer_id)
+            .filter(|clip| clip.payload(format).is_some())
             .filter(|_| self.shares_clipboard_with(peer));
         tracing::info!(peer = %peer.short_hex(), format, served = clip.is_some(), "clipboard fetch asked");
         let conn = self.links.get(&peer).cloned();
@@ -976,8 +1083,26 @@ impl Engine {
                     tracing::info!(peer = %peer.short_hex(), "clipboard copy withdrawn by its peer");
                     self.finish_incoming(person);
                 }
+                self.files_withdrawn(peer, offer_id);
             }
             _ => {}
+        }
+    }
+
+    /// `peer` takes back the files it offered as `id`.
+    fn files_withdrawn(&mut self, peer: DeviceId, id: u64) {
+        let slots = self.clipboard_sync.slots.iter();
+        let whose: Vec<Person> = slots
+            .filter(|(_, slot)| {
+                matches!(&slot.holding, Holding::Clip(clip)
+                    if clip.id == id && clip.from == Some(peer) && clip.files_away())
+            })
+            .map(|(person, _)| *person)
+            .collect();
+        for person in whose {
+            tracing::info!(peer = %peer.short_hex(), "copied files withdrawn by their peer");
+            self.clipboard_sync.put(person, Holding::Nothing);
+            self.show_clipboard();
         }
     }
 
@@ -996,6 +1121,7 @@ impl Engine {
         person: Person,
         id: u64,
         wanted: &[(ClipboardFormat, u64)],
+        files: bool,
     ) -> Option<&'static str> {
         let sync = &self.clipboard_sync;
         let now = self.clock.now_ms();
@@ -1015,7 +1141,7 @@ impl Engine {
         [
             (!self.shares_clipboard_with(peer), "sharing with it is off"),
             (!met, "no session with it"),
-            (wanted.is_empty(), "no format we carry"),
+            (wanted.is_empty() && !files, "no format we carry"),
             (total > CLIPBOARD_FETCH_MAX as u64, "too large"),
             (here, "already here"),
         ]
@@ -1047,7 +1173,9 @@ impl Engine {
         // Builds before 23 do not say: a visitor brings its own.
         let visits = contact.is_some_and(|c| within(c.inside, LATE_OFFER_MS, now));
         let person = (!yours && visits).then_some(peer);
-        let refused = self.refuse_clipboard_offer(peer, person, id, &wanted);
+        let files = offered.iter().any(|(wire, _)| *wire == CLIPBOARD_FILES);
+        let files = files && self.shares_files_with(peer);
+        let refused = self.refuse_clipboard_offer(peer, person, id, &wanted, files);
         tracing::info!(peer = %peer.short_hex(), formats = ?offered, own = person.is_none(), refused, "clipboard offer received");
         if refused.is_some() {
             return;
@@ -1073,7 +1201,10 @@ impl Engine {
             .iter()
             .filter(|(_, bytes)| bytes.is_none())
             .map(|(format, _)| format.wire_id())
+            .chain(files.then_some(CLIPBOARD_FILES))
             .collect();
+        let limit = FETCH_BASE_MS + (size >> 20) * FETCH_PER_MIB_MS;
+        let limit = if files { limit.max(LIST_MS) } else { limit };
         let ready = formats
             .iter()
             .filter_map(|(format, bytes)| Some((*format, bytes.clone()?)))
@@ -1085,8 +1216,9 @@ impl Engine {
                 peer,
                 id,
                 formats,
+                files: None,
                 waiting: waiting.clone(),
-                deadline_ms: now + FETCH_BASE_MS + (size >> 20) * FETCH_PER_MIB_MS,
+                deadline_ms: now + limit,
             },
         );
         if waiting.is_empty() {
@@ -1095,6 +1227,10 @@ impl Engine {
         }
         self.show_clipboard();
         for format in waiting {
+            if format == CLIPBOARD_FILES {
+                self.ask_for_files(peer, id);
+                continue;
+            }
             let fetch = ControlMessage::ClipboardFetch {
                 offer_id: id,
                 format,
@@ -1134,6 +1270,29 @@ impl Engine {
         }
     }
 
+    /// The list of a peer's files came, or not.
+    pub(super) fn on_files_listed(
+        &mut self,
+        peer: DeviceId,
+        id: u64,
+        result: Result<Manifest, TransferEnd>,
+    ) {
+        let list = result.as_ref();
+        let (files, bytes) = list.map_or((0, 0), |l| (l.files(), l.total_bytes()));
+        tracing::info!(peer = %peer.short_hex(), files, bytes, failed = ?list.err(), "list of copied files");
+        let Some(person) = self.incoming_for(peer, id) else {
+            return;
+        };
+        let files = result.ok().and_then(|l| self.incoming_files(peer, id, l));
+        if let Some(incoming) = self.clipboard_sync.incoming.get_mut(&person) {
+            incoming.files = files;
+            incoming.waiting.remove(&CLIPBOARD_FILES);
+            if incoming.waiting.is_empty() {
+                self.finish_incoming(person);
+            }
+        }
+    }
+
     /// Nothing more of `person`'s incoming copy is to come: what arrived
     /// is their clipboard now.
     fn finish_incoming(&mut self, person: Person) {
@@ -1146,7 +1305,7 @@ impl Engine {
             .into_iter()
             .filter_map(|(format, bytes)| Some((format, bytes?)))
             .collect();
-        if formats.is_empty() {
+        if formats.is_empty() && incoming.files.is_none() {
             self.clipboard_sync.put(person, Holding::Nothing);
             self.clipboard_not_arrived(peer);
             self.show_clipboard();
@@ -1156,6 +1315,7 @@ impl Engine {
             id: incoming.id,
             from: Some(peer),
             formats,
+            files: incoming.files,
         });
         let sizes = clip.sizes();
         tracing::info!(peer = %peer.short_hex(), formats = ?sizes, own = person.is_none(), "clipboard copy arrived");
@@ -1163,7 +1323,7 @@ impl Engine {
         let sync = &mut self.clipboard_sync;
         sync.put(person, Holding::Clip(Arc::clone(&clip)));
         if person.is_some() {
-            sync.seen.insert(peer, clip);
+            sync.seen.insert(peer, Arc::clone(&clip));
         } else {
             // The PC it was made on has it for this visit; the next one
             // our cursor goes to does not.
@@ -1178,6 +1338,7 @@ impl Engine {
             }
         }
         self.show_clipboard();
+        self.fetch_ahead(&clip, peer);
     }
 
     /// A copy was announced but never made it here. The clipboard was

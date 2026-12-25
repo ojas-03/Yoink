@@ -1,0 +1,390 @@
+//! Files on people's clipboards: engines with real files and connections.
+
+use std::path::Path;
+
+use yoink_platform::{ClipboardFiles, VirtualReadError};
+
+use super::*;
+use crate::contract::{ShareDirection, TransferInfo, TransferState};
+use crate::files::TransferEnd;
+
+/// More than is fetched before anyone pastes.
+const LARGE: u64 = 70 << 20;
+
+/// A folder of files to copy, removed afterwards.
+struct Copied {
+    dir: TestDir,
+    /// What a paste must give: paths below the target, and contents.
+    contents: Vec<(String, Vec<u8>)>,
+}
+
+impl Copied {
+    fn new(label: &str, files: &[(&str, usize)]) -> Self {
+        let dir = TestDir::new(label);
+        let mut contents = Vec::new();
+        for (n, (path, size)) in files.iter().enumerate() {
+            let at = dir.0.join(path);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let bytes: Vec<u8> = (0..*size).map(|i| (i * 7 + i / 251 + n) as u8).collect();
+            fs::write(&at, &bytes).unwrap();
+            contents.push(((*path).to_owned(), bytes));
+        }
+        contents.sort();
+        Self { dir, contents }
+    }
+
+    /// A small tree and a file beside it.
+    fn small(label: &str) -> Self {
+        let files = [
+            ("trip/a.bin", 300_000),
+            ("trip/day 1/ü.txt", 5),
+            ("trip/empty", 0),
+            ("n.txt", 9),
+        ];
+        Self::new(label, &files)
+    }
+
+    /// Adds a file of [`LARGE`] zeros.
+    fn with_large(self) -> Self {
+        let file = fs::File::create(self.dir.0.join("large.bin")).unwrap();
+        file.set_len(LARGE).unwrap();
+        self
+    }
+
+    /// The user of `device` copies all of it in File Explorer.
+    fn copy_on(&self, device: &Device) {
+        let found = fs::read_dir(&self.dir.0).unwrap();
+        let mut paths: Vec<_> = found.map(|entry| entry.unwrap().path()).collect();
+        paths.sort();
+        device.input().clipboard.copy_files(paths);
+    }
+}
+
+/// `a`'s cursor goes to `b`, which puts its own clipboard away. No hand can
+/// copy anything there before that is done.
+fn visit(a: &Device, b: &Device) {
+    start_session(a, b);
+    let_it_settle();
+}
+
+/// Waits for files on `device`'s clipboard.
+fn files_on(device: &Device) -> ClipboardFiles {
+    wait_for(|| device.input().clipboard.paste_files())
+}
+
+/// Waits until the files on `device`'s clipboard are on its own disk.
+fn files_here(device: &Device) -> Vec<std::path::PathBuf> {
+    wait_for(|| match device.input().clipboard.paste_files()? {
+        ClipboardFiles::Here(paths) => Some(paths),
+        ClipboardFiles::Away(_) => None,
+    })
+}
+
+/// What a program that pastes `files` gets, without contents over 1 MB.
+fn paste(files: &ClipboardFiles) -> Result<Vec<(String, Vec<u8>)>, VirtualReadError> {
+    let mut got = Vec::new();
+    match files {
+        ClipboardFiles::Here(paths) => {
+            for root in paths {
+                let above = root.parent().unwrap();
+                let mut todo = vec![root.clone()];
+                while let Some(at) = todo.pop() {
+                    if at.is_dir() {
+                        todo.extend(fs::read_dir(at).unwrap().map(|e| e.unwrap().path()));
+                    } else {
+                        let name = at.strip_prefix(above).unwrap().to_str().unwrap();
+                        let name = name.replace(std::path::MAIN_SEPARATOR, "/");
+                        got.push((name, fs::read(&at).unwrap()));
+                    }
+                }
+            }
+        }
+        ClipboardFiles::Away(files) => {
+            for (n, about) in files.list().into_iter().enumerate() {
+                if about.dir {
+                    continue;
+                }
+                let mut file = files.open(n)?;
+                let (mut all, mut buf, mut at) = (Vec::new(), vec![0; 100_000], 0);
+                loop {
+                    let read = file.read(at, &mut buf)?;
+                    if read == 0 {
+                        break;
+                    }
+                    at += read as u64;
+                    if about.size <= 1 << 20 {
+                        all.extend_from_slice(&buf[..read]);
+                    }
+                }
+                assert_eq!(at, about.size, "{}", about.path);
+                got.push((about.path, all));
+            }
+        }
+    }
+    got.sort();
+    Ok(got)
+}
+
+/// The transfers `device` shows, without those that have moved nothing.
+fn transfers(device: &Device) -> Vec<TransferInfo> {
+    let transfers = device.snap().transfers.clone();
+    transfers.into_iter().filter(|t| t.done > 0).collect()
+}
+
+/// Waits until `device` shows a transfer that ended like this.
+#[track_caller]
+fn wait_ended(device: &Device, how: TransferEnd) -> TransferInfo {
+    wait_for(|| {
+        let mut transfers = transfers(device).into_iter();
+        transfers.find(|t| t.state == TransferState::Ended(how))
+    })
+}
+
+/// How many bytes are in `folder`.
+fn size_of_folder(folder: &Path) -> u64 {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    entries
+        .map(|entry| match entry.metadata() {
+            Ok(meta) if meta.is_dir() => size_of_folder(&entry.path()),
+            Ok(meta) => meta.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// Up to 64 MB arrive when the cursor crosses: every program can paste real
+/// files. They are gone with Yoink (I10).
+#[test]
+fn a_small_copy_becomes_real_files() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-small");
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let paths = files_here(&b);
+    assert_eq!(
+        paste(&ClipboardFiles::Here(paths.clone())).unwrap(),
+        copied.contents
+    );
+    assert!(
+        paths.iter().all(|p| !p.starts_with(&copied.dir.0)),
+        "{paths:?}"
+    );
+    // They look like the ones that were copied.
+    let date = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
+    let file = Path::new("trip").join("a.bin");
+    let there = paths[0].parent().unwrap();
+    assert_eq!(date(&there.join(&file)), date(&copied.dir.0.join(&file)));
+
+    // They were the visitor's.
+    go_home(&a, &b);
+    wait_for(|| b.input().clipboard.paste_files().is_none().then_some(()));
+    start_session(&a, &b);
+    assert_eq!(files_here(&b), paths);
+    let Device {
+        core, events, _dir, ..
+    } = b;
+    drop(core);
+    wait_closed(&events);
+    assert_eq!(size_of_folder(&_dir.app_paths().files_cache()), 0);
+}
+
+/// Everything larger waits for the paste, and then goes straight to where it
+/// is pasted.
+#[test]
+fn a_large_copy_moves_when_it_is_pasted() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-large").with_large();
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let files = files_on(&b);
+    let_it_settle();
+    assert!(matches!(files_on(&b), ClipboardFiles::Away(_)));
+    assert_eq!((transfers(&a), transfers(&b)), (Vec::new(), Vec::new()));
+
+    let mut wanted = copied.contents.clone();
+    wanted.push(("large.bin".into(), Vec::new()));
+    wanted.sort();
+    assert_eq!(paste(&files).unwrap(), wanted);
+    let total = LARGE + 300_014;
+    for (device, direction) in [(&a, ShareDirection::Out), (&b, ShareDirection::In)] {
+        let done = wait_ended(device, TransferEnd::Finished);
+        assert_eq!((done.done, done.total, done.failed), (total, total, 0));
+        assert_eq!((done.direction, done.files), (direction, 5));
+    }
+    // Again, as often as wanted.
+    assert_eq!(paste(&files).unwrap(), wanted);
+    assert_eq!(size_of_folder(&b._dir.app_paths().files_cache()), 0);
+}
+
+/// What `a` copies on `b` is `a`'s, on its own PC, also long after it has
+/// gone home, and until it copies something else.
+#[test]
+fn files_copied_over_there_come_home() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-home").with_large();
+    visit(&a, &b);
+    copied.copy_on(&b);
+    let files = files_on(&a);
+    go_home(&a, &b);
+    for device in [&a, &b] {
+        device.clock.advance(Duration::from_secs(120));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(matches!(files_on(&a), ClipboardFiles::Away(_)));
+    assert_eq!(paste(&files).unwrap().len(), 5);
+    copies(&a, ClipboardFormat::Text, b"next");
+    let_it_settle();
+    assert!(a.input().clipboard.paste_files().is_none());
+}
+
+/// A paste goes on when something else is copied meanwhile. The old files
+/// cannot be pasted again.
+#[test]
+fn a_paste_outlives_the_copy_it_came_from() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-outlive").with_large();
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let files = files_on(&b);
+    let ClipboardFiles::Away(away) = &files else {
+        panic!("fetched before anyone pasted");
+    };
+    let list = away.list();
+    let first = list.iter().position(|f| f.size == LARGE).unwrap();
+    let mut buf = vec![0; 1 << 20];
+    for (n, about) in list.iter().enumerate().skip(first).filter(|(_, f)| !f.dir) {
+        let mut file = away.open(n).unwrap();
+        let mut at = 0;
+        while at < about.size {
+            at += file.read(at, &mut buf).unwrap() as u64;
+            if n == first && b.input().clipboard.paste_files().is_some() {
+                copies(&a, ClipboardFormat::Text, b"next");
+                wait_paste(&b, ClipboardFormat::Text, b"next");
+            }
+        }
+    }
+    assert!(b.input().clipboard.paste_files().is_none());
+    assert_eq!(paste(&files), Err(VirtualReadError::Ended));
+}
+
+/// The switch for files works on either side, and text still goes along. So
+/// it is with a PC whose Yoink knows nothing of files.
+#[test]
+fn files_stay_where_they_are_unless_allowed() {
+    for case in ["sender", "receiver", "old"] {
+        let (a, b) = if case == "old" {
+            let a = Device::spawn_with_input("old-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+            let b = Device::spawn_with_input("old-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+            let all = a.core.snapshot();
+            assert_eq!(all.room, RoomState::Idle);
+            b.send(Command::SetCapabilities(Capabilities(0b1_1111)));
+            a.send(Command::CreateRoom {
+                name: "Desk".into(),
+            });
+            a.wait(|s| s.room == RoomState::Hosting);
+            linked_room(&a, &b);
+            (a, b)
+        } else {
+            let (a, b) = input_room();
+            let (this, other) = if case == "sender" { (&a, &b) } else { (&b, &a) };
+            this.send(Command::UpdateDevicePermissions {
+                device: other.id(),
+                perms: crate::persistence::DevicePermissions {
+                    allow_files: false,
+                    ..Default::default()
+                },
+            });
+            this.wait(|s| s.settings.per_device.contains_key(&other.id()));
+            (a, b)
+        };
+        let copied = Copied::small("files-refused");
+        start_session(&a, &b);
+        copied.copy_on(&a);
+        let_it_settle();
+        assert!(b.input().clipboard.paste_files().is_none(), "{case}");
+        copies(&a, ClipboardFormat::Text, b"text");
+        wait_paste(&b, ClipboardFormat::Text, b"text");
+    }
+}
+
+/// Files picked up on one PC can be pasted on the next one: they pass
+/// through the PC of whoever carries them.
+#[test]
+fn files_travel_on_to_a_third_pc() {
+    let (a, b, c) = three_in_a_row();
+    for large in [false, true] {
+        let mut copied = Copied::small("files-third");
+        if large {
+            copied = copied.with_large();
+        }
+        visit(&a, &b);
+        copied.copy_on(&b);
+        files_on(&a);
+        a.send(Command::SimulateCrossing {
+            target: c.id(),
+            entry: PxPoint { x: 3900, y: 100 },
+            at: PxPoint { x: 1900, y: 100 },
+        });
+        a.wait(|s| s.control == ControlState::Controlling(c.id()));
+        let files = if large {
+            files_on(&c)
+        } else {
+            ClipboardFiles::Here(files_here(&c))
+        };
+        let mut got = paste(&files).unwrap();
+        got.retain(|(path, _)| path != "large.bin");
+        assert_eq!(got, copied.contents, "large: {large}");
+        a.input()
+            .capture
+            .push_event(yoink_platform::CaptureEvent::PanicHotkey);
+        a.wait(|s| s.control == ControlState::Local);
+        c.wait(|s| s.control == ControlState::Local);
+    }
+}
+
+/// Cancel on either PC stops the paste, and both know who did it.
+#[test]
+fn a_paste_can_be_cancelled_on_either_pc() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-cancel").with_large();
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let ClipboardFiles::Away(files) = files_on(&b) else {
+        panic!("fetched before anyone pasted");
+    };
+    let large = files.list().iter().position(|f| f.size == LARGE).unwrap();
+    for (n, device) in [&b, &a].into_iter().enumerate() {
+        let mut file = files.open(large).unwrap();
+        let mut at = file.read(0, &mut [0; 1000]).unwrap() as u64;
+        let running = |t: &TransferInfo| t.state == TransferState::Running;
+        let id = wait_for(|| transfers(device).into_iter().find(running)).id;
+        device.send(Command::CancelTransfer(id));
+        let ended = loop {
+            match file.read(at, &mut [0; 100_000]) {
+                Ok(0) => panic!("all of it came"),
+                Ok(got) => at += got as u64,
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(ended, VirtualReadError::Ended);
+        drop(file);
+        // The paste is told, so that File Explorer stops.
+        assert_eq!(files.open(large + 1).err(), Some(VirtualReadError::Ended));
+        let other = if n == 0 { &a } else { &b };
+        wait_ended(device, TransferEnd::Cancelled);
+        wait_ended(other, TransferEnd::EndedThere);
+    }
+}
+
+/// Nobody could paste them any more.
+#[test]
+fn the_files_go_when_their_pc_leaves_the_room() {
+    let (a, b) = input_room();
+    let copied = Copied::small("files-leave").with_large();
+    visit(&a, &b);
+    copied.copy_on(&b);
+    files_on(&a);
+    go_home(&a, &b);
+    b.send(Command::LeaveRoom);
+    wait_for(|| a.input().clipboard.paste_files().is_none().then_some(()));
+}
