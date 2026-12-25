@@ -25,8 +25,8 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
-    ERROR_TIMEOUT, GetLastError, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT,
-    WPARAM,
+    CLIPBRD_E_CANT_OPEN, ERROR_TIMEOUT, GetLastError, GlobalFree, HANDLE, HGLOBAL, HINSTANCE, HWND,
+    LPARAM, LRESULT, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
@@ -37,22 +37,24 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
+use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, KillTimer, MSG,
-    PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, RegisterClassW, SetTimer,
-    TranslateMessage, UnregisterClassW, WINDOW_STYLE, WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE,
-    WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
+    GetWindowThreadProcessId, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
+    PostThreadMessageW, RegisterClassW, SetTimer, TranslateMessage, UnregisterClassW, WINDOW_STYLE,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_QUIT, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
 };
 use windows::core::{PCWSTR, w};
 
 use yoink_platform::{
-    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFormat,
-    ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard, decode_image_files,
-    encode_image_files,
+    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFiles, ClipboardFormat,
+    ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard, VirtualFiles,
+    decode_image_files,
 };
 
+use crate::files::data_object;
 use files::FileCache;
 use formats::{
     CF_DIB, CF_HDROP, CF_UNICODETEXT, FormatIds, excluded, fit, is_block, logical_for_os, names,
@@ -102,14 +104,23 @@ enum Cmd {
     /// Replace the content with these OS payloads while the clipboard is
     /// still ours or at this sequence number. With the flag set, hand
     /// back what was there.
-    Write(Payloads, u64, bool, Reply<ClipboardWritten>),
+    Write(Content, u64, bool, Reply<ClipboardWritten>),
+}
+
+/// What a write puts on the clipboard.
+enum Content {
+    /// These payloads.
+    Here(Payloads),
+    /// Files that are elsewhere, and payloads beside them. Only OLE can
+    /// offer those.
+    Away(Arc<dyn VirtualFiles>, Payloads),
 }
 
 /// One format as found on the clipboard.
 enum Raw {
     /// A payload in the form Windows stores it.
     Bytes(ClipboardFormat, Vec<u8>),
-    /// Copied files, all of them images.
+    /// Copied files and folders.
     Files(Vec<PathBuf>),
 }
 
@@ -125,8 +136,10 @@ struct Sink {
     ids: FormatIds,
     /// The sequence number our latest write settled at.
     last_write_seq: u64,
-    /// Our latest write named files in the cache.
+    /// Our latest write named files on this PC.
     holds_files: bool,
+    /// Our latest write went through OLE.
+    away: bool,
     /// The listener window, which owns what we write.
     hwnd: HWND,
 }
@@ -244,31 +257,42 @@ impl WinClipboard {
         }
     }
 
-    /// Received image files as Explorer would have copied them here. One
-    /// file also gets its picture, for apps such as Paint that do not
-    /// paste files; browsers still see a single item.
+    /// The OS payloads of all `formats`.
+    fn all_payloads(&self, formats: Vec<(ClipboardFormat, Vec<u8>)>) -> Vec<(u32, Vec<u8>)> {
+        let formats = formats.into_iter();
+        let payloads = formats.flat_map(|(format, bytes)| self.os_payloads(format, bytes));
+        payloads.collect()
+    }
+
+    /// Image files received from an older build.
     fn received_files(&self, bytes: &[u8]) -> Vec<(u32, Vec<u8>)> {
-        let Some(mut images) = decode_image_files(bytes) else {
+        let Some(images) = decode_image_files(bytes) else {
             tracing::warn!("received image files are malformed; dropped");
             return Vec::new();
         };
-        let paths = match self.cache.store(&images) {
-            Ok(paths) => paths,
+        match self.cache.store(&images) {
+            Ok(paths) => self.files_here(&paths),
             Err(e) => {
                 tracing::warn!(error = %e, "received image files could not be stored");
-                return Vec::new();
+                Vec::new()
             }
-        };
+        }
+    }
+
+    /// Files on this PC as Explorer would have copied them. One that is a
+    /// picture also comes as such, for apps like Paint that do not paste
+    /// files; browsers still see a single item.
+    fn files_here(&self, paths: &[PathBuf]) -> Vec<(u32, Vec<u8>)> {
         let mut out = vec![
-            (CF_HDROP, files::drop_list(&paths)),
+            (CF_HDROP, files::drop_list(paths)),
             (self.ids.drop_effect, DROPEFFECT_COPY.to_le_bytes().into()),
         ];
-        if images.len() == 1
-            && let Some(image) = images.pop()
-            && let Some(dib) = image_to_dib(&image.bytes, MAX_FILE_BITMAP_PIXELS)
+        if let [path] = paths
+            && let Some(bytes) = files::read_picture(path)
+            && let Some(dib) = image_to_dib(&bytes, MAX_FILE_BITMAP_PIXELS)
         {
-            if is_png(&image.bytes) {
-                out.push((self.ids.png, image.bytes));
+            if is_png(&bytes) {
+                out.push((self.ids.png, bytes));
             }
             out.push((CF_DIB, dib));
         }
@@ -286,18 +310,21 @@ impl Clipboard for WinClipboard {
         // The receiver makes the picture from the file itself, so a
         // bitmap beside a file it can decode would only travel twice.
         let file_is_picture = raw.iter().any(|raw| match raw {
-            Raw::Files(paths) => paths.iter().all(|path| {
-                let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
-                !["heic", "heif", "avif"].iter().any(|e| ext == *e)
-            }),
+            Raw::Files(paths) => {
+                files::all_images(paths)
+                    && paths.iter().all(|path| {
+                        let ext = path.extension().unwrap_or_default().to_ascii_lowercase();
+                        !["heic", "heif", "avif"].iter().any(|e| ext == *e)
+                    })
+            }
             Raw::Bytes(..) => false,
         });
-        let mut formats = Vec::new();
+        let (mut formats, mut files) = (Vec::new(), Vec::new());
         for raw in raw {
             formats.push(match raw {
                 Raw::Files(paths) => {
-                    let images = files::read_images(paths, max_bytes)?;
-                    (ClipboardFormat::ImageFiles, encode_image_files(&images))
+                    files = paths;
+                    continue;
                 }
                 Raw::Bytes(format, _) if format.is_picture() && file_is_picture => continue,
                 Raw::Bytes(ClipboardFormat::Image, dib) => match dib_to_png(&dib) {
@@ -311,11 +338,15 @@ impl Clipboard for WinClipboard {
                 Raw::Bytes(format, bytes) => (format, bytes),
             });
         }
-        if formats.is_empty() {
+        if formats.is_empty() && files.is_empty() {
             return Err(ClipboardError::Empty);
         }
         fit(&mut formats, max_bytes).map_err(ClipboardError::TooLarge)?;
-        Ok(ClipboardSnapshot { seq, formats })
+        Ok(ClipboardSnapshot {
+            seq,
+            formats,
+            files,
+        })
     }
 
     fn seq(&self) -> u64 {
@@ -323,21 +354,30 @@ impl Clipboard for WinClipboard {
     }
 
     fn write(&self, write: ClipboardWrite) -> Result<ClipboardWritten, ClipboardError> {
+        let mut away = None;
         let mut payloads: Vec<(u32, Vec<u8>)> = match write.content {
             ClipboardContent::Formats(formats) => {
                 let wanted = !formats.is_empty();
-                let payloads: Vec<_> = formats
-                    .into_iter()
-                    .flat_map(|(format, bytes)| self.os_payloads(format, bytes))
-                    .collect();
+                let payloads = self.all_payloads(formats);
                 if wanted && payloads.is_empty() {
                     return Err(ClipboardError::Empty);
                 }
                 payloads
             }
+            ClipboardContent::Files(ClipboardFiles::Here(paths), formats) => {
+                let mut payloads = self.files_here(&paths);
+                payloads.extend(self.all_payloads(formats));
+                payloads
+            }
+            ClipboardContent::Files(ClipboardFiles::Away(files), formats) => {
+                away = Some(files);
+                let mut payloads = self.all_payloads(formats);
+                payloads.push((self.ids.drop_effect, DROPEFFECT_COPY.to_le_bytes().into()));
+                payloads
+            }
             ClipboardContent::Kept(kept) => Arc::unwrap_or_clone(kept.0),
         };
-        if write.discreet && !payloads.is_empty() {
+        if write.discreet && !(payloads.is_empty() && away.is_none()) {
             let flags = [
                 self.ids.exclude_monitor,
                 self.ids.can_history,
@@ -347,7 +387,11 @@ impl Clipboard for WinClipboard {
             payloads.extend(flags.map(|id| (id, 0u32.to_le_bytes().into())));
         }
         let payloads = Arc::new(payloads);
-        self.call(|reply| Cmd::Write(payloads, write.over, write.keep, reply))
+        let content = match away {
+            Some(files) => Content::Away(files, payloads),
+            None => Content::Here(payloads),
+        };
+        self.call(|reply| Cmd::Write(content, write.over, write.keep, reply))
     }
 }
 
@@ -379,6 +423,12 @@ fn run(
     // SAFETY: `msg` is live; the peek forces this thread's message
     // queue into existence before the tid goes out.
     let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+    // For offering files that are elsewhere; everything else works without.
+    // SAFETY: this thread is ours and pumps messages until it ends.
+    let ole = unsafe { OleInitialize(None) }.is_ok();
+    if !ole {
+        tracing::warn!("OLE is not available; files from other PCs cannot be pasted");
+    }
     let (hinst, hwnd, ids) = match create_window() {
         Ok(created) => created,
         Err(code) => {
@@ -394,6 +444,7 @@ fn run(
             ids,
             last_write_seq: 0,
             holds_files: false,
+            away: false,
             hwnd,
         });
     });
@@ -417,8 +468,20 @@ fn run(
     // Closes the engine's channel, and answers queued commands with
     // "closed", once this scope ends.
     let sink = SINK.with(|cell| cell.borrow_mut().take());
-    if sink.is_some_and(|sink| sink.holds_files) && owned_by(hwnd) {
-        retract_files(hwnd, &ids);
+    if let Some(sink) = sink
+        && ours()
+    {
+        if sink.holds_files {
+            retract_files(hwnd, &ids);
+        } else if sink.away {
+            // SAFETY: OLE runs on this thread. Nobody could fetch these
+            // files any more.
+            let _ = unsafe { OleSetClipboard(None) };
+        }
+    }
+    if ole {
+        // SAFETY: pairs with the successful call at the start.
+        unsafe { OleUninitialize() };
     }
     // SAFETY: `hwnd` was registered on this thread.
     let _ = unsafe { RemoveClipboardFormatListener(hwnd) };
@@ -506,7 +569,7 @@ impl Sink {
     fn execute(&mut self, cmd: Cmd, open: Open) {
         match cmd {
             Cmd::Read(max_bytes, reply) => {
-                let raw = if owned_by(self.hwnd) {
+                let raw = if ours() {
                     Err(ClipboardError::Ours)
                 } else {
                     // Taken while the clipboard is still open, so it
@@ -517,36 +580,59 @@ impl Sink {
                 drop(open);
                 let _ = reply.send(raw);
             }
-            Cmd::Write(_, over, _, reply) if !owned_by(self.hwnd) && sequence_number() != over => {
+            Cmd::Write(_, over, _, reply) if !ours() && sequence_number() != over => {
                 drop(open);
                 let _ = reply.send(Err(ClipboardError::Superseded));
             }
-            Cmd::Write(payloads, _, keep, reply) => {
+            Cmd::Write(content, _, keep, reply) => {
                 let kept = if keep { keep_all(&self.ids) } else { None };
-                let done = empty().and_then(|()| {
-                    if payloads.is_empty() {
-                        Ok(())
-                    } else {
-                        write_all(&payloads)
+                let done = match content {
+                    Content::Here(payloads) => {
+                        let done = empty().and_then(|()| {
+                            if payloads.is_empty() {
+                                Ok(())
+                            } else {
+                                write_all(&payloads)
+                            }
+                        });
+                        self.holds_files = payloads.iter().any(|(id, _)| *id == CF_HDROP);
+                        self.away = false;
+                        drop(open);
+                        done
                     }
-                });
-                self.settle(open, payloads.iter().any(|(id, _)| *id == CF_HDROP));
+                    Content::Away(files, payloads) => {
+                        // OLE opens the clipboard itself. Should another app
+                        // be quicker, the caller tries again.
+                        drop(open);
+                        let object = data_object(files, payloads);
+                        // SAFETY: OLE runs on this thread, which pumps
+                        // messages for as long as the object is offered.
+                        let done = unsafe { OleSetClipboard(&object) };
+                        if done.is_ok() {
+                            self.holds_files = false;
+                            self.away = true;
+                        }
+                        done.map_err(|e| match e.code() {
+                            CLIPBRD_E_CANT_OPEN => ClipboardError::Busy,
+                            code => ClipboardError::Os(code.0 as u32),
+                        })
+                    }
+                };
+                self.settle();
                 let seq = self.last_write_seq;
                 let _ = reply.send(done.map(|()| ClipboardWritten { seq, kept }));
             }
         }
     }
 
-    /// Closes the clipboard after a write of ours and records the
-    /// sequence number it settled at. Read only now: `CloseClipboard`
+    /// Records the sequence number the clipboard settled at after a write
+    /// of ours. Read only once it is closed: `CloseClipboard`
     /// adds the synthesised text formats and each bumps the number, so
     /// one taken while open never matches the update that follows, and
     /// our own write would read as the user's copy (alpha build 18: 441
     /// offers bounced between two PCs in five seconds).
-    fn settle(&mut self, open: Open, holds_files: bool) {
-        drop(open);
+    fn settle(&mut self) {
         self.last_write_seq = sequence_number();
-        self.holds_files = holds_files;
     }
 }
 
@@ -624,13 +710,8 @@ fn read_raw(max_bytes: u64, ids: &FormatIds) -> Result<Vec<Raw>, ClipboardError>
             None => {}
             Some(ClipboardFormat::ImageFiles) => {
                 let paths = dropped_files(id);
-                if files::all_images(&paths) {
+                if !paths.is_empty() {
                     out.push(Raw::Files(paths));
-                } else {
-                    tracing::info!(
-                        files = paths.len(),
-                        "copied files are not all images; not carried"
-                    );
                 }
             }
             Some(ClipboardFormat::Image) if png => {}
@@ -714,12 +795,16 @@ fn sequence_number() -> u64 {
     u64::from(unsafe { GetClipboardSequenceNumber() })
 }
 
-/// Whether `hwnd` owns the clipboard right now — the ground truth for
-/// "this content is our own write": whoever empties the clipboard owns
-/// it, and a copy always empties it first.
-fn owned_by(hwnd: HWND) -> bool {
-    // SAFETY: no preconditions; a null owner simply differs.
-    unsafe { GetClipboardOwner() }.is_ok_and(|owner| owner == hwnd)
+/// Whether a window of this thread owns the clipboard right now — the
+/// ground truth for "this content is our own write": whoever empties the
+/// clipboard owns it, and a copy always empties it first. The window is the
+/// listener, or the one OLE keeps here for what it offers.
+fn ours() -> bool {
+    // SAFETY: no preconditions; without an owner the thread is 0.
+    unsafe {
+        let owner = GetClipboardOwner().unwrap_or_default();
+        GetWindowThreadProcessId(owner, None) == GetCurrentThreadId()
+    }
 }
 
 /// Empties the open clipboard, which makes our window its owner.
@@ -908,7 +993,7 @@ unsafe extern "system" fn clipboard_wnd_proc(
                         let seq = sequence_number();
                         let _ = sink.tx.try_send(ClipboardChange {
                             seq,
-                            ours: owned_by(hwnd) || seq == sink.last_write_seq,
+                            ours: ours() || seq == sink.last_write_seq,
                         });
                     }
                     _ => {}

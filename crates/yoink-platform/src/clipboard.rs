@@ -13,7 +13,10 @@
 //! and a typed error — the engine never hangs on a busy clipboard.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
+
+use crate::virtual_files::VirtualFiles;
 
 /// The formats Yoink carries (phase-4 P4-T1). The wire mapping lives in
 /// `yoink-proto`; unknown or unhandled formats are simply not offered.
@@ -33,6 +36,7 @@ pub enum ClipboardFormat {
     Png,
     /// Image files copied in File Explorer, packed by
     /// [`encode_image_files`](crate::image_files::encode_image_files).
+    /// Builds before 0.3 sent these; now files travel as files.
     ImageFiles,
 }
 
@@ -79,6 +83,9 @@ pub struct ClipboardSnapshot {
     pub seq: u64,
     /// `(format, bytes)` pairs, each format at most once.
     pub formats: Vec<(ClipboardFormat, Vec<u8>)>,
+    /// Files and folders copied in File Explorer. Only their names were
+    /// read.
+    pub files: Vec<PathBuf>,
 }
 
 // I6: clipboard content never lands in a `Debug` dump.
@@ -86,6 +93,7 @@ impl fmt::Debug for ClipboardSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ClipboardSnapshot")
             .field("formats", &sizes(&self.formats))
+            .field("files", &self.files.len())
             .finish()
     }
 }
@@ -126,6 +134,26 @@ impl fmt::Debug for KeptClipboard {
     }
 }
 
+/// Files a [`ClipboardWrite`] places.
+#[derive(Clone)]
+pub enum ClipboardFiles {
+    /// Files and folders on this PC.
+    Here(Vec<PathBuf>),
+    /// Files that are elsewhere. Their contents are fetched when they are
+    /// pasted, which not every program can do.
+    Away(Arc<dyn VirtualFiles>),
+}
+
+// I6: names are not logged either.
+impl fmt::Debug for ClipboardFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Here(paths) => write!(f, "Here(<{} paths>)", paths.len()),
+            Self::Away(_) => f.write_str("Away"),
+        }
+    }
+}
+
 /// What a [`ClipboardWrite`] places.
 #[derive(Clone)]
 pub enum ClipboardContent {
@@ -133,6 +161,8 @@ pub enum ClipboardContent {
     /// the clipboard. A `Text` payload is UTF-8, the implementation
     /// transcodes.
     Formats(Vec<(ClipboardFormat, Vec<u8>)>),
+    /// Files, and such pairs beside them.
+    Files(ClipboardFiles, Vec<(ClipboardFormat, Vec<u8>)>),
     /// What an earlier write displaced.
     Kept(KeptClipboard),
 }
@@ -141,6 +171,7 @@ impl fmt::Debug for ClipboardContent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Formats(formats) => sizes(formats).fmt(f),
+            Self::Files(files, formats) => (files, sizes(formats)).fmt(f),
             Self::Kept(kept) => kept.fmt(f),
         }
     }
@@ -213,7 +244,7 @@ pub trait Clipboard: Send {
 
     /// A snapshot of the current clipboard, payloads included, of at
     /// most `max_bytes` in total. Private content is reported without
-    /// reading it.
+    /// reading it, and copied files are named, whatever their size.
     fn read(&self, max_bytes: u64) -> Result<ClipboardSnapshot, ClipboardError>;
 
     /// The clipboard's current sequence number.
@@ -237,7 +268,9 @@ mod tests {
         let snapshot = ClipboardSnapshot {
             seq: 1,
             formats: formats.clone(),
+            files: vec!["C:/hunter2 password.txt".into()],
         };
+        let files = ClipboardFiles::Here(snapshot.files.clone());
         let write = |content| ClipboardWrite {
             content,
             over: 0,
@@ -247,6 +280,10 @@ mod tests {
         let kept = KeptClipboard(Arc::new(vec![(1, b"hunter2 password".to_vec())]));
         for dump in [
             format!("{snapshot:?}"),
+            format!(
+                "{:?}",
+                write(ClipboardContent::Files(files, formats.clone()))
+            ),
             format!("{:?}", write(ClipboardContent::Formats(formats))),
             format!("{:?}", write(ClipboardContent::Kept(kept))),
         ] {

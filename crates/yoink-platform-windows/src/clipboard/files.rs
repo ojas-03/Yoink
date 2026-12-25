@@ -1,21 +1,17 @@
-//! Copied image files for [`super::WinClipboard`] (ADR 0015): reading
-//! the ones the user copied here, and keeping the ones that arrived from
-//! a peer on disk for as long as they may be pasted.
+//! Files on the clipboard for [`super::WinClipboard`]: naming them for
+//! Windows, showing a picture among them as one, and keeping the image
+//! files an older build sends (ADR 0015) for as long as they may be pasted.
 
 use std::fs;
-use std::io::{self, Read};
+use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
 
-use yoink_platform::{ClipboardError, ImageFile, MAX_IMAGE_FILES, is_image_name};
+use yoink_platform::{ImageFile, MAX_IMAGE_FILES, is_image_name};
 
-/// Bound on reading the copied files: a file on a dead network share
-/// must not hold up every later copy.
-const READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// Largest file that is also offered as a picture.
+const PICTURE_BYTES: u64 = 32 * 1024 * 1024;
 
 /// Received copies kept on disk. More than one, because an app may still
 /// be reading the previous copy's files when the next arrives.
@@ -25,7 +21,7 @@ const KEPT_COPIES: u32 = 4;
 const DROPFILES_BYTES: u32 = 20;
 
 /// Whether every one of `paths` is named like an image, and there are
-/// not too many. A mixed selection is not carried in part.
+/// not too many.
 pub fn all_images(paths: &[PathBuf]) -> bool {
     (1..=MAX_IMAGE_FILES).contains(&paths.len())
         && paths.iter().all(|path| {
@@ -34,54 +30,15 @@ pub fn all_images(paths: &[PathBuf]) -> bool {
         })
 }
 
-/// Reads the copied files, at most `max_bytes` in total, within
-/// [`READ_TIMEOUT`].
-pub fn read_images(paths: Vec<PathBuf>, max_bytes: u64) -> Result<Vec<ImageFile>, ClipboardError> {
-    let (tx, rx) = mpsc::channel();
-    thread::Builder::new()
-        .name("yoink-clipboard-files".to_string())
-        .spawn(move || {
-            let _ = tx.send(read_all(&paths, max_bytes));
-        })
-        .map_err(os_error)?;
-    rx.recv_timeout(READ_TIMEOUT)
-        .unwrap_or(Err(ClipboardError::Busy))
-}
-
-fn read_all(paths: &[PathBuf], max_bytes: u64) -> Result<Vec<ImageFile>, ClipboardError> {
-    let mut total = 0;
-    for path in paths {
-        let meta = fs::metadata(path).map_err(os_error)?;
-        if !meta.is_file() {
-            return Err(ClipboardError::Empty);
-        }
-        total += meta.len();
+/// The contents of `path` if it is a picture of a size worth showing as
+/// one.
+pub fn read_picture(path: &Path) -> Option<Vec<u8>> {
+    let name = path.file_name()?.to_string_lossy();
+    let small = |meta: fs::Metadata| meta.is_file() && meta.len() <= PICTURE_BYTES;
+    if !is_image_name(&name) || !fs::metadata(path).is_ok_and(small) {
+        return None;
     }
-    if total > max_bytes {
-        return Err(ClipboardError::TooLarge(total));
-    }
-    let mut left = max_bytes;
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        let mut bytes = Vec::new();
-        // One byte over the limit tells a file that grew meanwhile.
-        fs::File::open(path)
-            .and_then(|file| file.take(left + 1).read_to_end(&mut bytes))
-            .map_err(os_error)?;
-        left = left
-            .checked_sub(bytes.len() as u64)
-            .ok_or(ClipboardError::TooLarge(max_bytes + 1))?;
-        let name = path.file_name().unwrap_or_default().to_string_lossy();
-        files.push(ImageFile {
-            name: name.into_owned(),
-            bytes,
-        });
-    }
-    Ok(files)
-}
-
-fn os_error(e: io::Error) -> ClipboardError {
-    ClipboardError::Os(e.raw_os_error().unwrap_or_default() as u32)
+    fs::read(path).ok()
 }
 
 /// The `CF_HDROP` payload naming `paths`.
@@ -197,27 +154,21 @@ mod tests {
     }
 
     #[test]
-    fn files_are_read_whole_or_not_at_all() {
+    fn only_a_picture_file_is_read_as_one() {
         let dir = Folder::new("read");
-        let (a, b) = (dir.file("a.png", b"12345"), dir.file("b.png", b"678"));
-        let read = read_images(vec![a.clone(), b.clone()], 8).unwrap();
-        assert_eq!(read[0].name, "a.png");
-        assert_eq!(read[1].bytes, b"678");
-        assert_eq!(
-            read_images(vec![a.clone(), b], 7),
-            Err(ClipboardError::TooLarge(8))
-        );
-        // Deleted between copy and crossing: an error, never half a copy.
-        assert!(matches!(
-            read_images(vec![a, dir.0.join("gone.png")], 100),
-            Err(ClipboardError::Os(_))
-        ));
+        let picture = dir.file("a.png", b"12345");
+        assert_eq!(read_picture(&picture).unwrap(), b"12345");
+        assert_eq!(read_picture(&dir.file("a.txt", b"12345")), None);
+        assert_eq!(read_picture(&dir.0.join("gone.png")), None);
         // A folder that happens to be called like an image.
-        fs::create_dir(dir.0.join("dir.png")).unwrap();
-        assert_eq!(
-            read_images(vec![dir.0.join("dir.png")], 100),
-            Err(ClipboardError::Empty)
-        );
+        let folder = dir.0.join("folder.png");
+        fs::create_dir(&folder).unwrap();
+        assert_eq!(read_picture(&folder), None);
+        // One too large to turn into a bitmap on every paste.
+        let large = dir.file("large.png", b"");
+        let file = fs::File::options().write(true).open(&large).unwrap();
+        file.set_len(PICTURE_BYTES + 1).unwrap();
+        assert_eq!(read_picture(&large), None);
     }
 
     #[test]

@@ -8,13 +8,17 @@
 //! takes time ([`FakeClipboard::set_read_delay`]) — a screenshot has to
 //! be fetched and encoded.
 
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use yoink_platform::{
-    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFormat,
+    Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFiles, ClipboardFormat,
     ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard,
 };
+
+/// Stands for copied files in a [`KeptClipboard`]: one path per line.
+const KEPT_FILES: u32 = 15;
 
 /// Payloads as `(format, bytes)`; `Text` is UTF-8.
 type Formats = Vec<(ClipboardFormat, Vec<u8>)>;
@@ -23,6 +27,7 @@ type Formats = Vec<(ClipboardFormat, Vec<u8>)>;
 struct State {
     seq: u64,
     contents: Formats,
+    files: Option<ClipboardFiles>,
     /// The content is Yoink's own write, not an app's copy.
     ours: bool,
     /// The copy is privacy-flagged.
@@ -64,7 +69,7 @@ impl FakeClipboard {
 
     /// Replaces the content and reports the change, like the OS does.
     fn put(&self, contents: Formats, ours: bool, private: bool) -> u64 {
-        self.replace(self.state(), contents, ours, private)
+        self.replace(self.state(), contents, None, ours, private)
     }
 
     /// [`Self::put`] for a caller who has looked at the content: like an
@@ -73,11 +78,13 @@ impl FakeClipboard {
         &self,
         mut state: MutexGuard<'_, State>,
         contents: Formats,
+        files: Option<ClipboardFiles>,
         ours: bool,
         private: bool,
     ) -> u64 {
         state.seq += 1;
         state.contents = contents;
+        state.files = files;
         state.ours = ours;
         state.private = private;
         let seq = state.seq;
@@ -90,6 +97,12 @@ impl FakeClipboard {
     /// real user copy produces.
     pub fn copy(&self, formats: Formats) {
         self.put(formats, false, false);
+    }
+
+    /// Simulates copying files and folders in File Explorer.
+    pub fn copy_files(&self, paths: Vec<PathBuf>) {
+        let files = Some(ClipboardFiles::Here(paths));
+        self.replace(self.state(), Vec::new(), files, false, false);
     }
 
     /// A privacy-flagged copy, the way password managers mark theirs.
@@ -109,6 +122,11 @@ impl FakeClipboard {
             .iter()
             .find(|(f, _)| *f == format)
             .map(|(_, bytes)| bytes.clone())
+    }
+
+    /// The files an app can paste right now.
+    pub fn paste_files(&self) -> Option<ClipboardFiles> {
+        self.state().files.clone()
     }
 
     /// The formats on the clipboard, in order.
@@ -143,7 +161,7 @@ impl Clipboard for FakeClipboard {
                 Err(ClipboardError::Ours)
             } else if state.private {
                 Err(ClipboardError::Private)
-            } else if state.contents.is_empty() {
+            } else if state.contents.is_empty() && state.files.is_none() {
                 Err(ClipboardError::Empty)
             } else if size > max_bytes {
                 Err(ClipboardError::TooLarge(size))
@@ -151,6 +169,10 @@ impl Clipboard for FakeClipboard {
                 Ok(ClipboardSnapshot {
                     seq: state.seq,
                     formats: state.contents.clone(),
+                    files: match &state.files {
+                        Some(ClipboardFiles::Here(paths)) => paths.clone(),
+                        _ => Vec::new(),
+                    },
                 })
             };
             (result, state.read_delay)
@@ -170,23 +192,33 @@ impl Clipboard for FakeClipboard {
         }
         let kept = (write.keep && !state.private).then(|| {
             let raw = state.contents.iter();
-            KeptClipboard(Arc::new(
-                raw.map(|(f, bytes)| (u32::from(f.wire_id()), bytes.clone()))
-                    .collect(),
-            ))
+            let raw = raw.map(|(f, bytes)| (u32::from(f.wire_id()), bytes.clone()));
+            let files = state.files.iter().filter_map(|files| match files {
+                ClipboardFiles::Here(paths) => {
+                    let paths: Vec<_> = paths.iter().map(|p| p.to_string_lossy()).collect();
+                    Some((KEPT_FILES, paths.join("\n").into_bytes()))
+                }
+                ClipboardFiles::Away(_) => None,
+            });
+            KeptClipboard(Arc::new(raw.chain(files).collect()))
         });
-        let formats = match write.content {
-            ClipboardContent::Formats(formats) => formats,
-            ClipboardContent::Kept(kept) => kept
-                .0
-                .iter()
-                .filter_map(|(id, bytes)| {
+        let (formats, files) = match write.content {
+            ClipboardContent::Formats(formats) => (formats, None),
+            ClipboardContent::Files(files, formats) => (formats, Some(files)),
+            ClipboardContent::Kept(kept) => {
+                let formats = kept.0.iter().filter_map(|(id, bytes)| {
                     let format = ClipboardFormat::from_wire_id(u8::try_from(*id).ok()?)?;
                     Some((format, bytes.clone()))
-                })
-                .collect(),
+                });
+                let files = kept.0.iter().find(|(id, _)| *id == KEPT_FILES);
+                let files = files.map(|(_, paths)| {
+                    let paths = String::from_utf8_lossy(paths);
+                    ClipboardFiles::Here(paths.lines().map(PathBuf::from).collect())
+                });
+                (formats.collect(), files)
+            }
         };
-        let seq = self.replace(state, formats, true, false);
+        let seq = self.replace(state, formats, files, true, false);
         Ok(ClipboardWritten { seq, kept })
     }
 }
@@ -247,6 +279,29 @@ mod tests {
         assert_eq!(clip.read(100), Err(ClipboardError::Private));
         clip.copy(text("next"));
         assert_eq!(clip.read(100).unwrap().formats, text("next"));
+    }
+
+    #[test]
+    fn copied_files_are_named_and_come_back() {
+        let clip = FakeClipboard::new();
+        let paths = vec![PathBuf::from("C:/a b.txt"), PathBuf::from("C:/folder")];
+        clip.copy_files(paths.clone());
+        let snapshot = clip.read(1).unwrap();
+        assert_eq!(
+            (snapshot.formats, snapshot.files),
+            (Vec::new(), paths.clone())
+        );
+        let kept = clip.write(write("theirs", 1)).unwrap().kept.unwrap();
+        assert!(clip.paste_files().is_none());
+        let back = ClipboardWrite {
+            content: ClipboardContent::Kept(kept),
+            ..write("", 0)
+        };
+        clip.write(back).unwrap();
+        let Some(ClipboardFiles::Here(back)) = clip.paste_files() else {
+            panic!("{clip:?}");
+        };
+        assert_eq!(back, paths);
     }
 
     #[test]
