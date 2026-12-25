@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yoink_net::identity::DeviceIdentity;
-use yoink_net::{AcceptedChannel, Alpn, PeerConnection, PinSet, TransportEndpoint};
+use yoink_net::{AcceptedChannel, Alpn, PeerConnection, PinSet, TransportEndpoint, TransportError};
 use yoink_platform::{FoundFile, FoundFiles, file_time};
 use yoink_proto::{
     Capabilities, FILE_BLOCK_BYTES, FileTrouble, Hello, ProtocolVersion, TransferMessage,
@@ -503,7 +503,8 @@ async fn a_peer_that_breaks_the_rules_is_cut_off() {
         tx.send(&TransferMessage::Get { entry, offset })
             .await
             .unwrap();
-        assert_eq!(rx.recv().await.unwrap(), None);
+        let ended = rx.recv().await;
+        assert!(matches!(ended, Err(TransportError::Cancelled)), "{ended:?}");
         let last = Arc::clone(link.sending.lock().unwrap().last().unwrap());
         assert_eq!(end_of(&last).await, TransferEnd::Broken);
     }

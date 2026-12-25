@@ -4384,11 +4384,13 @@ mod tests {
              [void]$l.Add('{}'); [System.Windows.Forms.Clipboard]::SetFileDropList($l)",
             file.display()
         ));
-        let files = wait_for(|| b.input().clipboard.paste(ClipboardFormat::ImageFiles));
-        let files = yoink_platform::decode_image_files(&files).unwrap();
+        let files = wait_for(|| match b.input().clipboard.paste_files()? {
+            yoink_platform::ClipboardFiles::Fetched(paths) => Some(paths),
+            _ => None,
+        });
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "holiday.png");
-        assert_eq!(files[0].bytes, png);
+        assert_eq!(files[0].file_name().unwrap(), "holiday.png");
+        assert_eq!(fs::read(&files[0]).unwrap(), png);
     }
 
     /// Motion is the hot path: a burst of cursor motion through a live
@@ -5400,6 +5402,7 @@ mod tests {
     fn over_cap_copy_notifies_once_per_burst() {
         let (a, b) = input_room();
         start_session(&a, &b);
+        let_it_settle();
 
         // The command clamps: 0 lands as the 1 MiB floor.
         a.send(Command::SetClipboardMaxBytes(0));
