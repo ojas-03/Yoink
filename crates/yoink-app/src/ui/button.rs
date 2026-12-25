@@ -37,6 +37,7 @@ pub struct Button {
     label: SharedString,
     variant: ButtonVariant,
     disabled: bool,
+    dimmed: bool,
     focus: Option<FocusHandle>,
     on_press: Option<Handler<()>>,
 }
@@ -50,6 +51,7 @@ impl Button {
             label: label.into(),
             variant: ButtonVariant::Primary,
             disabled: false,
+            dimmed: false,
             focus: None,
             on_press: None,
         }
@@ -64,6 +66,13 @@ impl Button {
     /// A disabled button is dimmed, not a tab stop and ignores input.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
+        self
+    }
+
+    /// A dimmed button looks disabled but can be pressed, to say why it
+    /// cannot do its job right now.
+    pub fn dimmed(mut self, dimmed: bool) -> Self {
+        self.dimmed = dimmed;
         self
     }
 
@@ -123,6 +132,7 @@ impl RenderOnce for Button {
         if self.disabled {
             return base.opacity(0.45).cursor_not_allowed();
         }
+        let base = base.when(self.dimmed, |base| base.opacity(0.45));
         let base = match &self.focus {
             Some(handle) => base.track_focus(&handle.clone().tab_stop(true)),
             None => base.tab_index(0),

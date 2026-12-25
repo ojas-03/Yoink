@@ -8,8 +8,8 @@
 //! monitor rectangles.
 
 use crate::types::{
-    DeviceId, Direction, DisplayMap, Layout, LinkId, Monitor, MonitorId, PxPoint, PxRect, PxVector,
-    Side,
+    DeviceId, Direction, DisplayMap, EdgeRef, Layout, Link, LinkId, Monitor, MonitorId, PxPoint,
+    PxRect, PxVector, Side,
 };
 
 /// Pixels placed between the destination edge line and the entry point
@@ -125,6 +125,74 @@ pub fn outer_edges(device: DeviceId, monitors: &[Monitor]) -> Vec<EdgeSegment> {
     }
     out.sort_by(|a, b| (&a.monitor, a.side, a.start).cmp(&(&b.monitor, b.side, b.start)));
     out
+}
+
+/// The outer edge a pointer at `cursor` is being pushed out through by
+/// `push`: no other monitor continues there. `None` anywhere else.
+pub fn pressed_edge(monitors: &[Monitor], cursor: PxPoint, push: PxVector) -> Option<Side> {
+    let sides = [
+        (Side::Left, push.dx < 0),
+        (Side::Right, push.dx > 0),
+        (Side::Top, push.dy < 0),
+        (Side::Bottom, push.dy > 0),
+    ];
+    let mut pushed = sides.into_iter().filter(|(_, out)| *out);
+    pushed.find_map(|(side, _)| {
+        let at = |rect: &PxRect| {
+            let (line, origin, len) = edge_frame(rect, side);
+            let (across, along) = match side {
+                Side::Left | Side::Right => (cursor.x, cursor.y),
+                Side::Top | Side::Bottom => (cursor.y, cursor.x),
+            };
+            ((i64::from(across) - line).abs() <= EDGE_HIT_TOLERANCE_PX
+                && (0..len).contains(&(i64::from(along) - origin)))
+            .then_some(i64::from(along))
+        };
+        let pressed = monitors.iter().any(|m| {
+            at(&m.rect).is_some_and(|along| {
+                !monitors.iter().any(|other| {
+                    covered_range(&m.rect, &other.rect, side)
+                        .is_some_and(|(lo, hi)| (lo..hi).contains(&along))
+                })
+            })
+        });
+        pressed.then_some(side)
+    })
+}
+
+/// The links whose end on `device` another of its monitors stands in
+/// front of, if only in part: there the cursor moves onto that monitor
+/// instead of crossing. Each with its side and the device it leads to.
+pub fn obstructed_links(
+    layout: &Layout,
+    displays: &DisplayMap,
+    device: &DeviceId,
+) -> Vec<(LinkId, Side, DeviceId)> {
+    let monitors = displays.get(device).unwrap_or_default();
+    let obstructed = |end: &EdgeRef| {
+        monitors.iter().any(|m| {
+            m.id == end.monitor
+                && monitors.iter().any(|other| {
+                    covered_range(&m.rect, &other.rect, end.side).is_some_and(|(lo, hi)| {
+                        let (_, origin, len) = edge_frame(&m.rect, end.side);
+                        lo.max(origin) < hi.min(origin + len)
+                    })
+                })
+        })
+    };
+    let ends = |link: &Link| {
+        [
+            (link.a.clone(), link.b.device),
+            (link.b.clone(), link.a.device),
+        ]
+    };
+    layout
+        .links
+        .iter()
+        .flat_map(|link| ends(link).map(|(end, to)| (link.id, end, to)))
+        .filter(|(_, end, _)| end.device == *device && obstructed(end))
+        .map(|(id, end, to)| (id, end.side, to))
+        .collect()
 }
 
 /// The fixed coordinate of `rect`'s edge line on `side`, the axis
@@ -318,7 +386,7 @@ mod tests {
     use serde::{Serialize, de::DeserializeOwned};
 
     use super::*;
-    use crate::types::{EdgeRef, Link, Span};
+    use crate::types::Span;
 
     fn device(n: u8) -> DeviceId {
         DeviceId([n; 32])
@@ -437,6 +505,61 @@ mod tests {
             v,
             "json: {json}"
         );
+    }
+
+    /// Pressed means: at the outside of the desktop, moving out.
+    #[test]
+    fn pressed_edge_knows_the_outside_of_the_desktop() {
+        // An external monitor left of the main one, but shorter.
+        let mons = vec![
+            monitor("main", 0, 0, 2560, 1600),
+            monitor("ext", -1920, 0, 0, 1080),
+        ];
+        let at = |x, y, dx, dy| pressed_edge(&mons, PxPoint { x, y }, PxVector { dx, dy });
+        assert_eq!(at(2559, 800, 5, 0), Some(Side::Right));
+        assert_eq!(at(2559, 800, -5, 0), None, "moving away");
+        assert_eq!(at(1200, 800, 5, 0), None, "mid-screen");
+        assert_eq!(
+            at(0, 500, -5, 0),
+            None,
+            "the external monitor goes on there"
+        );
+        assert_eq!(at(0, 1300, -5, 0), Some(Side::Left), "but not down here");
+        assert_eq!(at(-1920, 500, -5, 0), Some(Side::Left));
+        assert_eq!(at(-900, 1079, 1, 4), Some(Side::Bottom));
+        assert_eq!(
+            pressed_edge(&[], PxPoint { x: 0, y: 0 }, PxVector { dx: 1, dy: 0 }),
+            None
+        );
+    }
+
+    #[test]
+    fn obstructed_links_names_covered_ends_of_one_device() {
+        let two = |ext| {
+            displays(&[
+                (1, vec![monitor("main", 0, 0, 2560, 1600), ext]),
+                (2, vec![monitor("m", 0, 0, 1920, 1080)]),
+            ])
+        };
+        let link = link(
+            7,
+            edge(2, "m", Side::Right, Span::FULL),
+            edge(1, "main", Side::Left, Span::FULL),
+            Direction::Both,
+        );
+        let layout = layout_with(vec![link]);
+        let covered = two(monitor("ext", -1920, 1500, 0, 2580));
+        assert_eq!(
+            obstructed_links(&layout, &covered, &device(1)),
+            [(LinkId(7), Side::Left, device(2))]
+        );
+        assert!(obstructed_links(&layout, &covered, &device(2)).is_empty());
+        for elsewhere in [
+            monitor("ext", 2560, 0, 4480, 1080),
+            monitor("ext", -1920, -1080, 0, 0),
+        ] {
+            assert!(obstructed_links(&layout, &two(elsewhere), &device(1)).is_empty());
+        }
     }
 
     #[test]

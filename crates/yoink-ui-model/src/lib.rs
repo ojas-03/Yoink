@@ -13,8 +13,8 @@
 //! - [`editor_vm`]: the topology editor model — a pure state machine over
 //!   a `yoink_layout::Layout` draft (nodes, viewport, hit testing,
 //!   dragging, snapping).
-//! - [`linear_editor`]: the fixed five-slot topology editor — the
-//!   drafting role's replacement for the freeform canvas.
+//! - [`linear_editor`]: the screen layout page — up to five PCs in a
+//!   row.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -31,8 +31,8 @@ pub use editor_vm::{
     layout_error_text,
 };
 pub use linear_editor::{
-    ConnectorView, DeviceRow, EndView, LinearEditor, LinearView, PairEnd, SLOT_COUNT, SlotChoice,
-    SlotView,
+    DeviceRow, EndView, LinearEditor, LinearView, MonitorView, PairEnd, PairView, SLOT_COUNT,
+    SaveState, SlotChoice, SlotView,
 };
 pub use rooms_vm::{
     ActiveModal, DiscoveredRoomRow, HomeViewModel, JOIN_CONSENT_WARNING, SavedRoomRow, ScreenKind,

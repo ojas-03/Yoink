@@ -289,6 +289,43 @@ impl EdgeTrigger {
         push.fired.then_some(crossing)
     }
 
+    /// Why a push against the source's outer edge does not cross, for
+    /// the log. The checks stand in the order [`Self::on_move`] makes
+    /// them.
+    pub fn why_held(&self, ctx: &EdgeInputs<'_>, pos: PxPoint, delta: PxVector) -> &'static str {
+        if ctx.cursor_locked {
+            return "the cursor is locked to this PC";
+        }
+        if ctx.sharing_paused {
+            return "sharing is paused";
+        }
+        let Some(from) = ctx.source() else {
+            return "a crossing is under way";
+        };
+        let crossing = resolve_crossing(ctx.layout, ctx.displays, &layout_device(from), pos, delta);
+        let Some(crossing) = crossing else {
+            return "no PC is linked to this edge here";
+        };
+        if outside_corners(ctx, from, crossing.link, pos).is_none() {
+            return "too close to a corner";
+        }
+        let to = proto_device(crossing.to);
+        if to != ctx.self_id && (ctx.cannot_enter)(to) {
+            return "the PC there is offline, refused just now or takes no input";
+        }
+        if from == ctx.self_id && ctx.foreground.is_some_and(|f| f.exclusive_fullscreen()) {
+            return "a fullscreen app is in front";
+        }
+        if self.held != 0 {
+            return "a mouse button is held";
+        }
+        let arrived = |a: Arrival| a.device == from && a.link == crossing.link;
+        if self.arrival.is_some_and(arrived) {
+            return "it has only just arrived here";
+        }
+        "it was tried here already; the cursor has to move away first"
+    }
+
     /// While the edge is shut by `arrival`, outward pushes accumulate
     /// toward a second re-arm path: a deliberate return is a sustained
     /// push ([`REARM_PUSH_PX`] within [`REARM_PUSH_MS`]); a wobble's
@@ -503,6 +540,18 @@ mod tests {
             delta: (i32, i32),
             now_ms: u64,
         ) -> Option<Crossing> {
+            self.ask(pos, delta, |ctx, pos, delta| {
+                trigger.on_move(ctx, pos, delta, now_ms)
+            })
+        }
+
+        /// Runs `f` with this setup's inputs.
+        fn ask<T>(
+            &self,
+            pos: (i32, i32),
+            delta: (i32, i32),
+            f: impl FnOnce(&EdgeInputs<'_>, PxPoint, PxVector) -> T,
+        ) -> T {
             let cannot_enter = |peer: DeviceId| self.no_input.contains(&peer);
             let ctx = EdgeInputs {
                 layout: &self.layout,
@@ -514,15 +563,8 @@ mod tests {
                 foreground: Some(&self.foreground),
                 cannot_enter: &cannot_enter,
             };
-            trigger.on_move(
-                &ctx,
-                PxPoint { x: pos.0, y: pos.1 },
-                PxVector {
-                    dx: delta.0,
-                    dy: delta.1,
-                },
-                now_ms,
-            )
+            let (dx, dy) = delta;
+            f(&ctx, PxPoint { x: pos.0, y: pos.1 }, PxVector { dx, dy })
         }
 
         /// Whether a fresh trigger fires on this one push.
@@ -538,6 +580,46 @@ mod tests {
             pending: None,
             floor: crate::control::RemoteFloor::Active,
         }
+    }
+
+    /// The log's reason for each way a push at an edge fails to cross.
+    #[test]
+    fn held_cursors_name_their_reason() {
+        let why = |env: &Env, trigger: &EdgeTrigger, pos, delta| {
+            env.ask(pos, delta, |ctx, pos, delta| {
+                trigger.why_held(ctx, pos, delta)
+            })
+        };
+        let (edge, out) = ((1919, 540), (5, 0));
+        let fresh = EdgeTrigger::new();
+
+        let mut env = Env::new();
+        assert!(why(&env, &fresh, (900, 0), (0, -5)).starts_with("no PC is linked"));
+        assert!(why(&env, &fresh, (1919, 1), out).contains("corner"));
+        env.no_input.insert(PEER);
+        assert!(why(&env, &fresh, edge, out).contains("offline"));
+        env = Env::new();
+        env.foreground = FakeForegroundState::new(true);
+        assert!(why(&env, &fresh, edge, out).contains("fullscreen"));
+        env.sharing_paused = true;
+        assert!(why(&env, &fresh, edge, out).contains("paused"));
+        env.cursor_locked = true;
+        assert!(why(&env, &fresh, edge, out).contains("locked"));
+
+        let env = Env::new();
+        let mut trigger = EdgeTrigger::new();
+        trigger.on_button(MouseButton::Left, true);
+        assert!(why(&env, &trigger, edge, out).contains("button"));
+        trigger.on_button(MouseButton::Left, false);
+        // It fired but the other PC refused: the cursor is still here.
+        assert!(env.push(&mut trigger, edge, out, 0).is_some());
+        assert_eq!(env.push(&mut trigger, edge, out, 9), None);
+        assert!(why(&env, &trigger, edge, out).contains("tried here already"));
+        // It got in after all, and was pushed right back home.
+        let mut there = Env::new();
+        there.phase = remote(PEER);
+        assert!(there.push(&mut trigger, (0, 360), (-60, 0), 20).is_some());
+        assert!(why(&env, &trigger, edge, out).contains("just arrived"));
     }
 
     #[test]
