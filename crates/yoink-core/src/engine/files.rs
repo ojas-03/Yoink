@@ -242,7 +242,7 @@ impl Running {
         pasted
             && match self.transfer.ended() {
                 Some(LinkLost | Gone | Broken) => true,
-                Some(Finished) => self.transfer.failed() > 0,
+                Some(Finished) => self.transfer.failed() > 0 || self.list.left_out() > 0,
                 _ => false,
             }
     }
@@ -273,6 +273,7 @@ impl Running {
                 .checked_div(span)
                 .unwrap_or(0),
             failed: self.transfer.failed(),
+            left_out: self.list.left_out(),
             ahead: self.reader == Reader::Ahead,
             running_ms: self.ended.unwrap_or(now) - self.began,
             state: match self.transfer.ended() {
@@ -378,7 +379,7 @@ impl Engine {
                 tracing::info!(
                     entries = offered.manifest().entries().len(),
                     bytes = offered.manifest().total_bytes(),
-                    left_out = offered.left_out(),
+                    left_out = offered.manifest().left_out(),
                     "copied files looked through"
                 );
                 files.state().offered = Some(Arc::new(offered));
@@ -514,7 +515,9 @@ impl Engine {
         let folder = self.paths.files_cache().join(format!("copy-{number}"));
         let room = LONGEST_PATH.saturating_sub(folder.as_os_str().len() + 1);
         let too_long = |entry: &FileEntry| entry.path.encode_utf16().count() > room;
-        if list.total_bytes() > SMALL_BYTES
+        // A copy that is not complete is told about when it is pasted.
+        if list.left_out() > 0
+            || list.total_bytes() > SMALL_BYTES
             || list.entries().len() > SMALL_FILES
             || list.entries().iter().any(too_long)
         {
@@ -693,7 +696,8 @@ pub(super) fn remove(folder: &Path) {
 }
 
 /// Writes the files of a small copy below `folder`; returns the paths of
-/// what is at its top. A file that cannot be had is left out.
+/// what is at its top. All of them or none: nobody would be told about one
+/// that is missing here.
 fn store(files: &Arc<RemoteFiles>, folder: &Path, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
     fs::create_dir_all(folder)?;
     let mut top = Vec::new();
@@ -704,27 +708,16 @@ fn store(files: &Arc<RemoteFiles>, folder: &Path, stop: &AtomicBool) -> io::Resu
         if entry.dir {
             fs::create_dir(&path)?;
         } else {
-            let mut file = files.open(n).map_err(ended)?;
+            let mut file = files.open(n).map_err(io::Error::other)?;
             let mut out = File::create_new(&path)?;
             let mut at = 0;
-            let whole = loop {
+            while at < entry.size {
                 if stop.load(Ordering::Relaxed) {
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                match file.read(at, &mut buf) {
-                    Ok(0) => break true,
-                    Ok(got) => {
-                        out.write_all(&buf[..got])?;
-                        at += got as u64;
-                    }
-                    Err(FileReadError::File(_)) => break false,
-                    Err(FileReadError::Ended(how)) => return Err(ended(how)),
-                }
-            };
-            if !whole {
-                drop(out);
-                fs::remove_file(&path)?;
-                continue;
+                let got = file.read(at, &mut buf).map_err(io::Error::other)?;
+                out.write_all(&buf[..got])?;
+                at += got as u64;
             }
             if let Some(date) = date_of(entry.modified) {
                 out.set_modified(date)?;
@@ -735,8 +728,4 @@ fn store(files: &Arc<RemoteFiles>, folder: &Path, stop: &AtomicBool) -> io::Resu
         }
     }
     Ok(top)
-}
-
-fn ended(how: TransferEnd) -> io::Error {
-    io::Error::other(format!("{how:?}"))
 }

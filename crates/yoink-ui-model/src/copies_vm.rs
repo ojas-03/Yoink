@@ -35,7 +35,7 @@ pub fn copy_window_rows(s: &Snapshot) -> Vec<CopyRow> {
     let transfers = s.transfers.iter().filter(pasted_here);
     let rows = transfers.filter(|t| match t.state {
         TransferState::Running => t.running_ms >= WINDOW_AFTER_MS,
-        TransferState::Ended(how) => in_trouble(how, t.failed),
+        TransferState::Ended(how) => in_trouble(t, how),
     });
     rows.map(|t| CopyRow::new(s, t)).collect()
 }
@@ -46,10 +46,10 @@ pub fn room_copies(s: &Snapshot) -> Vec<CopyRow> {
 }
 
 /// Files are missing for a reason the user has to be told.
-fn in_trouble(how: TransferEnd, failed: usize) -> bool {
+fn in_trouble(t: &TransferInfo, how: TransferEnd) -> bool {
     match how {
         TransferEnd::LinkLost | TransferEnd::Gone | TransferEnd::Broken => true,
-        TransferEnd::Finished => failed > 0,
+        TransferEnd::Finished => t.failed > 0 || t.left_out > 0,
         TransferEnd::Cancelled | TransferEnd::EndedThere | TransferEnd::GivenUp => false,
     }
 }
@@ -76,7 +76,7 @@ impl CopyRow {
         };
         let (detail, trouble) = match t.state {
             TransferState::Running => (progress_text(t), false),
-            TransferState::Ended(how) => (end_text(t, how, &peer), in_trouble(how, t.failed)),
+            TransferState::Ended(how) => (end_text(t, how, &peer), in_trouble(t, how)),
         };
         let running = t.state == TransferState::Running;
         Self {
@@ -136,12 +136,26 @@ fn time_left(secs: u64) -> String {
 /// How a copy ended, and what that means for the user.
 fn end_text(t: &TransferInfo, how: TransferEnd, peer: &str) -> String {
     match how {
-        TransferEnd::Finished if t.failed == 1 => {
-            format!("One file is missing: it was changed, moved or in use on {peer}.")
-        }
-        TransferEnd::Finished if t.failed > 1 => {
-            let n = t.failed;
-            format!("{n} files are missing: they were changed, moved or in use on {peer}.")
+        TransferEnd::Finished if t.failed > 0 || t.left_out > 0 => {
+            let changed = match t.failed {
+                0 => None,
+                1 => Some(format!(
+                    "One file is missing: it was changed, moved or in use on {peer}."
+                )),
+                n => Some(format!(
+                    "{n} files are missing: they were changed, moved or in use on {peer}."
+                )),
+            };
+            // What Windows calls a link is not the shortcut people know.
+            let left_out = match t.left_out {
+                0 => None,
+                1 => Some("One item was left out: a link, or its name is too long.".to_owned()),
+                n => Some(format!(
+                    "{n} items were left out: links, or their names are too long."
+                )),
+            };
+            let parts: Vec<String> = changed.into_iter().chain(left_out).collect();
+            parts.join(" ")
         }
         TransferEnd::Finished => format!("Done, {}.", format_size(t.total)),
         TransferEnd::Cancelled => "Cancelled.".to_owned(),
@@ -184,6 +198,7 @@ mod tests {
             total: 700 * MB,
             bytes_per_sec: 20 * MB,
             failed: 0,
+            left_out: 0,
             ahead: false,
             running_ms: 5_000,
             state: TransferState::Running,
@@ -330,5 +345,25 @@ mod tests {
             assert!(copy.detail.contains("Laptop"), "{}", copy.detail);
             assert!(copy.trouble && !copy.running && copy.file.is_none());
         }
+        // Everything there is has come, but that is not all of it.
+        let mut incomplete = TransferInfo {
+            state: TransferState::Ended(TransferEnd::Finished),
+            left_out: 3,
+            ..transfer()
+        };
+        let copy = row(incomplete.clone());
+        assert_eq!(copy.title, "Copied 12 files from Laptop");
+        assert!(
+            copy.detail.starts_with("3 items were left out"),
+            "{}",
+            copy.detail
+        );
+        incomplete.failed = 1;
+        let detail = row(incomplete.clone()).detail;
+        assert!(
+            detail.contains("One file") && detail.contains("3 items"),
+            "{detail}"
+        );
+        assert_eq!(copy_window_rows(&with(vec![incomplete])).len(), 1);
     }
 }

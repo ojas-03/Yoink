@@ -75,6 +75,7 @@ pub struct Manifest {
     folders: HashSet<String>,
     files: usize,
     total: u64,
+    left_out: u32,
 }
 
 impl fmt::Debug for Manifest {
@@ -82,6 +83,7 @@ impl fmt::Debug for Manifest {
         f.debug_struct("Manifest")
             .field("entries", &self.entries.len())
             .field("total", &self.total)
+            .field("left_out", &self.left_out)
             .finish_non_exhaustive()
     }
 }
@@ -117,6 +119,18 @@ impl Manifest {
         }
         self.entries.push(entry);
         Ok(())
+    }
+
+    /// Notes that `count` more files or folders were copied that cannot be
+    /// offered: links, whatever could not be looked at, and names no other
+    /// PC would take.
+    pub fn leave_out(&mut self, count: u32) {
+        self.left_out = self.left_out.saturating_add(count);
+    }
+
+    /// How many of the copied files and folders are missing here.
+    pub fn left_out(&self) -> usize {
+        self.left_out as usize
     }
 
     /// The entries, folders before their contents.
@@ -218,6 +232,9 @@ pub enum TransferMessage {
         entries: Vec<FileEntry>,
         /// Another piece follows.
         more: bool,
+        /// How many of the copied files are not in the list. See
+        /// [`Manifest::leave_out`].
+        left_out: u32,
     },
     /// Asks for the contents of a file from a place on, and of all files
     /// after it. A later one replaces an earlier one.
@@ -298,10 +315,15 @@ impl fmt::Debug for TransferMessage {
                 .finish(),
             Self::Open { .. } => f.write_str("Open"),
             Self::GetList => f.write_str("GetList"),
-            Self::List { entries, more } => f
+            Self::List {
+                entries,
+                more,
+                left_out,
+            } => f
                 .debug_struct("List")
                 .field("entries", &entries.len())
                 .field("more", more)
+                .field("left_out", left_out)
                 .finish(),
             Self::Get { entry, offset } => f
                 .debug_struct("Get")
@@ -580,6 +602,7 @@ mod tests {
             let framed = encode_transfer(&TransferMessage::List {
                 entries,
                 more: true,
+                left_out: u32::MAX,
             });
             let framed = framed.unwrap();
             let (message, rest) = decode_transfer_frame(&framed).unwrap();
@@ -643,6 +666,7 @@ mod tests {
         let list = TransferMessage::List {
             entries: manifest.entries().to_vec(),
             more: false,
+            left_out: 0,
         };
         let block = TransferMessage::Block {
             entry: 1,

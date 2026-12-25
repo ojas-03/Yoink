@@ -592,7 +592,7 @@ fn names_no_pc_would_take_are_left_out() {
     });
     let paths = files.manifest().entries().iter().map(|e| e.path.as_str());
     assert_eq!(paths.collect::<Vec<_>>(), ["d", "d/a", "b"]);
-    assert_eq!(files.left_out(), 4 + 6);
+    assert_eq!(files.manifest().left_out(), 4 + 6);
 }
 
 /// Sends a cursor position every few milliseconds the way the files go.
