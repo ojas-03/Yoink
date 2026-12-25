@@ -490,9 +490,16 @@ fn a_paste_that_gets_nothing_is_reported() {
     go_home(&a, &b);
     drop(b);
     a.wait(|s| s.roster.iter().any(|m| !m.online));
-    assert_eq!(paste(&files), Err(VirtualReadError::Ended));
-    a.wait(|s| {
-        let mut all = s.transfers.iter();
-        all.any(|t| t.done == 0 && t.state == TransferState::Ended(TransferEnd::LinkLost))
-    });
+    // Twice, which is worth one word.
+    for _ in 0..2 {
+        assert_eq!(paste(&files), Err(VirtualReadError::Ended));
+    }
+    let lost = |t: &&TransferInfo| t.state == TransferState::Ended(TransferEnd::LinkLost);
+    let id = wait_for(|| Some(a.snap().transfers.iter().find(lost)?.id));
+    // For as long as it takes to be read.
+    a.clock.advance(Duration::from_secs(600));
+    let_it_settle();
+    assert_eq!(a.snap().transfers.len(), 1);
+    a.send(Command::DismissTransfer(id));
+    a.wait(|s| s.transfers.is_empty());
 }

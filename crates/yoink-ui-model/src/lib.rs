@@ -7,6 +7,8 @@
 //!   identity reset).
 //! - [`roster_vm`]: the room screen (status, pairing code, members, the
 //!   control-state chips) and plain-English notice text.
+//! - [`copies_vm`]: copies of files, in the copy window and on the room
+//!   screen.
 //! - [`settings_vm`]: the settings screen (device name, sharing, mouse
 //!   and keyboard control and hotkeys, paired devices and their
 //!   permissions).
@@ -18,12 +20,14 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod copies_vm;
 pub mod editor_vm;
 pub mod linear_editor;
 pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
 
+pub use copies_vm::{CopyRow, copy_window_rows, room_copies};
 pub use editor_vm::{
     BUTTON_BIT_LEFT, BUTTON_BIT_MIDDLE, DiagramRect, EditorInput, EditorKey, EditorMember,
     EditorModel, EditorOutput, EditorState, EditorView, HandleView, LinkPreview, LinkView,
@@ -47,7 +51,6 @@ pub use roster_vm::{
 };
 pub use settings_vm::{
     HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
-    parse_clipboard_limit_mib,
 };
 pub use yoink_layout::{
     DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId, Side,

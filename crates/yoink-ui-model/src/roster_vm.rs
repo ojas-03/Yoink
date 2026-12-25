@@ -247,7 +247,7 @@ fn activity_rows(s: &Snapshot) -> Vec<ShareRow> {
                 yoink_core::ShareDirection::Out => "→",
                 yoink_core::ShareDirection::In => "←",
             },
-            peer_name: share_peer_name(s, record.peer),
+            peer_name: peer_name(s, record.peer),
             kinds: record.formats.iter().map(|id| share_kind(*id)).collect(),
             size_text: format_size(record.total_bytes),
             ago_text: ago_text(now.saturating_sub(record.unix_secs)),
@@ -255,9 +255,9 @@ fn activity_rows(s: &Snapshot) -> Vec<ShareRow> {
         .collect()
 }
 
-/// The peer's name for an activity row: the roster first, then paired
-/// devices — a peer that left mid-list still gets its name.
-fn share_peer_name(s: &Snapshot, peer: DeviceId) -> String {
+/// The peer's name for something it took part in: the roster first, then
+/// paired devices — a peer that left meanwhile still gets its name.
+pub(crate) fn peer_name(s: &Snapshot, peer: DeviceId) -> String {
     if let Some(member) = s.roster.iter().find(|m| m.device_id == peer) {
         return member_display_name(member);
     }
@@ -269,30 +269,33 @@ fn share_peer_name(s: &Snapshot, peer: DeviceId) -> String {
 }
 
 /// A clipboard wire format id as a short label (proto 1.5: 1 text,
-/// 2 HTML, 3 RTF, 4 and 5 image, 6 image files; anything newer shows as
-/// "data").
+/// 2 HTML, 3 RTF, 4 and 5 image, 6 image files; proto 1.6: 7 files;
+/// anything newer shows as "data").
 fn share_kind(wire_id: u8) -> &'static str {
     match wire_id {
         1 => "text",
         2 => "HTML",
         3 => "RTF",
         4..=6 => "image",
+        7 => "files",
         _ => "data",
     }
 }
 
 /// A byte count in the unit that keeps it readable ("840 B", "4.0 KB",
-/// "32.0 MB").
-fn format_size(bytes: u64) -> String {
-    const KIB: u64 = 1_024;
-    const MIB: u64 = 1_048_576;
-    if bytes >= MIB {
-        format!("{:.1} MB", bytes as f64 / MIB as f64)
-    } else if bytes >= KIB {
-        format!("{:.1} KB", bytes as f64 / KIB as f64)
-    } else {
-        format!("{bytes} B")
+/// "32.0 MB", "668 MB", "4.7 GB").
+pub(crate) fn format_size(bytes: u64) -> String {
+    if bytes < 1_024 {
+        return format!("{bytes} B");
     }
+    let (mut size, mut unit) = (bytes as f64 / 1_024.0, "KB");
+    for larger in ["MB", "GB", "TB"] {
+        if size >= 999.5 {
+            (size, unit) = (size / 1_024.0, larger);
+        }
+    }
+    let decimals = usize::from(size < 99.95);
+    format!("{size:.decimals$} {unit}")
 }
 
 /// An age in seconds as a relative label: the activity list needn't be
@@ -574,25 +577,12 @@ mod tests {
 
     use std::collections::{BTreeMap, HashSet};
 
-    use yoink_core::{DevicePermissions, MemberInfo, PairingCode, TrustedPeer};
+    use yoink_core::{DevicePermissions, PairingCode, TrustedPeer};
     use yoink_proto::MAX_NAME_CHARS;
 
     use super::*;
     use crate::settings_vm::{PermissionKind, SettingsViewModel};
-    use crate::test_support::{cert, device, snapshot};
-
-    fn member(id: u8, name: &str, is_host: bool, online: bool) -> MemberInfo {
-        MemberInfo {
-            device_id: device(id),
-            cert_fp: cert(id),
-            name: name.to_owned(),
-            display_disambiguator: None,
-            is_host,
-            online,
-            addrs: Vec::new(),
-            monitors: Vec::new(),
-        }
-    }
+    use crate::test_support::{cert, device, member, snapshot};
 
     /// One value of every notice variant. The exhaustive match in
     /// `variant_number` fails to compile when a variant is added.

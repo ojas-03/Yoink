@@ -116,6 +116,7 @@ impl YoinkView {
                 )
             })
             .child(body)
+            .children(self.render_copies())
             .when(!vm.activity.is_empty(), |page| {
                 let mut shares = card("Recent shares");
                 for share in &vm.activity {

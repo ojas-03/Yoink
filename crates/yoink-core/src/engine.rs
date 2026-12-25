@@ -765,15 +765,8 @@ impl Engine {
                     input.overlay.set_placement(placement);
                 }
             }
-            Command::SetClipboardMaxBytes(bytes) => {
-                let clamped = bytes.clamp(
-                    crate::contract::CLIPBOARD_LIMIT_MIN_MIB << 20,
-                    crate::contract::CLIPBOARD_LIMIT_MAX_MIB << 20,
-                );
-                self.update_settings(|s| s.clipboard_max_bytes = clamped);
-                self.clipboard_limit_changed();
-            }
             Command::CancelTransfer(id) => self.cancel_transfer(id),
+            Command::DismissTransfer(id) => self.dismiss_transfer(id),
             Command::SetClipboardSharing(on) => {
                 self.update_settings(|s| s.clipboard_sharing = on);
             }
@@ -1038,7 +1031,6 @@ impl Engine {
             lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
             minimap_placement: self.settings.minimap_placement,
             per_device,
-            clipboard_max_bytes: self.settings.clipboard_max_bytes,
             clipboard_sharing: self.settings.clipboard_sharing,
         };
         // Phase-3 §1.14: capture and injection are unavailable in a
@@ -1114,9 +1106,9 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetPanicHotkey(_) => "SetPanicHotkey",
         Command::SetLockCursorHotkey(_) => "SetLockCursorHotkey",
         Command::SetMinimapPlacement(_) => "SetMinimapPlacement",
-        Command::SetClipboardMaxBytes(_) => "SetClipboardMaxBytes",
         Command::SetClipboardSharing(_) => "SetClipboardSharing",
         Command::CancelTransfer(_) => "CancelTransfer",
+        Command::DismissTransfer(_) => "DismissTransfer",
         Command::SetCursorLocked(_) => "SetCursorLocked",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         Command::ReplaceLayout { .. } => "ReplaceLayout",
@@ -5394,21 +5386,17 @@ mod tests {
         assert!(activity.iter().all(|r| r.total_bytes == 7));
     }
 
-    /// P4-T5: a copy advertising more than `clipboard_max_bytes` is
-    /// never offered — the controller hears `ClipboardTooLarge` once
-    /// while that banner is up, and the target's clipboard never
-    /// moves. `SetClipboardMaxBytes` clamps into 1–256 MiB.
+    /// P4-T5: a picture over the wire's limit is never offered — the
+    /// controller hears `ClipboardTooLarge` once while that banner is up,
+    /// and the target's clipboard never moves.
     #[test]
     fn over_cap_copy_notifies_once_per_burst() {
         let (a, b) = input_room();
         start_session(&a, &b);
         let_it_settle();
 
-        // The command clamps: 0 lands as the 1 MiB floor.
-        a.send(Command::SetClipboardMaxBytes(0));
-        wait_for(|| (a.snap().settings.clipboard_max_bytes == (1 << 20)).then_some(()));
-
-        let big = vec![0x55; (1 << 20) + 8];
+        let limit = yoink_proto::CLIPBOARD_FETCH_MAX;
+        let big = vec![0x55; limit + 8];
         a.input()
             .clipboard
             .copy(vec![(ClipboardFormat::Image, big.clone())]);
@@ -5420,7 +5408,7 @@ mod tests {
         });
         match notice {
             Notice::ClipboardTooLarge { peer_name, cap } => {
-                assert_eq!(cap, 1 << 20);
+                assert_eq!(cap, limit as u64);
                 assert!(!peer_name.is_empty());
             }
             _ => unreachable!("find_map only yields ClipboardTooLarge"),
@@ -5444,10 +5432,6 @@ mod tests {
                 .iter()
                 .all(|e| !matches!(e, Event::Notice(Notice::ClipboardTooLarge { .. })))
         );
-
-        // Above the limit clamps down to 256 MiB.
-        a.send(Command::SetClipboardMaxBytes(999 << 20));
-        wait_for(|| (a.snap().settings.clipboard_max_bytes == (256 << 20)).then_some(()));
     }
 
     /// ADR 0011 end to end: a second controller joins the same target

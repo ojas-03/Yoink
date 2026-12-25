@@ -8,6 +8,7 @@
 //! - [`room`]: hosting, joining, joined and reconnecting.
 //! - [`settings`]: device name, sharing, tray, paired devices.
 //! - [`topology`]: the screen layout diagram (spec §1.10).
+//! - [`transfers`]: copies of files, and their window.
 //! - [`modals`]: pairing code, join approval, identity reset.
 //!
 //! This file holds the header and the pieces every page shares.
@@ -17,6 +18,7 @@ pub mod modals;
 pub mod room;
 pub mod settings;
 pub mod topology;
+pub mod transfers;
 
 use gpui::{Context, Div, IntoElement, SharedString, div, prelude::*};
 use yoink_core::{Command, RoomState, Snapshot};

@@ -195,9 +195,6 @@ pub struct SettingsViewModel {
     /// Input capture and injection are unavailable in this (Remote
     /// Desktop) session.
     pub remote_session: bool,
-    /// The clipboard share cap in MiB (phase-4 P4-T5) — copies
-    /// advertising more are never offered.
-    pub clipboard_max_mib: u64,
     /// The "share my clipboard" toggle's state — on by default; a
     /// PC that switches it off neither offers nor applies.
     pub clipboard_sharing_on: bool,
@@ -266,26 +263,10 @@ impl SettingsViewModel {
             panic_hotkey: s.settings.panic_hotkey.to_string(),
             lock_cursor_hotkey: s.settings.lock_cursor_hotkey.to_string(),
             remote_session: s.remote_session,
-            clipboard_max_mib: s.settings.clipboard_max_bytes >> 20,
             clipboard_sharing_on: s.settings.clipboard_sharing,
             trusted_devices,
         }
     }
-}
-
-/// The clipboard cap field as `Command::SetClipboardMaxBytes` bytes:
-/// digits only, clamped to [`yoink_core::CLIPBOARD_LIMIT_MIN_MIB`]–
-/// [`yoink_core::CLIPBOARD_LIMIT_MAX_MIB`] MiB.
-pub fn parse_clipboard_limit_mib(raw: &str) -> Result<u64, String> {
-    let mib: u64 = raw
-        .trim()
-        .parse()
-        .map_err(|_| "Type a number of megabytes, such as 32.".to_owned())?;
-    let clamped = mib.clamp(
-        yoink_core::CLIPBOARD_LIMIT_MIN_MIB,
-        yoink_core::CLIPBOARD_LIMIT_MAX_MIB,
-    );
-    Ok(clamped << 20)
 }
 
 #[cfg(test)]
@@ -350,14 +331,9 @@ mod tests {
             Hotkey::DEFAULT_LOCK_CURSOR
         );
 
-        // The clipboard cap surfaces in MiB; the sharing flag says
-        // whether a limit was ever saved.
-        assert_eq!(vm.clipboard_max_mib, 32);
         assert!(vm.clipboard_sharing_on);
-        s.settings.clipboard_max_bytes = 4 << 20;
         s.settings.clipboard_sharing = false;
         let vm = SettingsViewModel::from_snapshot(&s);
-        assert_eq!(vm.clipboard_max_mib, 4);
         assert!(!vm.clipboard_sharing_on);
 
         // Valid text parses (case and spacing forgiven) into the command
@@ -416,18 +392,5 @@ mod tests {
         let labels: Vec<&str> = HotkeyField::ALL.iter().map(|f| f.label()).collect();
         assert_eq!(labels, ["Take back control", "Keep the cursor on this PC"]);
         assert!(HotkeyField::ALL.iter().all(|f| f.hint().ends_with('.')));
-    }
-
-    #[test]
-    fn clipboard_cap_field_parses_and_clamps() {
-        assert_eq!(parse_clipboard_limit_mib("32"), Ok(32 << 20));
-        assert_eq!(parse_clipboard_limit_mib(" 4 "), Ok(4 << 20));
-        // Out of range clamps to the 1–256 MiB band, like the engine.
-        assert_eq!(parse_clipboard_limit_mib("0"), Ok(1 << 20));
-        assert_eq!(parse_clipboard_limit_mib("9999"), Ok(256 << 20));
-        // Non-numeric text is a shown error, never a command.
-        assert!(parse_clipboard_limit_mib("abc").is_err());
-        assert!(parse_clipboard_limit_mib("").is_err());
-        assert!(parse_clipboard_limit_mib("4.5").is_err());
     }
 }

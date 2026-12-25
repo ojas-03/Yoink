@@ -16,11 +16,17 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+};
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SetForegroundWindow, ShowWindow,
+    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, InternalGetWindowText, IsIconic,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
 };
 use windows::core::BOOL;
 
@@ -82,6 +88,91 @@ pub fn show_own_window(title: &str) -> Result<bool, WindowError> {
         }
     }
     Ok(!windows.is_empty())
+}
+
+/// Where [`fit_own_window`] puts a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowPlace {
+    /// In the bottom right corner of the screen the cursor is on, above the
+    /// other windows. The focus stays with whatever has it.
+    Corner,
+    /// Where it is: its bottom edge stays, and it stays on the screen.
+    Here,
+}
+
+/// The space between a window in the corner and the edges, at 96 dpi.
+const CORNER_MARGIN: f32 = 16.0;
+
+/// Gives every top-level window of this process titled exactly `title`
+/// room for contents of this width and height (at 96 dpi).
+///
+/// Returns `Ok(true)` if at least one window was found, `Ok(false)` if none.
+pub fn fit_own_window(
+    title: &str,
+    (width, height): (f32, f32),
+    place: WindowPlace,
+) -> Result<bool, WindowError> {
+    let windows = find_own_windows(title)?;
+    for &hwnd in &windows {
+        // The first move may take it to a screen with another scale, for
+        // which Windows changes its size again.
+        for _ in 0..2 {
+            fit(hwnd, width, height, place)?;
+        }
+        if place == WindowPlace::Corner {
+            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+            for level in [HWND_TOPMOST, HWND_NOTOPMOST] {
+                // SAFETY: as in `hide_own_window`. Being topmost for a moment
+                // puts it above the others without activating it.
+                unsafe { SetWindowPos(hwnd, Some(level), 0, 0, 0, 0, keep) }
+                    .map_err(|error| os_error("SetWindowPos", &error))?;
+            }
+        }
+    }
+    Ok(!windows.is_empty())
+}
+
+/// One round of [`fit_own_window`].
+fn fit(hwnd: HWND, width: f32, height: f32, place: WindowPlace) -> Result<(), WindowError> {
+    let (mut cursor, mut now, mut frame) = (POINT::default(), RECT::default(), RECT::default());
+    let mut screen = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `hwnd` as in `hide_own_window`; the other pointers are live
+    // locals of the types the calls fill in.
+    let (scale, outer) = unsafe {
+        let _ = GetCursorPos(&mut cursor);
+        GetWindowRect(hwnd, &mut now).map_err(|error| os_error("GetWindowRect", &error))?;
+        let monitor = match place {
+            WindowPlace::Corner => MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+            WindowPlace::Here => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
+        };
+        let _ = GetMonitorInfoW(monitor, &mut screen);
+        let dpi = GetDpiForWindow(hwnd).max(96);
+        let scale = dpi as f32 / 96.0;
+        frame.right = (width * scale).round() as i32;
+        frame.bottom = (height * scale).round() as i32;
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let ex_style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        AdjustWindowRectExForDpi(&mut frame, style, false, ex_style, dpi)
+            .map_err(|error| os_error("AdjustWindowRectExForDpi", &error))?;
+        (scale, (frame.right - frame.left, frame.bottom - frame.top))
+    };
+    let work = screen.rcWork;
+    let margin = (CORNER_MARGIN * scale) as i32;
+    let (right, bottom) = match place {
+        WindowPlace::Corner => (work.right - margin, work.bottom - margin),
+        WindowPlace::Here => (now.left + outer.0, now.bottom),
+    };
+    let (left, top) = (
+        (right - outer.0).max(work.left),
+        (bottom - outer.1).max(work.top),
+    );
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    // SAFETY: as above.
+    unsafe { SetWindowPos(hwnd, None, left, top, outer.0, outer.1, flags) }
+        .map_err(|error| os_error("SetWindowPos", &error))
 }
 
 /// State shared with [`enum_windows_proc`] for one `EnumWindows` pass.
@@ -173,8 +264,8 @@ mod tests {
     use windows::Win32::Foundation::{LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, IsWindowVisible, RegisterClassW, WNDCLASSW,
-        WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow,
+        IsWindowVisible, RegisterClassW, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
     };
     use windows::core::{PCWSTR, w};
 
@@ -282,5 +373,34 @@ mod tests {
 
         drop(window);
         assert!(!hide_own_window(&title).unwrap());
+    }
+
+    #[test]
+    fn a_window_gets_its_room_in_the_corner_and_grows_upwards() {
+        let title = unique_title("Fit");
+        let window = TestWindow::create(&title);
+        let measure = || {
+            let (mut outer, mut inner) = (RECT::default(), RECT::default());
+            // SAFETY: the window lives until the end of the test, and the
+            // pointers are live locals.
+            let scale = unsafe {
+                GetWindowRect(window.0, &mut outer).unwrap();
+                GetClientRect(window.0, &mut inner).unwrap();
+                GetDpiForWindow(window.0) as f32 / 96.0
+            };
+            let size = [inner.right, inner.bottom].map(|side| (side as f32 / scale).round());
+            (size, outer)
+        };
+        assert!(fit_own_window(&title, (300.0, 100.0), WindowPlace::Corner).unwrap());
+        let (size, first) = measure();
+        assert_eq!(size, [300.0, 100.0]);
+        assert!(first.left > -10_000 && first.top > -10_000, "{first:?}");
+        assert!(fit_own_window(&title, (300.0, 200.0), WindowPlace::Here).unwrap());
+        let (size, second) = measure();
+        assert_eq!(size, [300.0, 200.0]);
+        assert_eq!((second.left, second.bottom), (first.left, first.bottom));
+        // SAFETY: no preconditions.
+        assert_ne!(unsafe { GetForegroundWindow() }, window.0);
+        assert!(!fit_own_window(&unique_title("None"), (1.0, 1.0), WindowPlace::Here).unwrap());
     }
 }

@@ -19,11 +19,13 @@ pub mod room;
 pub mod succession;
 
 pub use contract::{
-    CLIPBOARD_LIMIT_MAX_MIB, CLIPBOARD_LIMIT_MIN_MIB, Command, ControlState, CoreHandle,
-    DEFAULT_CLIPBOARD_MAX_BYTES, DEFAULT_PORT, DeviceInfo, EngineConfig, Event, EventReceiver,
-    FloorState, MAX_ACTIVITY, MAX_NOTICES, Notice, RecvEventError, RoomState, RoomTarget, Settings,
-    ShareDirection, ShareRecord, Snapshot, TransferInfo, TransferState, TryRecvEventError,
+    Command, ControlState, CoreHandle, DEFAULT_PORT, DeviceInfo, EngineConfig, Event,
+    EventReceiver, FloorState, MAX_ACTIVITY, MAX_NOTICES, Notice, RecvEventError, RoomState,
+    RoomTarget, Settings, ShareDirection, ShareRecord, Snapshot, TransferInfo, TransferState,
+    TryRecvEventError,
 };
+
+pub use files::TransferEnd;
 
 /// The platform types needed to start the engine, re-exported so the
 /// binary needs no direct `yoink-platform` dependency.

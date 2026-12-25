@@ -71,7 +71,8 @@ pub struct ShareRecord {
 pub enum TransferState {
     /// Under way, or waiting for the program that pastes.
     Running,
-    /// Over. It stays in [`Snapshot::transfers`] for a few seconds.
+    /// Over. It stays in [`Snapshot::transfers`] for a few seconds, or until
+    /// [`Command::DismissTransfer`] if a paste here did not get everything.
     Ended(TransferEnd),
 }
 
@@ -166,26 +167,10 @@ pub struct Settings {
     /// What each peer may do. Peers without an entry get
     /// [`DevicePermissions::default`].
     pub per_device: BTreeMap<DeviceId, DevicePermissions>,
-    /// Largest clipboard share offered to a peer, in bytes (phase-4
-    /// P4-T5). Default 32 MiB; the Settings page sets it in MiB,
-    /// clamped [`CLIPBOARD_LIMIT_MIN_MIB`]–[`CLIPBOARD_LIMIT_MAX_MIB`].
-    pub clipboard_max_bytes: u64,
     /// Whether this device shares its clipboard at all (phase-4).
     /// On by default — the Settings Clipboard card can switch it off.
     pub clipboard_sharing: bool,
 }
-
-/// The default clipboard share cap (phase-4): matches the wire's
-/// [`yoink_proto::CLIPBOARD_FETCH_MAX`], so a default setting never
-/// tightens what the protocol itself allows.
-pub const DEFAULT_CLIPBOARD_MAX_BYTES: u64 = yoink_proto::CLIPBOARD_FETCH_MAX as u64;
-
-/// Smallest clipboard cap the Settings page accepts, in MiB.
-pub const CLIPBOARD_LIMIT_MIN_MIB: u64 = 1;
-/// Largest clipboard cap the Settings page accepts, in MiB. A value
-/// above the wire's [`yoink_proto::CLIPBOARD_FETCH_MAX`] narrows
-/// nothing — the wire bound still applies.
-pub const CLIPBOARD_LIMIT_MAX_MIB: u64 = 256;
 
 /// How the engine is set up. [`EngineConfig::production`] gives the real
 /// configuration; tests swap in temporary paths, a fake clock and a fake
@@ -383,17 +368,15 @@ pub enum Command {
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B). Persisted; applies live while the map is up.
     SetMinimapPlacement(MapPlacement),
-    /// The clipboard share cap in bytes (phase-4 P4-T5): copies
-    /// advertising more than this are never offered, told once with
-    /// [`Notice::ClipboardTooLarge`]. Persisted; the engine clamps to
-    /// [`CLIPBOARD_LIMIT_MIN_MIB`]–[`CLIPBOARD_LIMIT_MAX_MIB`] MiB.
-    SetClipboardMaxBytes(u64),
     /// Turns clipboard sharing on or off entirely (phase-4). On by
     /// default; toggled from the Settings Clipboard card. Persisted.
     SetClipboardSharing(bool),
     /// Stops the copy of files with this [`TransferInfo::id`]. Ignored once
     /// it has ended.
     CancelTransfer(u64),
+    /// The user has read how the copy with this [`TransferInfo::id`] went.
+    /// One that did not go well stays in [`Snapshot::transfers`] until then.
+    DismissTransfer(u64),
     /// Pins or releases the cursor on this device; edge crossings are
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
@@ -643,13 +626,14 @@ pub enum Notice {
         /// The target this device controls again.
         target_name: String,
     },
-    /// A local copy advertised more than `clipboard_max_bytes` so it
-    /// was not shared (phase-4 P4-T5). Raised once while an identical
+    /// Copied text or a picture is more than
+    /// [`yoink_proto::CLIPBOARD_FETCH_MAX`], so it was not shared (phase-4
+    /// P4-T5). Copied files have no limit. Raised once while an identical
     /// notice is still up — a copy burst never stacks toasts.
     ClipboardTooLarge {
         /// The peer the copy would have gone to.
         peer_name: String,
-        /// The cap the copy exceeded, in bytes.
+        /// The most there may be, in bytes.
         cap: u64,
     },
     /// A copy a peer offered did not make it here (ADR 0015). The
@@ -1082,7 +1066,6 @@ impl Snapshot {
                 lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
                 minimap_placement: MapPlacement::TopCentre,
                 per_device: BTreeMap::new(),
-                clipboard_max_bytes: DEFAULT_CLIPBOARD_MAX_BYTES,
                 clipboard_sharing: true,
             },
         }
