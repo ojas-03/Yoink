@@ -4,7 +4,8 @@
 //! events — an absolute `VIRTUALDESK` mouse move (`PROBE_MAGIC`) and a
 //! key-down+key-up of an unassigned VK (`PROBE_KEY_MAGIC`) — and arms
 //! the matching slot here. Each hook callback consumes its own probe;
-//! a hook that stops answering accumulates misses, and
+//! a hook that real input has reached since the last round works and
+//! needs none. One that stops answering accumulates misses, and
 //! `PROBE_MISSES_MAX` misses on *either* hook reinstalls both. The
 //! keyboard probe matters: a `WH_KEYBOARD_LL` removed while the mouse
 //! hook lives would silently kill the panic hotkey (I2).
@@ -66,6 +67,16 @@ impl ProbeState {
     pub fn arm(&mut self, mouse_sent: bool, key_sent: bool) {
         self.mouse.armed = mouse_sent;
         self.key.armed = key_sent;
+    }
+
+    /// Real input has reached these hooks since the last round: they
+    /// work, and what they missed before no longer counts.
+    pub fn working(&mut self, mouse: bool, key: bool) {
+        for (works, hook) in [(mouse, &mut self.mouse), (key, &mut self.key)] {
+            if works {
+                hook.misses = 0;
+            }
+        }
     }
 
     /// Whether any probe is still in flight.
@@ -148,6 +159,27 @@ mod tests {
         probes.arm(false, false);
         assert!(!probes.pending());
         assert_eq!(probes.evaluate(false, false), ProbeVerdict::Healthy);
+    }
+
+    /// While the user moves the mouse only the keyboard hook is probed,
+    /// and the mouse hook's misses are forgotten.
+    #[test]
+    fn a_hook_reached_by_real_input_counts_as_working() {
+        let mut probes = ProbeState::new();
+        for _ in 0..PROBE_MISSES_MAX - 1 {
+            probes.arm(true, true);
+            assert_eq!(probes.evaluate(false, true), ProbeVerdict::Healthy);
+        }
+        probes.working(true, false);
+        probes.arm(false, true);
+        assert_eq!(probes.evaluate(false, true), ProbeVerdict::Healthy);
+        // It starts from zero when it stops answering again.
+        for _ in 0..PROBE_MISSES_MAX - 1 {
+            probes.arm(true, true);
+            assert_eq!(probes.evaluate(false, true), ProbeVerdict::Healthy);
+        }
+        probes.arm(true, true);
+        assert_eq!(probes.evaluate(false, true), ProbeVerdict::Rehook);
     }
 
     #[test]
