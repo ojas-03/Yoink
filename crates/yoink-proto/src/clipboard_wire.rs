@@ -47,7 +47,10 @@ pub enum ClipboardMessage {
     /// The offered payload, at most [`CLIPBOARD_FETCH_MAX`] bytes. The
     /// offerer finishes the stream after this frame.
     Data {
-        /// The format's bytes.
+        /// The format's bytes. Packed as one block: one by one, 32 MB
+        /// kept a network thread, and with it the cursor, busy for
+        /// 30 ms. On the wire both look the same.
+        #[serde(with = "serde_bytes")]
         bytes: Vec<u8>,
     },
     /// The offerer cannot serve: the offer went stale or the format
@@ -188,5 +191,22 @@ mod tests {
         let dump = format!("{msg:?}");
         assert!(!dump.contains("secret"));
         assert!(dump.contains("25 bytes"));
+    }
+
+    /// Packing the payload as one block changed nothing for the peer:
+    /// builds up to 23 packed it byte by byte.
+    #[test]
+    fn data_frames_look_as_they_always_did() {
+        for len in [0usize, 1, 127, 128, 70_000] {
+            let bytes: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let framed = encode_clipboard(&ClipboardMessage::Data {
+                bytes: bytes.clone(),
+            })
+            .unwrap();
+            // The variant, then the bytes as a plain sequence.
+            let mut old = vec![3];
+            old.extend(postcard::to_allocvec(&bytes).unwrap());
+            assert_eq!(framed[4..], old);
+        }
     }
 }

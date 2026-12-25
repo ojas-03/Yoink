@@ -32,6 +32,8 @@ serde_json = "1"
 toml = "1"
 # Compact wire and identity encoding (spec 3.6). No default features:
 # avoids `heapless`.
+# Large payloads as one block instead of byte by byte.
+serde_bytes = "0.11.19"
 postcard = { version = "1", default-features = false, features = ["alloc"] }
 # Async runtime for the engine and QUIC (spec 3.1).
 tokio = "1"

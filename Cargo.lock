@@ -6540,6 +6540,7 @@ dependencies = [
  "postcard",
  "proptest",
  "serde",
+ "serde_bytes",
  "serde_json",
  "thiserror",
 ]
