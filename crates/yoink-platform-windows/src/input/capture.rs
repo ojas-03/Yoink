@@ -198,6 +198,13 @@ fn run_drain(sink: CaptureSink, stop: Arc<AtomicBool>) {
             pass_on(blend.settle(start.elapsed()));
         }
         while let Some(event) = EVENT_RING.pop() {
+            let at_the_cursor = matches!(
+                event,
+                CaptureEvent::Input(InputEvent::MouseButton { .. } | InputEvent::Wheel { .. })
+            );
+            if led && at_the_cursor {
+                pass_on(blend.hurry(start.elapsed()));
+            }
             let _ = sink.try_send(event);
             drained = true;
         }

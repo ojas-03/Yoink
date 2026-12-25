@@ -20,6 +20,9 @@ const AT_REST: Duration = Duration::from_millis(24);
 const TELLING_PX: f32 = 4.0;
 /// Weight of the newest report in the scale.
 const NEWEST: f32 = 0.6;
+/// A raw report this recent belongs to the movement going on, and so
+/// does its scale.
+const SAME_STROKE: Duration = Duration::from_millis(30);
 /// Movements per raw report from which on Windows is holding reports
 /// back, and below which it no longer is.
 const HELD_BACK: f32 = 1.6;
@@ -64,6 +67,13 @@ impl Axis {
         self.since = 0.0;
     }
 
+    /// What raw input will report for the pixels seen since its last one.
+    fn hurry(&mut self, scale: f32) -> i32 {
+        let by = (self.since * scale - self.lead).round();
+        self.lead += by;
+        by as i32
+    }
+
     /// Whatever is missing or too much.
     fn settle(&mut self) -> i32 {
         let by = (-self.lead).round();
@@ -88,6 +98,8 @@ pub struct MotionBlend {
     /// When the hook and the raw input last had something.
     hook_at: Duration,
     raw_at: Duration,
+    /// The scale of the last raw report that told one, and when.
+    newest: Option<(f32, Duration)>,
 }
 
 impl Default for MotionBlend {
@@ -101,6 +113,7 @@ impl Default for MotionBlend {
             leads: false,
             hook_at: Duration::ZERO,
             raw_at: Duration::ZERO,
+            newest: None,
         }
     }
 }
@@ -136,6 +149,7 @@ impl MotionBlend {
         if px >= TELLING_PX && counts > 0.0 {
             let seen = (counts / px).clamp(0.1, 10.0);
             self.scale += (seen - self.scale) * NEWEST;
+            self.newest = Some((seen, now));
         }
         self.x.raw(dx, self.events);
         self.y.raw(dy, self.events);
@@ -147,6 +161,18 @@ impl MotionBlend {
             return None;
         }
         some(self.x.settle(), self.y.settle())
+    }
+
+    /// A button is about to go down or up, or the wheel to turn. Returns
+    /// the movement to pass on first, so that it happens where the hand
+    /// is and not where the last raw report left the cursor.
+    pub fn hurry(&mut self, now: Duration) -> Option<(i32, i32)> {
+        // The hook's movements are out already, or say too little.
+        let (scale, at) = self.newest.filter(|_| !self.leads)?;
+        if now.saturating_sub(at) > SAME_STROKE {
+            return None;
+        }
+        some(self.x.hurry(scale), self.y.hurry(scale))
     }
 
     /// Call often. When the hand rests, or only raw input has something,
@@ -205,6 +231,8 @@ mod tests {
         off: f32,
         total: i32,
         raw_total: i32,
+        /// The same when a button was pressed on the way.
+        click_off: Option<f32>,
     }
 
     impl Seen {
@@ -223,8 +251,8 @@ mod tests {
     /// every `every` microseconds, on a blend that has seen one before.
     fn stroke(raw: Raw, every: u64, secs: f32, speed: impl Fn(f32) -> f32) -> Seen {
         let mut blend = MotionBlend::default();
-        play(&mut blend, 1_000_000, raw, every, secs, &speed);
-        play(&mut blend, 3_000_000, raw, every, secs, &speed)
+        play(&mut blend, 1_000_000, raw, every, secs, &speed, None);
+        play(&mut blend, 3_000_000, raw, every, secs, &speed, None)
     }
 
     fn play(
@@ -234,6 +262,7 @@ mod tests {
         every: u64,
         secs: f32,
         speed: &dyn Fn(f32) -> f32,
+        click: Option<u64>,
     ) -> Seen {
         let mut seen = Seen::default();
         let (mut hand, mut px_rest, mut waiting, mut last_raw) = (0f32, 0f32, 0, 0u64);
@@ -265,6 +294,10 @@ mod tests {
             if waiting != 0 && us >= last_raw + 8_000 {
                 seen.note(blend.raw(waiting, 0, now), hand);
                 (waiting, last_raw) = (0, us);
+            }
+            if click == Some(us) {
+                seen.note(blend.hurry(now), hand);
+                seen.click_off = Some((seen.total as f32 - hand).abs());
             }
             seen.note(blend.settle(now), hand);
         }
@@ -329,6 +362,68 @@ mod tests {
             let one = 5.2 * every as f32 / 1_000.0 + 1.0;
             assert!(seen.off <= one, "{raw:?}, every {every} us: {seen:?}");
         }
+    }
+
+    /// A button that goes up in full swing: what the hook has seen counts,
+    /// although raw input will only report it later (measured on a real
+    /// PC: a quick drag ended up to 28 pixels short).
+    #[test]
+    fn a_button_in_full_swing_acts_where_the_hand_is() {
+        for leads in [false, true] {
+            for every in [1_000, 2_000] {
+                for click in (45..85).map(|ms| ms * 1_000) {
+                    let mut blend = MotionBlend::default();
+                    play(
+                        &mut blend,
+                        1_000_000,
+                        Raw::Throttled,
+                        every,
+                        0.6,
+                        &swing,
+                        None,
+                    );
+                    (blend.leads, blend.crowd) = (leads, if leads { 4.0 } else { 1.0 });
+                    let speed = |t: f32| 6_000.0 * (t / 0.025).min(1.0);
+                    let secs = click as f32 / 1e6 + 0.000_5;
+                    let seen = play(
+                        &mut blend,
+                        3_000_000,
+                        Raw::Throttled,
+                        every,
+                        secs,
+                        &speed,
+                        Some(click),
+                    );
+                    // One raw report is 48 counts at this speed.
+                    let off = seen.click_off.unwrap();
+                    assert!(off <= 7.0, "{off} off at {click} us, every {every} us");
+                    assert_eq!(seen.total, seen.raw_total);
+                }
+            }
+        }
+    }
+
+    /// Without a fresh raw report the hook's pixels say little about the
+    /// distance: nothing is guessed.
+    #[test]
+    fn a_button_after_a_rest_moves_nothing() {
+        let mut blend = MotionBlend::default();
+        let ms = Duration::from_millis;
+        assert_eq!(blend.hooked(30, 0, ms(1_000)), None);
+        assert_eq!(blend.hurry(ms(1_001)), None);
+        assert_eq!(blend.raw(20, 0, ms(1_002)), Some((20, 0)));
+        blend.hooked(30, 0, ms(2_000));
+        assert_eq!(blend.hurry(ms(2_001)), None);
+        assert_eq!(blend.raw(20, 0, ms(2_002)), Some((20, 0)));
+        // Half a stroke later it does know.
+        blend.hooked(30, 0, ms(2_004));
+        assert_eq!(blend.hurry(ms(2_005)), Some((20, 0)));
+        assert_eq!(blend.hurry(ms(2_005)), None);
+        assert_eq!(blend.raw(21, 0, ms(2_006)), Some((1, 0)));
+        // The pixels of the next report are on their own again.
+        blend.hooked(-15, 0, ms(2_007));
+        assert_eq!(blend.hurry(ms(2_008)), Some((-11, 0)));
+        assert_eq!(blend.raw(-10, 0, ms(2_009)), Some((1, 0)));
     }
 
     #[test]
