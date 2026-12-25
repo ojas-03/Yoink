@@ -43,8 +43,8 @@ use yoink_platform::{CaptureEvent, InputEvent, MouseButton};
 use super::hotkey::{self, Matched};
 use super::probe::{ProbeState, ProbeVerdict};
 use super::state::{
-    self, EVENT_RING, MOTION_RING, PROBE_INTERVAL_MS, PROBE_KEY_MAGIC, PROBE_MAGIC,
-    PROBE_WINDOW_MS, PUMP_STALL_MS, REHOOK_GIVE_UP, STATE,
+    self, EVENT_RING, HOOK_DELTA_RING, MOTION_RING, PROBE_INTERVAL_MS, PROBE_KEY_MAGIC,
+    PROBE_MAGIC, PROBE_WINDOW_MS, PUMP_STALL_MS, REHOOK_GIVE_UP, STATE,
 };
 use super::watchdog::gate_swallow;
 
@@ -539,6 +539,15 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             };
             if STATE.predates_jump(at, state::now_ms()) {
                 return LRESULT(1);
+            }
+            if STATE.parked() && STATE.swallowing() {
+                let mut cursor = POINT::default();
+                // SAFETY: `cursor` is a live, writable POINT.
+                let known = unsafe { GetCursorPos(&mut cursor) }.is_ok();
+                let (dx, dy) = (at.x - cursor.x, at.y - cursor.y);
+                if known && (dx != 0 || dy != 0) {
+                    HOOK_DELTA_RING.push_overwrite((dx, dy));
+                }
             }
             MOTION_RING.push_overwrite(CaptureEvent::Input(InputEvent::MouseMove {
                 x: m.pt.x,

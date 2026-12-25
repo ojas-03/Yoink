@@ -94,6 +94,8 @@ trait ShimOs {
     fn spawn(&mut self) -> Result<Self::Shim, InputError>;
     /// Moves the hardware cursor.
     fn set_cursor(&mut self, at: PxPoint) -> Result<(), InputError>;
+    /// Tells the hook whether the hidden cursor is parked.
+    fn set_parked(&mut self, parked: bool);
     /// Where `park` moves the cursor.
     fn park_point(&mut self) -> Result<PxPoint, InputError>;
     /// Makes the shim catch up with the cursor now.
@@ -132,6 +134,7 @@ impl<O: ShimOs> ShimLifecycle<O> {
     /// cursor.
     fn show_at(&mut self, at: PxPoint) -> Result<(), InputError> {
         self.shim = None;
+        self.os.set_parked(false);
         self.os.set_cursor(at)?;
         // The shape is only re-evaluated on the next mouse event, so a
         // still cursor stayed invisible until moved (alpha finding).
@@ -147,6 +150,7 @@ impl<O: ShimOs> ShimLifecycle<O> {
         };
         let to = self.os.park_point()?;
         self.os.set_cursor(to)?;
+        self.os.set_parked(true);
         O::wake(shim);
         Ok(())
     }
@@ -175,6 +179,10 @@ impl ShimOs for Win32 {
         // SAFETY: plain setter; coordinates are physical pixels under
         // per-monitor-V2 DPI awareness.
         unsafe { SetCursorPos(at.x, at.y) }.map_err(|e| InputError::Os(e.code().0 as u32))
+    }
+
+    fn set_parked(&mut self, parked: bool) {
+        STATE.set_parked(parked);
     }
 
     fn refresh_shape(&mut self) {
@@ -550,12 +558,31 @@ mod tests {
         log: Rc<RefCell<Vec<Call>>>,
         fail_spawn: Rc<RefCell<bool>>,
         fail_set: Rc<RefCell<bool>>,
+        parked: Rc<RefCell<bool>>,
     }
 
     impl FakeOs {
         fn take(&self) -> Vec<Call> {
             std::mem::take(&mut self.log.borrow_mut())
         }
+    }
+
+    /// The hook may lead only while nobody else moves the cursor and no
+    /// screen edge cuts its movements short.
+    #[test]
+    fn the_hook_leads_only_while_the_cursor_is_parked() {
+        let os = FakeOs::default();
+        let mut shim = ShimLifecycle::new(os.clone());
+        shim.hide().unwrap();
+        assert!(!*os.parked.borrow());
+        shim.park().unwrap();
+        assert!(*os.parked.borrow());
+        // A visitor needs the cursor, or it comes home.
+        shim.show_at(PxPoint { x: 5, y: 5 }).unwrap();
+        assert!(!*os.parked.borrow());
+        // Nothing to park while it is visible.
+        shim.park().unwrap();
+        assert!(!*os.parked.borrow());
     }
 
     struct FakeShim(Rc<RefCell<Vec<Call>>>);
@@ -583,6 +610,10 @@ mod tests {
             }
             self.log.borrow_mut().push(Call::SetCursor(at));
             Ok(())
+        }
+
+        fn set_parked(&mut self, parked: bool) {
+            *self.parked.borrow_mut() = parked;
         }
 
         fn park_point(&mut self) -> Result<PxPoint, InputError> {

@@ -170,6 +170,9 @@ pub struct SharedState {
     jump_from: AtomicU64,
     jump_to: AtomicU64,
     jump_ms: AtomicU64,
+    /// The hidden cursor rests in the middle of a screen, so the hook
+    /// sees every movement in full.
+    parked: AtomicBool,
 }
 
 impl SharedState {
@@ -188,7 +191,18 @@ impl SharedState {
             jump_from: AtomicU64::new(0),
             jump_to: AtomicU64::new(0),
             jump_ms: AtomicU64::new(0),
+            parked: AtomicBool::new(false),
         }
+    }
+
+    /// Whether what the hook sees is the hand and nothing but the hand.
+    pub fn parked(&self) -> bool {
+        self.parked.load(Ordering::Relaxed)
+    }
+
+    /// The hidden cursor was parked, or is no longer.
+    pub fn set_parked(&self, parked: bool) {
+        self.parked.store(parked, Ordering::Relaxed);
     }
 
     /// Yoink is about to move the cursor from one place to another.
@@ -377,6 +391,11 @@ pub static MOTION_RING: Ring<CaptureEvent> = Ring::new();
 /// Droppable relative deltas from the raw-input sink (latest-wins).
 /// Producer: the raw thread; consumer: the drain thread.
 pub static RAW_MOTION_RING: Ring<CaptureEvent> = Ring::new();
+
+/// Movements of the parked cursor in pixels, as the mouse hook sees them
+/// (see `blend.rs`). Producer: the hook thread; consumer: the drain
+/// thread.
+pub static HOOK_DELTA_RING: Ring<(i32, i32)> = Ring::new();
 
 /// Non-droppable keys, buttons, wheel and control events. Producer:
 /// the hook thread (callbacks and control events alike); consumer: the
