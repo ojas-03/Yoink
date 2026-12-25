@@ -28,7 +28,6 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 pub struct OfferedFiles {
     manifest: Arc<Manifest>,
     sources: Sources,
-    left_out: usize,
 }
 
 /// Where offered files are.
@@ -58,10 +57,10 @@ impl OfferedFiles {
                 Err(_) => left_out += 1,
             }
         }
+        manifest.leave_out(left_out.try_into().unwrap_or(u32::MAX));
         Self {
             manifest: Arc::new(manifest),
             sources: Sources::Here(sources),
-            left_out,
         }
     }
 
@@ -70,7 +69,6 @@ impl OfferedFiles {
         Self {
             manifest: Arc::clone(files.manifest()),
             sources: Sources::Away(files),
-            left_out: 0,
         }
     }
 
@@ -86,12 +84,6 @@ impl OfferedFiles {
     /// The list of files and folders.
     pub fn manifest(&self) -> &Arc<Manifest> {
         &self.manifest
-    }
-
-    /// How many of the copied files and folders are not offered: links,
-    /// whatever could not be looked at, and names no other PC would take.
-    pub fn left_out(&self) -> usize {
-        self.left_out
     }
 
     /// Sends the contents of all files from a place on to `out`, until
@@ -344,9 +336,15 @@ async fn reply(
 async fn send_list(files: &OfferedFiles, tx: &mut TransferSender) -> Result<(), TransferEnd> {
     let mut parts = files.manifest.parts().peekable();
     while let Some(part) = parts.next() {
+        let more = parts.peek().is_some();
         let list = TransferMessage::List {
             entries: part.to_vec(),
-            more: parts.peek().is_some(),
+            more,
+            left_out: if more {
+                0
+            } else {
+                files.manifest.left_out() as u32
+            },
         };
         tx.send(&list).await.map_err(|e| TransferEnd::of(&e))?;
     }

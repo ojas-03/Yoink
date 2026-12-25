@@ -22,7 +22,8 @@ pub use remote::{FileReadError, LaneTask, RemoteFile, RemoteFiles, fetch, fetch_
 pub use serve::{OfferedFiles, opened, serve};
 
 /// How a transfer ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("the transfer has ended: {self:?}")]
 pub enum TransferEnd {
     /// All of it has arrived, or been sent.
     Finished,

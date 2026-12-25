@@ -100,6 +100,9 @@ pub struct TransferInfo {
     pub bytes_per_sec: u64,
     /// Files that could not be had.
     pub failed: usize,
+    /// Files and folders that were copied but are not offered: links,
+    /// whatever cannot be looked at, and names no other PC would take.
+    pub left_out: usize,
     /// Fetched before anyone has pasted it.
     pub ahead: bool,
     /// How long it has been running, or ran.
@@ -118,6 +121,7 @@ impl fmt::Debug for TransferInfo {
             .field("done", &self.done)
             .field("total", &self.total)
             .field("failed", &self.failed)
+            .field("left_out", &self.left_out)
             .field("ahead", &self.ahead)
             .field("state", &self.state)
             .finish_non_exhaustive()

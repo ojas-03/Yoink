@@ -100,14 +100,19 @@ fn paste(files: &ClipboardFiles) -> Result<Vec<(String, Vec<u8>)>, VirtualReadEr
             }
         }
         ClipboardFiles::Away(files) => {
-            for (n, about) in files.list().into_iter().enumerate() {
+            'files: for (n, about) in files.list().into_iter().enumerate() {
                 if about.dir {
                     continue;
                 }
                 let mut file = files.open(n)?;
                 let (mut all, mut buf, mut at) = (Vec::new(), vec![0; 100_000], 0);
                 loop {
-                    let read = file.read(at, &mut buf)?;
+                    let read = match file.read(at, &mut buf) {
+                        Ok(read) => read,
+                        // File Explorer leaves it out and goes on.
+                        Err(VirtualReadError::File) => continue 'files,
+                        Err(e) => return Err(e),
+                    };
                     if read == 0 {
                         break;
                     }
@@ -502,4 +507,54 @@ fn a_paste_that_gets_nothing_is_reported() {
     assert_eq!(a.snap().transfers.len(), 1);
     a.send(Command::DismissTransfer(id));
     a.wait(|s| s.transfers.is_empty());
+}
+
+/// A copy that does not come whole is never passed off as one: its paste goes
+/// through Yoink, which says what is missing.
+#[cfg(windows)]
+#[test]
+fn a_copy_that_is_not_whole_says_so() {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    let (a, b) = input_room();
+    let away = |device: &Device| {
+        wait_for(|| {
+            let files = device.input().clipboard.paste_files()?;
+            matches!(files, ClipboardFiles::Away(_)).then_some(files)
+        });
+        let_it_settle();
+        files_on(device)
+    };
+    // One path is too long for any other PC.
+    let long = format!("{}/{}.txt", "x".repeat(150), "y".repeat(150));
+    let copied = Copied::new("files-long", &[("a.txt", 10), (&long, 10)]);
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let files = away(&b);
+    assert_eq!(paste(&files).unwrap(), copied.contents[..1]);
+    let done = wait_ended(&b, TransferEnd::Finished);
+    assert_eq!((done.failed, done.left_out, done.files), (0, 1, 1));
+    // For as long as it takes to be read.
+    b.clock.advance(Duration::from_secs(600));
+    let_it_settle();
+    assert_eq!(b.snap().transfers.len(), 1);
+    b.send(Command::DismissTransfer(done.id));
+    b.wait(|s| s.transfers.is_empty());
+
+    // A program has one of the files to itself, for now.
+    go_home(&a, &b);
+    let copied = Copied::small("files-locked");
+    let mut options = fs::File::options();
+    let locked = options
+        .read(true)
+        .share_mode(0)
+        .open(copied.dir.0.join("n.txt"))
+        .unwrap();
+    copied.copy_on(&a);
+    start_session(&a, &b);
+    let files = away(&b);
+    assert_eq!(paste(&files).unwrap(), copied.contents[1..]);
+    assert_eq!(wait_ended(&b, TransferEnd::Finished).failed, 1);
+    drop(locked);
+    assert_eq!(paste(&files).unwrap(), copied.contents);
 }

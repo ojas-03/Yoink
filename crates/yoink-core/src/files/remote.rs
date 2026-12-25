@@ -23,11 +23,13 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Why reading a file of a copy failed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FileReadError {
     /// Only this file cannot be had.
+    #[error("the file cannot be had: {0:?}")]
     File(FileTrouble),
     /// The whole transfer has ended.
+    #[error(transparent)]
     Ended(TransferEnd),
 }
 
@@ -414,10 +416,15 @@ pub async fn fetch_list(
         let part = tokio::time::timeout(LIST_TIMEOUT, rx.recv()).await;
         let part = part.map_err(|_| TransferEnd::LinkLost)?;
         match part.map_err(|e| TransferEnd::of(&e))? {
-            Some(TransferMessage::List { entries, more }) if !(more && entries.is_empty()) => {
+            Some(TransferMessage::List {
+                entries,
+                more,
+                left_out,
+            }) if !(more && entries.is_empty()) => {
                 for entry in entries {
                     manifest.push(entry).map_err(|_| TransferEnd::Broken)?;
                 }
+                manifest.leave_out(left_out);
                 if !more {
                     return Ok(manifest);
                 }
