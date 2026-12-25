@@ -34,8 +34,11 @@ pub enum TransferEnd {
     /// The program that pasted here gave up before the end, or has not read
     /// on for long. If it does after all, that is a new transfer.
     GivenUp,
-    /// The connection between the PCs broke.
+    /// The connection between the PCs broke. A paste goes on when it comes
+    /// back.
     LinkLost,
+    /// The other PC is not connected, or did not come back in time.
+    Unreachable,
     /// The other PC no longer offers these files.
     Gone,
     /// The other PC did not keep to the protocol.

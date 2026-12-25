@@ -500,7 +500,7 @@ fn a_paste_that_gets_nothing_is_reported() {
         assert_eq!(paste(&files), Err(VirtualReadError::Ended));
     }
     let_it_settle();
-    let lost = |t: &&TransferInfo| t.state == TransferState::Ended(TransferEnd::LinkLost);
+    let lost = |t: &&TransferInfo| t.state == TransferState::Ended(TransferEnd::Unreachable);
     let id = wait_for(|| Some(a.snap().transfers.iter().find(lost)?.id));
     // For as long as it takes to be read.
     a.clock.advance(Duration::from_secs(600));
@@ -632,4 +632,77 @@ fn a_paste_nobody_reads_is_given_up() {
         assert!(about.dir || files.open(n).unwrap().read(0, &mut buf).is_ok());
     }
     wait_ended(&b, TransferEnd::Finished);
+}
+
+/// The connection breaks in the middle of a paste. It waits for the other PC
+/// and goes on where it was, as the same copy for the user, or ends when that
+/// takes too long.
+#[test]
+fn a_paste_waits_for_a_broken_connection() {
+    for comes_back in [true, false] {
+        let (a, b) = input_room();
+        let copied = Copied::small("files-break").with_large();
+        copied.copy_on(&a);
+        start_session(&a, &b);
+        let ClipboardFiles::Away(files) = files_on(&b) else {
+            panic!("fetched before anyone pasted");
+        };
+        let large = files.list().iter().position(|f| f.size == LARGE).unwrap();
+        let block = |blocked: bool| {
+            for (device, peer) in [(&a, b.id()), (&b, a.id())] {
+                device.send(Command::SimulateBlock { peer, blocked });
+            }
+        };
+        let (started, reading) = std::sync::mpsc::channel();
+        let (broken, breaks) = std::sync::mpsc::channel::<()>();
+        let pasting = std::thread::spawn(move || {
+            files.set_pasting(true);
+            let mut buf = vec![0; 1 << 20];
+            for (n, about) in files.list().iter().enumerate().skip(large) {
+                if about.dir {
+                    continue;
+                }
+                let mut file = files.open(n)?;
+                let mut at = 0;
+                while at < about.size {
+                    at += file.read(at, &mut buf)? as u64;
+                    if n == large && started.send(()).is_ok() {
+                        let _ = breaks.recv();
+                    }
+                }
+            }
+            files.set_pasting(false);
+            Ok::<_, VirtualReadError>(())
+        });
+        reading.recv().unwrap();
+        let id = wait_for(|| Some(transfers(&b).first()?.id));
+        block(true);
+        drop((reading, broken));
+        b.wait(|s| s.transfers.iter().any(|t| t.id == id && t.waiting));
+        if comes_back {
+            b.clock.advance(Duration::from_secs(3));
+            b.wait(|s| s.room == RoomState::Hosting);
+            block(false);
+            // The rooms find each other again, with the next probe or the one
+            // after it.
+            wait_for(|| {
+                b.clock.advance(Duration::from_millis(125));
+                pasting.is_finished().then_some(())
+            });
+            assert_eq!(pasting.join().unwrap(), Ok(()));
+            let done = wait_ended(&b, TransferEnd::Finished);
+            assert_eq!((done.id, done.failed), (id, 0));
+        } else {
+            // What had arrived is read first.
+            let_it_settle();
+            let still = |t: &TransferInfo| t.state == TransferState::Running;
+            b.clock.advance(Duration::from_secs(50));
+            let_it_settle();
+            assert!(transfers(&b).iter().any(still));
+            b.clock.advance(Duration::from_secs(15));
+            wait_for(|| pasting.is_finished().then_some(()));
+            assert_eq!(pasting.join().unwrap(), Err(VirtualReadError::Ended));
+            assert_eq!(wait_ended(&b, TransferEnd::Unreachable).id, id);
+        }
+    }
 }
