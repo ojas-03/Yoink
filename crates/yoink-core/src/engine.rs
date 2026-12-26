@@ -682,6 +682,8 @@ impl Engine {
             }
             self.publish_if_dirty();
         }
+        // Whoever would still wait for an answer learns that none comes.
+        drop(net_rx);
         self.shutdown().await;
     }
 

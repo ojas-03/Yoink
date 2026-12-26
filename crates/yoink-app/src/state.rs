@@ -132,6 +132,8 @@ pub enum QuitStep {
     /// Send `LeaveRoom`, then wait for an idle snapshot (at most
     /// [`QUIT_LEAVE_TIMEOUT`]).
     LeaveThenWait,
+    /// Files are being copied: ask first.
+    AskFirst,
     /// A quit is already under way; do nothing.
     AlreadyQuitting,
 }
@@ -141,6 +143,8 @@ pub enum QuitStep {
 /// connections, so members would wait 30 s before giving up).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct QuitFlow {
+    /// The user is asked whether to quit in the middle of a copy.
+    asking: bool,
     /// Waiting for the engine to leave the room.
     leaving: bool,
     /// The app has been told to quit.
@@ -148,10 +152,15 @@ pub struct QuitFlow {
 }
 
 impl QuitFlow {
-    /// The user asked to quit while the room is in `room`.
-    pub fn request(&mut self, room: RoomState) -> QuitStep {
+    /// The user asked to quit while the room is in `room`. If files are
+    /// being copied, they are asked once more.
+    pub fn request(&mut self, room: RoomState, copying: bool) -> QuitStep {
         if self.leaving || self.done {
-            QuitStep::AlreadyQuitting
+            return QuitStep::AlreadyQuitting;
+        }
+        self.asking = copying;
+        if copying {
+            QuitStep::AskFirst
         } else if room == RoomState::Idle {
             self.done = true;
             QuitStep::QuitNow
@@ -159,6 +168,16 @@ impl QuitFlow {
             self.leaving = true;
             QuitStep::LeaveThenWait
         }
+    }
+
+    /// The question is open.
+    pub fn is_asking(&self) -> bool {
+        self.asking
+    }
+
+    /// The user would rather not quit.
+    pub fn stay(&mut self) {
+        self.asking = false;
     }
 
     /// A new snapshot is in `room`. Returns `true` when it is time to quit.
@@ -202,6 +221,8 @@ pub enum ModalKey {
     Approve(String),
     /// The identity reset prompt.
     Reset,
+    /// Whether to quit in the middle of a copy.
+    Quit,
 }
 
 impl ModalKey {
@@ -222,6 +243,7 @@ impl ModalKey {
                 ..
             } => Self::approve(fp_prefix, device_name),
             ActiveModal::ConfirmCorruptIdentityReset { .. } => Self::Reset,
+            ActiveModal::ConfirmQuit => Self::Quit,
         }
     }
 }
@@ -400,9 +422,10 @@ mod tests {
     fn quitting_while_idle_quits_at_once() {
         let mut quit = QuitFlow::default();
         assert!(!quit.is_quitting());
-        assert_eq!(quit.request(RoomState::Idle), QuitStep::QuitNow);
+        assert_eq!(quit.request(RoomState::Idle, false), QuitStep::QuitNow);
         assert!(quit.is_quitting());
-        assert_eq!(quit.request(RoomState::Idle), QuitStep::AlreadyQuitting);
+        let again = quit.request(RoomState::Idle, false);
+        assert_eq!(again, QuitStep::AlreadyQuitting);
         assert!(!quit.on_room_state(RoomState::Idle));
         assert!(!quit.on_timeout());
     }
@@ -411,8 +434,12 @@ mod tests {
     fn quitting_in_a_room_waits_for_idle_once() {
         let mut quit = QuitFlow::default();
         assert!(!quit.on_room_state(RoomState::Idle));
-        assert_eq!(quit.request(RoomState::Hosting), QuitStep::LeaveThenWait);
-        assert_eq!(quit.request(RoomState::Hosting), QuitStep::AlreadyQuitting);
+        let step = quit.request(RoomState::Hosting, false);
+        assert_eq!(step, QuitStep::LeaveThenWait);
+        // Its copies end with the room.
+        let again = quit.request(RoomState::Hosting, true);
+        assert_eq!(again, QuitStep::AlreadyQuitting);
+        assert!(!quit.is_asking());
         assert!(!quit.on_room_state(RoomState::Hosting));
         assert!(quit.on_room_state(RoomState::Idle));
         assert!(!quit.on_room_state(RoomState::Idle));
@@ -421,9 +448,27 @@ mod tests {
     }
 
     #[test]
+    fn quitting_in_the_middle_of_a_copy_asks_first() {
+        let mut quit = QuitFlow::default();
+        for _ in 0..2 {
+            let step = quit.request(RoomState::Joined, true);
+            assert_eq!(step, QuitStep::AskFirst);
+            assert!(quit.is_asking() && !quit.is_quitting());
+        }
+        quit.stay();
+        assert!(!quit.is_asking() && !quit.is_quitting());
+        quit.request(RoomState::Joined, true);
+        // "Quit now", or the copy is done.
+        let step = quit.request(RoomState::Joined, false);
+        assert_eq!(step, QuitStep::LeaveThenWait);
+        assert!(!quit.is_asking() && quit.is_quitting());
+    }
+
+    #[test]
     fn quitting_gives_up_waiting_after_the_timeout() {
         let mut quit = QuitFlow::default();
-        assert_eq!(quit.request(RoomState::Joined), QuitStep::LeaveThenWait);
+        let step = quit.request(RoomState::Joined, false);
+        assert_eq!(step, QuitStep::LeaveThenWait);
         assert!(quit.on_timeout());
         assert!(!quit.on_room_state(RoomState::Idle));
         assert!(!quit.on_timeout());

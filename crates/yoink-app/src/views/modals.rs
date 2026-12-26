@@ -1,13 +1,14 @@
 //! The dialogs, chosen by `yoink_ui_model::active_modal_from_snapshot`:
 //! the pairing-code prompt, the host's join approval and the identity
-//! reset prompt. Each is rendered as the last child of the full-size
-//! root so it covers the page.
+//! reset prompt; and the question whether to quit in the middle of a copy.
+//! Each is rendered as the last child of the full-size root so it covers
+//! the page.
 //!
 //! Keyboard: Tab stays inside the dialog. Escape cancels the code prompt
 //! and denies a join request. Enter presses the focused button, submits
 //! the code field, or (code prompt only) submits the code from anywhere
 //! else in the dialog. The approval dialog opens with "Deny" focused so a
-//! stray Enter never lets anyone in.
+//! stray Enter never lets anyone in, and the quit dialog with "Don't quit".
 
 use gpui::{AnyElement, Context, IntoElement, div, prelude::*};
 use yoink_core::Command;
@@ -100,6 +101,35 @@ impl YoinkView {
                     )
                     .button(Button::new("join-allow", "Allow").on_press(answer!(true, false)))
                     .on_cancel(answer!(false, false))
+                    .into_any_element()
+            }
+            ActiveModal::ConfirmQuit => {
+                macro_rules! stay {
+                    () => {
+                        cx.listener(|this: &mut Self, _: &(), _, cx| {
+                            this.quit.stay();
+                            cx.notify();
+                        })
+                    };
+                }
+                let title = "Files are still being copied";
+                Modal::new("quit", title, &self.modal_focus)
+                    .child("If Yoink quits now, the copy stops and files will be missing.")
+                    .child(muted(
+                        "Leave this open and Yoink quits by itself when the copy is done.",
+                    ))
+                    .button(
+                        Button::new("quit-stay", "Don't quit")
+                            .variant(ButtonVariant::Secondary)
+                            .track_focus(&self.stay_focus)
+                            .on_press(stay!()),
+                    )
+                    .button(
+                        Button::new("quit-now", "Quit now")
+                            .variant(ButtonVariant::Danger)
+                            .on_press(cx.listener(|this, _: &(), _, cx| this.quit(false, cx))),
+                    )
+                    .on_cancel(stay!())
                     .into_any_element()
             }
             ActiveModal::ConfirmCorruptIdentityReset { explanation } => Modal::new(

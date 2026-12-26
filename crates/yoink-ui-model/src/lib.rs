@@ -27,7 +27,7 @@ pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
 
-pub use copies_vm::{CopyRow, copy_window_rows, room_copies};
+pub use copies_vm::{CopyRow, copy_window_rows, is_copying, room_copies};
 pub use editor_vm::{
     BUTTON_BIT_LEFT, BUTTON_BIT_MIDDLE, DiagramRect, EditorInput, EditorKey, EditorMember,
     EditorModel, EditorOutput, EditorState, EditorView, HandleView, LinkPreview, LinkView,
