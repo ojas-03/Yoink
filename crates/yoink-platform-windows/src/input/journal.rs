@@ -1,9 +1,9 @@
 //! The held-key crash journal (phase-3 §1.5, I10).
 //!
-//! While the injector holds keys down the set is mirrored to
-//! `state/held-keys` under the data dir, so a process killed mid-session
+//! While the injector holds keys or mouse buttons down the set is mirrored
+//! to `state/held-keys` under the data dir, so a process killed mid-session
 //! leaves a record of what it pressed. On construction the injector
-//! sweeps: key-ups are injected for every recorded key and the file is
+//! sweeps: ups are injected for everything recorded and the file is
 //! removed. Writes go through [`atomic_write`] — a crash mid-write
 //! leaves the previous file or a stray temp file, never a torn one —
 //! and all I/O is best-effort: a lost journal only loses a
@@ -12,7 +12,7 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use yoink_platform::{HeldKey, atomic_write, read_bounded};
+use yoink_platform::{HeldKey, HeldState, MouseButton, atomic_write, read_bounded};
 
 /// Upper bound on the journal file. A record is [`RECORD_LEN`] bytes and
 /// a keyboard holds at most ~110 keys, so this bounds ~800 held keys.
@@ -20,6 +20,15 @@ const MAX_JOURNAL_BYTES: u64 = 4 * 1024;
 
 /// Bytes per record: scan code (u16 LE), vk (u16 LE), extended flag (u8).
 const RECORD_LEN: usize = 5;
+
+/// Windows has virtual-key codes for mouse buttons too, which no key uses.
+pub(crate) const BUTTON_KEYS: [(MouseButton, u16); 5] = [
+    (MouseButton::Left, 0x01),
+    (MouseButton::Right, 0x02),
+    (MouseButton::Middle, 0x04),
+    (MouseButton::X1, 0x05),
+    (MouseButton::X2, 0x06),
+];
 
 /// The `state/held-keys` file under the data dir.
 #[derive(Debug)]
@@ -35,27 +44,39 @@ impl HeldKeyJournal {
         }
     }
 
-    /// Mirrors `keys` to disk: a non-empty set is written atomically, an
-    /// empty set removes the file. Failures are ignored — journaling is
-    /// best-effort next to real injection.
-    pub(crate) fn sync(&self, keys: &BTreeSet<HeldKey>) {
+    /// Mirrors what is `held` to disk: a non-empty set is written
+    /// atomically, an empty set removes the file. Failures are ignored —
+    /// journaling is best-effort next to real injection.
+    pub(crate) fn sync(&self, held: &HeldState) {
+        let buttons = BUTTON_KEYS.iter().filter(|(b, _)| held.buttons.contains(b));
+        let buttons = buttons.map(|(_, vk)| HeldKey {
+            scan_code: 0,
+            vk: *vk,
+            extended: false,
+        });
+        let keys: BTreeSet<HeldKey> = held.keys.iter().copied().chain(buttons).collect();
         if keys.is_empty() {
             let _ = std::fs::remove_file(&self.path);
         } else {
-            let _ = atomic_write(&self.path, &encode(keys));
+            let _ = atomic_write(&self.path, &encode(&keys));
         }
     }
 
     /// Reads the stale journal and removes the file, whatever its state.
     /// A corrupt or unreadable file still comes away — it cannot recover
     /// anyway — so the sweep never wedges on it.
-    pub(crate) fn take(&self) -> Vec<HeldKey> {
-        let keys = match read_bounded(&self.path, MAX_JOURNAL_BYTES) {
-            Ok(Some(bytes)) => decode(&bytes),
-            _ => Vec::new(),
-        };
+    pub(crate) fn take(&self) -> HeldState {
+        let mut held = HeldState::default();
+        if let Ok(Some(bytes)) = read_bounded(&self.path, MAX_JOURNAL_BYTES) {
+            for key in decode(&bytes) {
+                match BUTTON_KEYS.iter().find(|(_, vk)| *vk == key.vk) {
+                    Some((button, _)) => held.buttons.insert(*button),
+                    None => held.keys.insert(key),
+                };
+            }
+        }
         let _ = std::fs::remove_file(&self.path);
-        keys
+        held
     }
 }
 
@@ -142,15 +163,19 @@ mod tests {
         });
 
         // Written while keys are held, decodable back to the same set.
+        let keys = HeldState {
+            keys,
+            buttons: BTreeSet::new(),
+        };
         journal.sync(&keys);
         assert!(file.exists());
         assert_eq!(
             decode(&fs::read(&file).unwrap()),
-            keys.iter().copied().collect::<Vec<_>>()
+            keys.keys.iter().copied().collect::<Vec<_>>()
         );
 
         // Emptied set removes the file.
-        journal.sync(&BTreeSet::new());
+        journal.sync(&HeldState::default());
         assert!(!file.exists());
 
         // A file left behind — the killed-mid-session case — is swept by
@@ -179,5 +204,28 @@ mod tests {
             Out::Key { vk: 0, scan: 0x1e, flags }
                 if flags.contains(KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP)
         )));
+    }
+
+    /// A drag that a crash has cut short leaves a button down. One that has
+    /// been clicked since is up again, and stays alone.
+    #[test]
+    fn a_button_left_down_is_released_on_the_next_start() {
+        let dir = TestDir::new("journal-button");
+        let journal = HeldKeyJournal::new(dir.path());
+        for down in [true, false] {
+            let held = HeldState {
+                keys: BTreeSet::new(),
+                buttons: BTreeSet::from([MouseButton::Left, MouseButton::X2]),
+            };
+            journal.sync(&held);
+            let mut ups: Vec<Out> = Vec::new();
+            let send = |outs: &[Out]| {
+                ups.extend_from_slice(outs);
+                Ok(())
+            };
+            WinInputInjector::sweep(&journal, send, |b| down && b == MouseButton::Left);
+            assert_eq!(ups.len(), usize::from(down));
+            assert_eq!(journal.take(), HeldState::default());
+        }
     }
 }

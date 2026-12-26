@@ -10,7 +10,7 @@ use gpui::{
     Window, WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*, px, relative, size,
 };
 use yoink_core::{Command, CoreHandle};
-use yoink_platform_windows::{WindowPlace, fit_own_window};
+use yoink_platform_windows::{WindowPlace, fit_own_window, take_no_drops};
 use yoink_ui_model::{CopyRow, copy_window_rows, room_copies};
 
 use super::card;
@@ -226,6 +226,9 @@ impl YoinkView {
                 tracing::warn!(%error, "cannot open the copy window");
             }
             fit(count, WindowPlace::Corner);
+            if let Err(error) = take_no_drops(TITLE) {
+                tracing::warn!(%error, "files can be dropped on the copy window");
+            }
             let _ = this.update(cx, |view, cx| {
                 view.copies.window = window.ok();
                 view.copies.opening = false;

@@ -31,7 +31,7 @@ use gpui::{
     prelude::*, px, size,
 };
 use yoink_core::{Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot};
-use yoink_platform_windows::{SingleInstance, TrayEvent, TrayIcon, show_own_window};
+use yoink_platform_windows::{SingleInstance, TrayEvent, TrayIcon, show_own_window, take_no_drops};
 use yoink_ui_model::{
     ActiveModal, EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, SLOT_COUNT,
     ScreenKind, active_modal_from_snapshot, copy_window_rows, is_copying, validate_pairing_code,
@@ -117,6 +117,9 @@ pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow:
                     return;
                 }
             };
+            if let Err(error) = take_no_drops(&title) {
+                tracing::warn!(%error, "files can be dropped on the main window");
+            }
             let tray_title = title.clone();
             cx.spawn(async move |cx| {
                 while let Ok(event) = tray_rx.recv().await {

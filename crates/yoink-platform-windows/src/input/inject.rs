@@ -33,7 +33,7 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT,
     KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
@@ -41,15 +41,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_XUP, MOUSEINPUT, SendInput, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_SWAPBUTTON,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
 use windows::core::BOOL;
 
 use yoink_layout::PxRect;
 use yoink_platform::{HeldKey, HeldState, InputError, InputEvent, InputInjector, MouseButton};
 
-use super::journal::HeldKeyJournal;
+use super::journal::{BUTTON_KEYS, HeldKeyJournal};
 use super::state::INJECT_MAGIC;
 
 /// Virtual-key codes sent through the `wVk` path even when the event
@@ -286,9 +286,34 @@ fn key_out(scan_code: u16, vk: u16, extended: bool, down: bool) -> Option<Out> {
     }
 }
 
+/// Where a button is on the mouse. For whoever has them `swapped` Windows
+/// does that to injected ones too, while the hook tells the button that the
+/// programs get.
+fn on_the_mouse(button: MouseButton, swapped: bool) -> MouseButton {
+    match button {
+        MouseButton::Left if swapped => MouseButton::Right,
+        MouseButton::Right if swapped => MouseButton::Left,
+        as_it_is => as_it_is,
+    }
+}
+
+fn buttons_are_swapped() -> bool {
+    // SAFETY: a plain getter.
+    unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// Whether Windows says that this button is down.
+fn is_down(button: MouseButton) -> bool {
+    let button = on_the_mouse(button, buttons_are_swapped());
+    let key = BUTTON_KEYS.iter().find(|(b, _)| *b == button);
+    // SAFETY: a plain getter.
+    key.is_some_and(|(_, vk)| unsafe { GetAsyncKeyState(i32::from(*vk)) } < 0)
+}
+
 /// The `Out` for a button transition: `X1`/`X2` go out as
 /// `MOUSEEVENTF_X*` with the `XBUTTON` id in `mouseData`.
 fn button_out(button: MouseButton, down: bool) -> Out {
+    let button = on_the_mouse(button, buttons_are_swapped());
     let (flags, data) = match (button, down) {
         (MouseButton::Left, true) => (MOUSEEVENTF_LEFTDOWN, 0),
         (MouseButton::Left, false) => (MOUSEEVENTF_LEFTUP, 0),
@@ -546,14 +571,7 @@ impl WinInputInjector {
         F: FnMut(&[Out]) -> Result<(), InputError>,
     {
         let journal = HeldKeyJournal::new(&data_dir);
-        // I10 sweep: replay the recorded key-ups; individual send
-        // failures are ignored — a secure desktop at startup just means
-        // nothing is injected yet anyway.
-        for key in journal.take() {
-            if let Some(out) = key_out(key.scan_code, key.vk, key.extended, false) {
-                let _ = send(&[out]);
-            }
-        }
+        Self::sweep(&journal, &mut send, is_down);
         let mut this = Self {
             monitors: Vec::new(),
             desktop: sm_virtual_desktop(),
@@ -567,6 +585,30 @@ impl WinInputInjector {
         };
         this.refresh();
         this
+    }
+
+    /// I10: releases what the journal of an earlier run says is held.
+    /// Individual send failures are ignored — a secure desktop at startup
+    /// just means nothing is injected yet anyway. A button only if it is
+    /// down according to `is_down`: a second release could open a menu.
+    pub(crate) fn sweep<F>(
+        journal: &HeldKeyJournal,
+        mut send: F,
+        is_down: impl Fn(MouseButton) -> bool,
+    ) where
+        F: FnMut(&[Out]) -> Result<(), InputError>,
+    {
+        let held = journal.take();
+        for key in held.keys {
+            if let Some(out) = key_out(key.scan_code, key.vk, key.extended, false) {
+                let _ = send(&[out]);
+            }
+        }
+        for button in held.buttons {
+            if is_down(button) {
+                let _ = send(&[button_out(button, false)]);
+            }
+        }
     }
 
     /// Test seam: swaps the cursor-position read-back.
@@ -723,7 +765,7 @@ impl WinInputInjector {
         for button in std::mem::take(&mut self.held_buttons) {
             let _ = send(&[button_out(button, false)]);
         }
-        self.journal.sync(&self.held_keys);
+        self.journal.sync(&self.held());
         self.eaten_moves = 0;
         self.eaten_anchor = None;
     }
@@ -750,14 +792,17 @@ impl WinInputInjector {
                     self.held_keys.remove(&key)
                 };
                 if changed {
-                    self.journal.sync(&self.held_keys);
+                    self.journal.sync(&self.held());
                 }
             }
             InputEvent::MouseButton { button, down, .. } => {
-                if down {
-                    self.held_buttons.insert(button);
+                let changed = if down {
+                    self.held_buttons.insert(button)
                 } else {
-                    self.held_buttons.remove(&button);
+                    self.held_buttons.remove(&button)
+                };
+                if changed {
+                    self.journal.sync(&self.held());
                 }
             }
             InputEvent::MouseMove { .. }
@@ -785,6 +830,7 @@ impl InputInjector for WinInputInjector {
 
     fn adopt(&mut self, button: MouseButton) {
         self.held_buttons.insert(button);
+        self.journal.sync(&self.held());
     }
 }
 
@@ -1120,6 +1166,17 @@ mod tests {
             injector.inject_with(&mv, |_| Ok(())),
             Err(InputError::Blocked)
         );
+    }
+
+    /// What a visitor clicks with the left button is a left click, also on
+    /// the PC of somebody who has the two swapped.
+    #[test]
+    fn swapped_buttons_are_swapped_back() {
+        use MouseButton::{Left, Middle, Right, X1, X2};
+        let all = [Left, Right, Middle, X1, X2];
+        assert_eq!(all.map(|button| on_the_mouse(button, false)), all);
+        let swapped = all.map(|button| on_the_mouse(button, true));
+        assert_eq!(swapped, [Right, Left, Middle, X1, X2]);
     }
 
     #[test]

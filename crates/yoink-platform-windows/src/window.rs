@@ -20,6 +20,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
+use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -86,6 +87,21 @@ pub fn show_own_window(title: &str) -> Result<bool, WindowError> {
             let _ = ShowWindow(hwnd, command);
             let _ = SetForegroundWindow(hwnd);
         }
+    }
+    Ok(!windows.is_empty())
+}
+
+/// Takes the promise from every top-level window of this process titled
+/// exactly `title` that files can be dropped on it: GPUI makes it for each
+/// window. Yoink does nothing with them, and the cursor should say so.
+///
+/// Returns `Ok(true)` if at least one window was found, `Ok(false)` if none.
+pub fn take_no_drops(title: &str) -> Result<bool, WindowError> {
+    let windows = find_own_windows(title)?;
+    for &hwnd in &windows {
+        // SAFETY: as in `hide_own_window`. One that has made no such promise
+        // only gives an error, which changes nothing.
+        let _ = unsafe { RevokeDragDrop(hwnd) };
     }
     Ok(!windows.is_empty())
 }
@@ -260,6 +276,14 @@ fn os_error(call: &'static str, error: &windows::core::Error) -> WindowError {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use windows::Win32::Foundation::POINTL;
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{
+        DROPEFFECT, IDropTarget, IDropTarget_Impl, OleInitialize, OleUninitialize, RegisterDragDrop,
+    };
+    use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
+    use windows::core::Ref;
+
     use super::*;
     use windows::Win32::Foundation::{LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -402,5 +426,66 @@ mod tests {
         // SAFETY: no preconditions.
         assert_ne!(unsafe { GetForegroundWindow() }, window.0);
         assert!(!fit_own_window(&unique_title("None"), (1.0, 1.0), WindowPlace::Here).unwrap());
+    }
+
+    /// GPUI's part in the next test.
+    #[windows::core::implement(IDropTarget)]
+    struct TakesAll;
+
+    #[allow(non_snake_case, reason = "named by COM")]
+    impl IDropTarget_Impl for TakesAll_Impl {
+        fn DragEnter(
+            &self,
+            _: Ref<'_, IDataObject>,
+            _: MODIFIERKEYS_FLAGS,
+            _: &POINTL,
+            _: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn DragOver(
+            &self,
+            _: MODIFIERKEYS_FLAGS,
+            _: &POINTL,
+            _: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn DragLeave(&self) -> windows::core::Result<()> {
+            Ok(())
+        }
+
+        fn Drop(
+            &self,
+            _: Ref<'_, IDataObject>,
+            _: MODIFIERKEYS_FLAGS,
+            _: &POINTL,
+            _: *mut DROPEFFECT,
+        ) -> windows::core::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nothing_can_be_dropped_on_a_window_any_more() {
+        let title = unique_title("Drop");
+        let window = TestWindow::create(&title);
+        let target: IDropTarget = TakesAll.into();
+        // SAFETY: OLE runs on this thread, which owns the window.
+        let register = || unsafe { RegisterDragDrop(window.0, &target) };
+        // SAFETY: the thread is this test's own.
+        unsafe { OleInitialize(None) }.unwrap();
+        register().unwrap();
+        assert!(register().is_err(), "a window has one of them at most");
+        assert!(take_no_drops(&title).unwrap());
+        register().unwrap();
+        for _ in 0..2 {
+            assert!(take_no_drops(&title).unwrap());
+        }
+        assert!(!take_no_drops(&unique_title("None")).unwrap());
+        // SAFETY: pairs with the call above.
+        unsafe { OleUninitialize() };
     }
 }

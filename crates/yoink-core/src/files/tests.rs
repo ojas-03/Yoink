@@ -652,6 +652,22 @@ async fn a_cancelled_paste_gets_no_further_file() {
     }
 }
 
+/// Yoink quits, perhaps while a paste waits for its PC to come back, and nobody
+/// dials any more. Each file is told, also an empty one that needs no channel.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paste_ends_when_nobody_dials_any_more() {
+    let dir = Folder::new();
+    let found = [("a", "a"), ("b", "b"), ("empty", "")];
+    let found = found.map(|(name, bytes)| dir.file(name, bytes.as_bytes()));
+    let link = Link::new(found.into()).await;
+    let manifest = fetch_list(&link.here, &link.hello, COPY).await.unwrap();
+    let files = RemoteFiles::new(manifest, drop);
+    files.set_pasting(true);
+    let got = paste(move || read_every_file(&files)).await;
+    let ended = FileReadError::Ended(TransferEnd::Unreachable);
+    assert_eq!(got, [Err(ended), Err(ended), Err(ended)]);
+}
+
 /// Windows does not say when a program gives up, so a paste that does not
 /// read on is ended after a while. File Explorer may only have been asking
 /// whether to replace a file: then it goes on where it was.

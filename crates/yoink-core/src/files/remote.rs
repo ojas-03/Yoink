@@ -318,7 +318,8 @@ impl Lane {
     }
 
     fn over(&self) -> FileReadError {
-        // Whoever dials has stopped, if it is not over.
+        // If it is not over yet, whoever dials has stopped.
+        self.transfer.end(TransferEnd::Unreachable);
         FileReadError::Ended(self.transfer.ended().unwrap_or(TransferEnd::Unreachable))
     }
 
