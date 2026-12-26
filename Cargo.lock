@@ -6528,6 +6528,7 @@ dependencies = [
  "serde",
  "thiserror",
  "yoink-layout",
+ "yoink-media",
 ]
 
 [[package]]
@@ -6541,6 +6542,7 @@ dependencies = [
  "windows 0.62.2",
  "windows-core 0.62.2",
  "yoink-layout",
+ "yoink-media",
  "yoink-platform",
  "yoink-testkit",
 ]

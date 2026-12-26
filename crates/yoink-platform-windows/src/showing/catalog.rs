@@ -6,11 +6,12 @@ use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId,
-    InternalGetWindowText, IsIconic, IsWindowVisible, WINDOW_EX_STYLE, WS_EX_APPWINDOW,
-    WS_EX_TOOLWINDOW,
+    IsWindowVisible, WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
-use yoink_platform::{WindowCatalog, WindowId, WindowInfo};
+use yoink_platform::{WindowCatalog, WindowGone, WindowId, WindowInfo, WindowView};
+
+use super::{is_minimized, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
 const SHELL: [&str; 6] = [
@@ -21,9 +22,6 @@ const SHELL: [&str; 6] = [
     "Windows.UI.Core.CoreWindow",
     "XamlExplorerHostIslandWindow",
 ];
-/// Longer titles are cut.
-const TITLE_MAX: usize = 512;
-
 /// The Win32 [`WindowCatalog`].
 #[derive(Debug, Default)]
 pub struct WinWindowCatalog;
@@ -43,6 +41,10 @@ impl WindowCatalog for WinWindowCatalog {
     fn in_front(&self) -> Option<WindowInfo> {
         // SAFETY: plain queries; without a window in front both return none.
         about(unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) })
+    }
+
+    fn view(&self, id: WindowId) -> Result<Box<dyn WindowView>, WindowGone> {
+        super::view(HWND(id.0 as _))
     }
 }
 
@@ -84,17 +86,8 @@ fn about(hwnd: HWND) -> Option<WindowInfo> {
     Some(WindowInfo {
         id: WindowId(hwnd.0 as u64),
         title: title(hwnd),
-        // SAFETY: a plain query about a window that may be gone.
-        minimized: unsafe { IsIconic(hwnd) }.as_bool(),
+        minimized: is_minimized(hwnd),
     })
-}
-
-/// Does not wait for the program: it may hang.
-fn title(hwnd: HWND) -> String {
-    let mut text = [0u16; TITLE_MAX];
-    // SAFETY: a live buffer that knows its length.
-    let len = unsafe { InternalGetWindowText(hwnd, &mut text) };
-    String::from_utf16_lossy(&text[..len.max(0) as usize])
 }
 
 fn traits(hwnd: HWND) -> Traits {
