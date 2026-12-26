@@ -10,6 +10,7 @@ mod dpapi;
 mod drag;
 mod files;
 mod input;
+mod showing;
 mod single_instance;
 mod tray;
 mod user_rights;
@@ -23,6 +24,7 @@ pub use input::{
     WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputHeartbeat, WinInputInjector,
     WinSessionEvents, input_devices,
 };
+pub use showing::WinWindowCatalog;
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
 pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;
