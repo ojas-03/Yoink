@@ -1063,3 +1063,86 @@ fn a_window_that_does_not_come_back_is_gone_soon() {
     let waited = b.clock.now_ms() - broke;
     assert!(waited < 30_000, "{waited} ms");
 }
+
+/// A picture of one colour, a different one for each `n`.
+fn plain(n: u8) -> Picture {
+    let mut picture = Picture::new(300, 200).unwrap();
+    for pixel in picture.bytes_mut().as_chunks_mut::<4>().0 {
+        *pixel = [n, 200 - n, 77, 255];
+    }
+    picture
+}
+
+/// The window looks different all the time, until this is so.
+#[track_caller]
+fn play(a: &Device, b: &Device, window: WindowId, until: impl Fn(&Shown) -> bool) -> Shown {
+    let start = std::time::Instant::now();
+    for n in (0..200).cycle() {
+        a.input().windows.paint(window, plain(n));
+        std::thread::sleep(Duration::from_millis(10));
+        let shown = b.input().stage.open_ones().remove(0);
+        if until(&shown) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(20), "{shown:?}");
+    }
+    // The last one gets there too.
+    a.input().windows.paint(window, plain(200));
+    wait_shown(b, &plain(200))
+}
+
+/// While much changes the window is shown as a film. When it rests the exact
+/// picture is there, and it counts from the last exact one.
+#[test]
+fn much_change_is_shown_as_a_film() {
+    let (a, b, window, _) = in_use(false);
+    let shown = || b.input().stage.open_ones().remove(0);
+    a.input().windows.set_films(Some(20_000));
+    for n in 1..3 {
+        a.input().windows.paint(window, plain(n));
+        wait_shown(&b, &plain(n));
+    }
+    assert_eq!(shown().films, 0, "too early");
+    play(&a, &b, window, |shown| shown.films > 5);
+    wait_for(|| (!shown().filming).then_some(()));
+    assert_eq!(shown().picture, Some(plain(200)));
+    // It goes on exactly with what is small.
+    let before = shown().films;
+    let mut small = plain(200);
+    small.bytes_mut()[..3].copy_from_slice(&[9, 9, 9]);
+    a.input().windows.paint(window, small.clone());
+    wait_shown(&b, &small);
+    assert_eq!(shown().films, before);
+    // The next film begins with the first change.
+    a.input().windows.paint(window, plain(7));
+    assert!(wait_shown(&b, &plain(7)).films > before);
+}
+
+/// When it cannot be a film on either PC, everything is shown exactly.
+#[test]
+fn it_works_without_films() {
+    let many = |shown: &Shown| shown.pictures > 10;
+    let (a, b, window, _) = in_use(false);
+    assert_eq!(play(&a, &b, window, many).films, 0);
+    let (a, b) = input_room();
+    a.input().windows.set_films(Some(20_000));
+    b.input().stage.set_films(false);
+    let window = open(&a, 1, "Letter");
+    show(&a, window, &b);
+    wait_shown(&b, &look(0));
+    assert_eq!(play(&a, &b, window, many).films, 0);
+}
+
+/// A film that cannot be shown begins anew, but not again and again.
+#[test]
+fn a_broken_film_begins_anew_once() {
+    let (a, b, window, _) = in_use(false);
+    a.input().windows.set_films(Some(20_000));
+    let first = play(&a, &b, window, |shown| shown.films > 5);
+    b.input().stage.trip();
+    let second = play(&a, &b, window, |shown| shown.films > first.films + 5);
+    b.input().stage.trip();
+    let gone = play(&a, &b, window, |shown| shown.pictures > second.pictures + 5);
+    let last = play(&a, &b, window, |shown| shown.pictures > gone.pictures + 10);
+    assert_eq!(last.films, gone.films);
+}

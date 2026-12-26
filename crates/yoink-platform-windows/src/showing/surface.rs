@@ -11,9 +11,10 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGIFactory2, IDXGISwapChain1,
 };
 use windows::core::Result;
-use yoink_media::{Picture, Tile};
+use yoink_media::{FilmPart, Picture, Tile};
 
 use super::card::Card;
+use super::film::Player;
 
 /// Pictures that are under way to the screen.
 const BUFFERS: u32 = 2;
@@ -23,11 +24,15 @@ const BUFFERS: u32 = 2;
 pub struct Surface {
     card: Card,
     chain: IDXGISwapChain1,
+    /// The size of what is on the screen.
+    shown: (u32, u32),
     /// The last picture. The next one is made from it.
     content: ID3D11Texture2D,
     size: (u32, u32),
     /// There has been no picture of this size yet.
     empty: bool,
+    /// The film that is playing.
+    player: Option<Player>,
 }
 
 // SAFETY: like `Card`, it moves as a whole and is used by one thread at a time.
@@ -65,9 +70,11 @@ impl Surface {
         Ok(Self {
             card,
             chain,
+            shown: size,
             content,
             size,
             empty: true,
+            player: None,
         })
     }
 
@@ -76,12 +83,6 @@ impl Surface {
     pub fn paint(&mut self, picture: &Picture, changed: &[Tile]) -> Result<()> {
         let size = (picture.width(), picture.height());
         if size != self.size {
-            // SAFETY: nobody holds one of its buffers.
-            unsafe {
-                let (format, same) = (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0));
-                let chain = &self.chain;
-                chain.ResizeBuffers(BUFFERS, size.0, size.1, format, same)?;
-            }
             self.content = self.card.texture(size, D3D11_USAGE_DEFAULT, 0)?;
             (self.size, self.empty) = (size, true);
         }
@@ -110,11 +111,49 @@ impl Surface {
             }
         }
         self.empty = false;
-        // SAFETY: a buffer of the same size on the same card. Not waiting for
-        // the screen keeps the delay small.
+        self.show(&self.content.clone(), size)
+    }
+
+    /// Shows the next part of a film. The last picture is still there after
+    /// that. After an error the film has to begin anew.
+    pub fn play(&mut self, part: &FilmPart) -> Result<()> {
+        let size = (part.width, part.height);
+        let player = self.player.take();
+        let player = player.filter(|player| player.size() == size && !part.anew);
+        let mut player = match player {
+            Some(player) => player,
+            None => Player::new(&self.card, size)?,
+        };
+        let picture = player.next(&self.card, &part.bytes)?.clone();
+        self.player = Some(player);
+        self.show(&picture, size)
+    }
+
+    /// Puts this on the screen: the upper left part of `size`.
+    fn show(&mut self, picture: &ID3D11Texture2D, size: (u32, u32)) -> Result<()> {
+        if size != self.shown {
+            // SAFETY: nobody holds one of its buffers.
+            unsafe {
+                let (format, same) = (DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0));
+                let chain = &self.chain;
+                chain.ResizeBuffers(BUFFERS, size.0, size.1, format, same)?;
+            }
+            self.shown = size;
+        }
+        let part = D3D11_BOX {
+            left: 0,
+            top: 0,
+            front: 0,
+            right: size.0,
+            bottom: size.1,
+            back: 1,
+        };
+        // SAFETY: a buffer of this size on the same card, and a picture that is
+        // at least as large. Not waiting for the screen keeps the delay small.
         unsafe {
             let next: ID3D11Texture2D = self.chain.GetBuffer(0)?;
-            context.CopyResource(&next, &self.content);
+            let context = &self.card.context;
+            context.CopySubresourceRegion(&next, 0, 0, 0, 0, picture, 0, Some(&part));
             self.chain.Present(0, DXGI_PRESENT(0)).ok()
         }
     }

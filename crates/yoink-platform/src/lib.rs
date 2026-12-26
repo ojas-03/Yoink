@@ -49,9 +49,9 @@ pub use time::{Clock, SystemClock};
 pub use user_rights::{OwnRights, UserRights};
 pub use virtual_files::{VirtualFile, VirtualFiles, VirtualRead, VirtualReadError};
 pub use windows::{
-    CursorShape, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput, ShownState,
-    ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage,
-    WindowView,
+    CursorShape, FilmLook, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput,
+    ShownState, ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo,
+    WindowStage, WindowView,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.

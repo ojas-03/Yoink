@@ -32,9 +32,10 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::core::{Error, Interface, Result};
 use yoink_media::Picture;
-use yoink_platform::{Look, PATIENCE, WindowGone, WindowView};
+use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 
 use super::card::Card;
+use super::film::Films;
 use super::stage::CARD_TIMEOUT;
 use super::{is_minimized, is_open, title};
 
@@ -80,8 +81,10 @@ pub struct Captured {
     shared: Arc<Shared>,
     /// Where the processor can read it.
     staging: Option<(SizeInt32, ID3D11Texture2D)>,
-    /// The last number that was asked for.
+    /// The last number that was given as a picture, and as a part of a film.
     seen: u64,
+    filmed: u64,
+    films: Films,
     /// Since when no new capture could be begun.
     trouble: Option<Instant>,
 }
@@ -155,6 +158,8 @@ impl Captured {
             shared,
             staging: None,
             seen: 0,
+            filmed: 0,
+            films: Films::default(),
             trouble: None,
         })
     }
@@ -278,8 +283,21 @@ fn take_in(
     frame.Close()
 }
 
-impl WindowView for Captured {
-    fn next(&mut self, picture: &mut Picture) -> std::result::Result<Look, WindowGone> {
+/// What waiting for the next look brings.
+enum Next<T> {
+    New(T),
+    Same,
+    Minimized,
+}
+
+impl Captured {
+    /// Waits until the window looks different from the last time and takes that
+    /// in, as a picture or for a film: those do not count for each other.
+    fn wait<T>(
+        &mut self,
+        film: bool,
+        mut take: impl FnMut(&mut Self, &Latest) -> Result<T>,
+    ) -> std::result::Result<Next<T>, WindowGone> {
         let (end, hwnd) = (Instant::now() + PATIENCE, HWND(self.hwnd as _));
         if self.shared.latest().over || !self.card.is_alive() {
             // Windows says what it looks like now when a capture begins, but
@@ -293,7 +311,7 @@ impl WindowView for Captured {
                         return Err(refused);
                     }
                     std::thread::sleep(PATIENCE);
-                    return Ok(Look::Same);
+                    return Ok(Next::Same);
                 }
             }
         }
@@ -304,13 +322,18 @@ impl WindowView for Captured {
                 return Err(WindowGone::Closed);
             }
             if latest.over {
-                return Ok(Look::Same);
+                return Ok(Next::Same);
             }
             // While it shrinks into the taskbar there are pictures of that.
-            if latest.number != self.seen && !is_minimized(hwnd) {
-                self.seen = latest.number;
-                match self.read(&latest, picture) {
-                    Ok(()) => return Ok(Look::New),
+            let seen = if film { self.filmed } else { self.seen };
+            if latest.number != seen && !is_minimized(hwnd) {
+                *(if film {
+                    &mut self.filmed
+                } else {
+                    &mut self.seen
+                }) = latest.number;
+                match take(self, &latest) {
+                    Ok(taken) => return Ok(Next::New(taken)),
                     Err(error) => tracing::debug!(%error, "a picture could not be read"),
                 }
             }
@@ -318,14 +341,57 @@ impl WindowView for Captured {
             if left.is_zero() {
                 let minimized = is_minimized(hwnd);
                 return Ok(if minimized {
-                    Look::Minimized
+                    Next::Minimized
                 } else {
-                    Look::Same
+                    Next::Same
                 });
             }
             let waited = shared.news.wait_timeout(latest, left);
             latest = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
+    }
+
+    /// How large it is now.
+    fn size(&self) -> Option<(u32, u32)> {
+        let latest = self.shared.latest();
+        let (size, _) = latest.texture.as_ref()?;
+        Some((size.Width as u32, size.Height as u32))
+    }
+}
+
+impl WindowView for Captured {
+    fn next(&mut self, picture: &mut Picture) -> std::result::Result<Look, WindowGone> {
+        self.films.rest();
+        let next = self.wait(false, |view, latest| view.read(latest, picture))?;
+        Ok(match next {
+            Next::New(()) => Look::New,
+            Next::Same => Look::Same,
+            Next::Minimized => Look::Minimized,
+        })
+    }
+
+    fn can_film(&mut self) -> bool {
+        let size = self.size();
+        size.is_some_and(|size| self.films.ready(Some(&self.card), size))
+    }
+
+    fn next_as_film(&mut self, anew: bool) -> std::result::Result<FilmLook, WindowGone> {
+        // It looks at the picture while nobody else draws, and works on it when
+        // others may again.
+        let next = self.wait(true, |view, latest| {
+            let (size, texture) = latest.texture.as_ref().ok_or_else(Error::empty)?;
+            let size = (size.Width as u32, size.Height as u32);
+            Ok(view.films.see(size, |maker| {
+                maker.see(texture);
+                Ok(())
+            }))
+        })?;
+        Ok(match next {
+            Next::New(true) => self.films.next(anew).map_or(FilmLook::No, FilmLook::Part),
+            Next::New(false) => FilmLook::No,
+            Next::Same => FilmLook::Same,
+            Next::Minimized => FilmLook::Minimized,
+        })
     }
 
     fn title(&self) -> String {

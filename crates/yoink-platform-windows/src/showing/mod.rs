@@ -4,6 +4,7 @@ mod asked;
 mod captured;
 mod card;
 mod catalog;
+mod film;
 mod look;
 mod pane;
 mod places;

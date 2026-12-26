@@ -13,8 +13,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow};
 use yoink_media::Picture;
-use yoink_platform::{Look, PATIENCE, WindowGone, WindowView};
+use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 
+use super::film::Films;
 use super::{frame, is_minimized, is_open, title};
 
 /// The least time between two pictures.
@@ -95,12 +96,14 @@ impl Drop for Canvas {
 }
 
 /// See the module documentation.
-#[derive(Debug)]
 pub struct Asked {
     /// As an integer: `HWND` is not `Send`.
     hwnd: isize,
     canvas: Option<Canvas>,
+    /// What was given last as a picture, and as a part of a film.
     last: Option<Picture>,
+    filmed: Option<Picture>,
+    films: Films,
     asked: Option<Instant>,
 }
 
@@ -113,6 +116,8 @@ impl Asked {
             hwnd: hwnd.0 as isize,
             canvas: None,
             last: None,
+            filmed: None,
+            films: Films::default(),
             asked: None,
         })
     }
@@ -151,8 +156,10 @@ impl Asked {
     }
 }
 
-impl WindowView for Asked {
-    fn next(&mut self, picture: &mut Picture) -> Result<Look, WindowGone> {
+impl Asked {
+    /// Asks until it looks different from the last time, as a picture or for a
+    /// film: those do not count for each other.
+    fn wait(&mut self, film: bool) -> Result<Look, WindowGone> {
         let start = Instant::now();
         while start.elapsed() < PATIENCE {
             let rest = self.asked.and_then(|at| PAUSE.checked_sub(at.elapsed()));
@@ -165,9 +172,14 @@ impl WindowView for Asked {
             if is_minimized(hwnd) {
                 continue;
             }
-            if let Some(now) = self.ask().filter(|now| self.last.as_ref() != Some(now)) {
-                picture.clone_from(&now);
-                self.last = Some(now);
+            let now = self.ask();
+            let last = if film {
+                &mut self.filmed
+            } else {
+                &mut self.last
+            };
+            if now.is_some() && now != *last {
+                *last = now;
                 return Ok(Look::New);
             }
         }
@@ -176,6 +188,35 @@ impl WindowView for Asked {
             Look::Minimized
         } else {
             Look::Same
+        })
+    }
+}
+
+impl WindowView for Asked {
+    fn next(&mut self, picture: &mut Picture) -> Result<Look, WindowGone> {
+        self.films.rest();
+        let look = self.wait(false)?;
+        if let (Look::New, Some(last)) = (look, &self.last) {
+            picture.clone_from(last);
+        }
+        Ok(look)
+    }
+
+    fn can_film(&mut self) -> bool {
+        let size = self.last.as_ref().map(|p| (p.width(), p.height()));
+        size.is_some_and(|size| self.films.ready(None, size))
+    }
+
+    fn next_as_film(&mut self, anew: bool) -> Result<FilmLook, WindowGone> {
+        Ok(match (self.wait(true)?, &self.filmed) {
+            (Look::New, Some(now)) => {
+                let size = (now.width(), now.height());
+                let seen = self.films.see(size, |maker| maker.look_at(now));
+                let part = seen.then(|| self.films.next(anew)).flatten();
+                part.map_or(FilmLook::No, FilmLook::Part)
+            }
+            (Look::Minimized, _) => FilmLook::Minimized,
+            _ => FilmLook::Same,
         })
     }
 

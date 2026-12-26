@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use yoink_layout::PxPoint;
-use yoink_media::{Picture, Tile};
+use yoink_media::{FilmPart, Picture, Tile};
 
 use crate::input::InputEvent;
 
@@ -80,6 +80,19 @@ pub enum WindowGone {
     Refused,
 }
 
+/// What a window looks like, as a film.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilmLook {
+    /// It has changed, and this is how it looks now.
+    Part(FilmPart),
+    /// It has not changed for a while.
+    Same,
+    /// It is minimised, so there is no picture of it.
+    Minimized,
+    /// This PC cannot make a film of it now.
+    No,
+}
+
 /// What there is to say about a window that is being shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Look {
@@ -100,6 +113,15 @@ pub trait WindowView: Send {
     /// that into `picture`, whose size may change with it. What it looked like
     /// in between is left out. Answers at the latest after [`PATIENCE`].
     fn next(&mut self, picture: &mut Picture) -> Result<Look, WindowGone>;
+
+    /// Whether this PC can make a film of it now. The first question may begin
+    /// with preparations that take a moment: ask again. Never waits for them.
+    fn can_film(&mut self) -> bool;
+
+    /// Like [`Self::next`], but gives the next part of a film: far smaller when
+    /// much changes, though not exact. The two do not know what the other has
+    /// given. With `anew` the film begins with this part.
+    fn next_as_film(&mut self, anew: bool) -> Result<FilmLook, WindowGone>;
 
     /// What it calls itself now.
     fn title(&self) -> String;
@@ -209,6 +231,14 @@ pub trait WindowStage: Send {
 pub trait ShownWindow: Send + Sync {
     /// Shows `picture`. Only the parts in `changed` differ from the one before.
     fn paint(&self, picture: &Picture, changed: &[Tile]);
+
+    /// Whether this PC can show films. The first answer may take a moment.
+    fn shows_films(&self) -> bool;
+
+    /// Shows the next part of a film. `false` when that did not work: then the
+    /// film has to begin anew. What [`Self::paint`] was given last still counts
+    /// after a film.
+    fn play(&self, part: &FilmPart) -> bool;
 
     /// The window calls itself something else now.
     fn set_title(&self, title: &str);
