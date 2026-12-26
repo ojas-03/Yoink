@@ -196,6 +196,9 @@ pub trait WindowStage: Send {
     /// that is not possible here.
     fn open(&mut self, id: ShownId, title: &str, from: &str) -> Option<Arc<dyn ShownWindow>>;
 
+    /// The one that is in front, if it is one of these.
+    fn in_front(&self) -> Option<ShownId>;
+
     /// What users do with these windows. Every call returns the same queue.
     fn events(&self) -> async_channel::Receiver<ShownEvent>;
 }

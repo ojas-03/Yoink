@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::time::Instant;
 
 use yoink_layout::PxPoint;
-use yoink_platform::{CaptureEvent, CaptureMode, Hotkey};
+use yoink_platform::{CaptureConfig, CaptureEvent, CaptureMode, Hotkey};
 
 use super::blend::{HookMove, RawReport};
 use super::hotkey;
@@ -149,10 +149,9 @@ pub struct SharedState {
     /// Set by [`SharedState::fail_open`]; the drain thread emits
     /// [`CaptureEvent::WatchdogTripped`] on its rising edge.
     watchdog_tripped: AtomicBool,
-    /// The configured panic hotkey, packed by [`pack_hotkey`].
-    panic_hotkey: AtomicU64,
-    /// The configured lock-cursor hotkey, packed.
-    lock_hotkey: AtomicU64,
+    /// The configured hotkeys, packed by [`pack_hotkey`]: panic,
+    /// lock-cursor and send-window.
+    hotkeys: [AtomicU64; 3],
     /// One held flag per modifier vk (`hotkey::modifier_index`) —
     /// tracked by the keyboard callback so hotkey chords match even
     /// while the engine is unreachable. Set semantics: a repeated
@@ -184,14 +183,17 @@ pub struct SharedState {
 }
 
 impl SharedState {
-    /// A state block with both hotkeys at their defaults.
+    /// A state block with all hotkeys at their defaults.
     pub const fn new() -> Self {
         Self {
             swallow: AtomicBool::new(false),
             heartbeat_ms: AtomicU64::new(0),
             watchdog_tripped: AtomicBool::new(false),
-            panic_hotkey: AtomicU64::new(pack_hotkey(Hotkey::DEFAULT_PANIC)),
-            lock_hotkey: AtomicU64::new(pack_hotkey(Hotkey::DEFAULT_LOCK_CURSOR)),
+            hotkeys: [
+                AtomicU64::new(pack_hotkey(Hotkey::DEFAULT_PANIC)),
+                AtomicU64::new(pack_hotkey(Hotkey::DEFAULT_LOCK_CURSOR)),
+                AtomicU64::new(pack_hotkey(Hotkey::DEFAULT_SEND_WINDOW)),
+            ],
             mod_held: [const { AtomicBool::new(false) }; hotkey::MOD_HELD_LEN],
             hotkey_latch: AtomicU16::new(0),
             probe_mouse_seen: AtomicBool::new(false),
@@ -338,22 +340,27 @@ impl SharedState {
         self.heartbeat_ms.load(Ordering::SeqCst)
     }
 
-    /// The currently configured panic hotkey.
-    pub fn panic_hotkey(&self) -> Hotkey {
-        unpack_hotkey(self.panic_hotkey.load(Ordering::SeqCst))
-    }
-
-    /// The currently configured lock-cursor hotkey.
-    pub fn lock_hotkey(&self) -> Hotkey {
-        unpack_hotkey(self.lock_hotkey.load(Ordering::SeqCst))
+    /// The currently configured hotkeys.
+    pub fn hotkeys(&self) -> CaptureConfig {
+        let [panic_hotkey, lock_cursor_hotkey, send_window_hotkey] =
+            [0, 1, 2].map(|n| unpack_hotkey(self.hotkeys[n].load(Ordering::SeqCst)));
+        CaptureConfig {
+            panic_hotkey,
+            lock_cursor_hotkey,
+            send_window_hotkey,
+        }
     }
 
     /// Replaces the matched hotkeys; callable while capture runs.
-    pub fn set_hotkeys(&self, panic: Hotkey, lock_cursor: Hotkey) {
-        self.panic_hotkey
-            .store(pack_hotkey(panic), Ordering::SeqCst);
-        self.lock_hotkey
-            .store(pack_hotkey(lock_cursor), Ordering::SeqCst);
+    pub fn set_hotkeys(&self, config: CaptureConfig) {
+        let all = [
+            config.panic_hotkey,
+            config.lock_cursor_hotkey,
+            config.send_window_hotkey,
+        ];
+        for (place, hotkey) in self.hotkeys.iter().zip(all) {
+            place.store(pack_hotkey(hotkey), Ordering::SeqCst);
+        }
     }
 
     /// Tracks a key transition's effect on the held-modifier set — the

@@ -128,6 +128,10 @@ pub enum WindowTrouble {
     Refused,
     /// As many are shown as can be.
     TooMany,
+    /// Nothing that could be shown is in front.
+    NothingInFront,
+    /// There is no other PC to show it on.
+    NoOtherPc,
     /// The other PC cannot be reached.
     Unreachable,
     /// Its Yoink is too old for this.
@@ -230,6 +234,9 @@ pub struct Settings {
     /// The key combo that pins the cursor to this device so edge
     /// crossings stop firing. Default Ctrl+Alt+L.
     pub lock_cursor_hotkey: Hotkey,
+    /// The key combo that shows the window in front on the other PC, or sends
+    /// it back. Default Ctrl+Alt+W.
+    pub send_window_hotkey: Hotkey,
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B).
     pub minimap_placement: MapPlacement,
@@ -437,6 +444,9 @@ pub enum Command {
     /// The lock-cursor hotkey: toggles `Snapshot::cursor_locked`.
     /// Persisted.
     SetLockCursorHotkey(Hotkey),
+    /// The hotkey that shows the window in front on the other PC, or sends it
+    /// back. Persisted.
+    SetSendWindowHotkey(Hotkey),
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B). Persisted; applies live while the map is up.
     SetMinimapPlacement(MapPlacement),
@@ -1162,6 +1172,7 @@ impl Snapshot {
                 allow_control: true,
                 panic_hotkey: Hotkey::DEFAULT_PANIC,
                 lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+                send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,
                 minimap_placement: MapPlacement::TopCentre,
                 per_device: BTreeMap::new(),
                 clipboard_sharing: true,

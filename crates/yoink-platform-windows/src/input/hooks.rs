@@ -469,12 +469,7 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // must stay reachable while swallowing (I2) and while the engine is
     // deadlocked.
     if down {
-        match hotkey::classify(
-            vk,
-            STATE.held_mask(),
-            &STATE.panic_hotkey(),
-            &STATE.lock_hotkey(),
-        ) {
+        match hotkey::classify(vk, STATE.held_mask(), &STATE.hotkeys()) {
             Some(Matched::Panic) => {
                 // The latch dedupes auto-repeat: a held chord's repeats
                 // are still swallowed but must not re-queue (I5).
@@ -487,10 +482,14 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                 }
                 return LRESULT(1);
             }
-            Some(Matched::LockCursor) => {
+            Some(other) => {
                 if STATE.hotkey_latch() != vk {
                     STATE.latch_hotkey(vk);
-                    state::queue_event(&EVENT_RING, &STATE, CaptureEvent::LockCursorToggled);
+                    let event = match other {
+                        Matched::SendWindow => CaptureEvent::SendWindow,
+                        _ => CaptureEvent::LockCursorToggled,
+                    };
+                    state::queue_event(&EVENT_RING, &STATE, event);
                 }
                 return LRESULT(1);
             }

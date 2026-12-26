@@ -8,6 +8,7 @@
 //! does not work, nothing is clicked at all.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::time::Duration;
 
 use yoink_layout::PxPoint;
@@ -310,7 +311,7 @@ impl Engine {
         self.hands.using.as_ref()?.visit
     }
 
-    fn catalog(&self) -> Option<std::sync::Arc<dyn WindowCatalog>> {
+    pub(super) fn catalog(&self) -> Option<Arc<dyn WindowCatalog>> {
         self.input.as_ref()?.windows.clone()
     }
 

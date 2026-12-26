@@ -1072,6 +1072,7 @@ pub(super) fn msg_session(msg: &InputMessage) -> Option<u32> {
         | InputMessage::Floor { session, .. }
         | InputMessage::Grab { session, .. }
         | InputMessage::Carry { session, .. }
+        | InputMessage::SendWindow { session }
         | InputMessage::Fault { session, .. } => Some(session),
         InputMessage::Hello(_) | InputMessage::HelloReject { .. } => None,
     }

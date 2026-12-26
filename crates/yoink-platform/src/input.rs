@@ -174,6 +174,9 @@ pub enum CaptureEvent {
     /// The lock-cursor hotkey toggled. Locking the cursor is an engine
     /// decision — crossings are suppressed while locked (§1.10).
     LockCursorToggled,
+    /// The send-window hotkey matched: the window in front goes to the other
+    /// PC, or back.
+    SendWindow,
     /// The engine heartbeat went stale, or a non-droppable event could
     /// not be queued: capture failed open and stopped swallowing (I1).
     WatchdogTripped,
@@ -343,6 +346,16 @@ impl Hotkey {
         vk: 0x4c, // 'l'
     };
 
+    /// The hotkey that sends a window to the other PC when the user has not
+    /// chosen one: Ctrl+Alt+W.
+    pub const DEFAULT_SEND_WINDOW: Hotkey = Hotkey {
+        ctrl: true,
+        alt: true,
+        shift: false,
+        win: false,
+        vk: 0x57, // 'w'
+    };
+
     /// Parses `text` such as `ctrl+alt+shift+h`. Tokens are
     /// case-insensitive `+`-separated parts: the modifier names `ctrl`
     /// (`control`), `alt`, `shift`, `win` (`meta`, `super`), then one key
@@ -466,16 +479,40 @@ pub struct CaptureConfig {
     pub panic_hotkey: Hotkey,
     /// Toggles whether the cursor is pinned to this device.
     pub lock_cursor_hotkey: Hotkey,
+    /// Shows the window in front on the other PC, or sends it back.
+    pub send_window_hotkey: Hotkey,
 }
 
 impl CaptureConfig {
-    /// Whether both hotkeys are usable and distinct: the panic hotkey
-    /// (I2) must always be reachable, so a pair that fails this is never
+    /// Whether all hotkeys are usable and distinct: the panic hotkey
+    /// (I2) must always be reachable, so a set that fails this is never
     /// applied.
     pub fn is_usable(&self) -> bool {
-        self.panic_hotkey.is_usable()
-            && self.lock_cursor_hotkey.is_usable()
-            && self.panic_hotkey != self.lock_cursor_hotkey
+        let all = [
+            self.panic_hotkey,
+            self.lock_cursor_hotkey,
+            self.send_window_hotkey,
+        ];
+        let distinct = all[0] != all[1] && all[0] != all[2] && all[1] != all[2];
+        distinct && all.iter().all(Hotkey::is_usable)
+    }
+
+    /// Makes it usable and changes as little as possible. Settings from before
+    /// there was a hotkey for windows may use its default for something else:
+    /// what the user has chosen stays, and the new one moves.
+    pub fn repaired(self) -> Self {
+        let others = [true, false].map(|win| Hotkey {
+            win,
+            shift: !win,
+            ..Hotkey::DEFAULT_SEND_WINDOW
+        });
+        let moved = [Hotkey::DEFAULT_SEND_WINDOW].into_iter().chain(others);
+        let moved = moved.map(|send_window_hotkey| Self {
+            send_window_hotkey,
+            ..self
+        });
+        let mut all = std::iter::once(self).chain(moved);
+        all.find(Self::is_usable).unwrap_or_default()
     }
 }
 
@@ -484,6 +521,7 @@ impl Default for CaptureConfig {
         Self {
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+            send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,
         }
     }
 }
@@ -894,15 +932,47 @@ mod tests {
         // No Ctrl/Alt/Win: ordinary typing.
         assert!(!usable("h"));
         assert!(!usable("shift+h"));
-        let pair = |p: Hotkey, l: Hotkey| {
-            CaptureConfig {
-                panic_hotkey: p,
-                lock_cursor_hotkey: l,
-            }
-            .is_usable()
-        };
-        assert!(pair(Hotkey::DEFAULT_PANIC, Hotkey::DEFAULT_LOCK_CURSOR));
-        assert!(!pair(Hotkey::DEFAULT_PANIC, Hotkey::DEFAULT_PANIC));
+        let [p, l, w] = [
+            Hotkey::DEFAULT_PANIC,
+            Hotkey::DEFAULT_LOCK_CURSOR,
+            Hotkey::DEFAULT_SEND_WINDOW,
+        ];
+        assert!(config(p, l, w).is_usable());
+        for (p, l, w) in [(p, p, w), (p, l, p), (p, l, l)] {
+            assert!(!config(p, l, w).is_usable());
+        }
+    }
+
+    fn config(p: Hotkey, l: Hotkey, w: Hotkey) -> CaptureConfig {
+        CaptureConfig {
+            panic_hotkey: p,
+            lock_cursor_hotkey: l,
+            send_window_hotkey: w,
+        }
+    }
+
+    /// A user who has the new default for something else keeps his hotkeys.
+    #[test]
+    fn a_new_hotkey_gives_way_to_those_of_the_user() {
+        let hotkey = |t: &str| Hotkey::parse(t).unwrap();
+        let [p, l, w] = [
+            Hotkey::DEFAULT_PANIC,
+            Hotkey::DEFAULT_LOCK_CURSOR,
+            Hotkey::DEFAULT_SEND_WINDOW,
+        ];
+        assert_eq!(config(p, l, w).repaired(), config(p, l, w));
+        let moved = config(w, l, w).repaired();
+        assert_eq!((moved.panic_hotkey, moved.lock_cursor_hotkey), (w, l));
+        assert!(moved.is_usable());
+        let both = config(w, hotkey("ctrl+alt+win+w"), w).repaired();
+        assert_eq!(both.lock_cursor_hotkey, hotkey("ctrl+alt+win+w"));
+        assert!(both.is_usable());
+        // Whatever cannot work at all goes back to the defaults.
+        assert_eq!(
+            config(hotkey("h"), l, w).repaired(),
+            CaptureConfig::default()
+        );
+        assert_eq!(config(l, l, w).repaired(), CaptureConfig::default());
     }
 
     #[test]

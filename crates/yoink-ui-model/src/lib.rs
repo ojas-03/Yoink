@@ -55,7 +55,9 @@ pub use roster_vm::{
 pub use settings_vm::{
     HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
 };
-pub use windows_vm::{SharedWindowRow, WindowChoice, WindowPicker, shared_window_rows};
+pub use windows_vm::{
+    SharedWindowRow, WindowChoice, WindowPicker, shared_window_rows, window_targets,
+};
 pub use yoink_layout::{
     DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId, Side,
 };

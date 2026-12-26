@@ -4,7 +4,7 @@
 use yoink_media::Picture;
 use yoink_platform::{
     CaptureEvent, ClipboardFormat, Clock as _, CursorShape, InputEvent, InputInjector as _,
-    MouseButton, ShownAccess, ShownId, ShownInput, ShownState, WindowId,
+    MouseButton, ShownAccess, ShownId, ShownInput, ShownState, WindowCatalog as _, WindowId,
 };
 use yoink_testkit::windows::Shown;
 use yoink_testkit::{CursorCall, FakeWindows};
@@ -922,4 +922,96 @@ fn a_copy_may_overtake_a_picture() {
     copies(&a, ClipboardFormat::Text, b"from the window");
     wait_paste(&b, ClipboardFormat::Text, b"from the window");
     b.input().stage.set_busy(false);
+}
+
+/// The user presses the hotkey for windows at `device`.
+fn hotkey(device: &Device) {
+    device.input().capture.push_event(CaptureEvent::SendWindow);
+}
+
+/// There and back with one hotkey: the window in front goes to the other PC, and
+/// comes back, whichever of the two is in front then.
+#[test]
+fn a_hotkey_sends_the_window_in_front() {
+    let (a, b) = input_room();
+    hotkey(&a);
+    wait_trouble(&a, WindowTrouble::NothingInFront);
+    let window = open(&a, 1, "Letter");
+    a.input().windows.bring_to_front(window);
+    hotkey(&a);
+    assert_eq!(wait_shown(&b, &look(0)).title, "Letter");
+    hotkey(&a);
+    wait_gone(&b);
+    a.wait(|s| s.windows.is_empty());
+    hotkey(&a);
+    let id = wait_shown(&b, &look(0)).id;
+    b.input().stage.set_front(Some(id));
+    hotkey(&b);
+    wait_gone(&b);
+    a.wait(|s| s.windows.is_empty());
+}
+
+/// With one mouse for both PCs it is about the window the user looks at: the one
+/// in front where his cursor is.
+#[test]
+fn the_hotkey_counts_where_the_cursor_is() {
+    let (a, b) = input_room();
+    let here = open(&a, 1, "Letter");
+    a.input().windows.bring_to_front(here);
+    let there = open(&b, 2, "Notes");
+    b.input().windows.bring_to_front(there);
+    start_session(&a, &b);
+    hotkey(&a);
+    assert_eq!(wait_shown(&a, &look(0)).title, "Notes");
+    assert_eq!(b.input().stage.open_ones().len(), 0);
+    hotkey(&a);
+    wait_gone(&a);
+    // One of his own PC goes back there.
+    show(&a, here, &b);
+    let id = wait_shown(&b, &look(0)).id;
+    b.input().stage.set_front(Some(id));
+    hotkey(&a);
+    wait_gone(&b);
+    a.wait(|s| s.windows.is_empty());
+}
+
+/// With more than two PCs: the one next to this one, until the user has chosen
+/// another.
+#[test]
+fn the_hotkey_remembers_the_other_pc() {
+    let (a, b, c) = three_in_a_row();
+    let window = open(&c, 1, "Letter");
+    c.input().windows.bring_to_front(window);
+    hotkey(&c);
+    wait_shown(&b, &look(0));
+    hotkey(&c);
+    wait_gone(&b);
+    show(&c, window, &a);
+    wait_shown(&a, &look(0));
+    hotkey(&c);
+    wait_gone(&a);
+    hotkey(&c);
+    wait_shown(&a, &look(0));
+    assert_eq!(b.input().stage.open_ones().len(), 0);
+}
+
+/// Nobody there, or somebody who cannot do that.
+#[test]
+fn the_hotkey_says_why_nothing_happens() {
+    let alone = Device::spawn_with_input("alone", vec![monitor("a1", 0, 0, 1920, 1080)]);
+    let window = open(&alone, 1, "Letter");
+    alone.input().windows.bring_to_front(window);
+    hotkey(&alone);
+    wait_trouble(&alone, WindowTrouble::NoOtherPc);
+    let a = Device::spawn_with_input("old-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
+    let b = Device::spawn_with_input("old-b", vec![monitor("b1", 1920, 0, 3840, 1080)]);
+    b.send(Command::SetCapabilities(Capabilities(0b111_1111)));
+    a.send(Command::CreateRoom {
+        name: "Desk".into(),
+    });
+    a.wait(|s| s.room == RoomState::Hosting);
+    linked_room(&a, &b);
+    start_session(&a, &b);
+    hotkey(&a);
+    wait_trouble(&a, WindowTrouble::OldVersion);
 }
