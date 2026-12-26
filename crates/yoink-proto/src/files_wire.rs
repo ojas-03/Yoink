@@ -38,7 +38,10 @@ pub const FILE_BLOCK_BYTES: usize = 256 * 1024;
 pub const MAX_TRANSFER_FRAME_BYTES: usize = FILE_BLOCK_BYTES + 1_024;
 
 /// Most bytes an entry takes in a message, apart from its path.
-const ENTRY_BYTES: usize = 24;
+const ENTRY_BYTES: usize = 25;
+
+/// The highest [`FileEntry::zone`] there is.
+pub const MAX_FILE_ZONE: u8 = 4;
 
 /// One file or folder of a copy.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,6 +56,9 @@ pub struct FileEntry {
     pub modified: u64,
     /// A folder.
     pub dir: bool,
+    /// Where Windows has noted that it comes from, so that it warns before
+    /// opening it: 3 is the internet. 0 when it has noted nothing.
+    pub zone: u8,
 }
 
 impl fmt::Debug for FileEntry {
@@ -104,6 +110,9 @@ impl Manifest {
             && !self.folders.contains(folder)
         {
             return Err(CodecError::Invalid("file outside the copied folders"));
+        }
+        if entry.zone > MAX_FILE_ZONE {
+            return Err(CodecError::Invalid("unknown security zone"));
         }
         let total = self.total.checked_add(entry.size);
         let total = match total.filter(|_| !entry.dir || entry.size == 0) {
@@ -432,6 +441,7 @@ mod tests {
             size,
             modified: 133_800_000_000_000_000,
             dir: false,
+            zone: 0,
         }
     }
 
@@ -555,6 +565,13 @@ mod tests {
             ..folder("folder")
         };
         assert!(Manifest::new().push(heavy).is_err());
+        for (zone, fine) in [(MAX_FILE_ZONE, true), (MAX_FILE_ZONE + 1, false)] {
+            let marked = FileEntry {
+                zone,
+                ..file("setup.exe", 1)
+            };
+            assert_eq!(Manifest::new().push(marked).is_ok(), fine);
+        }
     }
 
     #[test]
@@ -593,6 +610,7 @@ mod tests {
         let long = "日".repeat(MAX_FILE_PATH_UTF16 - 6);
         let entries = (0..2_000).map(|n| FileEntry {
             modified: u64::MAX,
+            zone: MAX_FILE_ZONE,
             ..file(&format!("{n:06}{long}"), 1 << 40)
         });
         let manifest = Manifest::try_from(entries.collect::<Vec<_>>()).unwrap();

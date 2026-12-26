@@ -1,8 +1,9 @@
 //! Files and folders found on this PC for a copy (phase-5 plan P5-T2).
 
 use std::fmt;
-use std::fs::Metadata;
-use std::path::PathBuf;
+use std::fs::{self, File, Metadata};
+use std::io::{self, Read as _};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// From 1601 to 1970, in 100-nanosecond steps.
@@ -22,6 +23,8 @@ pub struct FoundFile {
     pub modified: u64,
     /// A folder.
     pub dir: bool,
+    /// See [`FoundFiles::note_zones`].
+    pub zone: u8,
 }
 
 impl fmt::Debug for FoundFile {
@@ -76,6 +79,51 @@ pub struct FoundFiles {
     pub unnamed: usize,
 }
 
+impl FoundFiles {
+    /// Finds out where Windows has noted that the files come from: 3 is the
+    /// internet, 0 nowhere. It warns before opening such a file, and Office
+    /// opens it protected.
+    pub fn note_zones(&mut self) {
+        for file in self.files.iter_mut().filter(|file| !file.dir) {
+            file.zone = zone_of(&file.source);
+        }
+    }
+}
+
+/// The part of a file that holds its zone.
+fn zone_part(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(":Zone.Identifier");
+    name.into()
+}
+
+fn zone_of(file: &Path) -> u8 {
+    let mut text = Vec::new();
+    // Only Windows has such parts; elsewhere this is some other file.
+    let part = cfg!(windows).then(|| File::open(zone_part(file)).ok());
+    let Some(part) = part.flatten() else {
+        return 0;
+    };
+    let _ = part.take(4_096).read_to_end(&mut text);
+    let text = String::from_utf8_lossy(&text).to_ascii_lowercase();
+    let mut settings = text.lines().filter_map(|line| line.split_once('='));
+    let zone = settings.find(|(name, _)| name.trim() == "zoneid");
+    let zone = zone.and_then(|(_, zone)| zone.trim().parse().ok());
+    zone.filter(|zone| (1..=4).contains(zone)).unwrap_or(0)
+}
+
+/// Notes for Windows that `file` comes from `zone`. Not every disk can hold
+/// that. Where exactly it was downloaded is not told to other PCs.
+pub fn mark_zone(file: &Path, zone: u8) -> io::Result<()> {
+    if !cfg!(windows) || zone == 0 {
+        return Ok(());
+    }
+    fs::write(
+        zone_part(file),
+        format!("[ZoneTransfer]\r\nZoneId={zone}\r\n"),
+    )
+}
+
 /// Why looking for the files of a copy ended early.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum FindFilesError {
@@ -92,6 +140,30 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn zones_are_read_and_noted() {
+        let file = std::env::temp_dir().join(format!("yoink-zone-{}", std::process::id()));
+        fs::write(&file, "x").unwrap();
+        let zone = || zone_of(&file);
+        assert_eq!(zone(), 0);
+        mark_zone(&file, 0).unwrap();
+        assert!(!zone_part(&file).exists());
+        mark_zone(&file, 3).unwrap();
+        assert_eq!(zone(), 3);
+        for (text, is) in [
+            ("[ZoneTransfer]\nHostUrl=https://a.example/\nzoneid = 4", 4),
+            ("[ZoneTransfer]\nHostUrl=https://a.example/\nZoneId=3 ", 3),
+            ("ZoneId=0", 0),
+            ("ZoneId=77", 0),
+            ("", 0),
+        ] {
+            fs::write(zone_part(&file), text).unwrap();
+            assert_eq!(zone(), is, "{text}");
+        }
+        fs::remove_file(&file).unwrap();
+    }
 
     #[test]
     fn dates_survive_the_way_there_and_back() {

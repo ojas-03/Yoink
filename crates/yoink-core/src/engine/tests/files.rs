@@ -67,6 +67,9 @@ fn visit(a: &Device, b: &Device) {
     let_it_settle();
 }
 
+/// As Windows ends the lines of its own notes.
+const LINE_END: &str = "\r\n";
+
 /// Waits for files on `device`'s clipboard.
 fn files_on(device: &Device) -> ClipboardFiles {
     wait_for(|| device.input().clipboard.paste_files())
@@ -163,6 +166,13 @@ fn size_of_folder(folder: &Path) -> u64 {
 fn a_small_copy_becomes_real_files() {
     let (a, b) = input_room();
     let copied = Copied::small("files-small");
+    let zone = |file: &Path| format!("{}:Zone.Identifier", file.display());
+    let file = Path::new("trip").join("a.bin");
+    if cfg!(windows) {
+        let from = "HostUrl=https://a.example/secret";
+        let text = format!("[ZoneTransfer]@ZoneId=3@{from}@").replace('@', LINE_END);
+        fs::write(zone(&copied.dir.0.join(&file)), text).unwrap();
+    }
     copied.copy_on(&a);
     let own = Copied::new("files-own", &[("mine.txt", 7)]);
     own.copy_on(&b);
@@ -176,9 +186,15 @@ fn a_small_copy_becomes_real_files() {
     );
     // They look like the ones that were copied.
     let date = |path: &Path| fs::metadata(path).unwrap().modified().unwrap();
-    let file = Path::new("trip").join("a.bin");
     let there = paths[0].parent().unwrap();
     assert_eq!(date(&there.join(&file)), date(&copied.dir.0.join(&file)));
+    // Windows still warns before opening what comes from the internet, and
+    // only that. Where exactly it is from stays at home.
+    if cfg!(windows) {
+        let text = "[ZoneTransfer]@ZoneId=3@".replace('@', LINE_END);
+        assert_eq!(fs::read_to_string(zone(&there.join(&file))).unwrap(), text);
+        assert!(!Path::new(&zone(&there.join("n.txt"))).exists());
+    }
 
     // They were the visitor's; `b`'s user has their own.
     go_home(&a, &b);
