@@ -61,6 +61,8 @@ const CODE_DIGITS: usize = 6;
 const SNACKBAR_TIME: Duration = Duration::from_secs(7);
 /// The window's size to start with, unless the screen is smaller.
 const WINDOW_SIZE: (f32, f32) = (1120.0, 720.0);
+/// It cannot be made smaller than this: the text would break after each letter.
+const SMALLEST_WINDOW: (f32, f32) = (800.0, 480.0);
 /// Longest hotkey field input; `ctrl+alt+shift+win+scrolllock` fits.
 const MAX_HOTKEY_CHARS: usize = 40;
 
@@ -85,11 +87,13 @@ pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow:
             fit(WINDOW_SIZE.0, screen.map(|s| s.width)),
             fit(WINDOW_SIZE.1, screen.map(|s| s.height)),
         );
+        let smallest = size(px(SMALLEST_WINDOW.0), px(SMALLEST_WINDOW.1)).min(&window_size);
         let bounds = Bounds::centered(None, window_size, cx);
         let view_title = title.clone();
         let window_task = cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                window_min_size: Some(smallest),
                 titlebar: Some(TitlebarOptions {
                     title: Some(title.clone().into()),
                     ..Default::default()

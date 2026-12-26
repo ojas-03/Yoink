@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, h};
 use yoink_platform::Hitch;
 
+use super::asked::is_asked;
 use super::{frame, is_minimized};
 
 /// Browsers, and the many programs that are one inside: they stop drawing when
@@ -29,7 +30,7 @@ pub fn hitch(hwnd: HWND) -> Option<Hitch> {
         Some(GetLastActivePopup(hwnd)).filter(|dialog| waits && *dialog != hwnd)
     };
     if let Some(dialog) = dialog.and_then(frame) {
-        let whole = holds_dialogs() && lies_in(&dialog, &seen);
+        let whole = holds_dialogs() && !is_asked(hwnd) && lies_in(&dialog, &seen);
         return (!whole).then_some(Hitch::Dialog);
     }
     (is_browser(&class(hwnd)) && is_covered(hwnd, seen)).then_some(Hitch::Covered)
