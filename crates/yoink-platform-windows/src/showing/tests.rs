@@ -24,8 +24,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
     WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SIZING, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    WMSZ_BOTTOMRIGHT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, w};
 use yoink_layout::PxPoint;
@@ -335,8 +335,38 @@ fn a_minimised_window_says_so() {
         // SAFETY: as above.
         let _ = unsafe { ShowWindow(window.hwnd(), SW_SHOWNOACTIVATE) };
         window.show(80);
-        wait_for(view, &mut picture, 80);
-        assert_eq!((picture.width(), picture.height()), size(window));
+        // Nobody wants to see how small it was in the taskbar.
+        while shade(&picture) != 80 {
+            if view.next(&mut picture).unwrap() == Look::New {
+                assert_eq!((picture.width(), picture.height()), size(window));
+            }
+            assert!(start.elapsed() < Duration::from_secs(4), "not back");
+        }
+    });
+}
+
+/// The same for one that comes back again and again.
+#[test]
+#[ignore = "opens windows"]
+fn a_window_from_the_taskbar_is_never_tiny() {
+    each(|window, view| {
+        let full = size(window);
+        let mut picture = blank();
+        for round in 1..=12u8 {
+            // SAFETY: our own window.
+            let _ = unsafe { ShowWindow(window.hwnd(), SW_SHOWMINNOACTIVE) };
+            std::thread::sleep(Duration::from_millis(u64::from(round) * 13));
+            // SAFETY: as above.
+            let _ = unsafe { ShowWindow(window.hwnd(), SW_SHOWNOACTIVATE) };
+            window.show(round * 20);
+            let start = Instant::now();
+            while shade(&picture) != round * 20 {
+                if view.next(&mut picture).unwrap() == Look::New {
+                    assert_eq!((picture.width(), picture.height()), full);
+                }
+                assert!(start.elapsed() < Duration::from_secs(2), "not back");
+            }
+        }
     });
 }
 
@@ -648,6 +678,49 @@ fn sending_it_back_is_told() {
         }
         // Nobody minds a picture that comes late.
         seen.shown.paint(&picture, &all_of(&picture));
+    }
+}
+
+/// A picture as small as a minimised window, or larger than the screen, only
+/// counts while it is there. After it the window is again where and as large as
+/// its user wants it.
+#[test]
+#[ignore = "opens windows"]
+fn it_finds_back_to_its_place() {
+    let seen = Seen::new("Place");
+    let usual = fields(640, 400, 0);
+    let show = |picture: &Picture| seen.shown.paint(picture, &all_of(picture));
+    show(&usual);
+    let hwnd = seen.wait();
+    let at = || {
+        let at = seen.picture(hwnd);
+        (at.left, at.top, at.right - at.left, at.bottom - at.top)
+    };
+    wait_fields(|| seen.picture(hwnd), &usual);
+    for wide in [640, 320] {
+        if wide != at().2 {
+            // The user drags its corner, and Windows asks what may be.
+            let mut all = RECT::default();
+            // SAFETY: our own window, and a live rectangle.
+            unsafe {
+                GetWindowRect(hwnd, &mut all).unwrap();
+                all.right -= 320;
+                let (edge, to) = (WPARAM(WMSZ_BOTTOMRIGHT as usize), &raw mut all);
+                SendMessageW(hwnd, WM_SIZING, Some(edge), Some(LPARAM(to as isize)));
+                let (w, h) = (all.right - all.left, all.bottom - all.top);
+                SetWindowPos(hwnd, None, all.left, all.top, w, h, SWP_NOACTIVATE).unwrap();
+            }
+        }
+        let before = at();
+        assert_eq!((before.2, before.3), (wide, wide * 400 / 640));
+        for (w, h) in [(160, 28), (4_000, 2_500), (144, 20)] {
+            let other = fields(w, h, 20);
+            show(&other);
+            wait_fields(|| seen.picture(hwnd), &other);
+            show(&usual);
+            wait_fields(|| seen.picture(hwnd), &usual);
+            soon("as before", || at() == before);
+        }
     }
 }
 
