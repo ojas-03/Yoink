@@ -31,7 +31,8 @@ use yoink_net::pairing::{
 };
 use yoink_platform::clipboard::ClipboardChange;
 use yoink_platform::{
-    CaptureEvent, Clock, Displays, DisplaysError, InputEvent, InputHeartbeat, SessionEvent,
+    CaptureEvent, Clock, Displays, DisplaysError, DragEvent, InputEvent, InputHeartbeat,
+    SessionEvent,
 };
 use yoink_proto::{
     Capabilities, CertFingerprint, ClipboardMessage, ControlMessage, DeviceId, Hello, InputMessage,
@@ -315,6 +316,8 @@ pub(super) enum NetEvent {
     /// A lock/unlock, suspend/resume or console/remote session change
     /// (phase-3 §1.14): every one ends input sessions fail-open.
     SystemEvent(SessionEvent),
+    /// Something about files dragged on this PC.
+    Drag(DragEvent),
     /// A local monitor enumeration finished: once at startup, then after
     /// each debounced change notification from the platform watcher.
     LocalDisplays(Result<Vec<yoink_layout::Monitor>, DisplaysError>),
@@ -765,6 +768,19 @@ pub(super) async fn forward_session_events(
     }
 }
 
+/// Reports what Windows hears of drags as [`NetEvent::Drag`]. Ends when the
+/// platform's sender goes away.
+pub(super) async fn forward_drags(
+    events: async_channel::Receiver<DragEvent>,
+    net: mpsc::Sender<NetEvent>,
+) {
+    while let Ok(event) = events.recv().await {
+        if net.send(NetEvent::Drag(event)).await.is_err() {
+            return;
+        }
+    }
+}
+
 /// Controller side of an input session (phase-3 §1.7): opens the input
 /// channel on `conn` — a second bidirectional stream on the canonical
 /// connection — then runs it like [`control_session`]. `session` is the
@@ -1037,6 +1053,8 @@ pub(super) fn msg_session(msg: &InputMessage) -> Option<u32> {
         | InputMessage::Ping { session, .. }
         | InputMessage::Pong { session, .. }
         | InputMessage::Floor { session, .. }
+        | InputMessage::Grab { session, .. }
+        | InputMessage::Carry { session, .. }
         | InputMessage::Fault { session, .. } => Some(session),
         InputMessage::Hello(_) | InputMessage::HelloReject { .. } => None,
     }

@@ -14,9 +14,9 @@ pub enum DragEvent {
     /// The files and folders that were dragged when [`FileDrags::take`]
     /// ended it; none when it was something else.
     Taken(Vec<PathBuf>),
-    /// The drag from [`FileDrags::carry`] with this number starts with the
-    /// next press of the left button where it was to begin.
-    Ready(u64),
+    /// The drag from [`FileDrags::carry`] with this number has begun. Yoink
+    /// holds the left button down for it.
+    Begun(u64),
 }
 
 impl fmt::Debug for DragEvent {
@@ -24,7 +24,7 @@ impl fmt::Debug for DragEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Taken(files) => write!(f, "Taken(<{} paths>)", files.len()),
-            Self::Ready(number) => f.debug_tuple("Ready").field(number).finish(),
+            Self::Begun(number) => f.debug_tuple("Begun").field(number).finish(),
         }
     }
 }
@@ -41,17 +41,18 @@ pub trait FileDrags: Send {
     /// not be released.
     fn take(&self, at: PxPoint) -> bool;
 
-    /// Lets a drag of `files` begin at `at`: with a press of the left button
-    /// there, once [`DragEvent::Ready`] has come. Wherever the button is
-    /// released, a copy is dropped.
-    fn carry(&self, number: u64, files: ClipboardFiles, at: PxPoint);
+    /// Lets a drag of `files` begin under the cursor, wherever that is, with a
+    /// press of the left button. [`DragEvent::Begun`] follows; from then on it
+    /// takes a release of that button to end it. Where that happens, a copy is
+    /// dropped.
+    fn carry(&self, number: u64, files: ClipboardFiles);
 
     /// The files of that drag are on this PC now. Programs that only take
     /// such ones can have them from here on.
     fn fetched(&self, number: u64, files: Vec<PathBuf>);
 
     /// Ends what is being carried here. From now on a release of the button
-    /// drops nothing.
+    /// drops nothing, and a drag that was only about to begin does not.
     fn cancel(&self);
 
     /// One queue for all of it: use a single consumer.

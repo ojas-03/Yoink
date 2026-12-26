@@ -277,11 +277,10 @@ fn wait(mut done: impl FnMut() -> bool) {
 }
 
 /// A drag of `files` begins at the mouse.
-fn begin(drags: &WinFileDrags, mouse: &mut Mouse, files: ClipboardFiles) {
-    drags.carry(7, files, mouse.1);
-    let ready = drags.events().recv_blocking().unwrap();
-    assert_eq!(ready, DragEvent::Ready(7));
-    mouse.button(true);
+fn begin(drags: &WinFileDrags, files: ClipboardFiles) {
+    drags.carry(7, files);
+    let begun = drags.events().recv_blocking().unwrap();
+    assert_eq!(begun, DragEvent::Begun(7));
     wait(|| drags.dragging());
 }
 
@@ -309,7 +308,7 @@ fn files_are_taken_and_stay() {
             true => ClipboardFiles::Here(dragged.to_vec()),
             false => away(),
         };
-        begin(&other, &mut mouse, what);
+        begin(&other, what);
         // Over a program that would take them.
         mouse.to(AT.0 + 100, AT.1 + 150);
         assert!(drags.take(mouse.1));
@@ -351,7 +350,7 @@ fn carried_files_are_dropped() {
         // SAFETY: no preconditions.
         let front = || unsafe { GetForegroundWindow() }.0 as isize;
         assert_eq!(front(), program.hwnd);
-        begin(&drags, &mut mouse, away());
+        begin(&drags, away());
         assert_eq!(front(), program.hwnd, "the program in front stays there");
         // They arrive while the drag is under way.
         let fetched = round % 2 == 1;
@@ -374,13 +373,44 @@ fn carried_files_are_dropped() {
     }
     // Let go in the same moment as it begins.
     mouse.to(AT.0 + 150, AT.1 + 150);
-    drags.carry(8, away(), mouse.1);
-    assert_eq!(drags.events().recv_blocking().unwrap(), DragEvent::Ready(8));
-    mouse.button(true);
+    drags.carry(8, away());
+    assert_eq!(drags.events().recv_blocking().unwrap(), DragEvent::Begun(8));
     mouse.button(false);
     let got = program.got.recv_timeout(Duration::from_secs(1));
     assert!(got.is_err() || got.unwrap() == hello);
     wait(|| !drags.dragging());
+}
+
+/// The hand does not hold still for Yoink.
+#[test]
+#[ignore = "moves the real mouse"]
+fn a_drag_begins_under_a_moving_hand() {
+    let (mut mouse, drags) = (Mouse::new(), WinFileDrags::new().unwrap());
+    let program = Program::new();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    for round in 0..30 {
+        mouse.to(200, 200 + round);
+        let done = Arc::clone(&stop);
+        done.store(false, std::sync::atomic::Ordering::SeqCst);
+        let hand = std::thread::spawn(move || {
+            let mut mouse = Mouse::new();
+            while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                for dx in [25; 16].into_iter().chain([-25; 16]) {
+                    let step = InputEvent::MouseDelta { dx, dy: 0 };
+                    mouse.0.inject(&step).unwrap();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        begin(&drags, away());
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        hand.join().unwrap();
+        mouse.to(AT.0 + 150, AT.1 + 150);
+        mouse.button(false);
+        let got = program.got.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(got, Got::Contents(b"hello".to_vec()));
+    }
 }
 
 #[test]
@@ -390,22 +420,21 @@ fn a_cancelled_drag_drops_nothing() {
     let program = Program::new();
     for _ in 0..5 {
         mouse.to(200, 200);
-        begin(&drags, &mut mouse, away());
+        begin(&drags, away());
         mouse.to(AT.0 + 150, AT.1 + 150);
         drags.cancel();
         mouse.button(false);
         wait(|| !drags.dragging());
     }
-    // Before it has even begun: the press is for nobody then.
-    mouse.to(200, 200);
-    drags.carry(9, away(), mouse.1);
-    assert_eq!(drags.events().recv_blocking().unwrap(), DragEvent::Ready(9));
-    drags.cancel();
-    std::thread::sleep(Duration::from_millis(100));
-    mouse.button(true);
-    std::thread::sleep(Duration::from_millis(100));
-    assert!(!drags.dragging());
-    mouse.button(false);
+    // At its very start, whoever is quicker.
+    for _ in 0..10 {
+        mouse.to(200, 200);
+        drags.carry(9, away());
+        drags.cancel();
+        mouse.to(AT.0 + 150, AT.1 + 150);
+        mouse.button(false);
+        wait(|| !drags.dragging());
+    }
     std::thread::sleep(Duration::from_millis(600));
     assert!(program.got.try_recv().is_err());
 }
@@ -419,9 +448,8 @@ fn dropped_where_they_came_from_nothing_is_copied() {
     for (origin, dropped) in [(program.thread, false), (1, true)] {
         mouse.to(200, 200);
         let files = ClipboardFiles::Here(vec![a_file()]);
-        let _carried = Carried::start(1, files, mouse.1, Some(origin), tx.clone());
-        assert_eq!(events.recv_blocking().unwrap(), DragEvent::Ready(1));
-        mouse.button(true);
+        let _carried = Carried::start(1, files, Some(origin), tx.clone());
+        assert_eq!(events.recv_blocking().unwrap(), DragEvent::Begun(1));
         wait(|| dragging_thread().is_some());
         mouse.to(AT.0 + 150, AT.1 + 150);
         mouse.button(false);

@@ -358,10 +358,10 @@ impl InputInjector for FakeInputInjector {
         lock(&self.state).held.clone()
     }
 
-    fn leave_to_user(&mut self, button: MouseButton) {
+    fn adopt(&mut self, button: MouseButton) {
         let mut state = lock(&self.state);
-        state.held.buttons.remove(&button);
-        state.button_pos.remove(&button);
+        state.held.buttons.insert(button);
+        state.button_pos.insert(button, PxPoint::default());
     }
 }
 

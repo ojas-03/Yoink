@@ -1,8 +1,8 @@
 //! [`FileDrags`] for Windows (phase-5b plan T2, ADR 0020).
 //!
-//! Each half is a window under the cursor that nobody sees, there for a
-//! moment only: one catches the release that ends a drag on this PC, the other
-//! the press that lets one go on here.
+//! Each half is a window that nobody sees, all over the desktop for a moment
+//! only: one catches the release that ends a drag on this PC, the other the
+//! press that lets one go on here.
 
 mod carry;
 mod catch;
@@ -12,12 +12,13 @@ mod tests;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND};
+use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, FindWindowExW, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
-    HWND_MESSAGE, HWND_TOPMOST, LWA_ALPHA, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetLayeredWindowAttributes, SetWindowPos, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    CreateWindowExW, FindWindowExW, GUITHREADINFO, GetGUIThreadInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, RegisterClassW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetPropW, SetWindowPos, WNDCLASSW, WNDPROC, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
@@ -77,18 +78,13 @@ impl FileDrags for WinFileDrags {
         dragging_thread().is_some_and(|thread| self.catcher.take(at, thread))
     }
 
-    fn carry(&self, number: u64, files: ClipboardFiles, at: PxPoint) {
+    fn carry(&self, number: u64, files: ClipboardFiles) {
         let origin = lock(&self.origin);
         let origin = origin.as_ref().filter(
             |origin| matches!(&files, ClipboardFiles::Here(paths) if *paths == origin.files),
         );
-        let carried = Carried::start(
-            number,
-            files,
-            at,
-            origin.map(|origin| origin.thread),
-            self.tx.clone(),
-        );
+        let origin = origin.map(|origin| origin.thread);
+        let carried = Carried::start(number, files, origin, self.tx.clone());
         if let Some(last) = lock(&self.carried).replace(carried) {
             last.cancel();
         }
@@ -150,7 +146,7 @@ fn dragging_thread() -> Option<u32> {
     None
 }
 
-/// A hidden window of the calling thread, topmost and as good as invisible,
+/// A hidden window of the calling thread that nobody ever sees, topmost, and
 /// that never takes the focus.
 fn unseen_window(class: PCWSTR, wndproc: WNDPROC) -> Result<HWND> {
     // SAFETY: the class is complete and its name static; the window belongs to
@@ -166,22 +162,32 @@ fn unseen_window(class: PCWSTR, wndproc: WNDPROC) -> Result<HWND> {
         if RegisterClassW(&about) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(Error::from_thread());
         }
-        let style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        // With nothing to draw on, however large, it costs nothing to show.
+        let style = WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let module = Some(module.into());
         let title = PCWSTR::null();
         let hwnd = CreateWindowExW(
             style, class, title, WS_POPUP, 0, 0, 0, 0, None, None, module, None,
         )?;
-        // Fully transparent, the mouse would go through it.
-        SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA)?;
+        // It covers the whole screen for a moment. The taskbar need not make
+        // way for it.
+        SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(1 as _)))?;
         Ok(hwnd)
     }
 }
 
-/// Shows such a window around `at`, `reach` pixels to each side.
-fn show_around(hwnd: HWND, at: PxPoint, reach: i32) -> Result<()> {
+/// Shows such a window all over the desktop. The hand goes on moving, so
+/// there is no telling where the cursor is by the time the button counts.
+fn show_everywhere(hwnd: HWND) -> Result<()> {
+    // SAFETY: plain getters.
+    let metric = |index| unsafe { GetSystemMetrics(index) };
+    let (x, y) = (metric(SM_XVIRTUALSCREEN), metric(SM_YVIRTUALSCREEN));
+    let (w, h) = (metric(SM_CXVIRTUALSCREEN), metric(SM_CYVIRTUALSCREEN));
+    show(hwnd, x, y, w, h)
+}
+
+fn show(hwnd: HWND, x: i32, y: i32, w: i32, h: i32) -> Result<()> {
     let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
-    let (x, y) = (at.x.saturating_sub(reach), at.y.saturating_sub(reach));
     // SAFETY: a window of the calling thread.
-    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 2 * reach, 2 * reach, flags) }
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, flags) }
 }

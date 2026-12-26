@@ -14,8 +14,6 @@ pub struct CarriedHere {
     pub number: u64,
     /// The files as they were at its start.
     pub files: ClipboardFiles,
-    /// Where it was to begin.
-    pub at: PxPoint,
     /// The same files on this PC, once they are.
     pub fetched: Option<Vec<PathBuf>>,
 }
@@ -112,14 +110,13 @@ impl FileDrags for FakeDrags {
         true
     }
 
-    fn carry(&self, number: u64, files: ClipboardFiles, at: PxPoint) {
+    fn carry(&self, number: u64, files: ClipboardFiles) {
         self.state().carried = Some(CarriedHere {
             number,
             files,
-            at,
             fetched: None,
         });
-        let _ = self.tx.try_send(DragEvent::Ready(number));
+        let _ = self.tx.try_send(DragEvent::Begun(number));
     }
 
     fn fetched(&self, number: u64, files: Vec<PathBuf>) {

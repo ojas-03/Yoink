@@ -159,6 +159,11 @@ impl EdgeTrigger {
         }
     }
 
+    /// Whether a mouse button is held.
+    pub fn is_held(&self) -> bool {
+        self.held != 0
+    }
+
     /// Forgets the push under way (the room or the session context
     /// changed). Held buttons keep tracking the capture.
     pub fn reset(&mut self) {
@@ -317,7 +322,7 @@ impl EdgeTrigger {
             return "a fullscreen app is in front";
         }
         if self.held != 0 {
-            return "a mouse button is held";
+            return "a mouse button is held and nothing is dragged with it";
         }
         let arrived = |a: Arrival| a.device == from && a.link == crossing.link;
         if self.arrival.is_some_and(arrived) {

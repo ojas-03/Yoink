@@ -102,6 +102,28 @@ pub enum FaultKind {
     InjectionBlocked,
 }
 
+/// What a cursor takes along from the PC it leaves, or brings to the one it
+/// has entered (minor 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Carried {
+    /// Nothing. To a controller: the button is held for something else, so
+    /// the cursor had better stay.
+    Nothing,
+    /// Something that is not a list of files.
+    Other,
+    /// Files that are not shared with the receiver.
+    Refused,
+    /// Files.
+    Files {
+        /// Under this id they can be had over a file-transfer channel.
+        copy: u64,
+        /// How many there are.
+        files: u32,
+        /// Their size together.
+        bytes: u64,
+    },
+}
+
 /// Messages on the input channel's ordered stream, `yoink/1` only.
 /// `Debug` redacts keycodes and the held-modifier set (I6 — a key
 /// identity is keystroke content).
@@ -221,6 +243,26 @@ pub enum InputMessage {
         /// The floor-holding controller; `None` = the target's local user.
         holder: Option<DeviceId>,
     },
+    /// The controller's cursor is about to leave over an edge with a button
+    /// held (minor 7): whatever is dragged with it ends there, and `Carry`
+    /// says what it was.
+    Grab {
+        /// The session the cursor belongs to.
+        session: u32,
+        /// Cursor x at the edge, target-space physical pixels.
+        x: i32,
+        /// Cursor y there.
+        y: i32,
+    },
+    /// What the cursor carries (minor 7): from the PC it leaves, in answer to
+    /// `Grab`, and to the one it has entered. Later on `Nothing` says that it
+    /// does no longer.
+    Carry {
+        /// The session the cursor belongs to.
+        session: u32,
+        /// What there is.
+        what: Carried,
+    },
 }
 
 impl InputMessage {
@@ -254,7 +296,9 @@ impl InputMessage {
             | Self::Ping { .. }
             | Self::Pong { .. }
             | Self::Fault { .. }
-            | Self::Floor { .. } => Ok(()),
+            | Self::Floor { .. }
+            | Self::Grab { .. }
+            | Self::Carry { .. } => Ok(()),
         }
     }
 
@@ -371,6 +415,17 @@ impl fmt::Debug for InputMessage {
                 .field("session", session)
                 .field("active", active)
                 .field("holder", holder)
+                .finish(),
+            Self::Grab { session, x, y } => f
+                .debug_struct("Grab")
+                .field("session", session)
+                .field("x", x)
+                .field("y", y)
+                .finish(),
+            Self::Carry { session, what } => f
+                .debug_struct("Carry")
+                .field("session", session)
+                .field("what", what)
                 .finish(),
         }
     }
@@ -611,6 +666,23 @@ mod tests {
                 session: 3,
                 active: false,
                 holder: None,
+            },
+            InputMessage::Grab {
+                session: 3,
+                x: 1920,
+                y: -7,
+            },
+            InputMessage::Carry {
+                session: 3,
+                what: Carried::Files {
+                    copy: u64::MAX,
+                    files: 3,
+                    bytes: 12 << 20,
+                },
+            },
+            InputMessage::Carry {
+                session: 3,
+                what: Carried::Nothing,
             },
             InputMessage::Pong {
                 session: 2,

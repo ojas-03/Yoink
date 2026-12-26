@@ -12,14 +12,14 @@ use crate::files::TransferEnd;
 const LARGE: u64 = 70 << 20;
 
 /// A folder of files to copy, removed afterwards.
-struct Copied {
-    dir: TestDir,
+pub(super) struct Copied {
+    pub(super) dir: TestDir,
     /// What a paste must give: paths below the target, and contents.
-    contents: Vec<(String, Vec<u8>)>,
+    pub(super) contents: Vec<(String, Vec<u8>)>,
 }
 
 impl Copied {
-    fn new(label: &str, files: &[(&str, usize)]) -> Self {
+    pub(super) fn new(label: &str, files: &[(&str, usize)]) -> Self {
         let dir = TestDir::new(label);
         let mut contents = Vec::new();
         for (n, (path, size)) in files.iter().enumerate() {
@@ -34,7 +34,7 @@ impl Copied {
     }
 
     /// A small tree and a file beside it.
-    fn small(label: &str) -> Self {
+    pub(super) fn small(label: &str) -> Self {
         let files = [
             ("trip/a.bin", 300_000),
             ("trip/day 1/ü.txt", 5),
@@ -45,18 +45,23 @@ impl Copied {
     }
 
     /// Adds a file of [`LARGE`] zeros.
-    fn with_large(self) -> Self {
+    pub(super) fn with_large(self) -> Self {
         let file = fs::File::create(self.dir.0.join("large.bin")).unwrap();
         file.set_len(LARGE).unwrap();
         self
     }
 
-    /// The user of `device` copies all of it in File Explorer.
-    fn copy_on(&self, device: &Device) {
+    /// What is at the top of it.
+    pub(super) fn paths(&self) -> Vec<std::path::PathBuf> {
         let found = fs::read_dir(&self.dir.0).unwrap();
         let mut paths: Vec<_> = found.map(|entry| entry.unwrap().path()).collect();
         paths.sort();
-        device.input().clipboard.copy_files(paths);
+        paths
+    }
+
+    /// The user of `device` copies all of it in File Explorer.
+    fn copy_on(&self, device: &Device) {
+        device.input().clipboard.copy_files(self.paths());
     }
 }
 
@@ -84,7 +89,7 @@ fn files_here(device: &Device) -> Vec<std::path::PathBuf> {
 }
 
 /// What a program that pastes `files` gets, without contents over 1 MB.
-fn paste(files: &ClipboardFiles) -> Result<Vec<(String, Vec<u8>)>, VirtualReadError> {
+pub(super) fn paste(files: &ClipboardFiles) -> Result<Vec<(String, Vec<u8>)>, VirtualReadError> {
     let mut got = Vec::new();
     match files {
         ClipboardFiles::Here(paths) | ClipboardFiles::Fetched(paths) => {
@@ -141,7 +146,7 @@ fn transfers(device: &Device) -> Vec<TransferInfo> {
 
 /// Waits until `device` shows a transfer that ended like this.
 #[track_caller]
-fn wait_ended(device: &Device, how: TransferEnd) -> TransferInfo {
+pub(super) fn wait_ended(device: &Device, how: TransferEnd) -> TransferInfo {
     wait_for(|| {
         let mut transfers = transfers(device).into_iter();
         transfers.find(|t| t.state == TransferState::Ended(how))
@@ -677,7 +682,7 @@ fn a_paste_nobody_reads_is_given_up() {
 /// Lets time pass on the clocks of `devices` until `done`. Not much faster
 /// than it is: what happens in between needs the network.
 #[track_caller]
-fn pass_time(devices: &[&Device], mut done: impl FnMut() -> bool) {
+pub(super) fn pass_time(devices: &[&Device], mut done: impl FnMut() -> bool) {
     let start = std::time::Instant::now();
     while !done() {
         assert!(

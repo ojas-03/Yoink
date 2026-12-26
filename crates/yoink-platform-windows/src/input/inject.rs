@@ -395,6 +395,11 @@ fn send_all(outs: &[Out]) -> Result<(), InputError> {
     send_result(sent, outs.len(), code)
 }
 
+/// Presses or releases the left button wherever the cursor is.
+pub(crate) fn left_button(down: bool) -> Result<(), InputError> {
+    send_all(&[button_out(MouseButton::Left, down)])
+}
+
 /// The real cursor position in virtual-desktop pixels — the ground
 /// truth for whether an injected move actually landed (§1.5). A
 /// failure reads as `(0, 0)`, which only ever costs one eaten-move
@@ -778,8 +783,8 @@ impl InputInjector for WinInputInjector {
         }
     }
 
-    fn leave_to_user(&mut self, button: MouseButton) {
-        self.held_buttons.remove(&button);
+    fn adopt(&mut self, button: MouseButton) {
+        self.held_buttons.insert(button);
     }
 }
 

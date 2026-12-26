@@ -564,9 +564,9 @@ pub trait InputInjector: Send {
     /// [`InputInjector::release_all`].
     fn held(&self) -> HeldState;
 
-    /// This button is held by the user's own hand from now on: it is not for
-    /// [`InputInjector::release_all`] to release.
-    fn leave_to_user(&mut self, button: MouseButton);
+    /// Another part of Yoink has pressed this button. It is held like any
+    /// other from now on, for [`InputInjector::release_all`] too.
+    fn adopt(&mut self, button: MouseButton);
 }
 
 /// Hides and parks the local cursor and restores it at a point (spec

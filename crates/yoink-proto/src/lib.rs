@@ -37,7 +37,7 @@ pub use frame::{
 };
 pub use ids::{Capabilities, CertFingerprint, DeviceId, ProtocolVersion, RoomId};
 pub use input_wire::{
-    BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2, DATAGRAM_TAG_MOTION,
+    BUTTON_LEFT, BUTTON_MIDDLE, BUTTON_RIGHT, BUTTON_X1, BUTTON_X2, Carried, DATAGRAM_TAG_MOTION,
     EnterAnswer, FaultKind, InputMessage, MOD_LALT, MOD_LCTRL, MOD_LSHIFT, MOD_LWIN, MOD_RALT,
     MOD_RCTRL, MOD_RSHIFT, MOD_RWIN, MotionDatagram, Refusal, decode_input_frame,
     decode_input_payload, decode_motion, encode_input, encode_motion,
