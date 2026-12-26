@@ -42,6 +42,8 @@ pub struct Face<'a> {
     /// The PC the window is from.
     pub from: &'a str,
     pub title: &'a str,
+    /// Said at the end of the bar: why it cannot be used.
+    pub note: Option<&'a str>,
     /// Instead of a picture.
     pub message: Option<String>,
     pub active: bool,
@@ -171,6 +173,12 @@ fn draw(dc: HDC, face: &Face<'_>) {
         rest.left += text_width(dc, face.from) + scaled(8, dpi);
     });
     with_font(dc, px, false, || {
+        if let Some(note) = face.note {
+            let wide = text_width(dc, note);
+            let left = (rest.right - wide).max(rest.left);
+            write(dc, note, RECT { left, ..rest }, ACCENT, line);
+            rest.right = left - scaled(12, dpi);
+        }
         if rest.left < rest.right {
             write(
                 dc,

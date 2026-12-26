@@ -592,6 +592,12 @@ impl ControlMachine {
         self.controlled.keys().copied().collect()
     }
 
+    /// When a visitor did something here last; `None` without any.
+    pub fn last_visit_ms(&self) -> Option<u64> {
+        let legs = self.controlled.values();
+        legs.map(|leg| leg.last_active_ms).max()
+    }
+
     /// Who holds the floor while in-legs live (ADR 0011): the local
     /// user (`None`) or one session's device. `None`-equivalent with no
     /// in-legs — `Local` reads as the resting state.
@@ -2492,7 +2498,7 @@ fn mod_bit(key: &HeldKey) -> Option<u8> {
 }
 
 /// A [`MouseButton`]'s wire code (`BUTTON_*` order, §1.1).
-fn button_code(button: MouseButton) -> u8 {
+pub(crate) fn button_code(button: MouseButton) -> u8 {
     match button {
         MouseButton::Left => BUTTON_LEFT,
         MouseButton::Right => BUTTON_RIGHT,
@@ -2504,7 +2510,7 @@ fn button_code(button: MouseButton) -> u8 {
 
 /// The [`MouseButton`] a wire `button` code names; unknown codes are a
 /// drop, not a crash.
-fn button_from_code(code: u8) -> Option<MouseButton> {
+pub(crate) fn button_from_code(code: u8) -> Option<MouseButton> {
     match code {
         BUTTON_LEFT => Some(MouseButton::Left),
         BUTTON_RIGHT => Some(MouseButton::Right),

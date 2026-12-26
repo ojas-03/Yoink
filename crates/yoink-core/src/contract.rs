@@ -513,6 +513,9 @@ pub enum Command {
         /// The peer that never hears us again.
         to: DeviceId,
     },
+    /// Test builds only: the engine does nothing at all for this long.
+    #[cfg(any(test, feature = "test-hooks"))]
+    Hang(Duration),
     /// Test builds only: what this device advertises in the `Hello` of
     /// every later connection, so a test can stand in for an older build.
     #[cfg(any(test, feature = "test-hooks"))]

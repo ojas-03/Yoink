@@ -5,10 +5,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
+use yoink_layout::PxPoint;
 use yoink_media::{Picture, Tile};
 use yoink_platform::{
-    Look, PATIENCE, ShownEvent, ShownId, ShownState, ShownWindow, WindowCatalog, WindowGone,
-    WindowId, WindowInfo, WindowStage, WindowView,
+    CursorShape, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput, ShownState,
+    ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage,
+    WindowView,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -29,6 +31,12 @@ struct Desk {
     open: HashMap<WindowId, Window>,
     /// How many pictures were taken.
     taken: u64,
+    /// Which window is in front, and how often one was brought there.
+    front: Option<WindowId>,
+    raised: u32,
+    /// From now on none comes to the front.
+    stuck: bool,
+    cursor: Option<CursorShape>,
 }
 
 /// The windows of a made-up PC. `Arc`-shared, so a clone kept by the test
@@ -89,6 +97,22 @@ impl FakeWindows {
         self.change(|desk| desk.open.remove(&id));
     }
 
+    /// Something of another program is in front now, and stays there if it is
+    /// `stuck`.
+    pub fn cover(&self, stuck: bool) {
+        self.change(|desk| (desk.front, desk.stuck) = (None, stuck));
+    }
+
+    /// How often a window was brought to the front.
+    pub fn raised(&self) -> u32 {
+        lock(&self.0.0).raised
+    }
+
+    /// How the cursor looks from now on; `None` when it is hidden.
+    pub fn set_cursor(&self, shape: Option<CursorShape>) {
+        self.change(|desk| desk.cursor = shape);
+    }
+
     /// How many pictures were taken of all windows.
     pub fn taken(&self) -> u64 {
         lock(&self.0.0).taken
@@ -125,6 +149,44 @@ impl WindowCatalog for FakeWindows {
             seen: 0,
         }))
     }
+
+    /// Every window lies at [`FakeWindows::AT`].
+    fn frame(&self, id: WindowId) -> Option<WindowFrame> {
+        let desk = lock(&self.0.0);
+        let window = desk.open.get(&id).filter(|window| !window.minimized)?;
+        Some(WindowFrame {
+            corner: Self::AT,
+            width: window.picture.width() as i32,
+            height: window.picture.height() as i32,
+        })
+    }
+
+    fn mouse_reaches(&self, id: WindowId, _at: PxPoint) -> bool {
+        self.keys_reach(id)
+    }
+
+    fn keys_reach(&self, id: WindowId) -> bool {
+        lock(&self.0.0).front == Some(id)
+    }
+
+    fn bring_to_front(&self, id: WindowId) {
+        self.minimize(id, false);
+        self.change(|desk| {
+            desk.raised += 1;
+            if !desk.stuck {
+                desk.front = Some(id);
+            }
+        });
+    }
+
+    fn cursor(&self) -> Option<CursorShape> {
+        lock(&self.0.0).cursor
+    }
+}
+
+impl FakeWindows {
+    /// Where the upper left corner of every window is on the screen.
+    pub const AT: PxPoint = PxPoint { x: 400, y: 300 };
 }
 
 struct FakeView {
@@ -183,6 +245,10 @@ pub struct Shown {
     pub state: ShownState,
     /// How many pictures it was given.
     pub pictures: usize,
+    /// Whether it says that it can be used.
+    pub access: ShownAccess,
+    /// How the cursor looks over it.
+    pub cursor: CursorShape,
 }
 
 #[derive(Debug, Default)]
@@ -221,6 +287,11 @@ impl FakeStage {
         let _ = self.tx.try_send(ShownEvent::Closed(id));
     }
 
+    /// The user does something in one of them.
+    pub fn input(&self, id: ShownId, input: ShownInput) {
+        let _ = self.tx.try_send(ShownEvent::Input(id, input));
+    }
+
     /// While this is so, painting does not come to an end.
     pub fn set_busy(&self, busy: bool) {
         lock(&self.shows.0).busy = busy;
@@ -246,6 +317,8 @@ impl WindowStage for FakeStage {
             picture: None,
             state: ShownState::Live,
             pictures: 0,
+            access: ShownAccess::Free,
+            cursor: CursorShape::Arrow,
         });
         let shows = Arc::clone(&self.shows);
         Some(Arc::new(FakeShown { shows, id }))
@@ -305,6 +378,14 @@ impl ShownWindow for FakeShown {
 
     fn set_state(&self, state: ShownState) {
         self.change(|shown| shown.state = state);
+    }
+
+    fn set_access(&self, access: ShownAccess) {
+        self.change(|shown| shown.access = access);
+    }
+
+    fn set_cursor(&self, shape: CursorShape) {
+        self.change(|shown| shown.cursor = shape);
     }
 
     fn close(&self) {

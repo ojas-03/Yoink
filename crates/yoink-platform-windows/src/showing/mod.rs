@@ -7,10 +7,12 @@ mod catalog;
 mod look;
 mod pane;
 mod places;
+mod reach;
 mod stage;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod touch;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};

@@ -15,6 +15,7 @@ mod clipboard;
 mod drag;
 mod edges;
 mod files;
+mod hands;
 mod input;
 mod mesh;
 mod net;
@@ -308,6 +309,8 @@ struct Engine {
     drag: drag::DragShare,
     /// Windows that are shown on another PC (phase 6).
     windows: windows::WindowShare,
+    /// Windows of this PC that are used from another one (phase 6).
+    hands: hands::Hands,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -582,6 +585,7 @@ impl Engine {
             files: files::FileShare::default(),
             drag: drag::DragShare::default(),
             windows: windows::WindowShare::default(),
+            hands: hands::Hands::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -831,6 +835,8 @@ impl Engine {
             }
             #[cfg(any(test, feature = "test-hooks"))]
             Command::JamControlQueue { to } => self.jam_control_queue(to),
+            #[cfg(any(test, feature = "test-hooks"))]
+            Command::Hang(time) => thread::sleep(time),
             #[cfg(any(test, feature = "test-hooks"))]
             Command::SilenceControlTo { to } => {
                 self.silenced.insert(to);
@@ -1152,6 +1158,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::TamperControl { .. } => "TamperControl",
         #[cfg(any(test, feature = "test-hooks"))]
         Command::JamControlQueue { .. } => "JamControlQueue",
+        #[cfg(any(test, feature = "test-hooks"))]
+        Command::Hang(_) => "Hang",
         #[cfg(any(test, feature = "test-hooks"))]
         Command::SilenceControlTo { .. } => "SilenceControlTo",
         #[cfg(any(test, feature = "test-hooks"))]

@@ -18,7 +18,10 @@ use tokio::time::timeout;
 use yoink_media::{MAX_PACKET_BYTES, Picture, TileDecoder, TileEncoder};
 use yoink_net::{PeerConnection, WindowReceiver, WindowSender};
 use yoink_platform::{Look, ShownWindow, WindowCatalog, WindowGone, WindowId, WindowView};
-use yoink_proto::{Hello, PICTURE_PART_BYTES, WindowEnd, WindowMessage};
+use yoink_proto::{
+    CursorShape, Hello, PICTURE_PART_BYTES, WindowAccess, WindowEnd, WindowInput, WindowMessage,
+    WindowUser,
+};
 
 /// How long the last word of either side may take.
 const LAST_WORD: Duration = Duration::from_secs(1);
@@ -32,6 +35,22 @@ pub enum News {
     Title(String),
     /// Whether it is minimised.
     Minimized(bool),
+    /// On the side of the window: something was done in it over there.
+    Input {
+        /// By whom.
+        by: WindowUser,
+        /// The window has the focus over there.
+        focused: bool,
+        /// What.
+        input: WindowInput,
+    },
+    /// On the other side: our own user works in it like a visitor of the PC it
+    /// is from, with this number, or does no longer.
+    Visit(Option<u32>),
+    /// On the other side: how the cursor looks now.
+    Cursor(CursorShape),
+    /// On the other side: whether it can be used.
+    Access(WindowAccess),
 }
 
 /// Why its channel is over.
@@ -155,9 +174,9 @@ pub async fn show(
     hello: Hello,
     (id, title): (u64, String),
     mut camera: Camera,
-    stop: oneshot::Receiver<WindowEnd>,
-    tell: mpsc::Sender<News>,
+    line: Line,
 ) -> (ChannelEnd, Camera) {
+    let Line { stop, tell, out } = line;
     let Ok((mut tx, mut rx, _)) = conn.open_window(&hello).await else {
         return (ChannelEnd::Lost, camera);
     };
@@ -174,7 +193,7 @@ pub async fn show(
             if tx.send(&show).await.is_err() {
                 return ChannelEnd::Lost;
             }
-            let why = match speak(&mut tx, connection, shots, stop, &tell).await {
+            let why = match speak(&mut tx, connection, shots, stop, &tell, out).await {
                 Ok(why) => why,
                 Err(end) => return end,
             };
@@ -210,6 +229,10 @@ async fn hear(
             }
             Ok(Some(WindowMessage::Arrived { start_over: true })) => Order::Everything(connection),
             Ok(Some(WindowMessage::Arrived { start_over: false })) => Order::Next,
+            Ok(Some(WindowMessage::Input { by, focused, input })) => {
+                let _ = tell.send(News::Input { by, focused, input }).await;
+                continue;
+            }
             Ok(Some(WindowMessage::End { why })) => return ChannelEnd::Said(why),
             Ok(Some(_)) => return ChannelEnd::Broken,
             Ok(None) | Err(_) => return ChannelEnd::Lost,
@@ -228,10 +251,17 @@ async fn speak(
     shots: &mut mpsc::Receiver<(u32, Shot)>,
     mut stop: oneshot::Receiver<WindowEnd>,
     tell: &mpsc::Sender<News>,
+    mut out: mpsc::UnboundedReceiver<WindowMessage>,
 ) -> Result<WindowEnd, ChannelEnd> {
     loop {
         let shot = tokio::select! {
             shot = shots.recv() => shot,
+            Some(msg) = out.recv() => {
+                if tx.send(&msg).await.is_err() {
+                    return Err(ChannelEnd::Lost);
+                }
+                continue;
+            }
             why = &mut stop => return match why {
                 Ok(why) => Ok(why),
                 Err(_) => Err(ChannelEnd::Lost),
@@ -260,7 +290,8 @@ async fn speak(
                 let msg = match news.clone() {
                     News::Title(title) => WindowMessage::Title { title },
                     News::Minimized(now) => WindowMessage::Minimized { now },
-                    News::Taken => continue,
+                    // A camera sees nothing else.
+                    _ => continue,
                 };
                 let _ = tell.send(news).await;
                 if tx.send(&msg).await.is_err() {
@@ -296,54 +327,118 @@ pub async fn opened(rx: &mut WindowReceiver) -> Option<(u64, String)> {
     }
 }
 
+/// What the engine has of a channel, seen from the task that works on it.
+pub struct Line {
+    /// Ends it, for this reason.
+    pub stop: oneshot::Receiver<WindowEnd>,
+    /// Hears what is new.
+    pub tell: mpsc::Sender<News>,
+    /// What else there is to say to the other PC.
+    pub out: mpsc::UnboundedReceiver<WindowMessage>,
+}
+
 /// Shows what comes through the channel in `window`, until something ends it.
 pub async fn take_in(
     (mut tx, mut rx): (WindowSender, WindowReceiver),
     window: Arc<dyn ShownWindow>,
-    mut stop: oneshot::Receiver<WindowEnd>,
-    tell: mpsc::Sender<News>,
+    line: Line,
 ) -> ChannelEnd {
+    let Line {
+        mut stop,
+        tell,
+        mut out,
+    } = line;
     let Some(painter) = Painter::new(window) else {
         return last_word(&mut tx, WindowEnd::Refused).await;
     };
     if tx.send(&WindowMessage::Taken).await.is_err() {
         return ChannelEnd::Lost;
     }
-    let mut packet = Vec::new();
-    loop {
-        let msg = tokio::select! {
-            msg = rx.recv() => msg,
-            why = &mut stop => return match why {
-                Ok(why) => last_word(&mut tx, why).await,
-                // The window has got another channel.
-                Err(_) => ChannelEnd::Lost,
-            },
-        };
-        match msg {
-            Ok(Some(WindowMessage::Part { last, bytes })) => {
-                if packet.len() + bytes.len() > MAX_PACKET_BYTES {
-                    return ChannelEnd::Broken;
-                }
-                packet.extend(bytes);
-                if last {
-                    let start_over = !painter.paint(std::mem::take(&mut packet)).await;
-                    let arrived = WindowMessage::Arrived { start_over };
-                    if tx.send(&arrived).await.is_err() {
-                        return ChannelEnd::Lost;
+    let (arrived, mut answers) = mpsc::channel(1);
+    let mut hears = std::pin::pin!(async {
+        let mut packet = Vec::new();
+        loop {
+            match rx.recv().await {
+                Ok(Some(WindowMessage::Part { last, bytes })) => {
+                    if packet.len() + bytes.len() > MAX_PACKET_BYTES {
+                        return ChannelEnd::Broken;
+                    }
+                    packet.extend(bytes);
+                    if last {
+                        let start_over = !painter.paint(std::mem::take(&mut packet)).await;
+                        let _ = arrived.send(WindowMessage::Arrived { start_over }).await;
                     }
                 }
+                Ok(Some(msg)) => {
+                    let news = match msg {
+                        WindowMessage::Title { title } => News::Title(title),
+                        WindowMessage::Minimized { now } => News::Minimized(now),
+                        WindowMessage::Visit { number } => News::Visit(number),
+                        WindowMessage::Cursor { shape } => News::Cursor(shape),
+                        WindowMessage::Access { access } => News::Access(access),
+                        WindowMessage::End { why } => return ChannelEnd::Said(why),
+                        _ => return ChannelEnd::Broken,
+                    };
+                    let _ = tell.send(news).await;
+                }
+                Ok(None) | Err(_) => return ChannelEnd::Lost,
             }
-            Ok(Some(WindowMessage::Title { title })) => {
-                let _ = tell.send(News::Title(title)).await;
-            }
-            Ok(Some(WindowMessage::Minimized { now })) => {
-                let _ = tell.send(News::Minimized(now)).await;
-            }
-            Ok(Some(WindowMessage::End { why })) => return ChannelEnd::Said(why),
-            Ok(Some(_)) => return ChannelEnd::Broken,
-            Ok(None) | Err(_) => return ChannelEnd::Lost,
         }
+    });
+    // Why it ends, if that is said here.
+    let said = OnceLock::new();
+    let speaks = async {
+        loop {
+            let first = tokio::select! {
+                Some(msg) = answers.recv() => msg,
+                Some(msg) = out.recv() => msg,
+                why = &mut stop => return match why {
+                    Ok(why) => {
+                        let _ = said.set(why);
+                        last_word(&mut tx, why).await
+                    }
+                    // The window has got another channel.
+                    Err(_) => ChannelEnd::Lost,
+                },
+            };
+            for msg in with_the_rest(first, &mut out) {
+                if tx.send(&msg).await.is_err() {
+                    return ChannelEnd::Lost;
+                }
+            }
+        }
+    };
+    let end = tokio::select! {
+        end = &mut hears => end,
+        // Whoever hangs up may have said why.
+        end = speaks => match end {
+            ChannelEnd::Lost => timeout(LAST_WORD, hears).await.unwrap_or(end),
+            end => end,
+        },
+    };
+    said.get().map_or(end, |why| ChannelEnd::Said(*why))
+}
+
+/// A message and all that wait behind it. Of several moves in a row only the
+/// last one matters.
+fn with_the_rest(
+    first: WindowMessage,
+    out: &mut mpsc::UnboundedReceiver<WindowMessage>,
+) -> Vec<WindowMessage> {
+    let moves = |msg: &WindowMessage| {
+        let WindowMessage::Input { input, .. } = msg else {
+            return false;
+        };
+        matches!(input, WindowInput::Move { .. })
+    };
+    let mut all = vec![first];
+    while let Ok(next) = out.try_recv() {
+        if moves(&next) && all.last().is_some_and(moves) {
+            all.pop();
+        }
+        all.push(next);
     }
+    all
 }
 
 /// A packet, and where to say whether it was of any use.

@@ -14,7 +14,9 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use yoink_media::{Picture, Tile};
-use yoink_platform::{ShownEvent, ShownId, ShownState, ShownWindow, WindowStage};
+use yoink_platform::{
+    CursorShape, ShownAccess, ShownEvent, ShownId, ShownState, ShownWindow, WindowStage,
+};
 
 use super::pane;
 use super::surface::Surface;
@@ -43,6 +45,10 @@ pub(super) struct Said {
     pub state: ShownState,
     /// The size of the pictures; `None` before the first one.
     pub size: Option<(u32, u32)>,
+    /// Whether it can be used.
+    pub access: ShownAccess,
+    /// How the cursor looks over the picture.
+    pub cursor: CursorShape,
     pub closed: bool,
 }
 
@@ -154,6 +160,14 @@ impl ShownWindow for Shown {
         self.0.say(|said| said.state = state);
     }
 
+    fn set_access(&self, access: ShownAccess) {
+        self.0.say(|said| said.access = access);
+    }
+
+    fn set_cursor(&self, shape: CursorShape) {
+        self.0.say(|said| said.cursor = shape);
+    }
+
     fn close(&self) {
         self.0.say(|said| said.closed = true);
     }
@@ -205,6 +219,8 @@ impl WinWindowStage {
                 title: title.to_owned(),
                 state: ShownState::Live,
                 size: None,
+                access: ShownAccess::Free,
+                cursor: CursorShape::Arrow,
                 closed: false,
             }),
             life: Mutex::new(Life::Opening),

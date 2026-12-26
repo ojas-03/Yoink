@@ -288,6 +288,7 @@ impl Engine {
     pub(super) fn on_capture_event(&mut self, event: CaptureEvent) {
         match event {
             CaptureEvent::Input(input) => {
+                self.own_input_here(matches!(input, InputEvent::Key { .. }));
                 match input {
                     InputEvent::MouseMove { x, y } => {
                         // Clamp into the local monitor union: some
@@ -328,6 +329,7 @@ impl Engine {
                 // I2: the hook already restored `Observe` without
                 // waiting for this; the machine ends every leg.
                 self.drop_loads();
+                self.own_input_here(true);
                 self.drive_control(ControlMachine::on_panic);
             }
             CaptureEvent::WatchdogTripped => {
@@ -408,6 +410,7 @@ impl Engine {
     pub(super) fn on_session_event(&mut self, event: SessionEvent) {
         tracing::info!(?event, "session event; ending input sessions");
         self.drop_loads();
+        self.let_go(false);
         self.drive_control(ControlMachine::on_session_event);
         if let Some(input) = &self.input {
             input.capture.forget_held();

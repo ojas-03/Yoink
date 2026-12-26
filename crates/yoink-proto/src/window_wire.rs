@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::frame::{decode_within, encode_within, split_frame_within};
 use crate::messages::{check_name, sanitize_device};
 use crate::sanitize::sanitize_name;
-use crate::{CodecError, Hello, ProtocolVersion, WireErrorCode};
+use crate::{BUTTON_X2, CodecError, Hello, ProtocolVersion, WireErrorCode};
 
 /// The most of a picture in one message.
 pub const PICTURE_PART_BYTES: usize = 256 * 1024;
@@ -38,6 +38,115 @@ pub enum WindowEnd {
     TooMany,
     /// There are no pictures of it.
     NoPictures,
+}
+
+/// What is done with the mouse and the keyboard inside a window, on the PC that
+/// shows it. Places are in pixels of its picture.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowInput {
+    /// The cursor is here.
+    Move {
+        /// From the left.
+        x: u16,
+        /// From the top.
+        y: u16,
+    },
+    /// A mouse button.
+    Button {
+        /// Which, a `BUTTON_*` code.
+        button: u8,
+        /// `true` for down, `false` for up.
+        down: bool,
+        /// From the left.
+        x: u16,
+        /// From the top.
+        y: u16,
+    },
+    /// The wheel, where the cursor is, in raw units: 120 for each notch.
+    Wheel {
+        /// Horizontal units.
+        dx: i16,
+        /// Vertical units.
+        dy: i16,
+    },
+    /// A key, like [`InputMessage::Key`](crate::InputMessage::Key).
+    Key {
+        /// The scan code.
+        scan_code: u16,
+        /// The virtual-key code.
+        vk: u16,
+        /// The extended-key flag.
+        extended: bool,
+        /// `true` for down, `false` for up.
+        down: bool,
+    },
+    /// Nothing is held any more: the window has lost the focus.
+    Release,
+    /// What was held still is. Comes regularly, so that nothing stays down
+    /// when this PC hangs.
+    Still,
+    /// It is minimised, and the user wants to have it back.
+    Restore,
+}
+
+impl fmt::Debug for WindowInput {
+    /// Never which key (invariant I6).
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Move { .. } => "Move",
+            Self::Button { .. } => "Button",
+            Self::Wheel { .. } => "Wheel",
+            Self::Key { .. } => "Key",
+            Self::Release => "Release",
+            Self::Still => "Still",
+            Self::Restore => "Restore",
+        })
+    }
+}
+
+/// Who uses a window on the PC that shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowUser {
+    /// The user of the PC that has the window. His cursor is over there.
+    Yours,
+    /// The user of the PC that shows it.
+    Mine,
+    /// Somebody from a third PC.
+    Other,
+}
+
+/// How the cursor looks over the original.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[expect(missing_docs, reason = "the names of Windows' own cursors")]
+pub enum CursorShape {
+    #[default]
+    Arrow,
+    Text,
+    Hand,
+    Wait,
+    ArrowWait,
+    Cross,
+    SizeWe,
+    SizeNs,
+    SizeNwse,
+    SizeNesw,
+    SizeAll,
+    No,
+    Help,
+}
+
+/// Whether the window can be used from the PC that shows it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WindowAccess {
+    /// It can.
+    #[default]
+    Free,
+    /// Somebody else is using its PC just now.
+    InUse,
+    /// Its user does not allow that.
+    WatchOnly,
+    /// Something else lies on that part of it and does not go away.
+    Covered,
 }
 
 /// Messages on the channel of one window, `yoink/1` only.
@@ -85,6 +194,32 @@ pub enum WindowMessage {
         /// It was of no use: the next one has to be complete.
         start_over: bool,
     },
+    /// Something was done in the window over there.
+    Input {
+        /// By whom.
+        by: WindowUser,
+        /// The window has the focus over there.
+        focused: bool,
+        /// What.
+        input: WindowInput,
+    },
+    /// The user of the PC that shows the window works in it like a visitor, so
+    /// his clipboard comes along. The number is for what he copies meanwhile;
+    /// `None` when he does no longer.
+    Visit {
+        /// Which visit.
+        number: Option<u32>,
+    },
+    /// The cursor looks like this now.
+    Cursor {
+        /// How.
+        shape: CursorShape,
+    },
+    /// Whether what is done over there has any effect.
+    Access {
+        /// Whether.
+        access: WindowAccess,
+    },
     /// The last message, from either side.
     End {
         /// Why.
@@ -100,6 +235,19 @@ impl WindowMessage {
             Self::Part { bytes, .. } if bytes.is_empty() || bytes.len() > PICTURE_PART_BYTES => {
                 Err(CodecError::Invalid("impossible part of a picture"))
             }
+            Self::Input {
+                input: WindowInput::Button { button, .. },
+                ..
+            } if *button > BUTTON_X2 => Err(CodecError::Invalid("no such button")),
+            Self::Input {
+                input:
+                    WindowInput::Key {
+                        scan_code: 0,
+                        vk: 0,
+                        ..
+                    },
+                ..
+            } => Err(CodecError::Invalid("key without scan code or vk")),
             Self::HelloReject { .. }
             | Self::Show { .. }
             | Self::Taken
@@ -107,6 +255,10 @@ impl WindowMessage {
             | Self::Minimized { .. }
             | Self::Part { .. }
             | Self::Arrived { .. }
+            | Self::Input { .. }
+            | Self::Visit { .. }
+            | Self::Cursor { .. }
+            | Self::Access { .. }
             | Self::End { .. } => Ok(()),
         }
     }
@@ -127,7 +279,7 @@ impl WindowMessage {
 }
 
 impl fmt::Debug for WindowMessage {
-    /// Neither names nor pictures (invariant I6), nor the id.
+    /// Neither names, pictures nor keys (invariant I6), nor the id.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Hello(hello) => f.debug_tuple("Hello").field(hello).finish(),
@@ -152,6 +304,10 @@ impl fmt::Debug for WindowMessage {
                 .debug_struct("Arrived")
                 .field("start_over", start_over)
                 .finish(),
+            Self::Input { .. } => f.write_str("Input"),
+            Self::Visit { number } => f.debug_struct("Visit").field("number", number).finish(),
+            Self::Cursor { shape } => f.debug_struct("Cursor").field("shape", shape).finish(),
+            Self::Access { access } => f.debug_struct("Access").field("access", access).finish(),
             Self::End { why } => f.debug_struct("End").field("why", why).finish(),
         }
     }
@@ -211,6 +367,23 @@ mod tests {
                 bytes: vec![7; PICTURE_PART_BYTES],
             },
             WindowMessage::Arrived { start_over: true },
+            WindowMessage::Visit { number: Some(7) },
+            WindowMessage::Input {
+                by: WindowUser::Yours,
+                focused: true,
+                input: WindowInput::Button {
+                    button: BUTTON_X2,
+                    down: true,
+                    x: 1,
+                    y: u16::MAX,
+                },
+            },
+            WindowMessage::Cursor {
+                shape: CursorShape::Help,
+            },
+            WindowMessage::Access {
+                access: WindowAccess::WatchOnly,
+            },
             WindowMessage::End {
                 why: WindowEnd::SentBack,
             },
@@ -250,6 +423,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn no_button_or_key_that_does_not_exist() {
+        let button = |button| WindowInput::Button {
+            button,
+            down: true,
+            x: 0,
+            y: 0,
+        };
+        let key = |scan_code, vk| WindowInput::Key {
+            scan_code,
+            vk,
+            extended: false,
+            down: true,
+        };
+        for (input, fine) in [
+            (button(BUTTON_X2), true),
+            (button(BUTTON_X2 + 1), false),
+            (key(30, 0), true),
+            (key(0, 65), true),
+            (key(0, 0), false),
+        ] {
+            let msg = WindowMessage::Input {
+                by: WindowUser::Mine,
+                focused: true,
+                input,
+            };
+            assert_eq!(encode_window(&msg).is_ok(), fine, "{input:?}");
+            let framed = encode_within(&msg, usize::MAX).unwrap();
+            assert_eq!(decode_window_frame(&framed).is_ok(), fine, "{input:?}");
+        }
+    }
+
     /// Invariant I6: neither what a window is called nor what it shows.
     #[test]
     fn logs_do_not_tell_what_is_shown() {
@@ -261,7 +466,21 @@ mod tests {
             last: true,
             bytes: b"secret".to_vec(),
         };
-        let logged = format!("{show:?} {part:?}");
-        assert_eq!(logged, "Show Part { last: true, bytes: <6 bytes> }");
+        let key = WindowMessage::Input {
+            by: WindowUser::Mine,
+            focused: true,
+            input: WindowInput::Key {
+                scan_code: 30,
+                vk: 65,
+                extended: false,
+                down: true,
+            },
+        };
+        let logged = format!("{show:?} {part:?} {key:?}");
+        assert_eq!(logged, "Show Part { last: true, bytes: <6 bytes> } Input");
+        let WindowMessage::Input { input, .. } = key else {
+            return;
+        };
+        assert_eq!(format!("{input:?}"), "Key");
     }
 }
