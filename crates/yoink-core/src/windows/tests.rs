@@ -3,6 +3,7 @@
 
 use std::sync::Mutex;
 
+use yoink_media::FilmPart;
 use yoink_media::Tile;
 use yoink_net::AcceptedChannel;
 use yoink_platform::{CursorShape, ShownAccess, ShownState};
@@ -22,6 +23,12 @@ impl ShownWindow for Wall {
     }
     fn set_title(&self, _title: &str) {}
     fn set_state(&self, _state: ShownState) {}
+    fn shows_films(&self) -> bool {
+        true
+    }
+    fn play(&self, _part: &FilmPart) -> bool {
+        true
+    }
     fn set_access(&self, _access: ShownAccess) {}
     fn set_cursor(&self, _shape: CursorShape) {}
     fn close(&self) {}
@@ -104,7 +111,7 @@ async fn a_peer_that_breaks_the_rules_is_cut_off() {
     .await;
     assert_eq!(end, ChannelEnd::Broken);
     for msg in [
-        WindowMessage::Taken,
+        WindowMessage::Taken { films: true },
         WindowMessage::Arrived { start_over: false },
     ] {
         let (end, _) = against(async |mut tx, _rx| {
@@ -125,7 +132,7 @@ async fn a_picture_of_no_use_is_asked_for_again() {
         let mut answers = Vec::new();
         for bytes in [
             b"no picture at all".to_vec(),
-            TileEncoder::default().encode(&sent).unwrap(),
+            Packet::of_tiles(TileEncoder::default().encode(&sent).unwrap()),
         ] {
             let part = WindowMessage::Part { last: true, bytes };
             tx.send(&part).await.unwrap();
@@ -135,7 +142,11 @@ async fn a_picture_of_no_use_is_asked_for_again() {
         let arrived = |start_over| Some(WindowMessage::Arrived { start_over });
         assert_eq!(
             answers,
-            [Some(WindowMessage::Taken), arrived(true), arrived(false)]
+            [
+                Some(WindowMessage::Taken { films: true }),
+                arrived(true),
+                arrived(false)
+            ]
         );
         let why = WindowEnd::Closed;
         tx.send(&WindowMessage::End { why }).await.unwrap();
@@ -183,9 +194,14 @@ async fn a_new_connection_begins_from_scratch() {
         let there = async {
             let (mut tx, mut rx) = accept(&ends.1, &b).await;
             opened(&mut rx).await.unwrap();
-            tx.send(&WindowMessage::Taken).await.unwrap();
+            tx.send(&WindowMessage::Taken { films: false })
+                .await
+                .unwrap();
             let picture = async |rx: &mut WindowReceiver| match rx.recv().await {
-                Ok(Some(WindowMessage::Part { last: true, bytes })) => bytes,
+                Ok(Some(WindowMessage::Part { last: true, bytes })) => match Packet::read(&bytes) {
+                    Ok(Packet::Tiles(tiles)) => tiles.to_vec(),
+                    other => panic!("round {round}: {other:?}"),
+                },
                 other => panic!("round {round}: {other:?}"),
             };
             let soon = Duration::from_secs(20);
@@ -254,4 +270,44 @@ fn only_the_last_move_in_a_row_counts() {
     let all = with_the_rest(moved(1), &mut out);
     let wanted = [moved(3), click(true), moved(5), click(false), moved(6)];
     assert_eq!(all, wanted);
+}
+
+/// One big change is no film, and neither are many small ones. Many big ones are,
+/// and soon after that already the first.
+#[test]
+fn a_film_begins_when_much_changes_often() {
+    let mut pace = Pace::default();
+    let all = 1_000_000;
+    assert!(!pace.changed(all));
+    pace.rested();
+    assert!((0..100).all(|_| !pace.changed(5_000)));
+    assert_eq!([all; 3].map(|n| pace.changed(n)), [false, false, true]);
+    pace.filmed(100_000);
+    pace.rested();
+    assert!(pace.changed(all));
+    // Not any more after a long rest.
+    pace.filmed(100_000);
+    (0..MOMENT).for_each(|_| pace.rested());
+    assert!(!pace.changed(all));
+}
+
+/// Only the last part of a page moves: its parts are small, and the exact
+/// pictures do. A film with little in it can look the same, and must not go to
+/// and fro all the time.
+#[test]
+fn a_film_ends_when_little_changes() {
+    let mut pace = Pace::default();
+    let until_end = |pace: &mut Pace| (1..).find(|_| pace.filmed(SMALL)).unwrap();
+    pace.filmed(SMALL + 1);
+    assert_eq!(until_end(&mut pace), CALM);
+    // It was a film after all, and then again and again.
+    assert_eq!(until_end(&mut pace), CALM * 2);
+    let last = (0..20).map(|_| until_end(&mut pace)).last();
+    assert_eq!(last, Some(MOST_CALM));
+    // One large part begins the count anew, a rest all of it.
+    (1..MOST_CALM).for_each(|_| assert!(!pace.filmed(SMALL)));
+    assert!(!pace.filmed(SMALL + 1));
+    assert!(!pace.filmed(SMALL));
+    pace.rested();
+    assert_eq!(until_end(&mut pace), CALM);
 }

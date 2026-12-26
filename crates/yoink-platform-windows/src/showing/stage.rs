@@ -13,11 +13,12 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, WM_APP};
-use yoink_media::{Picture, Tile};
+use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
     CursorShape, ShownAccess, ShownEvent, ShownId, ShownState, ShownWindow, WindowStage,
 };
 
+use super::film;
 use super::pane;
 use super::surface::Surface;
 
@@ -118,6 +119,15 @@ impl Shown {
     }
 }
 
+impl Shown {
+    /// The picture has this size now.
+    fn sized(&self, size: (u32, u32)) {
+        if lock(&self.0.said).size != Some(size) {
+            self.0.say(|said| said.size = Some(size));
+        }
+    }
+}
+
 impl ShownWindow for Shown {
     fn paint(&self, picture: &Picture, changed: &[Tile]) {
         let Some((_, content)) = self.0.handles() else {
@@ -147,9 +157,35 @@ impl ShownWindow for Shown {
             std::thread::sleep(CARD_PAUSE);
         }
         drop(surface);
-        if lock(&self.0.said).size != Some(size) {
-            self.0.say(|said| said.size = Some(size));
+        self.sized(size);
+    }
+
+    fn shows_films(&self) -> bool {
+        film::can_play()
+    }
+
+    fn play(&self, part: &FilmPart) -> bool {
+        let Some((_, content)) = self.0.handles() else {
+            // It is closed, and nobody misses anything.
+            return true;
+        };
+        let size = (part.width, part.height);
+        let mut surface = lock(&self.0.surface);
+        let done = match &mut *surface {
+            Some(surface) => surface.play(part),
+            none => {
+                Surface::new(HWND(content as _), size).and_then(|new| none.insert(new).play(part))
+            }
+        };
+        if let Err(error) = done {
+            tracing::info!(%error, "a film begins anew");
+            // Whatever is wrong with it, the next picture does without.
+            *surface = None;
+            return false;
         }
+        drop(surface);
+        self.sized(size);
+        true
     }
 
     fn set_title(&self, title: &str) {

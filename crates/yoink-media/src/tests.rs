@@ -3,7 +3,7 @@
 
 use proptest::prelude::*;
 
-use crate::{BadPacket, MAX_PIXELS, Picture, TILE, TileDecoder, TileEncoder};
+use crate::{BadPacket, FilmPart, MAX_PIXELS, Packet, Picture, TILE, TileDecoder, TileEncoder};
 
 /// A picture of one colour.
 fn plain(width: u32, height: u32, color: u8) -> Picture {
@@ -163,6 +163,7 @@ proptest! {
     #[test]
     fn noise_never_panics(bytes in prop::collection::vec(any::<u8>(), 0..400)) {
         let mut decoder = TileDecoder::default();
+        let _ = Packet::read(&bytes);
         let _ = decoder.decode(&bytes);
         // The same behind a header that is right.
         let mut packet = TileEncoder::default().encode(&plain(100, 100, 1)).unwrap();
@@ -171,4 +172,64 @@ proptest! {
         packet.extend(bytes);
         let _ = decoder.decode(&packet);
     }
+}
+
+#[test]
+fn comparing_says_how_much_has_changed() {
+    let mut encoder = TileEncoder::default();
+    let mut picture = plain(200, 100, 7);
+    let all = encoder.compare(&picture);
+    assert!(all.is_whole());
+    assert_eq!(all.pixels(), 200 * 100);
+    // Only packing makes a difference.
+    assert!(encoder.compare(&picture).is_whole());
+    encoder.pack(&picture, &all).unwrap();
+    assert_eq!(encoder.compare(&picture).pixels(), 0);
+    paint(&mut picture, (0, 0), [1, 2, 3]);
+    paint(&mut picture, (199, 99), [1, 2, 3]);
+    let some = encoder.compare(&picture);
+    assert!(!some.is_whole());
+    assert_eq!(some.pixels(), TILE * TILE + (200 - 3 * TILE) * (100 - TILE));
+}
+
+#[test]
+fn packets_are_told_apart() {
+    let tiles = TileEncoder::default().encode(&plain(9, 9, 1)).unwrap();
+    let packet = Packet::of_tiles(tiles.clone());
+    assert_eq!(Packet::read(&packet), Ok(Packet::Tiles(&tiles)));
+    let part = |width, height, bytes: &[u8]| FilmPart {
+        width,
+        height,
+        anew: true,
+        bytes: bytes.to_vec(),
+    };
+    for anew in [true, false] {
+        let part = FilmPart {
+            anew,
+            ..part(1367, 901, b"abc")
+        };
+        let packet = Packet::of_film(part.clone());
+        assert_eq!(Packet::read(&packet), Ok(Packet::Film(part)));
+    }
+    // Nothing of that can be shown.
+    for bad in [
+        part(0, 9, b"abc"),
+        part(9, 0, b"abc"),
+        part(9, 9, b""),
+        part(u32::MAX, 2, b"abc"),
+    ] {
+        let packet = Packet::of_film(bad);
+        assert_eq!(Packet::read(&packet), Err(BadPacket::Malformed));
+    }
+    let mut packet = Packet::of_film(part(9, 9, b"abc"));
+    let last = packet.len() - 1;
+    packet[last - 1] = 2;
+    assert_eq!(Packet::read(&packet), Err(BadPacket::Malformed));
+    packet[last] = 2;
+    assert_eq!(Packet::read(&packet), Err(BadPacket::Malformed));
+    assert_eq!(Packet::read(&[]), Err(BadPacket::Malformed));
+    assert_eq!(Packet::read(&[1, 2, 3, 1]), Err(BadPacket::Malformed));
+    // What is in it does not get into a log.
+    let logged = format!("{:?}", part(9, 9, b"abc"));
+    assert_eq!(logged, "FilmPart(9x9, anew: true, 3 bytes)");
 }

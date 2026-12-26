@@ -27,15 +27,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 use yoink_layout::PxPoint;
-use yoink_media::{Picture, Tile};
+use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
-    InputEvent, Look, MouseButton, PATIENCE, ShownEvent, ShownId, ShownInput, ShownState,
+    FilmLook, InputEvent, Look, MouseButton, PATIENCE, ShownEvent, ShownId, ShownInput, ShownState,
     ShownWindow, WindowCatalog as _, WindowGone, WindowId, WindowStage as _, WindowView,
 };
 
 use super::asked::Asked;
 use super::captured::Captured;
+use super::card::Card;
 use super::catalog::WinWindowCatalog;
+use super::film::Maker;
 use super::frame;
 use super::pane::PANE;
 use super::stage::{Shown, WinWindowStage};
@@ -855,4 +857,141 @@ fn it_lets_go_and_asks_back() {
         SendMessageW(hwnd, WM_LBUTTONUP, None, Some(below));
         wait_told(ShownInput::Restore);
     }
+}
+
+/// Whether two colours look the same after a film: it rounds a little.
+fn close(a: u32, b: u32) -> bool {
+    let part = |color: u32, n: u32| i64::from(color >> (n * 8) & 255);
+    (0..3).all(|n| (part(a, n) - part(b, n)).abs() <= 12)
+}
+
+/// Waits until the window shows about this picture: in the middle of each of its
+/// fields, near the lines between them, and at its edges.
+#[track_caller]
+fn wait_about(area: impl Fn() -> RECT, picture: &Picture) {
+    let start = Instant::now();
+    let (w, h) = (picture.width() as i32, picture.height() as i32);
+    let columns = [2, w / 4, w / 2 - 6, w / 2 + 6, w * 3 / 4, w - 3];
+    let rows = [2, h / 4, h / 2 - 6, h / 2 + 6, h * 3 / 4, h - 3];
+    loop {
+        let on = area();
+        let places = columns.iter().flat_map(|x| rows.map(|y| (*x, y)));
+        // The lower corners of a window are round.
+        let corner = |x: i32, y: i32| y > h - 12 && (x < 12 || x > w - 12);
+        let mut places = places.filter(|(x, y)| !corner(*x, *y));
+        let wrong = places.find_map(|(x, y)| {
+            let seen = on_screen(on.left + x, on.top + y);
+            let at = ((y * w + x) * 4) as usize;
+            let [b, g, r] = [0, 1, 2].map(|n| u32::from(picture.bytes()[at + n]));
+            let wanted = b << 16 | g << 8 | r;
+            (!close(seen, wanted))
+                .then(|| format!("{seen:06x}, not {wanted:06x} at {x},{y} of {on:?}"))
+        });
+        let Some(wrong) = wrong else { return };
+        assert!(start.elapsed() < Duration::from_secs(2), "{wrong}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// A film shows what the pictures do, whatever their size: H.264 only knows even
+/// ones. After it the exact picture is there again.
+#[test]
+#[ignore = "opens windows"]
+fn a_film_is_on_the_screen() {
+    let seen = Seen::new("Film");
+    assert!(seen.shown.shows_films());
+    for (width, height) in [(640, 400), (641, 401), (1001, 600), (300, 503)] {
+        let mut maker = Maker::new(Card::new().unwrap(), (width, height)).unwrap();
+        let exact = fields(width, height, 0);
+        seen.shown.paint(&exact, &all_of(&exact));
+        let hwnd = seen.wait();
+        wait_fields(|| seen.picture(hwnd), &exact);
+        // It leaves out what nobody can see, so each step is large.
+        for (n, shift) in [0, 60, 10, 50, 20, 60, 0, 40].into_iter().enumerate() {
+            let next = fields(width, height, shift);
+            maker.look_at(&next).unwrap();
+            let part = maker.next(n == 0).unwrap();
+            assert_eq!((part.width, part.height), (width, height));
+            assert!(seen.shown.play(&part), "part {n}");
+            wait_about(|| seen.picture(hwnd), &next);
+        }
+        // Nothing has changed since, as far as the exact pictures go.
+        seen.shown.paint(&exact, &[]);
+        wait_fields(|| seen.picture(hwnd), &exact);
+    }
+}
+
+/// Whoever has missed something cannot go on with a film. It begins anew when it
+/// is asked to, without a new encoder.
+#[test]
+#[ignore = "opens windows"]
+fn a_film_can_begin_anew() {
+    let seen = Seen::new("Anew");
+    let mut maker = Maker::new(Card::new().unwrap(), (500, 300)).unwrap();
+    let mut film = |n: u8, anew: bool| {
+        let next = fields(500, 300, n);
+        maker.look_at(&next).unwrap();
+        (maker.next(anew).unwrap(), next)
+    };
+    let (first, picture) = film(0, true);
+    assert!(seen.shown.play(&first));
+    let hwnd = seen.wait();
+    wait_about(|| seen.picture(hwnd), &picture);
+    seen.shown.lose_card();
+    assert!(!seen.shown.play(&film(20, false).0));
+    let (again, picture) = film(60, true);
+    assert!(seen.shown.play(&again));
+    wait_about(|| seen.picture(hwnd), &picture);
+    // What is no film at all does no harm.
+    let noise = FilmPart {
+        bytes: (0..5_000u32).map(|n| (n * 31 % 251) as u8).collect(),
+        ..again.clone()
+    };
+    assert!(!seen.shown.play(&noise));
+    assert!(seen.shown.play(&again));
+    wait_about(|| seen.picture(hwnd), &picture);
+}
+
+/// Both ways of taking pictures can be made into a film, and back. What the one
+/// has given does not count for the other.
+#[test]
+#[ignore = "opens windows"]
+fn a_window_becomes_a_film() {
+    each(|window, view| {
+        let mut picture = blank();
+        window.show(10);
+        wait_for(view, &mut picture, 10);
+        let ready = |view: &mut dyn WindowView| {
+            let start = Instant::now();
+            while !view.can_film() {
+                assert!(start.elapsed() < Duration::from_secs(3), "no encoder");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        ready(view);
+        let seen = Seen::new("Filmed");
+        for (n, shade) in [40, 80, 120, 160].into_iter().enumerate() {
+            window.show(shade);
+            let (start, shade) = (Instant::now(), u32::from(shade));
+            loop {
+                match view.next_as_film(n == 0).unwrap() {
+                    FilmLook::Part(part) => assert!(seen.shown.play(&part)),
+                    // It only has to come onto the screen.
+                    FilmLook::Same => {}
+                    other => panic!("{other:?} at {shade}"),
+                }
+                let on = seen.picture(seen.wait());
+                let middle = on_screen((on.left + on.right) / 2, (on.top + on.bottom) / 2);
+                if close(middle, shade << 16 | shade << 8 | shade) {
+                    break;
+                }
+                let late = start.elapsed() > Duration::from_secs(2);
+                assert!(!late, "{middle:06x}, not {shade}");
+            }
+        }
+        while view.next_as_film(false) != Ok(FilmLook::Same) {}
+        // The exact picture has not been given yet.
+        assert_eq!(view.next(&mut picture), Ok(Look::New));
+        assert_eq!(shade(&picture), 160);
+    });
 }

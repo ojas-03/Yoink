@@ -6,11 +6,11 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use yoink_layout::PxPoint;
-use yoink_media::{Picture, Tile};
+use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
-    CursorShape, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput, ShownState,
-    ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage,
-    WindowView,
+    CursorShape, FilmLook, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput,
+    ShownState, ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo,
+    WindowStage, WindowView,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -37,6 +37,8 @@ struct Desk {
     /// From now on none comes to the front.
     stuck: bool,
     cursor: Option<CursorShape>,
+    /// This PC can make films, whose parts are as large as this.
+    films: Option<usize>,
 }
 
 /// The windows of a made-up PC. `Arc`-shared, so a clone kept by the test
@@ -113,6 +115,11 @@ impl FakeWindows {
         self.change(|desk| desk.cursor = shape);
     }
 
+    /// From now on this PC can make films, with parts of this size, or not.
+    pub fn set_films(&self, bytes: Option<usize>) {
+        self.change(|desk| desk.films = bytes);
+    }
+
     /// How many pictures were taken of all windows.
     pub fn taken(&self) -> u64 {
         lock(&self.0.0).taken
@@ -148,6 +155,8 @@ impl WindowCatalog for FakeWindows {
             windows,
             id,
             seen: 0,
+            filmed: 0,
+            parts: 0,
         }))
     }
 
@@ -194,6 +203,9 @@ struct FakeView {
     windows: FakeWindows,
     id: WindowId,
     seen: u64,
+    /// The same for films, and how many parts the last one had.
+    filmed: u64,
+    parts: u8,
 }
 
 impl WindowView for FakeView {
@@ -222,6 +234,38 @@ impl WindowView for FakeView {
         }
     }
 
+    fn can_film(&mut self) -> bool {
+        lock(&self.windows.0.0).films.is_some()
+    }
+
+    /// A part has its number in the film first, then the colour of the first
+    /// pixel: enough for pictures of one colour.
+    fn next_as_film(&mut self, anew: bool) -> Result<FilmLook, WindowGone> {
+        let (seen, mut picture) = (self.seen, Picture::new(1, 1).ok_or(WindowGone::Refused)?);
+        let Some(size) = lock(&self.windows.0.0).films else {
+            return Ok(FilmLook::No);
+        };
+        self.seen = self.filmed;
+        let look = self.next(&mut picture);
+        (self.filmed, self.seen) = (self.seen, seen);
+        Ok(match look? {
+            Look::New => {
+                self.parts = if anew { 0 } else { self.parts.wrapping_add(1) };
+                let mut bytes = vec![self.parts];
+                bytes.extend(&picture.bytes()[..4]);
+                bytes.resize(size.max(5), 0);
+                FilmLook::Part(FilmPart {
+                    width: picture.width(),
+                    height: picture.height(),
+                    anew,
+                    bytes,
+                })
+            }
+            Look::Same => FilmLook::Same,
+            Look::Minimized => FilmLook::Minimized,
+        })
+    }
+
     fn title(&self) -> String {
         let desk = lock(&self.windows.0.0);
         let window = desk.open.get(&self.id);
@@ -246,6 +290,13 @@ pub struct Shown {
     pub state: ShownState,
     /// How many pictures it was given.
     pub pictures: usize,
+    /// How many parts of films it was given, and the number of the last one.
+    pub films: usize,
+    /// It shows a part of a film now, and not an exact picture.
+    pub filming: bool,
+    part: u8,
+    /// What it was painted with, whatever a film has shown since.
+    exact: Option<Picture>,
     /// Whether it says that it can be used.
     pub access: ShownAccess,
     /// How the cursor looks over it.
@@ -256,6 +307,10 @@ pub struct Shown {
 struct Shows {
     open: Vec<Shown>,
     front: Option<ShownId>,
+    /// It cannot show films, or no longer.
+    no_films: bool,
+    /// The next part of a film is of no use.
+    trips: bool,
     /// Painting takes until this is over.
     busy: bool,
     refuses: bool,
@@ -287,6 +342,16 @@ impl FakeStage {
     /// The user closes one of them. The window itself waits for the engine.
     pub fn close(&self, id: ShownId) {
         let _ = self.tx.try_send(ShownEvent::Closed(id));
+    }
+
+    /// From now on films can be shown here, or not.
+    pub fn set_films(&self, on: bool) {
+        lock(&self.shows.0).no_films = !on;
+    }
+
+    /// The next part of a film cannot be shown.
+    pub fn trip(&self) {
+        lock(&self.shows.0).trips = true;
     }
 
     /// One of them is in front now.
@@ -324,6 +389,10 @@ impl WindowStage for FakeStage {
             picture: None,
             state: ShownState::Live,
             pictures: 0,
+            films: 0,
+            filming: false,
+            part: 0,
+            exact: None,
             access: ShownAccess::Free,
             cursor: CursorShape::Arrow,
         });
@@ -370,7 +439,7 @@ impl ShownWindow for FakeShown {
             shown.pictures += 1;
             let (width, height) = (picture.width(), picture.height());
             let fits = |old: &Picture| (old.width(), old.height()) == (width, height);
-            let mut now = shown.picture.take().filter(fits);
+            let mut now = shown.exact.take().filter(fits);
             let now = now.get_or_insert_with(|| {
                 Picture::new(width, height).unwrap_or_else(|| picture.clone())
             });
@@ -381,8 +450,42 @@ impl ShownWindow for FakeShown {
                     now.bytes_mut()[row.clone()].copy_from_slice(&picture.bytes()[row]);
                 }
             }
-            shown.picture = Some(now.clone());
+            shown.exact = Some(now.clone());
+            shown.picture = shown.exact.clone();
+            shown.filming = false;
         });
+    }
+
+    fn shows_films(&self) -> bool {
+        !lock(&self.shows.0).no_films
+    }
+
+    fn play(&self, part: &FilmPart) -> bool {
+        let mut shows = lock(&self.shows.0);
+        while shows.busy {
+            let waited = self.shows.1.wait(shows);
+            shows = waited.unwrap_or_else(PoisonError::into_inner);
+        }
+        if shows.no_films || std::mem::take(&mut shows.trips) {
+            return false;
+        }
+        drop(shows);
+        let mut done = false;
+        self.change(|shown| {
+            let next = shown.part.wrapping_add(1);
+            done = part.anew || part.bytes[0] == next;
+            if !done {
+                return;
+            }
+            (shown.part, shown.films, shown.filming) = (part.bytes[0], shown.films + 1, true);
+            let mut picture = Picture::new(part.width, part.height);
+            let pixels = picture.iter_mut().map(Picture::bytes_mut);
+            for pixel in pixels.flat_map(|bytes| bytes.as_chunks_mut::<4>().0) {
+                pixel.copy_from_slice(&part.bytes[1..5]);
+            }
+            shown.picture = picture;
+        });
+        done
     }
 
     fn set_title(&self, title: &str) {

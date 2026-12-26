@@ -70,9 +70,37 @@ pub struct TileEncoder {
     number: u32,
 }
 
+/// What the other side does not have yet of a picture.
+#[derive(Debug)]
+pub struct Changes {
+    /// It has nothing at all, or a picture of another size.
+    whole: bool,
+    /// One for each tile.
+    bits: Vec<u8>,
+    tiles: Vec<Tile>,
+}
+
+impl Changes {
+    /// Whether all of it is needed, no matter what has changed.
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
+    /// The pixels in all tiles that have changed.
+    pub fn pixels(&self) -> u32 {
+        self.tiles.iter().map(|tile| tile.width * tile.height).sum()
+    }
+}
+
 impl TileEncoder {
     /// What the other side needs to have this picture too; `None` when it does.
     pub fn encode(&mut self, picture: &Picture) -> Option<Vec<u8>> {
+        let changes = self.compare(picture);
+        self.pack(picture, &changes)
+    }
+
+    /// What the other side does not have yet. That changes nothing.
+    pub fn compare(&self, picture: &Picture) -> Changes {
         let last = self.last.as_ref().filter(|p| p.is_as_large_as(picture));
         let same = |tile: Tile| {
             last.is_some_and(|last| {
@@ -82,19 +110,32 @@ impl TileEncoder {
                 })
             })
         };
-        let whole = last.is_none();
-        let (mut bits, mut flat) = (Vec::new(), Vec::new());
+        let mut changes = Changes {
+            whole: last.is_none(),
+            bits: Vec::new(),
+            tiles: Vec::new(),
+        };
         for (n, tile) in tiles(picture.width(), picture.height()).enumerate() {
             if n % 8 == 0 {
-                bits.push(0u8);
+                changes.bits.push(0u8);
             }
             if !same(tile) {
-                bits[n / 8] |= 1 << (n % 8);
-                flatten(picture, tile, &mut flat);
+                changes.bits[n / 8] |= 1 << (n % 8);
+                changes.tiles.push(tile);
             }
         }
-        if flat.is_empty() {
+        changes
+    }
+
+    /// Packs these changes of `picture`. The other side has it after that;
+    /// `None` when it does already.
+    pub fn pack(&mut self, picture: &Picture, changes: &Changes) -> Option<Vec<u8>> {
+        if changes.tiles.is_empty() {
             return None;
+        }
+        let (whole, mut flat) = (changes.whole, Vec::new());
+        for tile in &changes.tiles {
+            flatten(picture, *tile, &mut flat);
         }
         self.number = self.number.wrapping_add(1);
         let mut packet = Vec::new();
@@ -102,7 +143,7 @@ impl TileEncoder {
             packet.extend(word.to_le_bytes());
         }
         packet.push(whole.into());
-        packet.extend(bits);
+        packet.extend(&changes.bits);
         packet.extend(lz4_flex::block::compress(&flat));
         match &mut self.last {
             Some(last) if !whole => last.clone_from(picture),

@@ -15,9 +15,11 @@ use std::time::Duration;
 
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::timeout;
-use yoink_media::{MAX_PACKET_BYTES, Picture, TileDecoder, TileEncoder};
+use yoink_media::{Changes, FilmPart, MAX_PACKET_BYTES, Packet, Picture, TileDecoder, TileEncoder};
 use yoink_net::{PeerConnection, WindowReceiver, WindowSender};
-use yoink_platform::{Look, ShownWindow, WindowCatalog, WindowGone, WindowId, WindowView};
+use yoink_platform::{
+    FilmLook, Look, ShownWindow, WindowCatalog, WindowGone, WindowId, WindowView,
+};
 use yoink_proto::{
     CursorShape, Hello, PICTURE_PART_BYTES, WindowAccess, WindowEnd, WindowInput, WindowMessage,
     WindowUser,
@@ -77,8 +79,74 @@ enum Order {
     /// What has changed since the last one.
     Next,
     /// All of it, and all there is to say: at the other end of the connection
-    /// with this number nothing is known.
-    Everything(u32),
+    /// with this number nothing is known. It may show films.
+    Everything(u32, bool),
+}
+
+/// Decides when a window is shown as a film: while much of it changes. Then an
+/// exact picture is a hundred times as large. It loses the finest colours, so
+/// the exact picture comes back as soon as there is a rest.
+#[derive(Debug)]
+struct Pace {
+    /// How often in a row much has changed.
+    busy: u32,
+    /// How many parts of the film in a row were small, and how many of them
+    /// end it.
+    calm: u32,
+    enough: u32,
+    /// Rests since the last film.
+    rests: u32,
+}
+
+/// So many pixels are much: a sixth of a small window, or a small film in one.
+const MUCH: u32 = 50_000;
+/// So often in a row, unless there was a film a moment ago.
+const BUSY: u32 = 3;
+/// How many rests a moment is: about ten seconds.
+const MOMENT: u32 = 50;
+/// The most bytes of a part in which nearly nothing has changed.
+const SMALL: usize = 1_500;
+/// So many of those in a row, and at most as many.
+const CALM: u32 = 10;
+const MOST_CALM: u32 = 640;
+
+impl Default for Pace {
+    fn default() -> Self {
+        Self {
+            busy: 0,
+            calm: 0,
+            enough: CALM,
+            rests: MOMENT,
+        }
+    }
+}
+
+impl Pace {
+    /// So many pixels have changed. Whether a film shows that better.
+    fn changed(&mut self, pixels: u32) -> bool {
+        self.busy = if pixels < MUCH { 0 } else { self.busy + 1 };
+        self.busy >= if self.rests < MOMENT { 1 } else { BUSY }
+    }
+
+    /// The next part of the film has this size. Whether nearly nothing changes
+    /// any more, so that exact pictures do again. If they do not after all, it
+    /// takes longer the next time.
+    fn filmed(&mut self, bytes: usize) -> bool {
+        (self.busy, self.rests) = (0, 0);
+        self.calm = if bytes > SMALL { 0 } else { self.calm + 1 };
+        let ends = self.calm >= self.enough;
+        if ends {
+            self.calm = 0;
+            self.enough = MOST_CALM.min(self.enough * 2);
+        }
+        ends
+    }
+
+    /// Nothing has changed for a while.
+    fn rested(&mut self) {
+        (self.busy, self.calm, self.enough) = (0, 0, CALM);
+        self.rests = self.rests.saturating_add(1);
+    }
 }
 
 enum Shot {
@@ -93,17 +161,17 @@ impl Camera {
         // One order for each picture, and one to begin with.
         let (orders, todo) = std_mpsc::sync_channel(2);
         let (out, shots) = mpsc::channel(1);
-        let film = move || {
+        let work = move || {
             if let Ok(first) = todo.recv()
                 && let Err(gone) = windows
                     .view(window)
-                    .and_then(|view| film(view, first, &todo, &out))
+                    .and_then(|view| take_pictures(view, first, &todo, &out))
             {
                 let _ = out.blocking_send((0, Shot::Gone(gone)));
             }
         };
         let thread = std::thread::Builder::new().name("yoink-camera".into());
-        thread.spawn(film)?;
+        thread.spawn(work)?;
         Ok(Self {
             orders,
             shots,
@@ -112,9 +180,61 @@ impl Camera {
     }
 }
 
+/// What a [`Camera`] knows about the film of its window.
+#[derive(Debug, Default)]
+struct Film {
+    pace: Pace,
+    /// The other PC can show it.
+    allowed: bool,
+    running: bool,
+    /// The next part has to begin it.
+    anew: bool,
+    /// It is over, and the exact picture comes next, however much that is.
+    settles: bool,
+    /// How many of its parts could not be shown.
+    failures: u32,
+}
+
+impl Film {
+    /// At the other end nothing is known (any more).
+    fn start_over(&mut self, allowed: bool) {
+        self.allowed = allowed && self.failures < 2;
+        (self.running, self.anew, self.settles) = (false, true, false);
+    }
+
+    /// The next part, while it runs. Without one it is over.
+    fn next(&mut self, view: &mut dyn WindowView) -> Result<Option<FilmPart>, WindowGone> {
+        if !self.running {
+            return Ok(None);
+        }
+        let look = view.next_as_film(self.anew)?;
+        if let FilmLook::Part(part) = look {
+            self.anew = false;
+            self.settles = self.pace.filmed(part.bytes.len());
+            self.running = !self.settles;
+            return Ok(Some(part));
+        }
+        if look == FilmLook::Same {
+            self.pace.rested();
+        }
+        (self.running, self.settles) = (false, true);
+        Ok(None)
+    }
+
+    /// Whether a film shows these changes better, and what comes after them.
+    fn begins(&mut self, changes: &Changes, view: &mut dyn WindowView) -> bool {
+        if std::mem::take(&mut self.settles) || changes.is_whole() {
+            return false;
+        }
+        let much = self.pace.changed(changes.pixels());
+        self.running = much && self.allowed && view.can_film();
+        self.running
+    }
+}
+
 /// Does what a [`Camera`] is told, until nobody wants pictures any more or the
 /// window is gone.
-fn film(
+fn take_pictures(
     mut view: Box<dyn WindowView>,
     mut order: Order,
     todo: &std_mpsc::Receiver<Order>,
@@ -124,13 +244,36 @@ fn film(
     let (mut picture, mut any) = (Picture::new(1, 1).ok_or(WindowGone::Refused)?, false);
     let (mut title, mut minimized) = (view.title(), false);
     let (mut connection, mut owed) = (0, false);
+    let (mut film, mut was_film) = (Film::default(), false);
     loop {
-        if let Order::Everything(number) = order {
+        if let Order::Everything(number, films) = order {
             encoder.start_over();
+            if number != connection {
+                film.failures = 0;
+            } else if was_film {
+                film.failures += 1;
+            }
+            film.start_over(films);
             (connection, owed, minimized) = (number, true, false);
         }
-        let look = view.next(&mut picture)?;
-        any |= look == Look::New;
+        let (mut part, mut tiles) = (film.next(&mut *view)?, None);
+        let mut look = Look::New;
+        if part.is_none() {
+            look = view.next(&mut picture)?;
+            any |= look == Look::New;
+            if look == Look::New || owed && any {
+                let changes = encoder.compare(&picture);
+                if film.begins(&changes, &mut *view) {
+                    part = film.next(&mut *view)?;
+                }
+                if part.is_none() {
+                    tiles = encoder.pack(&picture, &changes);
+                }
+            } else if look == Look::Same {
+                film.pace.rested();
+            }
+        }
+        was_film = part.is_some();
         let mut shots = Vec::new();
         let now = view.title();
         if now != title {
@@ -142,8 +285,7 @@ fn film(
             minimized = hidden;
             shots.push(Shot::News(News::Minimized(hidden)));
         }
-        let wanted = look == Look::New || owed && any;
-        let packet = wanted.then(|| encoder.encode(&picture)).flatten();
+        let packet = part.map(Packet::of_film).or(tiles.map(Packet::of_tiles));
         let done = packet.is_some();
         for shot in shots.into_iter().chain(packet.map(Shot::Picture)) {
             if out.blocking_send((connection, shot)).is_err() {
@@ -221,13 +363,17 @@ async fn hear(
     orders: &std_mpsc::SyncSender<Order>,
     tell: &mpsc::Sender<News>,
 ) -> ChannelEnd {
+    let mut films = false;
     loop {
         let order = match rx.recv().await {
-            Ok(Some(WindowMessage::Taken)) => {
+            Ok(Some(WindowMessage::Taken { films: can })) => {
                 let _ = tell.send(News::Taken).await;
-                Order::Everything(connection)
+                films = can;
+                Order::Everything(connection, films)
             }
-            Ok(Some(WindowMessage::Arrived { start_over: true })) => Order::Everything(connection),
+            Ok(Some(WindowMessage::Arrived { start_over: true })) => {
+                Order::Everything(connection, films)
+            }
             Ok(Some(WindowMessage::Arrived { start_over: false })) => Order::Next,
             Ok(Some(WindowMessage::Input { by, focused, input })) => {
                 let _ = tell.send(News::Input { by, focused, input }).await;
@@ -348,12 +494,12 @@ pub async fn take_in(
         tell,
         mut out,
     } = line;
-    let Some(painter) = Painter::new(window) else {
+    let Some(mut painter) = Painter::new(window) else {
         return last_word(&mut tx, WindowEnd::Refused).await;
     };
-    if tx.send(&WindowMessage::Taken).await.is_err() {
-        return ChannelEnd::Lost;
-    }
+    let films = painter.shows_films().await;
+    // If that fails, listening tells why.
+    let _ = tx.send(&WindowMessage::Taken { films }).await;
     let (arrived, mut answers) = mpsc::channel(1);
     let mut hears = std::pin::pin!(async {
         let mut packet = Vec::new();
@@ -445,28 +591,51 @@ fn with_the_rest(
 type Job = (Vec<u8>, oneshot::Sender<bool>);
 
 /// Unpacks pictures and paints them, on a thread of its own.
-struct Painter(std_mpsc::Sender<Job>);
+struct Painter {
+    jobs: std_mpsc::Sender<Job>,
+    /// The first thing it says: whether films can be shown.
+    films: Option<oneshot::Receiver<bool>>,
+}
 
 impl Painter {
     fn new(window: Arc<dyn ShownWindow>) -> Option<Self> {
         let (jobs, todo) = std_mpsc::channel::<Job>();
+        let (say, films) = oneshot::channel();
         let paint = move || {
+            let _ = say.send(window.shows_films());
             let mut decoder = TileDecoder::default();
             while let Ok((packet, done)) = todo.recv() {
-                let changed = decoder.decode(&packet);
-                if let (Ok(changed), Some(picture)) = (&changed, decoder.picture()) {
-                    window.paint(picture, changed);
-                }
-                let _ = done.send(changed.is_ok());
+                let shown = match Packet::read(&packet) {
+                    Ok(Packet::Film(part)) => window.play(&part),
+                    Ok(Packet::Tiles(tiles)) => {
+                        let changed = decoder.decode(tiles);
+                        if let (Ok(changed), Some(picture)) = (&changed, decoder.picture()) {
+                            window.paint(picture, changed);
+                        }
+                        changed.is_ok()
+                    }
+                    Err(_) => false,
+                };
+                let _ = done.send(shown);
             }
         };
         let thread = std::thread::Builder::new().name("yoink-painter".into());
-        thread.spawn(paint).ok().map(|_| Self(jobs))
+        thread.spawn(paint).ok().map(|_| Self {
+            jobs,
+            films: Some(films),
+        })
+    }
+
+    async fn shows_films(&mut self) -> bool {
+        match self.films.take() {
+            Some(films) => films.await.unwrap_or(false),
+            None => false,
+        }
     }
 
     /// Returns once it is on the screen; `false` when it was of no use.
     async fn paint(&self, packet: Vec<u8>) -> bool {
         let (done, painted) = oneshot::channel();
-        self.0.send((packet, done)).is_ok() && painted.await.unwrap_or(false)
+        self.jobs.send((packet, done)).is_ok() && painted.await.unwrap_or(false)
     }
 }

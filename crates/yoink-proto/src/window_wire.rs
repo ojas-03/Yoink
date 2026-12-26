@@ -172,7 +172,10 @@ pub enum WindowMessage {
         title: String,
     },
     /// The other PC shows it.
-    Taken,
+    Taken {
+        /// It can show films too.
+        films: bool,
+    },
     /// It calls itself something else now.
     Title {
         /// What.
@@ -252,7 +255,7 @@ impl WindowMessage {
             } => Err(CodecError::Invalid("key without scan code or vk")),
             Self::HelloReject { .. }
             | Self::Show { .. }
-            | Self::Taken
+            | Self::Taken { .. }
             | Self::Title { .. }
             | Self::Minimized { .. }
             | Self::Part { .. }
@@ -294,7 +297,7 @@ impl fmt::Debug for WindowMessage {
                 .field("local_version", local_version)
                 .finish(),
             Self::Show { .. } => f.write_str("Show"),
-            Self::Taken => f.write_str("Taken"),
+            Self::Taken { films } => f.debug_struct("Taken").field("films", films).finish(),
             Self::Title { .. } => f.write_str("Title"),
             Self::Minimized { now } => f.debug_struct("Minimized").field("now", now).finish(),
             Self::Part { last, bytes } => f
@@ -359,7 +362,7 @@ mod tests {
                 id: u64::MAX,
                 title: "Letter – Editor".into(),
             },
-            WindowMessage::Taken,
+            WindowMessage::Taken { films: true },
             WindowMessage::Title {
                 title: String::new(),
             },
