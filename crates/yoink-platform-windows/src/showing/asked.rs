@@ -25,6 +25,9 @@ const PAUSE: Duration = Duration::from_millis(33);
 /// has no name in the Windows headers.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
 
+/// Where minimised windows lie. One that comes back is still there for a moment.
+const TASKBAR: i32 = -32_000;
+
 /// A bitmap that programs can paint into.
 #[derive(Debug)]
 struct Canvas {
@@ -142,6 +145,9 @@ impl Asked {
         let mut whole = RECT::default();
         // SAFETY: a live variable; a window that is gone changes nothing.
         unsafe { GetWindowRect(hwnd, &mut whole) }.ok()?;
+        if whole.left == TASKBAR {
+            return None;
+        }
         let seen = frame(hwnd)?;
         let size = |r: &RECT| {
             let (w, h) = (r.right - r.left, r.bottom - r.top);

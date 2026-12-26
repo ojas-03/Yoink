@@ -81,12 +81,17 @@ pub fn fitted((w, h): (u32, u32), area: &RECT) -> RECT {
     }
 }
 
+/// How many times as large as it is a picture fits into the `room`.
+pub fn largest((w, h): (u32, u32), room: (i32, i32)) -> f64 {
+    let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
+    (f64::from(room.0) / w).min(f64::from(room.1) / h)
+}
+
 /// How large a picture is shown: `scale` times its size, but never larger than
 /// there is `room`, nor too small to use.
 pub fn shown_size((w, h): (u32, u32), scale: f64, room: (i32, i32)) -> (i32, i32) {
+    let scale = scale.min(largest((w, h), room));
     let (w, h) = (f64::from(w.max(1)), f64::from(h.max(1)));
-    let most = (f64::from(room.0) / w).min(f64::from(room.1) / h);
-    let scale = scale.min(most);
     let size = |side: f64, least: i32| ((side * scale).round() as i32).max(least);
     (size(w, LEAST.0), size(h, LEAST.1))
 }

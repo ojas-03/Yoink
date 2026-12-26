@@ -31,9 +31,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_MINIMIZE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
     SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_TIMER,
-    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+    WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 use yoink_platform::{ShownAccess, ShownEvent, ShownInput, ShownState};
@@ -186,6 +187,11 @@ pub struct Pane {
     /// The button under the mouse, and the one that is held down.
     hot: Option<Button>,
     held: Option<Button>,
+    /// How large its user wants pictures: so many times as large as they are.
+    /// Those that do not fit on the screen are smaller, and tiny ones larger.
+    zoom: f64,
+    /// Where he wants the window, while a picture is too large for that.
+    corner: Option<(i32, i32)>,
 }
 
 impl Pane {
@@ -207,6 +213,8 @@ fn open(shared: &Arc<Shared>) {
         active: false,
         hot: None,
         held: None,
+        zoom: 1.0,
+        corner: None,
     });
     pane.said.size = None;
     let pointer = Box::into_raw(pane);
@@ -379,7 +387,7 @@ fn news(hwnd: HWND) {
         }
         let _ = SetWindowTextW(hwnd, &HSTRING::from(titled));
         if let Some(size) = now.size.filter(|_| now.size != old.size) {
-            resize(hwnd, old.size, size, shown);
+            resize(hwnd, size, old.size.is_none(), shown);
         }
         let live = now.size.is_some() && now.state == ShownState::Live;
         let _ = ShowWindow(content, if live { SW_SHOWNA } else { SW_HIDE });
@@ -396,8 +404,8 @@ fn news(hwnd: HWND) {
     repaint(hwnd);
 }
 
-/// The picture has another size than before, or there is one at last.
-fn resize(hwnd: HWND, old: Option<(u32, u32)>, size: (u32, u32), shown: bool) {
+/// The picture has another size than before, or it is the `first`.
+fn resize(hwnd: HWND, size: (u32, u32), first: bool, shown: bool) {
     if shown && !is_free(hwnd) {
         return layout(hwnd);
     }
@@ -408,13 +416,14 @@ fn resize(hwnd: HWND, old: Option<(u32, u32)>, size: (u32, u32), shown: bool) {
         places::width(&area) * share / 100 - extra.0,
         places::height(&area) * share / 100 - extra.1,
     );
-    // As large as the picture was, not as the window: that has a least size.
-    let scale = old.map_or(1.0, |old| {
-        let shown = places::width(&places::fitted(old, &below_bar(hwnd)));
-        f64::from(shown) / f64::from(old.0.max(1))
+    let zoom = with(hwnd, |pane| {
+        if first {
+            pane.zoom = places::largest(size, room).min(1.0);
+        }
+        pane.zoom
     });
-    let (w, h) = places::shown_size(size, scale, room);
-    put(hwnd, (w + extra.0, h + extra.1), &area, old.is_some());
+    let (w, h) = places::shown_size(size, zoom.unwrap_or(1.0), room);
+    put(hwnd, (w + extra.0, h + extra.1), &area, !first);
     layout(hwnd);
 }
 
@@ -424,7 +433,8 @@ fn put(hwnd: HWND, (w, h): (i32, i32), area: &RECT, stays: bool) {
     let before = OPEN.with_borrow(|open| open.iter().position(|w| *w == hwnd).unwrap_or(0));
     let step = (before as i32 % 6) * places::scaled(STEP, dpi(hwnd));
     let (left, top) = if stays {
-        (now.left, now.top)
+        let corner = with(hwnd, |pane| pane.corner).flatten();
+        corner.unwrap_or((now.left, now.top))
     } else {
         let middle = |from: i32, to: i32, size: i32| from + (to - from - size) / 2 + step;
         (
@@ -439,6 +449,8 @@ fn put(hwnd: HWND, (w, h): (i32, i32), area: &RECT, stays: bool) {
         bottom: top + h,
     };
     places::within(&mut place, area);
+    let moved = stays && (place.left, place.top) != (left, top);
+    with(hwnd, |pane| pane.corner = moved.then_some((left, top)));
     // SAFETY: a window of this thread.
     let _ = unsafe {
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -681,8 +693,15 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             }
             WM_SIZING => {
                 let size = with(hwnd, |pane| pane.said.size)??;
-                places::keep_shape(&mut *(l.0 as *mut RECT), w.0 as u32, around(hwnd), size);
+                let (to, extra) = (&mut *(l.0 as *mut RECT), around(hwnd));
+                places::keep_shape(to, w.0 as u32, extra, size);
+                let zoom = f64::from(places::width(to) - extra.0) / f64::from(size.0.max(1));
+                with(hwnd, |pane| (pane.zoom, pane.corner) = (zoom, None));
                 Some(LRESULT(1))
+            }
+            WM_MOVING => {
+                with(hwnd, |pane| pane.corner = None);
+                None
             }
             WM_GETMINMAXINFO => {
                 let (dpi, extra) = (dpi(hwnd), around(hwnd));
@@ -695,6 +714,11 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             WM_DPICHANGED => {
                 let to = &*(l.0 as *const RECT);
                 let (wide, high) = (places::width(to), places::height(to));
+                let before = places::width(&outside(hwnd)).max(1);
+                let larger = f64::from(wide) / f64::from(before);
+                with(hwnd, |pane| {
+                    (pane.zoom, pane.corner) = (pane.zoom * larger, None)
+                });
                 let flags = SWP_NOZORDER | SWP_NOACTIVATE;
                 let _ = SetWindowPos(hwnd, None, to.left, to.top, wide, high, flags);
                 done

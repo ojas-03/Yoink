@@ -37,11 +37,13 @@ use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 use super::card::Card;
 use super::film::Films;
 use super::stage::CARD_TIMEOUT;
-use super::{is_minimized, is_open, title};
+use super::{frame, is_minimized, is_open, title};
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 /// Frames that Windows may have under way.
 const BUFFERS: i32 = 2;
+/// How long the frames may take to become as large as the window.
+const SETTLES: Duration = Duration::from_millis(300);
 /// How long Windows may take to say whether a border is needed.
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -87,6 +89,8 @@ pub struct Captured {
     films: Films,
     /// Since when no new capture could be begun.
     trouble: Option<Instant>,
+    /// Since when the frames are not as large as the window.
+    odd: Option<Instant>,
 }
 
 impl Captured {
@@ -161,6 +165,7 @@ impl Captured {
             filmed: 0,
             films: Films::default(),
             trouble: None,
+            odd: None,
         })
     }
 
@@ -326,7 +331,7 @@ impl Captured {
             }
             // While it shrinks into the taskbar there are pictures of that.
             let seen = if film { self.filmed } else { self.seen };
-            if latest.number != seen && !is_minimized(hwnd) {
+            if latest.number != seen && !is_minimized(hwnd) && self.is_as_large(&latest) {
                 *(if film {
                     &mut self.filmed
                 } else {
@@ -349,6 +354,20 @@ impl Captured {
             let waited = shared.news.wait_timeout(latest, left);
             latest = waited.unwrap_or_else(PoisonError::into_inner).0;
         }
+    }
+
+    /// Whether the frame is as large as the window. For a moment it is not when
+    /// the window comes back from the taskbar or is pulled larger; if it never
+    /// is, it does as well.
+    fn is_as_large(&mut self, latest: &Latest) -> bool {
+        let window = frame(HWND(self.hwnd as _));
+        let window = window.map(|w| (w.right - w.left, w.bottom - w.top));
+        let content = latest.texture.as_ref();
+        let content = content.map(|(size, _)| (size.Width, size.Height));
+        if window == content {
+            self.odd = None;
+        }
+        window == content || self.odd.get_or_insert_with(Instant::now).elapsed() > SETTLES
     }
 
     /// How large it is now.
