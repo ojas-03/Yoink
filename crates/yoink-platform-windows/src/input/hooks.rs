@@ -43,6 +43,7 @@ use yoink_platform::{CaptureEvent, InputEvent, MouseButton};
 
 use super::blend::HookMove;
 use super::hotkey::{self, Matched};
+use super::order::Queued;
 use super::probe::{ProbeState, ProbeVerdict};
 use super::state::{
     self, EVENT_RING, HOOK_DELTA_RING, MOTION_RING, PROBE_INTERVAL_MS, PROBE_KEY_MAGIC,
@@ -553,20 +554,23 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             if STATE.predates_jump(at, state::now_ms()) {
                 return LRESULT(1);
             }
+            let seq = STATE.next_hook_move();
             if STATE.parked() && STATE.swallowing() {
                 let mut cursor = POINT::default();
                 // SAFETY: `cursor` is a live, writable POINT.
                 let known = unsafe { GetCursorPos(&mut cursor) }.is_ok();
                 let (dx, dy) = (at.x - cursor.x, at.y - cursor.y);
                 if known && (dx != 0 || dy != 0) {
-                    let seq = STATE.next_hook_move();
                     HOOK_DELTA_RING.push_overwrite(HookMove { seq, dx, dy });
                 }
             }
-            MOTION_RING.push_overwrite(CaptureEvent::Input(InputEvent::MouseMove {
-                x: m.pt.x,
-                y: m.pt.y,
-            }));
+            MOTION_RING.push_overwrite(Queued {
+                after: seq,
+                event: CaptureEvent::Input(InputEvent::MouseMove {
+                    x: m.pt.x,
+                    y: m.pt.y,
+                }),
+            });
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {

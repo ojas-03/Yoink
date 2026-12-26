@@ -7,9 +7,11 @@
 //!   probes and the stall watch (`hooks.rs`).
 //! * `yoink-input-raw` — the message-only `RIDEV_INPUTSINK` window
 //!   (`raw.rs`).
-//! * `yoink-input-drain` — pops the SPSC rings, blends the two sources
-//!   of motion (`blend.rs`) and `try_send`s into the sink, and emits [`CaptureEvent::WatchdogTripped`] on the
-//!   rising edge of the fail-open flag. Polling the rings is cheap;
+//! * `yoink-input-drain` — pops the SPSC rings, brings what was in them back
+//!   into order (`order.rs`), blends the two sources of motion (`blend.rs`)
+//!   and `try_send`s into the sink, and emits
+//!   [`CaptureEvent::WatchdogTripped`] on the rising edge of the fail-open
+//!   flag. Polling the rings is cheap;
 //!   callbacks themselves stay atomics-only.
 //!
 //! `YOINK_NO_HOOKS=1` (spec 4.3) skips hook installation entirely so a
@@ -22,12 +24,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use yoink_platform::{
-    CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, InputCapture, InputError, InputEvent,
-    InputHeartbeat,
+    CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, InputCapture, InputError, InputHeartbeat,
 };
 
-use super::blend::{MotionBlend, RawReport};
 use super::hooks::{self, HookThread};
+use super::order::{Order, Rings};
 use super::raw::{self, RawThread};
 use super::state::{self, EVENT_RING, HOOK_DELTA_RING, MOTION_RING, RAW_MOTION_RING, STATE};
 
@@ -163,58 +164,21 @@ impl InputHeartbeat for WinInputHeartbeat {
 /// its own terms) and reports watchdog trips once each.
 fn run_drain(sink: CaptureSink, stop: Arc<AtomicBool>) {
     let mut trip_reported = STATE.watchdog_tripped();
-    let mut blend = MotionBlend::default();
-    let mut reports: Vec<RawReport> = Vec::new();
+    let mut order = Order::default();
+    let rings = Rings {
+        places: &MOTION_RING,
+        reports: &RAW_MOTION_RING,
+        moves: &HOOK_DELTA_RING,
+        events: &EVENT_RING,
+    };
     let start = Instant::now();
-    let pass_on = |step: Option<(i32, i32)>| {
-        if let Some((dx, dy)) = step {
-            let _ = sink.try_send(CaptureEvent::Input(InputEvent::MouseDelta { dx, dy }));
-        }
+    let mut hand_on = |event| {
+        let _ = sink.try_send(event);
     };
     loop {
-        let mut drained = false;
-        while let Some(event) = MOTION_RING.pop() {
-            let _ = sink.try_send(event);
-            drained = true;
-        }
-        // Raw reports alone move the cursor, unless the hook may lead.
+        let known = STATE.last_hook_move();
         let led = STATE.parked() && STATE.swallowing();
-        if !led {
-            blend.forget();
-        }
-        // The hook saw what a report tells before the report was written:
-        // taking the reports out first leaves none without its movements.
-        while let Some(report) = RAW_MOTION_RING.pop() {
-            reports.push(report);
-        }
-        while let Some(moved) = HOOK_DELTA_RING.pop() {
-            if led {
-                pass_on(blend.hooked(moved, start.elapsed()));
-            }
-            drained = true;
-        }
-        for report in reports.drain(..) {
-            pass_on(if led {
-                blend.raw(report, start.elapsed())
-            } else {
-                Some((report.dx, report.dy))
-            });
-            drained = true;
-        }
-        if led {
-            pass_on(blend.settle(start.elapsed()));
-        }
-        while let Some(event) = EVENT_RING.pop() {
-            let at_the_cursor = matches!(
-                event,
-                CaptureEvent::Input(InputEvent::MouseButton { .. } | InputEvent::Wheel { .. })
-            );
-            if led && at_the_cursor {
-                pass_on(blend.hurry(start.elapsed()));
-            }
-            let _ = sink.try_send(event);
-            drained = true;
-        }
+        let drained = order.pass(&rings, (known, led), start.elapsed(), &mut hand_on);
         let tripped = STATE.watchdog_tripped();
         if tripped && !trip_reported {
             let _ = sink.try_send(CaptureEvent::WatchdogTripped);

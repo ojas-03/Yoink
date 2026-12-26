@@ -48,6 +48,7 @@ mod hooks;
 mod hotkey;
 mod inject;
 mod journal;
+mod order;
 mod overlay;
 mod probe;
 mod raw;

@@ -21,6 +21,7 @@ use yoink_platform::{CaptureConfig, CaptureEvent, CaptureMode, Hotkey};
 
 use super::blend::{HookMove, RawReport};
 use super::hotkey;
+use super::order::Queued;
 use super::ringbuf::Ring;
 use super::watchdog::swallow_permitted;
 
@@ -226,8 +227,8 @@ impl SharedState {
         }
     }
 
-    /// The number for the movement the hook sees now. Called before
-    /// Windows writes the raw report on it.
+    /// The number for the movement the hook sees now, whether or not it goes
+    /// anywhere. Called before Windows writes the raw report on it.
     pub fn next_hook_move(&self) -> u32 {
         self.hook_moves
             .fetch_add(1, Ordering::AcqRel)
@@ -438,7 +439,7 @@ pub static STATE: SharedState = SharedState::new();
 
 /// Droppable absolute positions from the mouse hook (latest-wins).
 /// Producer: the hook thread; consumer: the drain thread.
-pub static MOTION_RING: Ring<CaptureEvent> = Ring::new();
+pub static MOTION_RING: Ring<Queued> = Ring::new();
 
 /// Droppable relative deltas from the raw-input sink (latest-wins).
 /// Producer: the raw thread; consumer: the drain thread.
@@ -452,13 +453,14 @@ pub static HOOK_DELTA_RING: Ring<HookMove> = Ring::new();
 /// Non-droppable keys, buttons, wheel and control events. Producer:
 /// the hook thread (callbacks and control events alike); consumer: the
 /// drain thread. Overflow fails open via [`SharedState::fail_open`].
-pub static EVENT_RING: Ring<CaptureEvent> = Ring::new();
+pub static EVENT_RING: Ring<Queued> = Ring::new();
 
 /// Queues `event` on the non-droppable `ring`; on overflow fails open —
 /// clears `SWALLOW` and flags the watchdog — rather than silently losing
 /// a key, button or control event. Returns whether the event landed.
-pub fn queue_event(ring: &Ring<CaptureEvent>, state: &SharedState, event: CaptureEvent) -> bool {
-    if ring.try_push(event) {
+pub fn queue_event(ring: &Ring<Queued>, state: &SharedState, event: CaptureEvent) -> bool {
+    let after = state.last_hook_move();
+    if ring.try_push(Queued { after, event }) {
         true
     } else {
         state.fail_open();
