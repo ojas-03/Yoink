@@ -68,6 +68,7 @@ pub fn find_files(
                 size: if meta.is_dir() { 0 } else { meta.len() },
                 modified: file_time(&meta),
                 dir: meta.is_dir(),
+                zone: 0,
             });
         }
     }

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use yoink_net::{TransferReceiver, TransferSender};
 use yoink_platform::{
     ClipboardFiles, FindFilesError, VirtualFile, VirtualFiles, VirtualRead, VirtualReadError,
-    date_of, find_files,
+    date_of, find_files, mark_zone,
 };
 use yoink_proto::{
     Capabilities, DeviceId, FILE_BLOCK_BYTES, FileEntry, MAX_FILE_ENTRIES, Manifest,
@@ -451,7 +451,14 @@ impl Engine {
         let (net, stop) = (self.net_tx.clone(), Arc::clone(&files.stop));
         tokio::task::spawn_blocking(move || {
             let found = find_files(&paths, MAX_FILE_ENTRIES, &stop);
-            let result = found.map(OfferedFiles::new);
+            let result = found.map(|mut found| {
+                // Windows has no way to pass it on with a larger copy.
+                let bytes = found.files.iter().map(|file| file.size).sum();
+                if is_small(bytes, found.files.len()) {
+                    found.note_zones();
+                }
+                OfferedFiles::new(found)
+            });
             report(&net, FilesEvent::Found { id, result });
         });
     }
@@ -667,8 +674,7 @@ impl Engine {
         let too_long = |entry: &FileEntry| entry.path.encode_utf16().count() > room;
         // A copy that is not complete is told about when it is pasted.
         if list.left_out() > 0
-            || list.total_bytes() > SMALL_BYTES
-            || list.entries().len() > SMALL_FILES
+            || !is_small(list.total_bytes(), list.entries().len())
             || list.entries().iter().any(too_long)
         {
             return;
@@ -867,6 +873,12 @@ impl Engine {
     }
 }
 
+/// Whether a copy with this many files and folders is fetched before anyone
+/// pastes it.
+fn is_small(bytes: u64, entries: usize) -> bool {
+    bytes <= SMALL_BYTES && entries <= SMALL_FILES
+}
+
 /// Hands an event to the engine from a thread that may wait. An engine that
 /// has stopped does not need it.
 fn report(net: &tokio::sync::mpsc::Sender<NetEvent>, event: FilesEvent) {
@@ -907,6 +919,8 @@ fn store(files: &Arc<RemoteFiles>, folder: &Path, stop: &AtomicBool) -> io::Resu
                 out.write_all(&buf[..got])?;
                 at += got as u64;
             }
+            // Not every disk can hold it.
+            let _ = mark_zone(&path, entry.zone);
             if let Some(date) = date_of(entry.modified) {
                 out.set_modified(date)?;
             }

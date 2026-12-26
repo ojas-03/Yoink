@@ -51,6 +51,7 @@ impl OfferedFiles {
                 size: file.size,
                 modified: file.modified,
                 dir: file.dir,
+                zone: file.zone,
             };
             match manifest.push(entry) {
                 Ok(()) => sources.push(file.source),
