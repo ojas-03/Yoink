@@ -6,6 +6,7 @@
 #![warn(missing_docs)]
 
 pub mod clipboard;
+pub mod cursor_load;
 pub mod displays;
 pub mod file_drags;
 pub mod find_files;
@@ -22,6 +23,7 @@ pub use clipboard::{
     Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFiles, ClipboardFormat,
     ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard,
 };
+pub use cursor_load::{CursorLoad, format_size};
 pub use displays::{
     Displays, DisplaysError, DisplaysEvents, RecvDisplaysError, TryRecvDisplaysError,
 };

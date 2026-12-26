@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use yoink_core::{ControlState, MemberInfo, Notice, RoomState, Snapshot};
+use yoink_core::{ControlState, MemberInfo, Notice, RoomState, Snapshot, format_size};
 use yoink_layout::Side;
 use yoink_proto::{DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, MAX_ROOM_DEVICES};
 
@@ -280,22 +280,6 @@ fn share_kind(wire_id: u8) -> &'static str {
         7 => "files",
         _ => "data",
     }
-}
-
-/// A byte count in the unit that keeps it readable ("840 B", "4.0 KB",
-/// "32.0 MB", "668 MB", "4.7 GB").
-pub(crate) fn format_size(bytes: u64) -> String {
-    if bytes < 1_024 {
-        return format!("{bytes} B");
-    }
-    let (mut size, mut unit) = (bytes as f64 / 1_024.0, "KB");
-    for larger in ["MB", "GB", "TB"] {
-        if size >= 999.5 {
-            (size, unit) = (size / 1_024.0, larger);
-        }
-    }
-    let decimals = usize::from(size < 99.95);
-    format!("{size:.decimals$} {unit}")
 }
 
 /// An age in seconds as a relative label: the activity list needn't be

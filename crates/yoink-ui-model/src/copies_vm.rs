@@ -1,9 +1,9 @@
 //! Copies of files as the user sees them (phase-5 plan P5-T6): in the copy
 //! window of the PC they are pasted on, and on the room page.
 
-use yoink_core::{ShareDirection, Snapshot, TransferEnd, TransferInfo, TransferState};
+use yoink_core::{ShareDirection, Snapshot, TransferEnd, TransferInfo, TransferState, format_size};
 
-use crate::roster_vm::{format_size, peer_name};
+use crate::roster_vm::peer_name;
 
 /// The copy window opens for a paste that takes longer than this. Shorter
 /// ones are over before anyone could read it.

@@ -22,7 +22,9 @@ use std::sync::Arc;
 
 use yoink_layout::PxPoint;
 use yoink_layout::crossing::Crossing;
-use yoink_platform::{ClipboardFiles, DragEvent, InputEvent, MouseButton};
+use yoink_platform::{
+    ClipboardFiles, CursorLoad, DragEvent, GuestSprite, InputEvent, MouseButton, guest_color,
+};
 use yoink_proto::{Capabilities, Carried, DeviceId, InputMessage, Manifest};
 
 use super::Engine;
@@ -30,7 +32,7 @@ use super::clipboard::Clip;
 use super::files::ClipFiles;
 use crate::control::{ControlMachine, ControlPhase};
 use crate::files::TransferEnd;
-use crate::layout_wire::proto_device;
+use crate::layout_wire::{layout_device, proto_device};
 
 /// How long the cursor waits at an edge for what is dragged there. Then it
 /// crosses without; what comes later goes after it.
@@ -38,6 +40,8 @@ const LEAVE_MS: u64 = 400;
 /// A release of the button may have come before Yoink's press, and only be
 /// heard of after it, when the two are this close.
 const CLOSE_MS: u64 = 100;
+/// How long the tag of a cursor says why it carries nothing.
+const HINT_MS: u64 = 2_500;
 /// How long another PC may take to say what was dragged there.
 const ANSWER_MS: u64 = 5_000;
 /// How long dragged files stay on offer once nobody needs them any more. As
@@ -74,6 +78,8 @@ struct Guest {
     peer: DeviceId,
     session: u32,
     copy: u64,
+    /// What its tag says.
+    load: CursorLoad,
     /// The files, once their list is here.
     clip: Option<Arc<Clip>>,
 }
@@ -129,6 +135,13 @@ pub(super) struct DragShare {
     /// Escape was pressed to end the load, so its release is not for others
     /// either.
     escape: bool,
+    /// Why a cursor here carries nothing (`None`: our own user's), and until
+    /// when its tag says so.
+    hint: Option<(Option<DeviceId>, CursorLoad, u64)>,
+    /// The cursors of visitors, without what they carry.
+    guests: Vec<GuestSprite>,
+    /// All tags as last drawn.
+    tags: Vec<GuestSprite>,
 }
 
 impl DragShare {
@@ -338,6 +351,7 @@ impl Engine {
         self.hand_over();
         self.receive_guest();
         self.drop_drag_offers(now);
+        self.show_tags();
     }
 
     /// Lets the load of our cursor be dragged where the cursor is now.
@@ -381,7 +395,10 @@ impl Engine {
             self.send_input(peer, InputMessage::Carry { session, what }, false);
         }
         if let Some(load) = &mut self.drag.load {
-            load.place = place;
+            (load.place, load.what) = (place, what);
+        }
+        if let (Place::Here, Some(why)) = (place, why_not(what)) {
+            self.hint(None, why);
         }
     }
 
@@ -422,6 +439,7 @@ impl Engine {
         let Some(begun) = begun else {
             // The drag has not begun yet, so there is nothing to drop.
             self.end_drag_here();
+            self.hint(None, CursorLoad::TooEarly);
             return;
         };
         // This drops the files, all by itself if the drag hangs on the same
@@ -432,6 +450,7 @@ impl Engine {
         if button != MouseButton::Left || just_now {
             self.release_left(self.cursor_pos);
         }
+        self.show_tags();
     }
 
     /// Escape ends what our cursor carries. `true` when this press or release
@@ -456,6 +475,7 @@ impl Engine {
             Place::There(..) | Place::Nowhere => {}
         }
         self.drag.escape = true;
+        self.show_tags();
         true
     }
 
@@ -590,8 +610,8 @@ impl Engine {
             // drop. The files stay where they are.
             InputMessage::Button { down: false, .. } if !opened => {
                 let begun = |going: &Going| going.person == Some(peer) && going.begun.is_some();
-                if !self.drag.going.as_ref().is_some_and(begun) {
-                    self.forget_guest(peer);
+                if !self.drag.going.as_ref().is_some_and(begun) && self.forget_guest(peer) {
+                    self.hint(Some(peer), CursorLoad::TooEarly);
                 }
                 false
             }
@@ -661,13 +681,18 @@ impl Engine {
             return;
         }
         self.forget_guest(peer);
-        let Carried::Files { copy, .. } = what else {
-            return;
+        let shared = self.shares_files_with(peer);
+        let (copy, load) = match (what, counted(what)) {
+            (Carried::Files { copy, .. }, Some(load)) if shared => (copy, load),
+            (what, load) => {
+                let refused = load.map(|_| CursorLoad::NotShared);
+                if let Some(why) = refused.or_else(|| why_not(what)) {
+                    self.hint(Some(peer), why);
+                }
+                return;
+            }
         };
         tracing::info!(peer = %peer.short_hex(), ?what, "a visitor carries files");
-        if !self.shares_files_with(peer) {
-            return;
-        }
         // Back where they came from, they are at hand.
         let own = self.drag.offered_to(peer, copy);
         if own.is_none() {
@@ -677,18 +702,23 @@ impl Engine {
             peer,
             session,
             copy,
+            load,
             clip: own,
         });
         self.receive_guest();
+        self.show_tags();
     }
 
-    /// Whatever `peer`'s cursor carries here stays where it was.
-    fn forget_guest(&mut self, peer: DeviceId) {
-        self.drag.guest.take_if(|guest| guest.peer == peer);
+    /// Whatever `peer`'s cursor carries here stays where it was. `true` when
+    /// that was something.
+    fn forget_guest(&mut self, peer: DeviceId) -> bool {
+        let guest = self.drag.guest.take_if(|guest| guest.peer == peer);
         let going = self.drag.going.as_ref();
         if going.is_some_and(|going| going.person == Some(peer)) {
             self.end_drag_here();
         }
+        self.show_tags();
+        guest.is_some()
     }
 }
 
@@ -729,6 +759,7 @@ impl Engine {
         if self.drag.going.take_if(visits).is_some() {
             // Whichever button they held it with: this drops the files.
             self.drag.guest = None;
+            self.show_tags();
             return Some(InputEvent::MouseButton {
                 button: MouseButton::Left,
                 down: false,
@@ -848,5 +879,91 @@ impl Engine {
             now < offer.until && self.keeps_offering_files_to(offer.peer)
         });
         self.drag.offers = offers;
+    }
+}
+
+/// What the tags beside the cursors here say.
+impl Engine {
+    /// Visitors' cursors have moved, come or gone.
+    pub(super) fn set_visitors(&mut self, guests: Vec<GuestSprite>) {
+        self.drag.guests = guests;
+        self.show_tags();
+    }
+
+    /// Our own user's cursor has moved on this PC. Its tag goes with it.
+    pub(super) fn own_cursor_moved(&mut self) {
+        if self.own_load().is_some() {
+            self.show_tags();
+        }
+    }
+
+    /// Tells `person` for a moment why their cursor here carries nothing.
+    fn hint(&mut self, person: Option<DeviceId>, why: CursorLoad) {
+        let until = self.clock.now_ms() + HINT_MS;
+        self.drag.hint = Some((person, why, until));
+        self.show_tags();
+    }
+
+    /// What our own user's cursor carries on this PC.
+    fn own_load(&self) -> Option<CursorLoad> {
+        let here = |load: &&Load| load.place == Place::Here;
+        let load = self.drag.load.as_ref().filter(here);
+        let load = load.and_then(|load| counted(load.what));
+        load.or_else(|| self.hinted(None))
+    }
+
+    fn hinted(&self, person: Option<DeviceId>) -> Option<CursorLoad> {
+        let hint = self.drag.hint.filter(|(who, ..)| *who == person);
+        hint.map(|(_, why, _)| why)
+    }
+
+    /// Draws every cursor's tag as it should be, if it is not.
+    fn show_tags(&mut self) {
+        let now = self.clock.now_ms();
+        self.drag.hint = self.drag.hint.filter(|(.., until)| now < *until);
+        let mut tags = self.drag.guests.clone();
+        for tag in &mut tags {
+            let peer = proto_device(tag.device);
+            let guest = self.drag.guest.as_ref().filter(|guest| guest.peer == peer);
+            tag.load = guest
+                .map(|guest| guest.load)
+                .or_else(|| self.hinted(Some(peer)));
+        }
+        let me = self.identity.as_ref().map(|identity| identity.device_id());
+        let at_home = self.control_phase() == ControlPhase::Local && !self.floor_is_taken();
+        if let (Some(me), Some(load), true) = (me, self.own_load(), at_home) {
+            let device = layout_device(me);
+            tags.push(GuestSprite {
+                name: String::new(),
+                load: Some(load),
+                color: guest_color(&device),
+                x: self.cursor_pos.x,
+                y: self.cursor_pos.y,
+                floor: true,
+                device,
+            });
+        }
+        if let Some(input) = self.input.as_mut().filter(|_| tags != self.drag.tags) {
+            input.overlay.set_guests(tags.clone());
+            self.drag.tags = tags;
+        }
+    }
+}
+
+/// What a tag says of files that are carried.
+fn counted(what: Carried) -> Option<CursorLoad> {
+    let Carried::Files { files, bytes, .. } = what else {
+        return None;
+    };
+    let files = files.into();
+    Some(CursorLoad::Files { files, bytes })
+}
+
+/// What it says when something was dragged but does not come along.
+fn why_not(what: Carried) -> Option<CursorLoad> {
+    match what {
+        Carried::Other => Some(CursorLoad::NotFiles),
+        Carried::Refused => Some(CursorLoad::NotShared),
+        Carried::Nothing | Carried::Files { .. } => None,
     }
 }

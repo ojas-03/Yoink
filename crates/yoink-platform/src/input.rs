@@ -705,8 +705,11 @@ pub enum MapPlacement {
 pub struct GuestSprite {
     /// The guest controller's device.
     pub device: yoink_layout::DeviceId,
-    /// Display name drawn under the arrow.
+    /// Display name drawn under the arrow. Empty for the cursor of this
+    /// PC's own user, which needs no arrow and is only tagged with its load.
     pub name: String,
+    /// What it carries, drawn beside the name.
+    pub load: Option<crate::CursorLoad>,
     /// Arrow colour, 0xRRGGBB.
     pub color: u32,
     /// Last motion position x, screen px.

@@ -279,13 +279,27 @@ fn tag_side(at: POINT, tag_w: f32, scale: f32, screen: &RECT) -> (bool, bool) {
     (right > screen.right as f32, bottom > screen.bottom as f32)
 }
 
-/// A name as it is drawn, and the width of its tag.
-fn name_tag(name: &str, scale: f32) -> (TextMask, f32) {
-    let mut short: String = name.chars().take(NAME_MAX).collect();
-    if name.chars().count() > NAME_MAX {
-        short.push('…');
+/// Whether the tags of the two read the same.
+fn says_the_same(a: &GuestSprite, b: &GuestSprite) -> bool {
+    a.name == b.name && a.load == b.load
+}
+
+/// What the tag of a cursor says: whose it is, and what it carries.
+fn tag_text(sprite: &GuestSprite) -> String {
+    let mut text: String = sprite.name.chars().take(NAME_MAX).collect();
+    if sprite.name.chars().count() > NAME_MAX {
+        text.push('…');
     }
-    let label = text_mask(&short, (12.0 * scale).round() as i32);
+    if let Some(load) = &sprite.load {
+        let between = if text.is_empty() { "" } else { " · " };
+        text = format!("{text}{between}{load}");
+    }
+    text
+}
+
+/// The text of a tag as it is drawn, and the width of the tag.
+fn name_tag(sprite: &GuestSprite, scale: f32) -> (TextMask, f32) {
+    let label = text_mask(&tag_text(sprite), (12.0 * scale).round() as i32);
     let width = label.w as f32 + 18.0 * scale;
     (label, width)
 }
@@ -502,13 +516,13 @@ impl Painter {
             // name.
             let tag_w = known
                 .as_ref()
-                .filter(|guest| guest.look.dpi == dpi && guest.sprite.name == sprite.name)
-                .map_or_else(|| name_tag(&sprite.name, scale).1, |guest| guest.tag_w);
+                .filter(|guest| guest.look.dpi == dpi && says_the_same(&guest.sprite, &sprite))
+                .map_or_else(|| name_tag(&sprite, scale).1, |guest| guest.tag_w);
             let (left, above) = screen_area(monitor)
                 .map_or((false, false), |screen| tag_side(at, tag_w, scale, &screen));
             let look = Look {
                 dpi,
-                arrow: !sprite.floor || real_cursor_is_arrow(),
+                arrow: !sprite.name.is_empty() && (!sprite.floor || real_cursor_is_arrow()),
                 left,
                 above,
             };
@@ -517,7 +531,7 @@ impl Painter {
             match known {
                 Some(guest) => {
                     let same = guest.look == look
-                        && guest.sprite.name == sprite.name
+                        && says_the_same(&guest.sprite, &sprite)
                         && guest.sprite.color == sprite.color;
                     let hwnd = HWND(guest.hwnd as _);
                     if same {
@@ -763,7 +777,7 @@ fn draw_cursor(canvas: &mut Canvas, map: &RoomMap, dpi: u32) {
 /// and a tab with its name, at its lower right where there is room.
 fn draw_guest(sprite: &GuestSprite, look: Look) -> Canvas {
     let s = look.scale();
-    let (label, tag_w) = name_tag(&sprite.name, s);
+    let (label, tag_w) = name_tag(sprite, s);
     let pad = (SPRITE_PAD * s).round();
     let (tip, tag) = (look.tip(tag_w), look.tag(tag_w));
     let mut canvas = Canvas::new(
@@ -897,11 +911,42 @@ mod tests {
         GuestSprite {
             device: device(9),
             name: "DELTAX".to_owned(),
+            load: None,
             color: 0x2F7BFF,
             x,
             y: 300,
             floor,
         }
+    }
+
+    fn named(name: &str) -> GuestSprite {
+        GuestSprite {
+            name: name.to_owned(),
+            ..sprite(0, true)
+        }
+    }
+
+    /// The tag says whose cursor it is and what it carries. A long name does
+    /// not hide that.
+    #[test]
+    fn a_tag_tells_what_the_cursor_carries() {
+        let carries = |name: &str| GuestSprite {
+            load: Some(yoink_platform::CursorLoad::Files {
+                files: 3,
+                bytes: 12 << 20,
+            }),
+            ..named(name)
+        };
+        assert_eq!(tag_text(&named("DELTAX")), "DELTAX");
+        assert_eq!(tag_text(&carries("DELTAX")), "DELTAX · 3 files, 12.0 MB");
+        assert_eq!(tag_text(&carries("")), "3 files, 12.0 MB");
+        let long = tag_text(&carries(&"x".repeat(60)));
+        assert_eq!(
+            long,
+            format!("{}… · 3 files, 12.0 MB", "x".repeat(NAME_MAX))
+        );
+        let width = |sprite: &GuestSprite| name_tag(sprite, 1.0).1;
+        assert!(width(&carries("DELTAX")) > width(&named("DELTAX")) + 50.0);
     }
 
     /// The dot moves through the box of the PC the cursor is on, in the
@@ -973,7 +1018,7 @@ mod tests {
         assert_eq!((ink_on(0xFEBC2E), ink_on(0x2F7BFF)), (0x14161B, WHITE));
 
         // With the tab on another side the arrow stays as it is.
-        let tag_w = name_tag("DELTAX", 1.0).1;
+        let tag_w = name_tag(&sprite(0, false), 1.0).1;
         for (left, above) in [(true, false), (false, true), (true, true)] {
             let look = Look {
                 left,
@@ -1001,7 +1046,7 @@ mod tests {
             bottom: 1080,
         };
         for scale in [1.0, 1.5] {
-            let (_, tag_w) = name_tag("OJAS_PREDATOR", scale);
+            let (_, tag_w) = name_tag(&named("OJAS_PREDATOR"), scale);
             for (x, y, sides) in [
                 (-1000, 500, (false, false)),
                 (-1920, 0, (false, false)),

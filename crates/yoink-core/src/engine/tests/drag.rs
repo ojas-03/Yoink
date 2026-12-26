@@ -470,3 +470,69 @@ fn dragged_files_are_on_offer_for_a_while() {
     let_it_settle();
     assert_eq!(paste(&here.files), Err(VirtualReadError::Ended));
 }
+
+/// What the tags beside the cursors on `device` say of what they carry.
+fn tags(device: &Device) -> Vec<(String, String)> {
+    let shown = device.input().overlay.guests().pop().unwrap_or_default();
+    let said = shown.into_iter();
+    said.filter_map(|tag| Some((tag.name, tag.load?.to_string())))
+        .collect()
+}
+
+/// The tag beside the cursor says what it carries, on whichever PC it is, or
+/// for a moment why it carries nothing.
+#[test]
+fn the_tag_says_what_the_cursor_carries() {
+    let (a, b) = input_room();
+    let roster = b.snap().roster.clone();
+    let name = &roster.iter().find(|m| m.device_id == a.id()).unwrap().name;
+    let says = |device: &Device, name: &str, load: &str| {
+        let expected = [(name.to_owned(), load.to_owned())];
+        wait_for(|| (tags(device) == expected).then_some(()));
+    };
+    let quiet = |device: &Device| wait_for(|| tags(device).is_empty().then_some(()));
+    let copied = Copied::small("drag-tag");
+    let load = "4 files, 293 KB";
+    a.input().drags.drag(copied.paths());
+    press(&a);
+    cross_to(&a, &b);
+    says(&b, name, load);
+    assert_eq!(tags(&a), []);
+    carried(&b);
+    cross_home(&a, &b);
+    says(&a, "", load);
+    quiet(&b);
+    // It goes with the cursor.
+    let (x, y) = (700, 300);
+    feel(&a, InputEvent::MouseMove { x, y });
+    wait_for(|| {
+        let tag = a.input().overlay.guests().pop()?.pop()?;
+        ((tag.x, tag.y) == (x, y)).then_some(())
+    });
+    carried(&a);
+    release(&a);
+    quiet(&a);
+
+    // Text, on the way out and on the way back.
+    let hint = "Only files can be taken along";
+    a.input().drags.drag(Vec::new());
+    press(&a);
+    cross_to(&a, &b);
+    says(&b, name, hint);
+    b.clock.advance(Duration::from_secs(3));
+    quiet(&b);
+    release(&a);
+    b.input().drags.drag(Vec::new());
+    press(&a);
+    cross_home(&a, &b);
+    says(&a, "", hint);
+    a.clock.advance(Duration::from_secs(3));
+    quiet(&a);
+    release(&a);
+
+    allow_files(&b, &a, false);
+    a.input().drags.drag(copied.paths());
+    press(&a);
+    cross_to(&a, &b);
+    says(&b, name, "Files are not shared with this PC");
+}
