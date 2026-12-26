@@ -431,6 +431,11 @@ impl Engine {
             && !self.files.left.contains_key(&peer)
     }
 
+    /// Whether `peer` has left the room on purpose and is not back.
+    pub(super) fn has_left(&self, peer: DeviceId) -> bool {
+        self.files.left.contains_key(&peer)
+    }
+
     /// `peer` has left the room on purpose.
     pub(super) fn note_leaving(&mut self, peer: DeviceId) {
         self.files.left.insert(peer, self.clock.now_ms());

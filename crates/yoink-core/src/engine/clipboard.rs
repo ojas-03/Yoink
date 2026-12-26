@@ -527,6 +527,7 @@ impl Engine {
         }
         self.show_clipboard();
         self.files_tick();
+        self.windows_tick();
     }
 
     /// Takes files off the clipboards here whose PC has been out of the room

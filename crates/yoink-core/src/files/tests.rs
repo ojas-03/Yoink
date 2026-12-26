@@ -86,21 +86,21 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
 }
 
 /// Both ends of a new connection from `b` to `a`.
-async fn connect(a: &Pc, b: &Pc) -> (PeerConnection, PeerConnection) {
+pub(crate) async fn connect(a: &Pc, b: &Pc) -> (PeerConnection, PeerConnection) {
     let to = a.end.local_addr().unwrap();
     let fp = a.hello.device.cert_fp;
     let (here, away) = tokio::join!(b.end.dial(to, Alpn::Yoink, Some(fp)), a.end.accept());
     (away.unwrap().unwrap(), here.unwrap())
 }
 
-struct Pc {
+pub(crate) struct Pc {
     end: TransportEndpoint,
-    pins: PinSet,
-    hello: Hello,
+    pub(crate) pins: PinSet,
+    pub(crate) hello: Hello,
 }
 
 impl Pc {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let id = DeviceIdentity::generate(&FakeClock::new(1_700_000_000)).unwrap();
         let pins = PinSet::new();
         let end = TransportEndpoint::bind("127.0.0.1:0".parse().unwrap(), &id, pins.clone());

@@ -617,6 +617,10 @@ pub struct FakeInput {
     pub clipboard: crate::FakeClipboard,
     /// Files dragged with the mouse (phase 5b).
     pub drags: crate::FakeDrags,
+    /// The windows of this PC (phase 6).
+    pub windows: crate::FakeWindows,
+    /// Where windows of other PCs are shown (phase 6).
+    pub stage: crate::FakeStage,
 }
 
 impl FakeInput {
@@ -637,6 +641,8 @@ impl FakeInput {
             foreground: Box::new(self.foreground),
             clipboard: Some(Box::new(self.clipboard)),
             drags: Some(Box::new(self.drags)),
+            windows: Some(std::sync::Arc::new(self.windows)),
+            stage: Some(Box::new(self.stage)),
         }
     }
 }

@@ -219,6 +219,7 @@ impl Engine {
         if let Some(task) = self.displays_task.take() {
             task.abort();
         }
+        self.end_windows().await;
         self.end_transfers().await;
         // I10: received files leave the clipboard and the disk. Off this
         // thread, as another app may be holding the clipboard.
@@ -1064,6 +1065,7 @@ impl Engine {
             NetEvent::ClipboardRead(done) => self.on_clipboard_read(*done),
             NetEvent::ClipboardWritten(done) => self.on_clipboard_written(*done),
             NetEvent::Files(event) => self.on_files(*event),
+            NetEvent::Windows(event) => self.on_windows(*event),
             NetEvent::ClipboardFetchDone {
                 peer,
                 stable_id,

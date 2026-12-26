@@ -799,6 +799,11 @@ pub struct InputDevices {
     /// Files dragged with the mouse (phase 5b); `None` lets the cursor
     /// cross without them.
     pub drags: Option<Box<dyn crate::file_drags::FileDrags>>,
+    /// The windows of this PC, to be shown on others (phase 6); `None` shows
+    /// none.
+    pub windows: Option<std::sync::Arc<dyn crate::windows::WindowCatalog>>,
+    /// Shows windows of other PCs here; `None` takes none.
+    pub stage: Option<Box<dyn crate::windows::WindowStage>>,
 }
 
 impl fmt::Debug for InputDevices {

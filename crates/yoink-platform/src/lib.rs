@@ -48,7 +48,10 @@ pub use secret_store::{SecretStore, SecretStoreError};
 pub use time::{Clock, SystemClock};
 pub use user_rights::{OwnRights, UserRights};
 pub use virtual_files::{VirtualFile, VirtualFiles, VirtualRead, VirtualReadError};
-pub use windows::{Look, PATIENCE, WindowCatalog, WindowGone, WindowId, WindowInfo, WindowView};
+pub use windows::{
+    Look, PATIENCE, ShownEvent, ShownId, ShownState, ShownWindow, WindowCatalog, WindowGone,
+    WindowId, WindowInfo, WindowStage, WindowView,
+};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-platform";

@@ -1,0 +1,204 @@
+//! One end of the channel against a peer that does not follow the rules.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::sync::Mutex;
+
+use yoink_media::Tile;
+use yoink_net::AcceptedChannel;
+use yoink_platform::ShownState;
+use yoink_proto::Capabilities;
+use yoink_testkit::FakeWindows;
+
+use super::*;
+use crate::files::tests::{Pc, connect};
+
+/// What was painted last.
+#[derive(Default)]
+struct Wall(Mutex<Option<Picture>>);
+
+impl ShownWindow for Wall {
+    fn paint(&self, picture: &Picture, _changed: &[Tile]) {
+        *self.0.lock().unwrap() = Some(picture.clone());
+    }
+    fn set_title(&self, _title: &str) {}
+    fn set_state(&self, _state: ShownState) {}
+    fn close(&self) {}
+}
+
+type Ends = (PeerConnection, Hello, PeerConnection, Hello, (Pc, Pc));
+
+async fn two_pcs() -> Ends {
+    let (mut a, mut b) = (Pc::new(), Pc::new());
+    for pc in [&mut a, &mut b] {
+        pc.hello.capabilities = Capabilities::WINDOWS;
+    }
+    a.pins.insert(b.hello.device.cert_fp);
+    b.pins.insert(a.hello.device.cert_fp);
+    let (at_a, at_b) = connect(&a, &b).await;
+    (at_a, a.hello.clone(), at_b, b.hello.clone(), (a, b))
+}
+
+async fn accept(conn: &PeerConnection, hello: &Hello) -> (WindowSender, WindowReceiver) {
+    match conn.accept_any_channel(hello).await.unwrap() {
+        AcceptedChannel::Window(tx, rx, _) => (tx, rx),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Lets `says` talk to a PC that shows windows. Returns what came of it, and
+/// what was painted.
+async fn against<F: Future<Output = ()>>(
+    says: impl FnOnce(WindowSender, WindowReceiver) -> F,
+) -> (ChannelEnd, Option<Picture>) {
+    let (at_a, a, at_b, b, _pcs) = two_pcs().await;
+    let wall = Arc::new(Wall::default());
+    let (_stop, stopped) = oneshot::channel();
+    let (tell, _told) = mpsc::channel(4);
+    let shown = Arc::clone(&wall);
+    let here = async {
+        let channel = accept(&at_a, &a).await;
+        take_in(channel, shown, stopped, tell).await
+    };
+    let there = async {
+        let (tx, rx, _) = at_b.open_window(&b).await.unwrap();
+        says(tx, rx).await;
+    };
+    let (end, ()) = tokio::join!(here, there);
+    let painted = wall.0.lock().unwrap().take();
+    (end, painted)
+}
+
+/// A picture without an end, and messages that only the other side may send.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_peer_that_breaks_the_rules_is_cut_off() {
+    let (end, _) = against(async |mut tx, _rx| {
+        let bytes = vec![0; PICTURE_PART_BYTES];
+        let part = WindowMessage::Part { last: false, bytes };
+        // Fails as soon as the other side has had enough.
+        for _ in 0..=MAX_PACKET_BYTES / PICTURE_PART_BYTES + 8 {
+            if tx.send(&part).await.is_err() {
+                return;
+            }
+        }
+    })
+    .await;
+    assert_eq!(end, ChannelEnd::Broken);
+    for msg in [
+        WindowMessage::Taken,
+        WindowMessage::Arrived { start_over: false },
+    ] {
+        let (end, _) = against(async |mut tx, _rx| {
+            let _ = tx.send(&msg).await;
+        })
+        .await;
+        assert_eq!(end, ChannelEnd::Broken, "{msg:?}");
+    }
+}
+
+/// It is asked for a whole picture instead, and that is shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_picture_of_no_use_is_asked_for_again() {
+    let mut picture = Picture::new(90, 40).unwrap();
+    picture.bytes_mut().fill(77);
+    let sent = picture.clone();
+    let (end, painted) = against(async |mut tx, mut rx| {
+        let mut answers = Vec::new();
+        for bytes in [
+            b"no picture at all".to_vec(),
+            TileEncoder::default().encode(&sent).unwrap(),
+        ] {
+            let part = WindowMessage::Part { last: true, bytes };
+            tx.send(&part).await.unwrap();
+            answers.push(rx.recv().await.unwrap());
+        }
+        answers.push(rx.recv().await.unwrap());
+        let arrived = |start_over| Some(WindowMessage::Arrived { start_over });
+        assert_eq!(
+            answers,
+            [Some(WindowMessage::Taken), arrived(true), arrived(false)]
+        );
+        let why = WindowEnd::Closed;
+        tx.send(&WindowMessage::End { why }).await.unwrap();
+    })
+    .await;
+    assert_eq!(end, ChannelEnd::Said(WindowEnd::Closed));
+    assert_eq!(painted, Some(picture));
+}
+
+/// Answers to pictures that were never sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_flood_of_answers_is_cut_off() {
+    let (at_a, a, at_b, b, _pcs) = two_pcs().await;
+    let windows = FakeWindows::default();
+    let window = windows.open(1, "Letter", Picture::new(10, 10).unwrap());
+    let camera = Camera::new(Arc::new(windows), window).unwrap();
+    let (_stop, stopped) = oneshot::channel();
+    let (tell, _told) = mpsc::channel(4);
+    let here = show(at_a, a, (7, "Letter".into()), camera, stopped, tell);
+    let there = async {
+        let (mut tx, mut rx) = accept(&at_b, &b).await;
+        assert_eq!(opened(&mut rx).await, Some((7, "Letter".into())));
+        while tx
+            .send(&WindowMessage::Arrived { start_over: false })
+            .await
+            .is_ok()
+        {}
+    };
+    let ((end, _camera), ()) = tokio::join!(here, there);
+    assert_eq!(end, ChannelEnd::Broken);
+}
+
+/// After a broken connection the other PC gets the whole picture at once, even
+/// if nothing has changed since. From then on again one at a time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_connection_begins_from_scratch() {
+    let (at_a, a, at_b, b, pcs) = two_pcs().await;
+    let windows = FakeWindows::default();
+    let window = windows.open(1, "Letter", Picture::new(10, 10).unwrap());
+    let mut camera = Camera::new(Arc::new(windows.clone()), window).unwrap();
+    let mut ends = (at_a, at_b);
+    for round in 1..=4u8 {
+        let (_stop, stopped) = oneshot::channel();
+        let (tell, _told) = mpsc::channel(4);
+        let title = (7, "Letter".to_owned());
+        let here = show(ends.0.clone(), a.clone(), title, camera, stopped, tell);
+        let there = async {
+            let (mut tx, mut rx) = accept(&ends.1, &b).await;
+            opened(&mut rx).await.unwrap();
+            tx.send(&WindowMessage::Taken).await.unwrap();
+            let picture = async |rx: &mut WindowReceiver| match rx.recv().await {
+                Ok(Some(WindowMessage::Part { last: true, bytes })) => bytes,
+                other => panic!("round {round}: {other:?}"),
+            };
+            let soon = Duration::from_secs(2);
+            let first = timeout(soon, picture(&mut rx)).await.unwrap();
+            let mut decoder = TileDecoder::default();
+            decoder.decode(&first).unwrap();
+            // It has something to do again, and more than once.
+            let arrived = WindowMessage::Arrived { start_over: false };
+            tx.send(&arrived).await.unwrap();
+            for n in 0..5 {
+                let mut next = Picture::new(10, 10).unwrap();
+                next.bytes_mut().fill(round * 10 + n);
+                windows.paint(window, next);
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            let second = timeout(soon, picture(&mut rx)).await.unwrap();
+            decoder.decode(&second).unwrap();
+            let third = timeout(Duration::from_millis(300), rx.recv()).await;
+            assert!(third.is_err(), "round {round}: more than one at a time");
+            if round % 2 == 0 {
+                // The camera waits for the next change when the line goes dead.
+                tx.send(&arrived).await.unwrap();
+                timeout(soon, picture(&mut rx)).await.unwrap();
+                tx.send(&arrived).await.unwrap();
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            ends.1.close(0, b"broken");
+        };
+        let ((end, back), ()) = tokio::join!(here, there);
+        assert_eq!(end, ChannelEnd::Lost);
+        camera = back;
+        ends = connect(&pcs.0, &pcs.1).await;
+    }
+}

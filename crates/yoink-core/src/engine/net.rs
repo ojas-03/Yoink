@@ -332,6 +332,8 @@ pub(super) enum NetEvent {
     ClipboardWritten(Box<super::clipboard::WriteDone>),
     /// Something happened to copied files (phase 5).
     Files(Box<super::files::FilesEvent>),
+    /// Something happened to windows that are shown on another PC (phase 6).
+    Windows(Box<super::windows::WindowsEvent>),
     /// A clipboard-fetch channel the offerer opened answered one fetch
     /// (phase-4): `Head`+`Data` became `Some(bytes)`; `Gone`, a failed
     /// open or a malformed answer became `None`.
@@ -884,6 +886,21 @@ pub(super) async fn channel_acceptor(
                         let channel = (tx, rx);
                         let asked = super::files::FilesEvent::Asked { peer, id, channel };
                         report(&net, NetEvent::Files(Box::new(asked))).await;
+                    }
+                });
+            }
+            Ok(AcceptedChannel::Window(tx, mut rx, _peer_hello)) => {
+                let (peer, net) = (conn.peer_device_id, net.clone());
+                tokio::spawn(async move {
+                    // The engine knows whose windows may come here.
+                    if let Some((id, title)) = crate::windows::opened(&mut rx).await {
+                        let asked = super::windows::WindowsEvent::Asked {
+                            peer,
+                            id,
+                            title,
+                            channel: (tx, rx),
+                        };
+                        report(&net, NetEvent::Windows(Box::new(asked))).await;
                     }
                 });
             }

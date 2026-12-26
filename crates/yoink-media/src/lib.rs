@@ -8,5 +8,5 @@ mod picture;
 mod tests;
 mod tiles;
 
-pub use picture::{MAX_PIXELS, Picture};
+pub use picture::{MAX_PACKET_BYTES, MAX_PIXELS, Picture};
 pub use tiles::{BadPacket, TILE, Tile, TileDecoder, TileEncoder};

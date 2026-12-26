@@ -21,6 +21,7 @@ pub mod input_wire;
 pub mod layout_wire;
 pub mod messages;
 pub mod sanitize;
+pub mod window_wire;
 
 pub use clipboard_wire::{
     ClipboardMessage, decode_clipboard_frame, decode_clipboard_payload, encode_clipboard,
@@ -52,6 +53,10 @@ pub use messages::{
 };
 pub use sanitize::{
     DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, sanitize_name, sanitize_name_or_default,
+};
+pub use window_wire::{
+    MAX_TITLE_CHARS, MAX_WINDOW_FRAME_BYTES, PICTURE_PART_BYTES, WindowEnd, WindowMessage,
+    decode_window_frame, decode_window_payload, encode_window,
 };
 
 /// Largest payload a control or pairing frame may carry (spec 3.6). The
