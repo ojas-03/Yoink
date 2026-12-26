@@ -380,6 +380,8 @@ struct Engine {
     links: LinkRegistry,
     /// The control session on each peer's canonical connection.
     sessions: HashMap<DeviceId, Session>,
+    /// The rights for reading files that another program has named.
+    rights: Arc<dyn yoink_platform::UserRights>,
     /// Network tasks report here.
     net_tx: mpsc::Sender<NetEvent>,
     /// Taken by [`Engine::run`].
@@ -447,6 +449,7 @@ impl Engine {
             bind_addr,
             enable_mdns,
             displays,
+            rights,
             input,
         } = config;
         let mut notices = Vec::new();
@@ -594,6 +597,7 @@ impl Engine {
             join_pins: BTreeSet::new(),
             links: LinkRegistry::new(local_id),
             sessions: HashMap::new(),
+            rights,
             net_tx,
             net_rx: Some(net_rx),
             advertiser: None,
@@ -1250,6 +1254,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             enable_mdns: false,
             displays: None,
+            rights: Arc::new(yoink_platform::OwnRights),
             input: None,
         }
     }
