@@ -48,6 +48,10 @@ const LONGEST_PATH: usize = 259;
 const IDLE_MS: u64 = 30_000;
 /// How long a transfer whose connection broke waits for it to come back.
 const RESUME_MS: u64 = 60_000;
+/// How long a PC may be out of the room before its copies are given up. More
+/// than a transfer waits, because the two may notice the loss at different
+/// times. A member that is alone for a moment even makes a room of its own.
+const AWAY_MS: u64 = 75_000;
 /// How soon whoever reads takes such a transfer up again, at the latest.
 const TAKEN_UP_MS: u64 = 3_000;
 /// How long a transfer is still shown after its end.
@@ -341,6 +345,8 @@ pub(super) struct FileShare {
     last_id: u64,
     /// Transfers from other PCs that need a connection.
     waiting: Vec<Waiting>,
+    /// When each PC was last in the room, engine clock, ms.
+    seen: HashMap<DeviceId, u64>,
     /// Copies from other PCs that may still be pasted.
     remotes: Vec<Weak<RemoteFiles>>,
     /// Where fetched copies are on disk, oldest first, and what copies they
@@ -391,10 +397,20 @@ impl Engine {
         self.may_share_clipboard_with(peer) && allowed.is_none_or(|perms| perms.allow_files)
     }
 
-    /// Whether an offer of files to `peer` still stands. It outlives visits
-    /// and short losses of the connection: the paste may come at any time.
+    /// Whether an offer of files to or from `peer` still stands. It outlives
+    /// visits and short losses of the connection: the paste may come at any
+    /// time. Files move only while `peer` is connected.
     pub(super) fn keeps_offering_files_to(&self, peer: DeviceId) -> bool {
-        self.may_share_files_with(peer) && self.member_name(peer).is_some()
+        self.may_share_files_with(peer) && self.files.seen.contains_key(&peer)
+    }
+
+    /// Notes who is in the room, before offers are looked at.
+    pub(super) fn see_members(&mut self) {
+        let now = self.clock.now_ms();
+        let roster = self.room.iter().flat_map(|room| room.roster());
+        let seen = &mut self.files.seen;
+        seen.extend(roster.map(|member| (member.device_id, now)));
+        seen.retain(|_, at| now - *at <= AWAY_MS);
     }
 
     /// Finds out what a copy made here consists of, before the first PC gets

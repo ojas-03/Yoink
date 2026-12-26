@@ -393,7 +393,8 @@ fn a_paste_can_be_cancelled_on_either_pc() {
     }
 }
 
-/// Nobody could paste them any more.
+/// Nobody could paste them any more. It may only have lost its connection, so
+/// they stay for a while.
 #[test]
 fn the_files_go_when_their_pc_leaves_the_room() {
     let (a, b) = input_room();
@@ -403,6 +404,10 @@ fn the_files_go_when_their_pc_leaves_the_room() {
     files_on(&a);
     go_home(&a, &b);
     b.send(Command::LeaveRoom);
+    a.wait(|s| s.roster.len() == 1);
+    let_it_settle();
+    assert!(a.input().clipboard.paste_files().is_some());
+    a.clock.advance(Duration::from_secs(90));
     wait_for(|| a.input().clipboard.paste_files().is_none().then_some(()));
 }
 
@@ -634,22 +639,49 @@ fn a_paste_nobody_reads_is_given_up() {
     wait_ended(&b, TransferEnd::Finished);
 }
 
+/// Lets time pass on the clocks of `devices` until `done`. Not much faster
+/// than it is: what happens in between needs the network.
+#[track_caller]
+fn pass_time(devices: &[&Device], mut done: impl FnMut() -> bool) {
+    let start = std::time::Instant::now();
+    while !done() {
+        assert!(
+            start.elapsed() < Duration::from_secs(60),
+            "nothing came of it"
+        );
+        for device in devices {
+            device.clock.advance(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// The connection breaks in the middle of a paste. It waits for the other PC
 /// and goes on where it was, as the same copy for the user, or ends when that
-/// takes too long.
+/// takes too long. Alone for a moment, a member of the room makes a room of
+/// its own; that changes nothing, wherever the files are.
 #[test]
 fn a_paste_waits_for_a_broken_connection() {
-    for comes_back in [true, false] {
-        let (a, b) = input_room();
+    for (from_host, comes_back) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (host, member) = input_room();
+        let (from, to) = if from_host {
+            (&host, &member)
+        } else {
+            (&member, &host)
+        };
         let copied = Copied::small("files-break").with_large();
-        copied.copy_on(&a);
-        start_session(&a, &b);
-        let ClipboardFiles::Away(files) = files_on(&b) else {
+        copied.copy_on(from);
+        if from_host {
+            start_session(from, to);
+        } else {
+            cross_back(from, to);
+        }
+        let ClipboardFiles::Away(files) = files_on(to) else {
             panic!("fetched before anyone pasted");
         };
         let large = files.list().iter().position(|f| f.size == LARGE).unwrap();
         let block = |blocked: bool| {
-            for (device, peer) in [(&a, b.id()), (&b, a.id())] {
+            for (device, peer) in [(from, to.id()), (to, from.id())] {
                 device.send(Command::SimulateBlock { peer, blocked });
             }
         };
@@ -675,34 +707,32 @@ fn a_paste_waits_for_a_broken_connection() {
             Ok::<_, VirtualReadError>(())
         });
         reading.recv().unwrap();
-        let id = wait_for(|| Some(transfers(&b).first()?.id));
+        let id = wait_for(|| Some(transfers(to).first()?.id));
         block(true);
         drop((reading, broken));
-        b.wait(|s| s.transfers.iter().any(|t| t.id == id && t.waiting));
+        to.wait(|s| s.transfers.iter().any(|t| t.id == id && t.waiting));
+        pass_time(&[&member], || member.snap().room == RoomState::Hosting);
         if comes_back {
-            b.clock.advance(Duration::from_secs(3));
-            b.wait(|s| s.room == RoomState::Hosting);
+            // Long enough for both to notice.
+            let_it_settle();
             block(false);
             // The rooms find each other again, with the next probe or the one
             // after it.
-            wait_for(|| {
-                b.clock.advance(Duration::from_millis(125));
-                pasting.is_finished().then_some(())
-            });
+            pass_time(&[&host, &member], || pasting.is_finished());
             assert_eq!(pasting.join().unwrap(), Ok(()));
-            let done = wait_ended(&b, TransferEnd::Finished);
+            let done = wait_ended(to, TransferEnd::Finished);
             assert_eq!((done.id, done.failed), (id, 0));
         } else {
             // What had arrived is read first.
             let_it_settle();
             let still = |t: &TransferInfo| t.state == TransferState::Running;
-            b.clock.advance(Duration::from_secs(50));
+            to.clock.advance(Duration::from_secs(40));
             let_it_settle();
-            assert!(transfers(&b).iter().any(still));
-            b.clock.advance(Duration::from_secs(15));
+            assert!(transfers(to).iter().any(still));
+            to.clock.advance(Duration::from_secs(25));
             wait_for(|| pasting.is_finished().then_some(()));
             assert_eq!(pasting.join().unwrap(), Err(VirtualReadError::Ended));
-            assert_eq!(wait_ended(&b, TransferEnd::Unreachable).id, id);
+            assert_eq!(wait_ended(to, TransferEnd::Unreachable).id, id);
         }
     }
 }
