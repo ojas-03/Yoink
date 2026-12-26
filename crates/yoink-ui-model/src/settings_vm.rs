@@ -20,7 +20,7 @@ pub enum PermissionKind {
     Clipboard,
     /// Send files.
     Files,
-    /// Show this PC's windows.
+    /// Show windows of either PC on the other.
     Windows,
 }
 
@@ -34,7 +34,7 @@ impl PermissionKind {
             Self::Control => "Control this PC's mouse and keyboard",
             Self::Clipboard => "Share the clipboard",
             Self::Files => "Send files to this PC",
-            Self::Windows => "Show this PC's windows",
+            Self::Windows => "Show windows on each other's screen",
         }
     }
 

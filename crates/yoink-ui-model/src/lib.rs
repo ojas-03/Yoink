@@ -9,6 +9,8 @@
 //!   control-state chips) and plain-English notice text.
 //! - [`copies_vm`]: copies of files, in the copy window and on the room
 //!   screen.
+//! - [`windows_vm`]: windows that are shown on another PC, on the room
+//!   screen, and the list to choose one from.
 //! - [`settings_vm`]: the settings screen (device name, sharing, mouse
 //!   and keyboard control and hotkeys, paired devices and their
 //!   permissions).
@@ -26,6 +28,7 @@ pub mod linear_editor;
 pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
+pub mod windows_vm;
 
 pub use copies_vm::{CopyRow, copy_window_rows, is_copying, room_copies};
 pub use editor_vm::{
@@ -52,6 +55,7 @@ pub use roster_vm::{
 pub use settings_vm::{
     HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
 };
+pub use windows_vm::{SharedWindowRow, WindowChoice, WindowPicker, shared_window_rows};
 pub use yoink_layout::{
     DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId, Side,
 };

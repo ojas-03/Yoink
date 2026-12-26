@@ -80,6 +80,9 @@ pub struct MemberRow {
     /// Show a "Remove" action: this PC hosts the room and the row is
     /// another device.
     pub can_remove: bool,
+    /// Show an action that opens the list of this PC's windows: the row is
+    /// another device, and it can be reached.
+    pub can_show_window: bool,
     /// `"Host"`, `"Online"` or `"Offline — reconnecting"`.
     pub status_text: String,
 }
@@ -191,6 +194,7 @@ impl RoomScreenViewModel {
                     is_self,
                     online: member.online,
                     can_remove: viewer_hosts && !is_self,
+                    can_show_window: member.online && !is_self,
                     status_text: status_text.to_owned(),
                 }
             })

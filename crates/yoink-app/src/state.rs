@@ -223,6 +223,8 @@ pub enum ModalKey {
     Reset,
     /// Whether to quit in the middle of a copy.
     Quit,
+    /// The list of windows to show on another PC.
+    PickWindow,
 }
 
 impl ModalKey {
@@ -244,6 +246,7 @@ impl ModalKey {
             } => Self::approve(fp_prefix, device_name),
             ActiveModal::ConfirmCorruptIdentityReset { .. } => Self::Reset,
             ActiveModal::ConfirmQuit => Self::Quit,
+            ActiveModal::PickWindow { .. } => Self::PickWindow,
         }
     }
 }
