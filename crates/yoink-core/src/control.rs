@@ -1693,6 +1693,7 @@ impl ControlMachine {
             .map(|(peer, leg)| yoink_platform::GuestSprite {
                 device: layout_device(*peer),
                 name: ctx.peer_name(peer),
+                load: None,
                 color: yoink_platform::guest_color(&layout_device(*peer)),
                 x: leg.pos.x,
                 y: leg.pos.y,
@@ -3608,6 +3609,7 @@ mod tests {
                 ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
                     device: layout_device(device(2)),
                     name: "beta".to_string(),
+                    load: None,
                     color: yoink_platform::guest_color(&layout_device(device(2))),
                     x: 10,
                     y: 10,
@@ -3628,6 +3630,7 @@ mod tests {
                 ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
                     device: layout_device(device(2)),
                     name: "beta".to_string(),
+                    load: None,
                     color: yoink_platform::guest_color(&layout_device(device(2))),
                     x: 10,
                     y: 10,
@@ -3855,6 +3858,7 @@ mod tests {
                 ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
                     device: layout_device(device(2)),
                     name: "beta".to_string(),
+                    load: None,
                     color: yoink_platform::guest_color(&layout_device(device(2))),
                     x: 10,
                     y: 10,
@@ -3903,6 +3907,7 @@ mod tests {
                 ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
                     device: layout_device(device(2)),
                     name: "beta".to_string(),
+                    load: None,
                     color: yoink_platform::guest_color(&layout_device(device(2))),
                     x: 20,
                     y: 20,
@@ -4779,6 +4784,7 @@ mod tests {
                 ControlAction::SyncGuests(vec![yoink_platform::GuestSprite {
                     device: layout_device(device(2)),
                     name: "beta".to_string(),
+                    load: None,
                     color: yoink_platform::guest_color(&layout_device(device(2))),
                     x: 10,
                     y: 20,

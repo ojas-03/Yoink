@@ -304,6 +304,7 @@ impl Engine {
                             .and_then(|monitors| clamp_to_union(monitors, point))
                             .unwrap_or(point);
                         self.edge_watch.moved(false);
+                        self.own_cursor_moved();
                     }
                     InputEvent::MouseDelta { .. } => self.edge_watch.moved(true),
                     InputEvent::MouseButton { button, down, .. } => {
@@ -700,11 +701,7 @@ impl Engine {
                 // throttle here held the resting position back until
                 // the next 250 ms tick, so a sprite paused stale and
                 // then jumped (alpha build 19).
-                ControlAction::SyncGuests(guests) => {
-                    if let Some(input) = &mut self.input {
-                        input.overlay.set_guests(guests);
-                    }
-                }
+                ControlAction::SyncGuests(guests) => self.set_visitors(guests),
                 ControlAction::EmitNotice(notice) => {
                     // A refused or busy target is not asked again on every
                     // outward delta (the alpha saw 13 refusals a second).
