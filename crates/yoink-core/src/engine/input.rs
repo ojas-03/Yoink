@@ -413,6 +413,11 @@ impl Engine {
     pub(super) fn on_session_event(&mut self, event: SessionEvent) {
         tracing::info!(?event, "session event; ending input sessions");
         self.drop_loads();
+        match event {
+            SessionEvent::Locked => self.hands.locked = true,
+            SessionEvent::Unlocked => self.hands.locked = false,
+            _ => {}
+        }
         self.let_go(false);
         self.drive_control(ControlMachine::on_session_event);
         if let Some(input) = &self.input {

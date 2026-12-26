@@ -147,6 +147,8 @@ pub enum WindowAccess {
     WatchOnly,
     /// Something else lies on that part of it and does not go away.
     Covered,
+    /// The screen of its PC is locked.
+    Locked,
 }
 
 /// Messages on the channel of one window, `yoink/1` only.

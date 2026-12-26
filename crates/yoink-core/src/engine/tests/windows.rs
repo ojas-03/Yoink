@@ -4,7 +4,8 @@
 use yoink_media::Picture;
 use yoink_platform::{
     CaptureEvent, ClipboardFormat, Clock as _, CursorShape, InputEvent, InputInjector as _,
-    MouseButton, ShownAccess, ShownId, ShownInput, ShownState, WindowCatalog as _, WindowId,
+    MouseButton, SessionEvent, ShownAccess, ShownId, ShownInput, ShownState, WindowCatalog as _,
+    WindowId,
 };
 use yoink_testkit::windows::Shown;
 use yoink_testkit::{CursorCall, FakeWindows};
@@ -1014,4 +1015,51 @@ fn the_hotkey_says_why_nothing_happens() {
     start_session(&a, &b);
     hotkey(&a);
     wait_trouble(&a, WindowTrouble::OldVersion);
+}
+
+/// While the screen is locked there is nothing to use. The window over there
+/// says so, and goes on after that.
+#[test]
+fn a_locked_screen_is_said() {
+    for visits in [false, true] {
+        let (a, b, window, id) = in_use(visits);
+        let access = || b.input().stage.open_ones()[0].access;
+        act(&b, id, [button(true, 10, 10), key(true)]);
+        wait_for(|| (held(&a) == 2).then_some(()));
+        let locked = |event| a.input().session_events.push_event(event);
+        locked(SessionEvent::Locked);
+        wait_for(|| (access() == ShownAccess::Locked).then_some(()));
+        assert_eq!(held(&a), 0);
+        let before = done(&a);
+        act(&b, id, click(20, 20));
+        let_it_settle();
+        assert_eq!(done(&a), before);
+        locked(SessionEvent::Unlocked);
+        wait_for(|| (access() == ShownAccess::Free).then_some(()));
+        a.input().windows.paint(window, look(1));
+        assert_eq!(wait_shown(&b, &look(1)).id, id);
+    }
+}
+
+/// The PC with the window has ended it while the connection was broken, or its
+/// Yoink has crashed. Once it is back, nobody waits for that window any more.
+#[test]
+fn a_window_that_does_not_come_back_is_gone_soon() {
+    let (a, b, _, _) = in_use(false);
+    let block = |blocked: bool| {
+        for (device, peer) in [(&a, b.id()), (&b, a.id())] {
+            device.send(Command::SimulateBlock { peer, blocked });
+        }
+    };
+    block(true);
+    for device in [&a, &b] {
+        device.wait(|s| s.windows.iter().any(|w| w.state == SharedWindowState::Away));
+    }
+    a.send(Command::EndWindow(only(&a).id));
+    a.wait(|s| s.windows.is_empty());
+    let broke = b.clock.now_ms();
+    block(false);
+    pass_time(&[&a, &b], || b.input().stage.open_ones().is_empty());
+    let waited = b.clock.now_ms() - broke;
+    assert!(waited < 30_000, "{waited} ms");
 }

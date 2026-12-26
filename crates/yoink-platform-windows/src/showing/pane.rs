@@ -612,6 +612,7 @@ fn paint(hwnd: HWND) {
                 ShownAccess::InUse => Some("in use there"),
                 ShownAccess::WatchOnly => Some("only to watch"),
                 ShownAccess::Covered => Some("covered there"),
+                ShownAccess::Locked => Some("locked there"),
             },
             message,
             active: pane.active,
