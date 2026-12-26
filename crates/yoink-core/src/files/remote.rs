@@ -156,6 +156,11 @@ impl RemoteFiles {
         }
     }
 
+    /// See [`RemoteFiles::set_pasting`].
+    pub fn is_pasting(&self) -> bool {
+        self.idle().pasting
+    }
+
     /// Frees what pastes that have ended between two files still hold.
     pub fn tidy(&self) {
         let mut idle = self.idle();

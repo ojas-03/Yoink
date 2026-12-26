@@ -218,6 +218,7 @@ impl Engine {
         if let Some(task) = self.displays_task.take() {
             task.abort();
         }
+        self.end_transfers().await;
         // I10: received files leave the clipboard and the disk. Off this
         // thread, as another app may be holding the clipboard.
         let worker = self.release_clipboard();
@@ -227,6 +228,11 @@ impl Engine {
             super::files::remove(&cache);
         });
         let endpoint = self.endpoint.clone();
+        if let Some(endpoint) = endpoint.as_ref().filter(|_| self.sessions.is_empty()) {
+            // The goodbyes to a room just left are still on their way. Each
+            // peer closes its connection once it has read them.
+            let _ = timeout(SHUTDOWN_FLUSH, endpoint.wait_idle()).await;
+        }
         self.stop_endpoint();
         if let Some(endpoint) = endpoint {
             let _ = timeout(SHUTDOWN_FLUSH, endpoint.wait_idle()).await;
@@ -706,6 +712,32 @@ impl Engine {
 
     // ----- network events -----
 
+    /// Hands a message to the room machine, and notes who leaves with it. The
+    /// host strikes off its list whoever has left; one that has only lost its
+    /// connection stays on it.
+    fn on_room_message(&mut self, peer: DeviceId, msg: ControlMessage) {
+        let Some(room) = &mut self.room else {
+            return;
+        };
+        let members = |room: &RoomMachine| -> Vec<DeviceId> {
+            room.roster().iter().map(|m| m.device_id).collect()
+        };
+        let (listed, mut left) = match msg {
+            ControlMessage::RosterSync { .. } => (members(room), Vec::new()),
+            ControlMessage::LeaveRoom
+            | ControlMessage::HostHandover { .. }
+            | ControlMessage::RoomClosed => (Vec::new(), vec![peer]),
+            _ => (Vec::new(), Vec::new()),
+        };
+        let actions = room.on_control_message(peer, msg);
+        let now = members(room);
+        left.extend(listed.into_iter().filter(|id| !now.contains(id)));
+        for peer in left {
+            self.note_leaving(peer);
+        }
+        self.apply(actions);
+    }
+
     /// Handles one event from a network task.
     pub(super) fn on_net(&mut self, event: NetEvent) {
         // Test builds: a peer `Command::SimulateBlock` has cut off may
@@ -903,12 +935,7 @@ impl Engine {
                     | ControlMessage::ClipboardGone { .. }) => {
                         self.on_clipboard_wire(peer, msg);
                     }
-                    msg => {
-                        if let Some(room) = &mut self.room {
-                            let actions = room.on_control_message(peer, msg);
-                            self.apply(actions);
-                        }
-                    }
+                    msg => self.on_room_message(peer, msg),
                 }
             }
             NetEvent::ControlDown(conn) => self.on_control_down(&conn),

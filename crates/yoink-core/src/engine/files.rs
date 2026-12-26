@@ -9,12 +9,13 @@
 //! What is offered is what was found when the copy was first offered, by its
 //! unguessable id and to nobody else (I7), until something newer is copied.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
+use std::time::{Duration, Instant};
 
 use yoink_net::{TransferReceiver, TransferSender};
 use yoink_platform::{
@@ -29,7 +30,7 @@ use yoink_proto::{
 use super::Engine;
 use super::clipboard::Clip;
 use super::net::NetEvent;
-use crate::contract::{ShareDirection, TransferInfo, TransferState};
+use crate::contract::{RoomState, ShareDirection, TransferInfo, TransferState};
 use crate::files::{
     FileReadError, LaneTask, OfferedFiles, RemoteFile, RemoteFiles, Transfer, TransferEnd, fetch,
     fetch_list, serve,
@@ -54,6 +55,8 @@ const RESUME_MS: u64 = 60_000;
 const AWAY_MS: u64 = 75_000;
 /// How soon whoever reads takes such a transfer up again, at the latest.
 const TAKEN_UP_MS: u64 = 3_000;
+/// How long programs that paste may take to notice that Yoink quits.
+const LAST_WORD: Duration = Duration::from_secs(1);
 /// How long a transfer is still shown after its end.
 const SHOWN_AFTER_MS: u64 = 5_000;
 /// The span the speed is measured over.
@@ -252,11 +255,11 @@ impl Running {
     /// Someone pasted here and did not get everything, for a reason they
     /// cannot know yet.
     fn is_to_be_read(&self) -> bool {
-        use TransferEnd::{Broken, Finished, Gone, LinkLost, Unreachable};
+        use TransferEnd::{Broken, EndedThere, Finished, Gone, LinkLost, Unreachable};
         let pasted = self.direction == ShareDirection::In && self.reader == Reader::Paste;
         pasted
             && match self.transfer.ended() {
-                Some(LinkLost | Unreachable | Gone | Broken) => true,
+                Some(LinkLost | Unreachable | EndedThere | Gone | Broken) => true,
                 Some(Finished) => self.transfer.failed() > 0 || self.list.left_out() > 0,
                 _ => false,
             }
@@ -347,6 +350,11 @@ pub(super) struct FileShare {
     waiting: Vec<Waiting>,
     /// When each PC was last in the room, engine clock, ms.
     seen: HashMap<DeviceId, u64>,
+    /// Those in it and connected at the last look.
+    here: HashSet<DeviceId>,
+    /// Those that have left it on purpose, and when. They do not come back
+    /// soon.
+    left: HashMap<DeviceId, u64>,
     /// Copies from other PCs that may still be pasted.
     remotes: Vec<Weak<RemoteFiles>>,
     /// Where fetched copies are on disk, oldest first, and what copies they
@@ -401,16 +409,30 @@ impl Engine {
     /// visits and short losses of the connection: the paste may come at any
     /// time. Files move only while `peer` is connected.
     pub(super) fn keeps_offering_files_to(&self, peer: DeviceId) -> bool {
-        self.may_share_files_with(peer) && self.files.seen.contains_key(&peer)
+        self.may_share_files_with(peer)
+            && self.files.seen.contains_key(&peer)
+            && !self.files.left.contains_key(&peer)
+    }
+
+    /// `peer` has left the room on purpose.
+    pub(super) fn note_leaving(&mut self, peer: DeviceId) {
+        self.files.left.insert(peer, self.clock.now_ms());
     }
 
     /// Notes who is in the room, before offers are looked at.
     pub(super) fn see_members(&mut self) {
         let now = self.clock.now_ms();
         let roster = self.room.iter().flat_map(|room| room.roster());
-        let seen = &mut self.files.seen;
+        let online = roster.clone().filter(|member| member.online);
+        let online: HashSet<DeviceId> = online.map(|member| member.device_id).collect();
+        let FileShare {
+            seen, here, left, ..
+        } = &mut self.files;
         seen.extend(roster.map(|member| (member.device_id, now)));
         seen.retain(|_, at| now - *at <= AWAY_MS);
+        let back = |peer: &DeviceId| online.contains(peer) && !here.contains(peer);
+        left.retain(|peer, at| now - *at <= AWAY_MS && !back(peer));
+        *here = online;
     }
 
     /// Finds out what a copy made here consists of, before the first PC gets
@@ -597,9 +619,10 @@ impl Engine {
     }
 
     /// Connects the transfers whose PC can be reached, and ends those that
-    /// have waited long enough.
+    /// have waited long enough or have nothing to wait for.
     fn connect_waiting(&mut self) {
         let now = self.clock.now_ms();
+        let alone = self.room_state() == RoomState::Idle;
         for waiting in std::mem::take(&mut self.files.waiting) {
             let transfer = Arc::clone(waiting.lane.transfer());
             if transfer.ended().is_some() {
@@ -617,7 +640,10 @@ impl Engine {
                     }
                     tokio::spawn(fetch(conn, hello, waiting.id, waiting.lane));
                 }
-                _ if now >= waiting.until => {
+                _ if self.files.left.contains_key(&peer) => {
+                    transfer.end(TransferEnd::EndedThere);
+                }
+                _ if alone || now >= waiting.until => {
                     tracing::info!(peer = %peer.short_hex(), "files cannot be fetched: no connection");
                     transfer.end(TransferEnd::Unreachable);
                 }
@@ -808,6 +834,30 @@ impl Engine {
         if self.view.transfers != transfers {
             self.view.transfers = transfers;
             self.dirty = true;
+        }
+    }
+
+    /// Ends every transfer, and waits a moment until the programs that paste
+    /// here have noticed. Once Yoink is gone, all they could tell their user
+    /// is that a call has failed.
+    pub(super) async fn end_transfers(&mut self) {
+        for (_, running) in &self.files.running {
+            running.transfer.end(TransferEnd::Cancelled);
+        }
+        self.files.waiting.clear();
+        let remotes: Vec<_> = self
+            .files
+            .remotes
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect();
+        let awaited = |(_, r): &(u64, Running)| r.transfer.is_awaited();
+        let give_up = Instant::now() + LAST_WORD;
+        while Instant::now() < give_up
+            && (remotes.iter().any(|files| files.is_pasting())
+                || self.files.running.iter().any(awaited))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }
 

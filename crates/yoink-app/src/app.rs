@@ -30,11 +30,11 @@ use gpui::{
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
     prelude::*, px, size,
 };
-use yoink_core::{Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget};
+use yoink_core::{Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot};
 use yoink_platform_windows::{SingleInstance, TrayEvent, TrayIcon, show_own_window};
 use yoink_ui_model::{
-    EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, SLOT_COUNT, ScreenKind,
-    active_modal_from_snapshot, validate_pairing_code,
+    ActiveModal, EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, SLOT_COUNT,
+    ScreenKind, active_modal_from_snapshot, copy_window_rows, is_copying, validate_pairing_code,
 };
 
 use crate::state::{
@@ -163,7 +163,16 @@ fn on_tray_event(
                 }
             })
             .is_ok(),
-        TrayEvent::Quit => window.update(cx, |view, _, cx| view.begin_quit(cx)).is_ok(),
+        TrayEvent::Quit => {
+            let asks = window.update(cx, |view, _, cx| {
+                view.begin_quit(cx);
+                view.quit.is_asking()
+            });
+            match asks {
+                Ok(true) => reveal_window(window, title, cx),
+                asks => asks.is_ok(),
+            }
+        }
     }
 }
 
@@ -253,6 +262,8 @@ pub(crate) struct YoinkView {
     pub(crate) deny_focus: FocusHandle,
     /// The "Create new identity" button.
     pub(crate) reset_focus: FocusHandle,
+    /// The quit dialog's "Don't quit" button.
+    pub(crate) stay_focus: FocusHandle,
     /// Home: name of a new room.
     pub(crate) room_name_input: Entity<TextInput>,
     /// The user typed in the room name; stop filling in the default.
@@ -424,6 +435,7 @@ impl YoinkView {
             modal_focus: cx.focus_handle(),
             deny_focus: cx.focus_handle(),
             reset_focus: cx.focus_handle(),
+            stay_focus: cx.focus_handle(),
             room_name_input,
             room_name_edited: false,
             address_input,
@@ -525,6 +537,14 @@ impl YoinkView {
             self.finish_quit(cx);
             return;
         }
+        if self.quit.is_asking() && !is_copying(&snapshot) {
+            // Done as asked, unless there is something to read first.
+            if copy_window_rows(&snapshot).is_empty() {
+                self.quit(false, cx);
+            } else {
+                self.quit.stay();
+            }
+        }
         let menu = TrayMenu::new(snapshot.room, snapshot.settings.sharing_paused);
         if self.tray_menu != Some(menu) {
             if let Some(tray) = &self.tray {
@@ -584,9 +604,15 @@ impl YoinkView {
         false
     }
 
-    /// Starts the quit flow (window close without a tray, or tray "Quit").
+    /// Starts the quit flow (window close, or tray "Quit").
     pub(crate) fn begin_quit(&mut self, cx: &mut Context<Self>) {
-        match self.quit.request(self.core.snapshot().room) {
+        self.quit(is_copying(&self.core.snapshot()), cx);
+    }
+
+    /// The next step of the quit flow; `copying` asks the user first.
+    pub(crate) fn quit(&mut self, copying: bool, cx: &mut Context<Self>) {
+        match self.quit.request(self.core.snapshot().room, copying) {
+            QuitStep::AskFirst => cx.notify(),
             QuitStep::AlreadyQuitting => {}
             QuitStep::QuitNow => self.finish_quit(cx),
             QuitStep::LeaveThenWait => {
@@ -798,6 +824,14 @@ impl YoinkView {
         cx.notify();
     }
 
+    /// The dialog to show now.
+    fn active_modal(&self, snapshot: &Snapshot) -> Option<ActiveModal> {
+        if self.quit.is_asking() {
+            return Some(ActiveModal::ConfirmQuit);
+        }
+        active_modal_from_snapshot(snapshot, self.code_prompt.visible_target())
+    }
+
     /// Moves keyboard focus when a dialog opens or closes or the page
     /// changes: into the dialog's first control, or back to the root so
     /// Tab starts from the top of the new page.
@@ -810,6 +844,7 @@ impl YoinkView {
             FocusKey::Modal(ModalKey::Code(true)) => self.modal_focus.clone(),
             FocusKey::Modal(ModalKey::Approve(_)) => self.deny_focus.clone(),
             FocusKey::Modal(ModalKey::Reset) => self.reset_focus.clone(),
+            FocusKey::Modal(ModalKey::Quit) => self.stay_focus.clone(),
             FocusKey::Page(Page::Topology, _) => self.topology_focus.clone(),
             FocusKey::Page(..) => self.focus_handle.clone(),
         };
@@ -841,11 +876,7 @@ impl Render for YoinkView {
         .on_action(cx.listener(|this, _: &Cancel, _, cx| {
             // Escape leaves Settings only when no dialog is open; dialogs
             // without a cancel action must not switch the page behind them.
-            let dialog_open = active_modal_from_snapshot(
-                &this.core.snapshot(),
-                this.code_prompt.visible_target(),
-            )
-            .is_some();
+            let dialog_open = this.active_modal(&this.core.snapshot()).is_some();
             if this.page == Page::Settings && !dialog_open {
                 this.navigate(Nav::Back, cx);
             }
@@ -855,7 +886,7 @@ impl Render for YoinkView {
                 .child(div().flex_1().child(gallery.clone()))
                 .into_any_element();
         }
-        let modal = active_modal_from_snapshot(&snapshot, self.code_prompt.visible_target());
+        let modal = self.active_modal(&snapshot);
         let locked = self.lockout_seconds_left() > 0;
         let screen = ScreenKind::from_room_state(snapshot.room);
         let key = match &modal {

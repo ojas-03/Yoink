@@ -322,6 +322,9 @@ pub enum ActiveModal {
         /// What happened and what a reset does.
         explanation: String,
     },
+    /// Files are being copied, and the user asked to quit. Shown by the UI
+    /// itself, over everything else.
+    ConfirmQuit,
 }
 
 /// The dialog to show, if any. In order of precedence:

@@ -393,22 +393,41 @@ fn a_paste_can_be_cancelled_on_either_pc() {
     }
 }
 
-/// Nobody could paste them any more. It may only have lost its connection, so
+/// Nobody could paste them any more. When it has only lost its connection,
 /// they stay for a while.
 #[test]
 fn the_files_go_when_their_pc_leaves_the_room() {
-    let (a, b) = input_room();
-    let copied = Copied::small("files-leave").with_large();
-    visit(&a, &b);
-    copied.copy_on(&b);
-    files_on(&a);
-    go_home(&a, &b);
-    b.send(Command::LeaveRoom);
-    a.wait(|s| s.roster.len() == 1);
-    let_it_settle();
-    assert!(a.input().clipboard.paste_files().is_some());
-    a.clock.advance(Duration::from_secs(90));
-    wait_for(|| a.input().clipboard.paste_files().is_none().then_some(()));
+    for leaves in [true, false] {
+        // The member, which is alone without the host, has copied on it.
+        let (host, member) = input_room();
+        let copied = Copied::small("files-leave").with_large();
+        cross_back(&member, &host);
+        member.wait(|s| matches!(s.control, ControlState::Controlling(_)));
+        let_it_settle();
+        copied.copy_on(&host);
+        files_on(&member);
+        let gone = || member.input().clipboard.paste_files().is_none();
+        if leaves {
+            host.send(Command::LeaveRoom);
+            wait_for(|| gone().then_some(()));
+            // The new host asks the old one now and then whether it is back.
+            pass_time(&[&member], || member.snap().room == RoomState::Hosting);
+            member.clock.advance(Duration::from_secs(6));
+            let_it_settle();
+            assert!(gone());
+            continue;
+        }
+        for (device, peer) in [(&host, member.id()), (&member, host.id())] {
+            let blocked = true;
+            device.send(Command::SimulateBlock { peer, blocked });
+        }
+        pass_time(&[&member], || member.snap().room == RoomState::Hosting);
+        member.clock.advance(Duration::from_secs(40));
+        let_it_settle();
+        assert!(!gone());
+        member.clock.advance(Duration::from_secs(40));
+        wait_for(|| gone().then_some(()));
+    }
 }
 
 /// Files that pass through a third PC stop there too, at once, whoever stops
@@ -735,4 +754,96 @@ fn a_paste_waits_for_a_broken_connection() {
             assert_eq!(wait_ended(to, TransferEnd::Unreachable).id, id);
         }
     }
+}
+
+/// A paste of a large copy from `a` that has begun on `b`, as File Explorer
+/// does it: one file after the other, and at last it says that it is done.
+/// Either of them may be the host.
+/// The result is what became of each file, and when it was done.
+fn begin_paste(
+    a: &Device,
+    b: &Device,
+) -> std::thread::JoinHandle<(Vec<Result<(), VirtualReadError>>, std::time::Instant)> {
+    let copied = Copied::small("files-begun").with_large();
+    copied.copy_on(a);
+    if a.snap().room == RoomState::Hosting {
+        start_session(a, b);
+    } else {
+        cross_back(a, b);
+    }
+    let ClipboardFiles::Away(files) = files_on(b) else {
+        panic!("fetched before anyone pasted");
+    };
+    let paste = std::thread::spawn(move || {
+        let _copied = copied;
+        files.set_pasting(true);
+        let one = |n: usize, size: u64| {
+            let (mut file, mut at) = (files.open(n)?, 0);
+            while at < size {
+                at += file.read(at, &mut [0; 4_096])? as u64;
+            }
+            Ok(())
+        };
+        let list = files.list().into_iter().enumerate();
+        let each = list
+            .filter(|(_, f)| !f.dir)
+            .map(|(n, f)| one(n, f.size))
+            .collect();
+        // It takes in what has happened.
+        std::thread::sleep(Duration::from_millis(200));
+        let done = std::time::Instant::now();
+        files.set_pasting(false);
+        (each, done)
+    });
+    b.wait(|s| s.transfers.iter().any(|t| t.done > 0));
+    paste
+}
+
+/// Whoever leaves the room does not wait for its PCs to come back.
+#[test]
+fn leaving_the_room_ends_a_paste() {
+    let (a, b) = input_room();
+    let paste = begin_paste(&a, &b);
+    b.send(Command::LeaveRoom);
+    wait_for(|| paste.is_finished().then_some(()));
+    let (each, _) = paste.join().unwrap();
+    assert!(each.contains(&Err(VirtualReadError::Ended)));
+    wait_ended(&b, TransferEnd::Unreachable);
+}
+
+/// A PC that leaves on purpose does not come back soon, so nobody waits for
+/// it.
+#[test]
+fn a_paste_does_not_wait_for_a_pc_that_has_left() {
+    for (from_host, quits) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (host, member) = input_room();
+        let (from, to) = if from_host {
+            (&host, &member)
+        } else {
+            (&member, &host)
+        };
+        let paste = begin_paste(from, to);
+        from.send(Command::LeaveRoom);
+        if quits {
+            from.wait(|s| s.room == RoomState::Idle);
+            assert!(from.core.stop(HANG_GUARD));
+        }
+        wait_for(|| paste.is_finished().then_some(()));
+        let (each, _) = paste.join().unwrap();
+        assert!(each.contains(&Err(VirtualReadError::Ended)));
+        wait_ended(to, TransferEnd::EndedThere);
+    }
+}
+
+/// Programs that paste hear of the end before Yoink is gone. All they could
+/// say otherwise is that a call has failed.
+#[test]
+fn quitting_waits_until_a_paste_has_ended() {
+    let (a, b) = input_room();
+    let paste = begin_paste(&a, &b);
+    assert!(b.core.stop(HANG_GUARD));
+    let stopped = std::time::Instant::now();
+    let (each, done) = paste.join().unwrap();
+    assert!(done < stopped, "{:?} too late", done - stopped);
+    assert_eq!(each.last(), Some(&Err(VirtualReadError::Ended)));
 }

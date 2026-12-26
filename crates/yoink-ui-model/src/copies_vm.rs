@@ -45,6 +45,13 @@ pub fn room_copies(s: &Snapshot) -> Vec<CopyRow> {
     s.transfers.iter().map(|t| CopyRow::new(s, t)).collect()
 }
 
+/// Whether files are on their way that would be missing if Yoink quit now,
+/// here or on the PC they go to.
+pub fn is_copying(s: &Snapshot) -> bool {
+    let running = |t: &TransferInfo| t.state == TransferState::Running && !t.ahead;
+    s.transfers.iter().any(running)
+}
+
 /// Files are missing for a reason the user has to be told.
 fn in_trouble(t: &TransferInfo, how: TransferEnd) -> bool {
     match how {
@@ -52,8 +59,9 @@ fn in_trouble(t: &TransferInfo, how: TransferEnd) -> bool {
         | TransferEnd::Unreachable
         | TransferEnd::Gone
         | TransferEnd::Broken => true,
+        TransferEnd::EndedThere => t.direction == ShareDirection::In,
         TransferEnd::Finished => t.failed > 0 || t.left_out > 0,
-        TransferEnd::Cancelled | TransferEnd::EndedThere | TransferEnd::GivenUp => false,
+        TransferEnd::Cancelled | TransferEnd::GivenUp => false,
     }
 }
 
@@ -165,7 +173,12 @@ fn end_text(t: &TransferInfo, how: TransferEnd, peer: &str) -> String {
         }
         TransferEnd::Finished => format!("Done, {}.", format_size(t.total)),
         TransferEnd::Cancelled => "Cancelled.".to_owned(),
-        TransferEnd::EndedThere => format!("Stopped on {peer}."),
+        TransferEnd::EndedThere if t.direction == ShareDirection::Out => {
+            format!("Stopped on {peer}.")
+        }
+        TransferEnd::EndedThere => {
+            format!("It was stopped on {peer}. What had not arrived is missing.")
+        }
         TransferEnd::GivenUp => "Stopped.".to_owned(),
         TransferEnd::Unreachable if t.done == 0 => {
             format!("{peer} isn't connected, so files copied there can't be pasted right now.")
@@ -318,6 +331,27 @@ mod tests {
         }));
     }
 
+    #[test]
+    fn quitting_would_stop_a_copy_both_ways() {
+        let copying = |transfer: TransferInfo| is_copying(&with(vec![transfer]));
+        assert!(copying(transfer()));
+        assert!(copying(TransferInfo {
+            direction: ShareDirection::Out,
+            running_ms: 10,
+            ..transfer()
+        }));
+        // Nobody misses what nobody has pasted, or what is over.
+        assert!(!copying(TransferInfo {
+            ahead: true,
+            ..transfer()
+        }));
+        assert!(!copying(TransferInfo {
+            state: TransferState::Ended(TransferEnd::Gone),
+            ..transfer()
+        }));
+        assert!(!is_copying(&with(Vec::new())));
+    }
+
     /// The window closes when all is well, and says what is not.
     #[test]
     fn the_window_stays_for_what_went_wrong() {
@@ -334,7 +368,6 @@ mod tests {
         for how in [
             TransferEnd::Finished,
             TransferEnd::Cancelled,
-            TransferEnd::EndedThere,
             TransferEnd::GivenUp,
         ] {
             assert_eq!(ended(how, 5, 0), None, "{how:?}");
@@ -358,6 +391,7 @@ mod tests {
             (TransferEnd::Unreachable, 0, 0, stopped, "isn't connected"),
             (TransferEnd::Unreachable, 5, 0, stopped, "is missing"),
             (TransferEnd::LinkLost, 5, 0, stopped, "is missing"),
+            (TransferEnd::EndedThere, 5, 0, stopped, "stopped on Laptop"),
             (TransferEnd::Gone, 0, 0, stopped, "copy the files again"),
             (TransferEnd::Broken, 5, 0, stopped, "same Yoink version"),
         ] {
