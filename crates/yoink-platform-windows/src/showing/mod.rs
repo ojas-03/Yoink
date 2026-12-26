@@ -2,7 +2,13 @@
 
 mod asked;
 mod captured;
+mod card;
 mod catalog;
+mod look;
+mod pane;
+mod places;
+mod stage;
+mod surface;
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +18,7 @@ use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, IsIconic, I
 use yoink_platform::{WindowGone, WindowView};
 
 pub use catalog::WinWindowCatalog;
+pub use stage::WinWindowStage;
 
 /// Longer titles are cut.
 const TITLE_MAX: usize = 512;
