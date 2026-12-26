@@ -12,7 +12,7 @@ description = "View models for the UI, with no GPUI dependency."
 workspace = true
 
 [dependencies]
-yoink-core = { path = "../yoink-core", version = "0.2.0" }
-yoink-layout = { path = "../yoink-layout", version = "0.2.0" }
-yoink-proto = { path = "../yoink-proto", version = "0.2.0" }
-yoink-net = { path = "../yoink-net", version = "0.2.0" }
+yoink-core = { path = "../yoink-core", version = "0.3.0-alpha.1" }
+yoink-layout = { path = "../yoink-layout", version = "0.3.0-alpha.1" }
+yoink-proto = { path = "../yoink-proto", version = "0.3.0-alpha.1" }
+yoink-net = { path = "../yoink-net", version = "0.3.0-alpha.1" }

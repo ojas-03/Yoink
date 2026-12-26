@@ -17,7 +17,7 @@ async-channel.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 tracing.workspace = true
-yoink-core = { path = "../yoink-core", version = "0.2.0" }
-yoink-ui-model = { path = "../yoink-ui-model", version = "0.2.0" }
-yoink-platform-windows = { path = "../yoink-platform-windows", version = "0.2.0" }
+yoink-core = { path = "../yoink-core", version = "0.3.0-alpha.1" }
+yoink-ui-model = { path = "../yoink-ui-model", version = "0.3.0-alpha.1" }
+yoink-platform-windows = { path = "../yoink-platform-windows", version = "0.3.0-alpha.1" }
 tracing-subscriber.workspace = true
