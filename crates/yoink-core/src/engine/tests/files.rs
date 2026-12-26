@@ -443,10 +443,10 @@ fn the_files_go_when_their_pc_leaves_the_room() {
             device.send(Command::SimulateBlock { peer, blocked });
         }
         pass_time(&[&member], || member.snap().room == RoomState::Hosting);
-        member.clock.advance(Duration::from_secs(40));
+        member.clock.advance(Duration::from_secs(25));
         let_it_settle();
         assert!(!gone());
-        member.clock.advance(Duration::from_secs(40));
+        member.clock.advance(Duration::from_secs(25));
         wait_for(|| gone().then_some(()));
     }
 }
@@ -766,10 +766,10 @@ fn a_paste_waits_for_a_broken_connection() {
             // What had arrived is read first.
             let_it_settle();
             let still = |t: &TransferInfo| t.state == TransferState::Running;
-            to.clock.advance(Duration::from_secs(40));
+            to.clock.advance(Duration::from_secs(25));
             let_it_settle();
             assert!(transfers(to).iter().any(still));
-            to.clock.advance(Duration::from_secs(25));
+            to.clock.advance(Duration::from_secs(6));
             wait_for(|| pasting.is_finished().then_some(()));
             assert_eq!(pasting.join().unwrap(), Err(VirtualReadError::Ended));
             assert_eq!(wait_ended(to, TransferEnd::Unreachable).id, id);
