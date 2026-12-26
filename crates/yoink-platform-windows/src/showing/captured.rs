@@ -18,16 +18,11 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-use windows::Win32::Foundation::{HMODULE, HWND};
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE,
-    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext,
-    ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
@@ -39,6 +34,8 @@ use windows::core::{Error, Interface, Result};
 use yoink_media::Picture;
 use yoink_platform::{Look, PATIENCE, WindowGone, WindowView};
 
+use super::card::Card;
+use super::stage::CARD_TIMEOUT;
 use super::{is_minimized, is_open, title};
 
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
@@ -54,8 +51,9 @@ struct Latest {
     /// Grows with every change.
     number: u64,
     closed: bool,
-    /// The window has become larger than the frames can be.
-    outgrown: bool,
+    /// Nothing more will come: the window has become larger than the frames
+    /// can be, or the graphics card has begun anew.
+    over: bool,
 }
 
 /// What Windows' threads and ours share. The lock is also the one for drawing:
@@ -72,72 +70,6 @@ impl Shared {
     }
 }
 
-/// The graphics card.
-#[derive(Clone)]
-struct Card {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    /// The same device for Windows' capture.
-    for_capture: IDirect3DDevice,
-}
-
-// SAFETY: a device and its wrapper for Windows' capture may be used on any
-// thread. The context is only used by whoever holds the lock in `Shared`.
-unsafe impl Send for Card {}
-
-impl Card {
-    fn new() -> Result<Self> {
-        let (mut device, mut context) = (None, None);
-        // SAFETY: live variables for what comes back.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )?;
-        }
-        let device: ID3D11Device = device.ok_or_else(Error::empty)?;
-        let dxgi: IDXGIDevice = device.cast()?;
-        // SAFETY: a live device.
-        let for_capture = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&dxgi) }?.cast()?;
-        Ok(Self {
-            device,
-            context: context.ok_or_else(Error::empty)?,
-            for_capture,
-        })
-    }
-
-    fn texture(&self, size: SizeInt32, usage: D3D11_USAGE, access: u32) -> Result<ID3D11Texture2D> {
-        let about = D3D11_TEXTURE2D_DESC {
-            Width: size.Width as u32,
-            Height: size.Height as u32,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: usage,
-            CPUAccessFlags: access,
-            ..Default::default()
-        };
-        let mut texture = None;
-        // SAFETY: a complete description and a live variable.
-        unsafe {
-            self.device
-                .CreateTexture2D(&about, None, Some(&mut texture))
-        }?;
-        texture.ok_or_else(Error::empty)
-    }
-}
-
 /// See the module documentation.
 pub struct Captured {
     /// As an integer: `HWND` is not `Send`.
@@ -150,6 +82,8 @@ pub struct Captured {
     staging: Option<(SizeInt32, ID3D11Texture2D)>,
     /// The last number that was asked for.
     seen: u64,
+    /// Since when no new capture could be begun.
+    trouble: Option<Instant>,
 }
 
 impl Captured {
@@ -163,18 +97,22 @@ impl Captured {
         })
     }
 
+    /// As if the driver of the graphics card had begun anew.
+    #[cfg(test)]
+    pub fn lose_card(&self) {
+        self.shared.latest().over = true;
+    }
+
     fn begin(hwnd: HWND) -> Result<Self> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         // SAFETY: a window that may be gone by now only gives an error.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }?;
         let card = Card::new()?;
+        // SAFETY: a live device.
+        let device = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&card.dxgi()?) }?;
+        let device: IDirect3DDevice = device.cast()?;
         let room = room_for(hwnd, item.Size()?);
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &card.for_capture,
-            FORMAT,
-            BUFFERS,
-            room,
-        )?;
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, FORMAT, BUFFERS, room)?;
         let session = pool.CreateCaptureSession(&item)?;
         session.SetIsCursorCaptureEnabled(false)?;
         // Older versions of Windows have neither of the two.
@@ -195,7 +133,9 @@ impl Captured {
                     pool.map_or(Ok(()), |pool| take_in(pool, &drawing, &theirs, room))
                 }));
                 if let Ok(Err(error)) = done {
-                    tracing::debug!(%error, "a frame was lost");
+                    tracing::info!(%error, "a frame was lost");
+                    theirs.latest().over = true;
+                    theirs.news.notify_all();
                 }
                 Ok(())
             },
@@ -215,6 +155,7 @@ impl Captured {
             shared,
             staging: None,
             seen: 0,
+            trouble: None,
         })
     }
 
@@ -228,7 +169,11 @@ impl Captured {
             Some(staging) => self.staging.insert(staging),
             None => {
                 let access = D3D11_CPU_ACCESS_READ.0 as u32;
-                let new = self.card.texture(*size, D3D11_USAGE_STAGING, access)?;
+                let new = self.card.texture(
+                    (size.Width as u32, size.Height as u32),
+                    D3D11_USAGE_STAGING,
+                    access,
+                )?;
                 self.staging.insert((*size, new))
             }
         };
@@ -296,7 +241,7 @@ fn take_in(
     let content = frame.ContentSize()?;
     let mut latest = shared.latest();
     if content.Width > room.Width || content.Height > room.Height {
-        latest.outgrown = true;
+        latest.over = true;
         drop(latest);
         shared.news.notify_all();
         return frame.Close();
@@ -305,7 +250,11 @@ fn take_in(
     let texture = latest.texture.take().filter(|(old, _)| *old == content);
     let texture = match texture {
         Some((_, texture)) => texture,
-        None => card.texture(content, D3D11_USAGE_DEFAULT, 0)?,
+        None => card.texture(
+            (content.Width as u32, content.Height as u32),
+            D3D11_USAGE_DEFAULT,
+            0,
+        )?,
     };
     let part = D3D11_BOX {
         left: 0,
@@ -332,10 +281,21 @@ fn take_in(
 impl WindowView for Captured {
     fn next(&mut self, picture: &mut Picture) -> std::result::Result<Look, WindowGone> {
         let (end, hwnd) = (Instant::now() + PATIENCE, HWND(self.hwnd as _));
-        if self.shared.latest().outgrown {
+        if self.shared.latest().over || !self.card.is_alive() {
             // Windows says what it looks like now when a capture begins, but
             // not when the one that is there gets more room.
-            *self = Self::new(hwnd)?;
+            match Self::new(hwnd) {
+                Ok(new) => *self = new,
+                Err(WindowGone::Closed) => return Err(WindowGone::Closed),
+                Err(refused) => {
+                    let since = *self.trouble.get_or_insert_with(Instant::now);
+                    if since.elapsed() > CARD_TIMEOUT {
+                        return Err(refused);
+                    }
+                    std::thread::sleep(PATIENCE);
+                    return Ok(Look::Same);
+                }
+            }
         }
         let shared = Arc::clone(&self.shared);
         let mut latest = shared.latest();
@@ -343,7 +303,7 @@ impl WindowView for Captured {
             if latest.closed || !is_open(hwnd) {
                 return Err(WindowGone::Closed);
             }
-            if latest.outgrown {
+            if latest.over {
                 return Ok(Look::Same);
             }
             // While it shrinks into the taskbar there are pictures of that.

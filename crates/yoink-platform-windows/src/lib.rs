@@ -24,7 +24,7 @@ pub use input::{
     WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputHeartbeat, WinInputInjector,
     WinSessionEvents, input_devices,
 };
-pub use showing::WinWindowCatalog;
+pub use showing::{WinWindowCatalog, WinWindowStage};
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
 pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;

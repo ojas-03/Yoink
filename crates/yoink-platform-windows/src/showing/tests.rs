@@ -8,27 +8,33 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, InvalidateRect, PAINTSTRUCT,
-    UpdateWindow,
+    BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC, GetPixel,
+    InvalidateRect, PAINTSTRUCT, ReleaseDC, UpdateWindow,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
     SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GetClientRect,
-    GetMessageW, GetWindowLongPtrW, MSG, PostQuitMessage, RegisterClassW, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
+    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, IsWindow, IsWindowVisible, MSG, PostQuitMessage, RegisterClassW, SW_MAXIMIZE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::w;
-use yoink_media::Picture;
-use yoink_platform::{Look, PATIENCE, WindowGone, WindowView};
+use windows::core::{HSTRING, w};
+use yoink_media::{Picture, Tile};
+use yoink_platform::{
+    Look, PATIENCE, ShownEvent, ShownId, ShownState, ShownWindow, WindowGone, WindowStage as _,
+    WindowView,
+};
 
 use super::asked::Asked;
 use super::captured::Captured;
 use super::frame;
+use super::pane::PANE;
+use super::stage::{Shown, WinWindowStage};
 
 /// A window of one colour, on a thread of its own. It never takes the focus.
 struct Painted {
@@ -322,4 +328,297 @@ fn a_closed_window_ends_it() {
     });
     let gone = Captured::new(HWND(1 as _)).err();
     assert!(gone.is_some() && Asked::new(HWND(1 as _)).is_err());
+}
+
+/// A window that shows one of another PC, as the user has it on the screen.
+struct Seen {
+    stage: WinWindowStage,
+    shown: Shown,
+    title: HSTRING,
+}
+
+impl Seen {
+    fn new(name: &str) -> Self {
+        // SAFETY: as in `each`.
+        let _ =
+            unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+        let stage = WinWindowStage::new().unwrap();
+        let shown = stage.add(ShownId(7), name, "OTHER");
+        let title = HSTRING::from(format!("{name} (OTHER)"));
+        Self {
+            stage,
+            shown,
+            title,
+        }
+    }
+
+    fn hwnd(&self) -> Option<HWND> {
+        // SAFETY: live strings.
+        let hwnd = unsafe { FindWindowW(PANE, &self.title) }.ok()?;
+        // SAFETY: a plain query.
+        unsafe { IsWindowVisible(hwnd) }.as_bool().then_some(hwnd)
+    }
+
+    #[track_caller]
+    fn wait(&self) -> HWND {
+        let start = Instant::now();
+        loop {
+            if let Some(hwnd) = self.hwnd() {
+                return hwnd;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2), "no window");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Where the picture is on the screen, below the bar.
+    fn picture(&self, hwnd: HWND) -> RECT {
+        // SAFETY: plain queries.
+        unsafe {
+            let part = FindWindowExW(Some(hwnd), None, None, None).unwrap();
+            let mut area = RECT::default();
+            GetWindowRect(part, &mut area).unwrap();
+            area
+        }
+    }
+}
+
+/// The colour on the screen at a place, as 0xBBGGRR.
+fn on_screen(x: i32, y: i32) -> u32 {
+    // SAFETY: the screen's own context, given back at once.
+    unsafe {
+        let dc = GetDC(None);
+        let color = GetPixel(dc, x, y).0;
+        ReleaseDC(None, dc);
+        color
+    }
+}
+
+/// Four fields, each with a colour of its own.
+fn fields(width: u32, height: u32, shift: u8) -> Picture {
+    let mut picture = Picture::new(width, height).unwrap();
+    for (n, pixel) in picture
+        .bytes_mut()
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .enumerate()
+    {
+        let (x, y) = (n as u32 % width, n as u32 / width);
+        let field = u8::from(x * 2 >= width) + 2 * u8::from(y * 2 >= height);
+        *pixel = [
+            40 + field * 50 + shift,
+            200 - field * 40,
+            90 + field * 30,
+            255,
+        ];
+    }
+    picture
+}
+
+fn all_of(picture: &Picture) -> [Tile; 1] {
+    let (width, height) = (picture.width(), picture.height());
+    [Tile {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }]
+}
+
+/// Waits until the four fields are on the screen, each in its place.
+#[track_caller]
+fn wait_fields(area: impl Fn() -> RECT, picture: &Picture) {
+    let start = Instant::now();
+    let (w, h) = (picture.width(), picture.height());
+    loop {
+        let on = area();
+        let (wide, high) = (on.right - on.left, on.bottom - on.top);
+        let wrong = [(1, 1), (3, 1), (1, 3), (3, 3)]
+            .into_iter()
+            .find_map(|(x, y)| {
+                let seen = on_screen(on.left + wide * x / 4, on.top + high * y / 4);
+                let at = ((h * y as u32 / 4 * w + w * x as u32 / 4) * 4) as usize;
+                let [b, g, r] = [0, 1, 2].map(|n| u32::from(picture.bytes()[at + n]));
+                let wanted = b << 16 | g << 8 | r;
+                (seen != wanted)
+                    .then(|| format!("{seen:06x} instead of {wanted:06x} at {x},{y} of {on:?}"))
+            });
+        let Some(wrong) = wrong else { return };
+        assert!(start.elapsed() < Duration::from_secs(2), "{wrong}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Every picture is on the screen, pixel for pixel, also when its size changes
+/// or only a part of it is new.
+#[test]
+#[ignore = "opens windows"]
+fn a_picture_is_on_the_screen() {
+    let seen = Seen::new("Fields");
+    let first = fields(640, 400, 0);
+    seen.shown.paint(&first, &all_of(&first));
+    let hwnd = seen.wait();
+    wait_fields(|| seen.picture(hwnd), &first);
+    let at = seen.picture(hwnd);
+    assert_eq!((at.right - at.left, at.bottom - at.top), (640, 400));
+    // SAFETY: a plain query. Whoever is typing goes on typing.
+    assert_ne!(unsafe { GetForegroundWindow() }, hwnd);
+
+    // Only the first field is said to be different, so only that one changes.
+    let second = fields(640, 400, 9);
+    let part = Tile {
+        x: 0,
+        y: 0,
+        width: 320,
+        height: 200,
+    };
+    seen.shown.paint(&second, &[part]);
+    let mut mixed = first.clone();
+    for y in 0..200 {
+        let row = y * 640 * 4..(y * 640 + 320) * 4;
+        mixed.bytes_mut()[row.clone()].copy_from_slice(&second.bytes()[row]);
+    }
+    wait_fields(|| seen.picture(hwnd), &mixed);
+
+    for size in [(900, 300), (300, 500), (640, 400)] {
+        let next = fields(size.0, size.1, 20);
+        seen.shown.paint(&next, &all_of(&next));
+        wait_fields(|| seen.picture(hwnd), &next);
+        let at = seen.picture(hwnd);
+        assert_eq!(
+            (at.right - at.left, at.bottom - at.top),
+            (size.0 as i32, size.1 as i32)
+        );
+    }
+}
+
+/// The driver of a graphics card can begin anew at any time. The next picture
+/// then brings all of it back, on either side.
+#[test]
+#[ignore = "opens windows"]
+fn a_lost_graphics_card_costs_nothing() {
+    let seen = Seen::new("Lost");
+    let first = fields(500, 300, 0);
+    seen.shown.paint(&first, &all_of(&first));
+    let hwnd = seen.wait();
+    wait_fields(|| seen.picture(hwnd), &first);
+    seen.shown.lose_card();
+    let second = fields(500, 300, 9);
+    seen.shown.paint(&second, &[]);
+    wait_fields(|| seen.picture(hwnd), &second);
+    drop(seen);
+
+    let window = Painted::new(200, 150, 400, 300);
+    match Captured::new(window.hwnd()) {
+        Ok(mut view) => {
+            let mut picture = blank();
+            for shade in [30, 60, 90] {
+                window.show(shade);
+                wait_for(&mut view, &mut picture, shade);
+                view.lose_card();
+                // Also when the window looks the same as before.
+                wait_for(&mut view, &mut picture, shade);
+            }
+        }
+        Err(gone) => println!("not with Windows' own capture here: {gone}"),
+    }
+}
+
+/// Whatever the user does to the window, the picture keeps its proportions.
+#[test]
+#[ignore = "opens windows"]
+fn the_picture_fits_the_window() {
+    let seen = Seen::new("Fits");
+    let picture = fields(640, 400, 0);
+    seen.shown.paint(&picture, &all_of(&picture));
+    let hwnd = seen.wait();
+    let shape = |at: RECT| f64::from(at.right - at.left) / f64::from(at.bottom - at.top);
+    for (w, h) in [(700, 700), (900, 300)] {
+        // SAFETY: our own window.
+        unsafe { SetWindowPos(hwnd, None, 60, 60, w, h, SWP_NOACTIVATE | SWP_NOZORDER) }.unwrap();
+        wait_fields(|| seen.picture(hwnd), &picture);
+        assert!((shape(seen.picture(hwnd)) - 1.6).abs() < 0.02);
+    }
+    // SAFETY: as above.
+    let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+    wait_fields(|| seen.picture(hwnd), &picture);
+    // It fills the screen, but for the bar.
+    let (at, mut all) = (seen.picture(hwnd), RECT::default());
+    // SAFETY: a live variable.
+    unsafe { GetClientRect(hwnd, &mut all) }.unwrap();
+    assert!(
+        at.right - at.left == all.right || at.bottom - at.top >= all.bottom - 60,
+        "{at:?}"
+    );
+    assert!((shape(at) - 1.6).abs() < 0.02);
+}
+
+/// While there is nothing to see, the window says why.
+#[test]
+#[ignore = "opens windows"]
+fn it_says_why_there_is_no_picture() {
+    let seen = Seen::new("Says");
+    // Nobody has to wait for the first picture without knowing.
+    let hwnd = seen.wait();
+    let part = || {
+        // SAFETY: plain queries.
+        unsafe { IsWindowVisible(FindWindowExW(Some(hwnd), None, None, None).unwrap()) }.as_bool()
+    };
+    let wait_part = |visible: bool| {
+        let start = Instant::now();
+        while part() != visible {
+            assert!(start.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    assert!(!part());
+    let picture = fields(500, 300, 0);
+    seen.shown.paint(&picture, &all_of(&picture));
+    wait_part(true);
+    for state in [ShownState::Minimized, ShownState::Away] {
+        seen.shown.set_state(state);
+        wait_part(false);
+        seen.shown.set_state(ShownState::Live);
+        wait_part(true);
+        wait_fields(|| seen.picture(hwnd), &picture);
+    }
+}
+
+/// "Send back", and what closes windows otherwise. It is out of sight at once,
+/// and gone when the engine says so.
+#[test]
+#[ignore = "opens windows"]
+fn sending_it_back_is_told() {
+    for how in ["button", "closed"] {
+        let seen = Seen::new("Back");
+        let picture = fields(500, 300, 0);
+        seen.shown.paint(&picture, &all_of(&picture));
+        let hwnd = seen.wait();
+        let mut all = RECT::default();
+        // SAFETY: our own window; messages without pointers.
+        unsafe {
+            GetClientRect(hwnd, &mut all).unwrap();
+            if how == "button" {
+                let at = LPARAM(((8 << 16) | (all.right - 20)) as isize);
+                SendMessageW(hwnd, WM_LBUTTONDOWN, None, Some(at));
+                SendMessageW(hwnd, WM_LBUTTONUP, None, Some(at));
+            } else {
+                SendMessageW(hwnd, WM_CLOSE, None, None);
+            }
+        }
+        assert_eq!(
+            seen.stage.events().recv_blocking(),
+            Ok(ShownEvent::Closed(ShownId(7)))
+        );
+        assert!(seen.hwnd().is_none(), "still in sight");
+        seen.shown.close();
+        let start = Instant::now();
+        // SAFETY: a plain query.
+        while unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+        // Nobody minds a picture that comes late.
+        seen.shown.paint(&picture, &all_of(&picture));
+    }
 }

@@ -1,0 +1,247 @@
+//! [`WindowStage`] for Windows: windows here that show those of other PCs.
+//!
+//! They are plain windows with a slim bar of their own instead of the usual
+//! one: the picture brings the bar of the window over there along. All of them
+//! live on one `yoink-stage` thread. What they are to say lies in a shared
+//! state that this thread reads again when it is told to, and pictures go to
+//! the graphics card from the thread that brings them.
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use yoink_media::{Picture, Tile};
+use yoink_platform::{ShownEvent, ShownId, ShownState, ShownWindow, WindowStage};
+
+use super::pane;
+use super::surface::Surface;
+
+/// To the hidden window of the thread: there is another window to open.
+pub(super) const WM_OPEN: u32 = WM_APP + 1;
+/// To the hidden window of the thread: end.
+pub(super) const WM_END: u32 = WM_APP + 2;
+/// To a window: read again what it is to say.
+pub(super) const WM_NEWS: u32 = WM_APP + 3;
+/// How long the thread may take to begin and to end.
+const THREAD_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a graphics card may take until it works again, and how long it is
+/// left alone in between.
+pub(super) const CARD_TIMEOUT: Duration = Duration::from_secs(5);
+const CARD_PAUSE: Duration = Duration::from_millis(100);
+
+pub(super) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a window is to say and show, last write wins.
+#[derive(Debug, Clone)]
+pub(super) struct Said {
+    pub title: String,
+    pub state: ShownState,
+    /// The size of the pictures; `None` before the first one.
+    pub size: Option<(u32, u32)>,
+    pub closed: bool,
+}
+
+/// Where a window is in its life. The numbers are window handles, which are not
+/// `Send`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Life {
+    Opening,
+    /// The window itself, and the part of it with the picture.
+    Open(isize, isize),
+    Gone,
+}
+
+/// One window, as both threads see it.
+pub(super) struct Shared {
+    pub id: ShownId,
+    /// The PC it is from.
+    pub from: String,
+    pub said: Mutex<Said>,
+    life: Mutex<Life>,
+    /// Says that `life` has changed.
+    born: Condvar,
+    surface: Mutex<Option<Surface>>,
+    pub events: async_channel::Sender<ShownEvent>,
+}
+
+impl Shared {
+    pub(super) fn set_life(&self, life: Life) {
+        *lock(&self.life) = life;
+        self.born.notify_all();
+    }
+
+    /// The window and the part of it with the picture, once it is there.
+    fn handles(&self) -> Option<(isize, isize)> {
+        let life = lock(&self.life);
+        let opening = |life: &mut Life| *life == Life::Opening;
+        let waited = self.born.wait_timeout_while(life, THREAD_TIMEOUT, opening);
+        match *waited.unwrap_or_else(PoisonError::into_inner).0 {
+            Life::Open(window, content) => Some((window, content)),
+            Life::Opening | Life::Gone => None,
+        }
+    }
+
+    /// Changes what the window is to say.
+    fn say(&self, change: impl FnOnce(&mut Said)) {
+        change(&mut lock(&self.said));
+        // One that is still opening reads it when it is there.
+        if let Life::Open(window, _) = *lock(&self.life) {
+            post(window, WM_NEWS);
+        }
+    }
+}
+
+fn post(window: isize, message: u32) {
+    // SAFETY: a message without pointers. A window that is gone does not get it.
+    let _ = unsafe { PostMessageW(Some(HWND(window as _)), message, WPARAM(0), LPARAM(0)) };
+}
+
+/// The caller's end of a window.
+pub(super) struct Shown(Arc<Shared>);
+
+#[cfg(test)]
+impl Shown {
+    /// As if the driver of the graphics card had begun anew.
+    pub(super) fn lose_card(&self) {
+        *lock(&self.0.surface) = None;
+    }
+}
+
+impl ShownWindow for Shown {
+    fn paint(&self, picture: &Picture, changed: &[Tile]) {
+        let Some((_, content)) = self.0.handles() else {
+            return;
+        };
+        let size = (picture.width(), picture.height());
+        let mut surface = lock(&self.0.surface);
+        let begun = Instant::now();
+        // The graphics card can be gone from one picture to the next. A new
+        // surface begins with the whole one.
+        loop {
+            let done = match &mut *surface {
+                Some(surface) => surface.paint(picture, changed),
+                none => Surface::new(HWND(content as _), size)
+                    .and_then(|new| none.insert(new).paint(picture, changed)),
+            };
+            let Err(error) = done else { break };
+            *surface = None;
+            if *lock(&self.0.life) == Life::Gone {
+                return;
+            }
+            if begun.elapsed() > CARD_TIMEOUT {
+                tracing::warn!(%error, "no way to show a picture");
+                break;
+            }
+            tracing::info!(%error, "the graphics card begins anew");
+            std::thread::sleep(CARD_PAUSE);
+        }
+        drop(surface);
+        if lock(&self.0.said).size != Some(size) {
+            self.0.say(|said| said.size = Some(size));
+        }
+    }
+
+    fn set_title(&self, title: &str) {
+        self.0.say(|said| title.clone_into(&mut said.title));
+    }
+
+    fn set_state(&self, state: ShownState) {
+        self.0.say(|said| said.state = state);
+    }
+
+    fn close(&self) {
+        self.0.say(|said| said.closed = true);
+    }
+}
+
+/// The Win32 [`WindowStage`]. Dropping it closes all of its windows.
+pub struct WinWindowStage {
+    /// The hidden window of the thread.
+    control: isize,
+    thread: Option<JoinHandle<()>>,
+    ended: mpsc::Receiver<()>,
+    to_open: Arc<Mutex<VecDeque<Arc<Shared>>>>,
+    tx: async_channel::Sender<ShownEvent>,
+    rx: async_channel::Receiver<ShownEvent>,
+}
+
+impl WinWindowStage {
+    /// Starts the thread. `None` when Windows does not let it.
+    pub fn new() -> Option<Self> {
+        let to_open = Arc::<Mutex<VecDeque<Arc<Shared>>>>::default();
+        let (theirs, (ready, begun)) = (Arc::clone(&to_open), mpsc::channel());
+        let (end, ended) = mpsc::channel();
+        let thread = std::thread::Builder::new()
+            .name("yoink-stage".into())
+            .spawn(move || {
+                pane::run(&theirs, &ready);
+                let _ = end.send(());
+            })
+            .ok()?;
+        let control = begun.recv_timeout(THREAD_TIMEOUT).ok()??;
+        let (tx, rx) = async_channel::unbounded();
+        Some(Self {
+            control,
+            thread: Some(thread),
+            ended,
+            to_open,
+            tx,
+            rx,
+        })
+    }
+}
+
+impl WinWindowStage {
+    pub(super) fn add(&self, id: ShownId, title: &str, from: &str) -> Shown {
+        let shared = Arc::new(Shared {
+            id,
+            from: from.to_owned(),
+            said: Mutex::new(Said {
+                title: title.to_owned(),
+                state: ShownState::Live,
+                size: None,
+                closed: false,
+            }),
+            life: Mutex::new(Life::Opening),
+            born: Condvar::new(),
+            surface: Mutex::new(None),
+            events: self.tx.clone(),
+        });
+        lock(&self.to_open).push_back(Arc::clone(&shared));
+        post(self.control, WM_OPEN);
+        Shown(shared)
+    }
+}
+
+impl WindowStage for WinWindowStage {
+    fn open(&mut self, id: ShownId, title: &str, from: &str) -> Option<Arc<dyn ShownWindow>> {
+        Some(Arc::new(self.add(id, title, from)))
+    }
+
+    fn events(&self) -> async_channel::Receiver<ShownEvent> {
+        self.rx.clone()
+    }
+}
+
+impl std::fmt::Debug for WinWindowStage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinWindowStage").finish_non_exhaustive()
+    }
+}
+
+impl Drop for WinWindowStage {
+    fn drop(&mut self) {
+        post(self.control, WM_END);
+        // A thread that hangs must not keep Yoink from quitting.
+        if self.ended.recv_timeout(THREAD_TIMEOUT).is_ok()
+            && let Some(thread) = self.thread.take()
+        {
+            let _ = thread.join();
+        }
+    }
+}
