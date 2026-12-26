@@ -511,8 +511,9 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             down,
         }),
     );
-    let escape = vk == VK_ESCAPE.0 && STATE.keeps_escape(down);
-    if escape || gate_swallow(&STATE, state::now_ms()) {
+    let now = state::now_ms();
+    let escape = vk == VK_ESCAPE.0 && STATE.keeps_escape(down, now);
+    if escape || gate_swallow(&STATE, now) {
         return LRESULT(1);
     }
     // SAFETY: forwarding unchanged.

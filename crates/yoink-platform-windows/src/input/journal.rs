@@ -4,15 +4,16 @@
 //! to `state/held-keys` under the data dir, so a process killed mid-session
 //! leaves a record of what it pressed. On construction the injector
 //! sweeps: ups are injected for everything recorded and the file is
-//! removed. Writes go through [`atomic_write`] — a crash mid-write
-//! leaves the previous file or a stray temp file, never a torn one —
-//! and all I/O is best-effort: a lost journal only loses a
-//! crash-recovery opportunity, never an injected event.
+//! removed. A write replaces the file in one step, so a crash leaves the
+//! previous one or the new one, never a torn one. It does not wait for the
+//! disk: after a power cut nothing is held any more. All I/O is best-effort: a
+//! lost journal only loses a crash-recovery opportunity, never an injected
+//! event.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use yoink_platform::{HeldKey, HeldState, MouseButton, atomic_write, read_bounded};
+use yoink_platform::{HeldKey, HeldState, MouseButton, read_bounded};
 
 /// Upper bound on the journal file. A record is [`RECORD_LEN`] bytes and
 /// a keyboard holds at most ~110 keys, so this bounds ~800 held keys.
@@ -39,8 +40,10 @@ pub(crate) struct HeldKeyJournal {
 impl HeldKeyJournal {
     /// The journal for `data_dir`.
     pub(crate) fn new(data_dir: &Path) -> Self {
+        let folder = data_dir.join("state");
+        let _ = std::fs::create_dir_all(&folder);
         Self {
-            path: data_dir.join("state").join("held-keys"),
+            path: folder.join("held-keys"),
         }
     }
 
@@ -58,7 +61,9 @@ impl HeldKeyJournal {
         if keys.is_empty() {
             let _ = std::fs::remove_file(&self.path);
         } else {
-            let _ = atomic_write(&self.path, &encode(&keys));
+            let next = self.path.with_extension("next");
+            let _ = std::fs::write(&next, encode(&keys))
+                .and_then(|()| std::fs::rename(&next, &self.path));
         }
     }
 
@@ -173,6 +178,16 @@ mod tests {
             decode(&fs::read(&file).unwrap()),
             keys.keys.iter().copied().collect::<Vec<_>>()
         );
+
+        // And written anew.
+        let one = HeldState {
+            buttons: BTreeSet::from([MouseButton::Left]),
+            ..HeldState::default()
+        };
+        journal.sync(&one);
+        assert_eq!(journal.take(), one);
+        let left: Vec<_> = fs::read_dir(file.parent().unwrap()).unwrap().collect();
+        assert!(left.is_empty(), "{left:?}");
 
         // Emptied set removes the file.
         journal.sync(&HeldState::default());

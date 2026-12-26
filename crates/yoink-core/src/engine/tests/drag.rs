@@ -353,6 +353,12 @@ fn a_window_stays_with_its_pc() {
     }
     let_it_settle();
     assert_eq!(a.snap().control, ControlState::Local);
+    // A mouse may report a thousand times a second. Asking that often whether
+    // something is dragged would be a waste.
+    assert_eq!(a.input().drags.asks(), 1);
+    a.clock.advance(Duration::from_millis(100));
+    push_out(&a);
+    wait_for(|| (a.input().drags.asks() == 2).then_some(()));
     release(&a);
     cross_to(&a, &b);
 
@@ -367,6 +373,24 @@ fn a_window_stays_with_its_pc() {
     release(&a);
     cross_home(&a, &b);
     assert_eq!(buttons(&b), [DOWN, UP]);
+}
+
+/// Nobody told Yoink that a button was released, say because that was on the
+/// screen where Windows asks for an administrator. A drag with another one
+/// comes along all the same.
+#[test]
+fn a_missed_release_does_no_harm() {
+    let (a, b) = input_room();
+    let copied = Copied::small("drag-missed");
+    button(&a, MouseButton::Right, true);
+    a.input().drags.drag(copied.paths());
+    press(&a);
+    cross_to(&a, &b);
+    assert!(buttons(&a).contains(&UP));
+    carried(&b);
+    release(&a);
+    wait_for(|| (buttons(&b) == [UP]).then_some(()));
+    assert_eq!(b.input().drags.cancels(), 0, "it was dropped, not ended");
 }
 
 /// A program that takes its time with the end of its drag does not keep the
@@ -519,16 +543,16 @@ fn the_tag_says_what_the_cursor_carries() {
     press(&a);
     cross_to(&a, &b);
     says(&b, name, hint);
-    b.clock.advance(Duration::from_secs(3));
-    quiet(&b);
+    pass_time(&[&b], || tags(&b).is_empty());
     release(&a);
     b.input().drags.drag(Vec::new());
     press(&a);
     cross_home(&a, &b);
     says(&a, "", hint);
-    a.clock.advance(Duration::from_secs(3));
-    quiet(&a);
     release(&a);
+    let_it_settle();
+    says(&a, "", hint);
+    pass_time(&[&a], || tags(&a).is_empty());
 
     allow_files(&b, &a, false);
     a.input().drags.drag(copied.paths());
