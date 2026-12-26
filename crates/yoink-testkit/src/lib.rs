@@ -7,6 +7,7 @@
 pub mod clipboard;
 pub mod clock;
 pub mod displays;
+pub mod drags;
 pub mod input;
 pub mod secret_store;
 pub mod sim_net;
@@ -14,6 +15,7 @@ pub mod sim_net;
 pub use clipboard::FakeClipboard;
 pub use clock::FakeClock;
 pub use displays::FakeDisplays;
+pub use drags::FakeDrags;
 pub use input::{
     CursorCall, FakeCursorPresenter, FakeForegroundState, FakeInput, FakeInputCapture,
     FakeInputHeartbeat, FakeInputInjector, FakeOverlay, FakeSessionEvents,

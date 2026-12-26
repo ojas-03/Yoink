@@ -176,6 +176,10 @@ pub struct SharedState {
     parked: AtomicBool,
     /// The number of the last movement of the parked cursor.
     hook_moves: AtomicU32,
+    /// Escape is for Yoink alone.
+    escape: AtomicBool,
+    /// It went down while it was.
+    escape_down: AtomicBool,
 }
 
 impl SharedState {
@@ -196,6 +200,25 @@ impl SharedState {
             jump_ms: AtomicU64::new(0),
             parked: AtomicBool::new(false),
             hook_moves: AtomicU32::new(0),
+            escape: AtomicBool::new(false),
+            escape_down: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether Escape reaches no program from now on.
+    pub fn keep_escape(&self, on: bool) {
+        self.escape.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether this press or release of Escape is for Yoink alone: a release
+    /// follows its press.
+    pub fn keeps_escape(&self, down: bool) -> bool {
+        if down {
+            let keep = self.escape.load(Ordering::SeqCst);
+            self.escape_down.store(keep, Ordering::SeqCst);
+            keep
+        } else {
+            self.escape_down.swap(false, Ordering::SeqCst)
         }
     }
 
@@ -393,6 +416,8 @@ impl SharedState {
         self.probe_mouse_seen.store(false, Ordering::SeqCst);
         self.probe_key_seen.store(false, Ordering::SeqCst);
         self.hotkey_latch.store(0, Ordering::SeqCst);
+        self.escape.store(false, Ordering::SeqCst);
+        self.escape_down.store(false, Ordering::SeqCst);
         for cell in &self.mod_held {
             cell.store(false, Ordering::Relaxed);
         }
@@ -551,6 +576,18 @@ mod tests {
         assert!(!unpack_hotkey(packed).ctrl);
         assert!(unpack_hotkey(packed).alt);
         assert!(unpack_hotkey(packed).win);
+    }
+
+    #[test]
+    fn a_release_of_escape_follows_its_press() {
+        let state = SharedState::new();
+        assert!(!state.keeps_escape(true) && !state.keeps_escape(false));
+        state.keep_escape(true);
+        assert!(state.keeps_escape(true));
+        // The press has ended the drag, and with it the need for it.
+        state.keep_escape(false);
+        assert!(state.keeps_escape(false));
+        assert!(!state.keeps_escape(true) && !state.keeps_escape(false));
     }
 
     #[test]

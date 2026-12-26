@@ -10,7 +10,7 @@
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use windows::Win32::Foundation::{
     DATA_S_SAMEFORMATETC, DV_E_FORMATETC, DV_E_LINDEX, DV_E_TYMED, E_NOTIMPL, E_POINTER,
@@ -42,12 +42,25 @@ use super::descriptor::{list_size, write_list};
 /// It says nothing either way; any other code brings up a message box
 /// (measured, ADR 0018).
 const CANCELLED: HRESULT = HRESULT::from_win32(ERROR_CANCELLED.0);
+/// The format for files on this PC.
+const CF_HDROP: u32 = windows::Win32::System::Ole::CF_HDROP.0 as u32;
 /// Bytes moved at once by `CopyTo`.
 const COPY_BYTES: usize = 256 * 1024;
 
 /// A data object from which `files` can be pasted. `blocks` are further
 /// clipboard formats and their contents.
 pub fn data_object(files: Arc<dyn VirtualFiles>, blocks: Arc<Vec<(u32, Vec<u8>)>>) -> IDataObject {
+    drag_object(Some(files), blocks, Arc::default())
+}
+
+/// The same for a drag. `real` is the list of the files as they are on this
+/// PC. It may come while the drag is under way, and is held for as long as a
+/// program has the data object.
+pub fn drag_object(
+    files: Option<Arc<dyn VirtualFiles>>,
+    blocks: Arc<Vec<(u32, Vec<u8>)>>,
+    real: Arc<OnceLock<Vec<u8>>>,
+) -> IDataObject {
     // SAFETY: static names; registering only looks their numbers up.
     let (names, contents) = unsafe {
         (
@@ -56,11 +69,12 @@ pub fn data_object(files: Arc<dyn VirtualFiles>, blocks: Arc<Vec<(u32, Vec<u8>)>
         )
     };
     PasteData {
-        list: files.list(),
+        list: files.as_ref().map(|files| files.list()).unwrap_or_default(),
         files,
         names,
         contents,
         blocks,
+        real,
         pasting: Mutex::new(0),
     }
     .into()
@@ -91,12 +105,15 @@ fn block(size: usize, fill: impl FnOnce(&mut [u8])) -> Result<HGLOBAL> {
 
 #[implement(IDataObject, IDataObjectAsyncCapability)]
 struct PasteData {
-    files: Arc<dyn VirtualFiles>,
+    /// `None` when all there is are files on this PC.
+    files: Option<Arc<dyn VirtualFiles>>,
     list: Vec<VirtualFile>,
     /// The formats for the list and for the contents.
     names: u32,
     contents: u32,
     blocks: Arc<Vec<(u32, Vec<u8>)>>,
+    /// The list of files on this PC, once there is one.
+    real: Arc<OnceLock<Vec<u8>>>,
     /// Pastes under way whose programs say when they are done.
     pasting: Mutex<usize>,
 }
@@ -106,24 +123,34 @@ impl PasteData {
         self.pasting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// What there is in `format` besides the files themselves.
+    fn bytes(&self, format: u32) -> Option<&Vec<u8>> {
+        if format == CF_HDROP {
+            return self.real.get();
+        }
+        let block = self.blocks.iter().find(|(id, _)| *id == format);
+        block.map(|(_, bytes)| bytes)
+    }
+
     /// What comes as a memory block in `format`.
     fn block(&self, format: u32) -> Option<Result<HGLOBAL>> {
         if format == self.names {
             let size = list_size(self.list.len());
             return Some(block(size, |out| write_list(&self.list, out)));
         }
-        let (_, bytes) = self.blocks.iter().find(|(id, _)| *id == format)?;
+        let bytes = self.bytes(format)?;
         Some(block(bytes.len(), |out| out.copy_from_slice(bytes)))
     }
 
     /// The kind of medium `format` comes on.
     fn medium(&self, format: u32) -> Option<TYMED> {
+        let away = self.files.is_some();
         if format == self.contents {
-            Some(TYMED_ISTREAM)
-        } else if format == self.names || self.blocks.iter().any(|(id, _)| *id == format) {
-            Some(TYMED_HGLOBAL)
+            away.then_some(TYMED_ISTREAM)
+        } else if format == self.names {
+            away.then_some(TYMED_HGLOBAL)
         } else {
-            None
+            self.bytes(format).map(|_| TYMED_HGLOBAL)
         }
     }
 
@@ -148,7 +175,8 @@ impl IDataObject_Impl for PasteData_Impl {
                 // -1 is for the only file there is.
                 let index = usize::try_from(wanted.lindex).unwrap_or(0);
                 let about = self.list.get(index).filter(|file| !file.dir);
-                let stream = Contents::open(&self.files, index, about.ok_or(DV_E_LINDEX)?, 0)?;
+                let files = self.files.as_ref().ok_or(DV_E_FORMATETC)?;
+                let stream = Contents::open(files, index, about.ok_or(DV_E_LINDEX)?, 0)?;
                 STGMEDIUM_0 {
                     pstm: ManuallyDrop::new(Some(stream)),
                 }
@@ -194,7 +222,8 @@ impl IDataObject_Impl for PasteData_Impl {
         if direction != DATADIR_GET.0 as u32 {
             return Err(E_NOTIMPL.into());
         }
-        let ids = [self.names, self.contents].into_iter();
+        // The best one first: files on this PC suit every program.
+        let ids = [CF_HDROP, self.names, self.contents].into_iter();
         let formats: Vec<FORMATETC> = ids
             .chain(self.blocks.iter().map(|(id, _)| *id))
             .filter_map(|id| Some((id, self.medium(id)?)))
@@ -236,7 +265,9 @@ impl IDataObjectAsyncCapability_Impl for PasteData_Impl {
     fn StartOperation(&self, _: Ref<'_, IBindCtx>) -> Result<()> {
         guard(|| {
             *self.pasting() += 1;
-            self.files.set_pasting(true);
+            if let Some(files) = &self.files {
+                files.set_pasting(true);
+            }
             Ok(())
         })
     }
@@ -249,8 +280,10 @@ impl IDataObjectAsyncCapability_Impl for PasteData_Impl {
         guard(|| {
             let mut pasting = self.pasting();
             *pasting = pasting.saturating_sub(1);
-            if *pasting == 0 {
-                self.files.set_pasting(false);
+            if *pasting == 0
+                && let Some(files) = &self.files
+            {
+                files.set_pasting(false);
             }
             Ok(())
         })
@@ -626,19 +659,45 @@ mod tests {
         assert_eq!(ask(names, TYMED_ISTREAM), DV_E_TYMED);
         assert_eq!(ask(13, TYMED_HGLOBAL), DV_E_FORMATETC);
         assert_eq!(bytes_of(&object, 13).unwrap_err().code(), DV_E_FORMATETC);
+        let listed = listed(&object);
+        assert_eq!(listed.len(), 3);
+        assert!(listed.contains(&names) && listed.contains(&EXTRA));
+    }
+
+    /// The formats on offer, best first.
+    fn listed(object: &IDataObject) -> Vec<u32> {
         // SAFETY: room for more formats than there are.
-        let listed = unsafe {
+        unsafe {
             let formats = object.EnumFormatEtc(DATADIR_GET.0 as u32).unwrap();
             let mut out = [FORMATETC::default(); 8];
             let mut count = 0;
             let _ = formats.Next(&mut out, Some(&mut count));
-            out[..count as usize]
-                .iter()
-                .map(|f| f.cfFormat)
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(listed.len(), 3);
-        assert!(listed.contains(&(names as u16)) && listed.contains(&(EXTRA as u16)));
+            let out = out[..count as usize].iter();
+            out.map(|format| format.cfFormat.into()).collect()
+        }
+    }
+
+    /// Dragged files that are elsewhere at first, and here a little later.
+    #[test]
+    fn real_files_are_offered_once_they_are_here() {
+        let blocks = Arc::new(vec![(EXTRA, vec![1])]);
+        let real = Arc::new(OnceLock::new());
+        let away: Arc<dyn VirtualFiles> = files(None);
+        let object = drag_object(Some(away), Arc::clone(&blocks), Arc::clone(&real));
+        assert!(bytes_of(&object, CF_HDROP).is_err());
+        assert_eq!(listed(&object).len(), 3);
+        real.set(vec![7; 40]).unwrap();
+        assert_eq!(bytes_of(&object, CF_HDROP).unwrap()[..40], [7; 40]);
+        assert_eq!((listed(&object)[0], listed(&object).len()), (CF_HDROP, 4));
+        assert_eq!(read(&stream(&object, 1).unwrap(), 9).unwrap().len(), 9);
+        // Held by whoever still has the data object.
+        assert_eq!(Arc::strong_count(&real), 2);
+        drop(object);
+        assert_eq!(Arc::strong_count(&real), 1);
+        // And some that have been here all along.
+        let object = drag_object(None, blocks, real);
+        assert_eq!(listed(&object), [CF_HDROP, EXTRA]);
+        assert_eq!(stream(&object, 0).unwrap_err().code(), DV_E_FORMATETC);
     }
 
     /// Lets a folder window stay usable, and says when a paste is over.

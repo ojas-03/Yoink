@@ -777,6 +777,10 @@ impl InputInjector for WinInputInjector {
             buttons: self.held_buttons.clone(),
         }
     }
+
+    fn leave_to_user(&mut self, button: MouseButton) {
+        self.held_buttons.remove(&button);
+    }
 }
 
 impl Drop for WinInputInjector {

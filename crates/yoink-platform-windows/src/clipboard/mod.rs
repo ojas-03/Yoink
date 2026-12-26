@@ -39,7 +39,7 @@ use windows::Win32::System::Memory::{
 };
 use windows::Win32::System::Ole::{OleInitialize, OleSetClipboard, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+use windows::Win32::UI::Shell::HDROP;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     GetWindowThreadProcessId, KillTimer, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW,
@@ -54,7 +54,7 @@ use yoink_platform::{
     decode_image_files,
 };
 
-use crate::files::data_object;
+use crate::files::{data_object, drop_list, dropped_paths};
 use crate::user_rights::WinUserRights;
 use files::FileCache;
 use formats::{
@@ -289,7 +289,7 @@ impl WinClipboard {
     /// files; browsers still see a single item.
     fn files_here(&self, paths: &[PathBuf]) -> Vec<(u32, Vec<u8>)> {
         let mut out = vec![
-            (CF_HDROP, files::drop_list(paths)),
+            (CF_HDROP, drop_list(paths)),
             (self.ids.drop_effect, DROPEFFECT_COPY.to_le_bytes().into()),
         ];
         if let [path] = paths
@@ -783,21 +783,8 @@ fn dropped_files(id: u32) -> Vec<PathBuf> {
     let Ok(handle) = (unsafe { GetClipboardData(id) }) else {
         return Vec::new();
     };
-    let drop = HDROP(handle.0);
-    // SAFETY: `drop` is a valid file list; index -1 asks for the count.
-    let count = unsafe { DragQueryFileW(drop, u32::MAX, None) };
-    (0..count)
-        .map(|index| {
-            // SAFETY: a valid index; no buffer asks for the length.
-            let len = unsafe { DragQueryFileW(drop, index, None) } as usize;
-            let mut path = vec![0u16; len + 1];
-            // SAFETY: `path` has room for the name and its terminator.
-            unsafe { DragQueryFileW(drop, index, Some(&mut path)) };
-            PathBuf::from(
-                <std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(&path[..len]),
-            )
-        })
-        .collect()
+    // SAFETY: a valid list for as long as the clipboard is open.
+    unsafe { dropped_paths(HDROP(handle.0)) }
 }
 
 /// The clipboard's sequence number, which grows with every change.

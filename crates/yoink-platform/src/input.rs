@@ -530,6 +530,10 @@ pub trait InputCapture: Send + Sync {
     /// modifier would both leak into the next crossing and stop the
     /// panic hotkey, which matches the held set exactly (I2).
     fn forget_held(&self) {}
+
+    /// While `on`, Escape is reported but reaches no program: it ends what
+    /// the cursor carries here.
+    fn keep_escape(&self, _on: bool) {}
 }
 
 /// The cloneable engine-liveness handle [`InputCapture::start`] returns
@@ -559,6 +563,10 @@ pub trait InputInjector: Send {
     /// What is currently held down — the tracking behind
     /// [`InputInjector::release_all`].
     fn held(&self) -> HeldState;
+
+    /// This button is held by the user's own hand from now on: it is not for
+    /// [`InputInjector::release_all`] to release.
+    fn leave_to_user(&mut self, button: MouseButton);
 }
 
 /// Hides and parks the local cursor and restores it at a point (spec
@@ -785,6 +793,9 @@ pub struct InputDevices {
     /// The system clipboard (phase-4 P4-T1); `None` shares no
     /// clipboard while everything else still works.
     pub clipboard: Option<Box<dyn crate::clipboard::Clipboard>>,
+    /// Files dragged with the mouse (phase 5b); `None` lets the cursor
+    /// cross without them.
+    pub drags: Option<Box<dyn crate::file_drags::FileDrags>>,
 }
 
 impl fmt::Debug for InputDevices {
