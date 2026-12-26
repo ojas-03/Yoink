@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 yoink-layout = { path = "../yoink-layout", version = "0.3.0-alpha.1" }
+yoink-media = { path = "../yoink-media", version = "0.3.0-alpha.1" }
 async-channel.workspace = true
 thiserror.workspace = true
 dirs.workspace = true

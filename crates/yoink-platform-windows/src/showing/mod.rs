@@ -1,5 +1,61 @@
 //! Showing a window of this PC on another one (phase 6).
 
+mod asked;
+mod captured;
 mod catalog;
+#[cfg(test)]
+mod tests;
+
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, IsIconic, IsWindow};
+use yoink_platform::{WindowGone, WindowView};
 
 pub use catalog::WinWindowCatalog;
+
+/// Longer titles are cut.
+const TITLE_MAX: usize = 512;
+
+/// Begins to take pictures of a window, the best way that works for it.
+fn view(hwnd: HWND) -> Result<Box<dyn WindowView>, WindowGone> {
+    match captured::Captured::new(hwnd) {
+        Ok(view) => Ok(Box::new(view)),
+        Err(WindowGone::Closed) => Err(WindowGone::Closed),
+        Err(WindowGone::Refused) => Ok(Box::new(asked::Asked::new(hwnd)?)),
+    }
+}
+
+/// What a window calls itself. Does not wait for its program: it may hang.
+fn title(hwnd: HWND) -> String {
+    let mut text = [0u16; TITLE_MAX];
+    // SAFETY: a live buffer that knows its length.
+    let len = unsafe { InternalGetWindowText(hwnd, &mut text) };
+    String::from_utf16_lossy(&text[..len.max(0) as usize])
+}
+
+fn is_open(hwnd: HWND) -> bool {
+    // SAFETY: a plain query, also about a window that is gone.
+    unsafe { IsWindow(Some(hwnd)) }.as_bool()
+}
+
+fn is_minimized(hwnd: HWND) -> bool {
+    // SAFETY: as above.
+    unsafe { IsIconic(hwnd) }.as_bool()
+}
+
+/// Where the frame that one sees is on the screen.
+fn frame(hwnd: HWND) -> Option<RECT> {
+    let mut seen = RECT::default();
+    let size = size_of_val(&seen) as u32;
+    // SAFETY: a live variable of the size that is told.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut seen).cast(),
+            size,
+        )
+    }
+    .ok()?;
+    Some(seen)
+}
