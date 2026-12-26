@@ -73,6 +73,10 @@ tracing-subscriber = { version = "=0.3.23", default-features = false, features =
 # decoding of pictures that come from a peer. GPUI already builds it with
 # these formats, so nothing new enters the tree.
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
+# Packs the pictures of windows (ADR 0021). Fast enough for every change of a
+# window, and with these features it neither uses `unsafe` nor trusts what it
+# unpacks.
+lz4_flex = { version = "0.14.2", default-features = false, features = ["alloc", "safe-decode", "safe-encode"] }
 # Property tests (spec 4.3). Dev-dependency only.
 proptest = "1"
 # Release zip for `cargo xtask release` (xtask only). Deflate via flate2
