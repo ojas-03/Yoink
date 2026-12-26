@@ -6,7 +6,14 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 publish.workspace = true
-description = "Frame types, encoder and decoder traits and implementations."
+description = "How the pictures of windows are packed for another PC."
+
+[dependencies]
+lz4_flex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
 
 [lints]
 workspace = true

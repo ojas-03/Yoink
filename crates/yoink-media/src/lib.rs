@@ -1,16 +1,12 @@
-//! Frame types, encoder and decoder traits, and the codec
-//! implementations for window streaming. This is one of the two crates
-//! allowed to contain `unsafe` code; every `unsafe` block needs a
-//! `// SAFETY:` comment.
+//! Pictures of windows on their way to another PC: how they are packed there
+//! and unpacked here. This is one of the two crates allowed to contain
+//! `unsafe` code; every `unsafe` block needs a `// SAFETY:` comment.
 #![warn(missing_docs)]
 
-/// The name of this crate, for smoke tests and diagnostics.
-pub const CRATE_NAME: &str = "yoink-media";
-
+mod picture;
 #[cfg(test)]
-mod tests {
-    #[test]
-    fn crate_name_matches_package_name() {
-        assert_eq!(super::CRATE_NAME, env!("CARGO_PKG_NAME"));
-    }
-}
+mod tests;
+mod tiles;
+
+pub use picture::{MAX_PIXELS, Picture};
+pub use tiles::{BadPacket, TILE, Tile, TileDecoder, TileEncoder};
