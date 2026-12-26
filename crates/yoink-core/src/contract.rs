@@ -105,6 +105,8 @@ pub struct TransferInfo {
     pub left_out: usize,
     /// Fetched before anyone has pasted it.
     pub ahead: bool,
+    /// The connection broke. The transfer goes on when it comes back soon.
+    pub waiting: bool,
     /// How long it has been running, or ran.
     pub running_ms: u64,
     /// Whether it still runs.
@@ -123,6 +125,7 @@ impl fmt::Debug for TransferInfo {
             .field("failed", &self.failed)
             .field("left_out", &self.left_out)
             .field("ahead", &self.ahead)
+            .field("waiting", &self.waiting)
             .field("state", &self.state)
             .finish_non_exhaustive()
     }

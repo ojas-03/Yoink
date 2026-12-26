@@ -501,6 +501,7 @@ impl Engine {
         {
             self.clipboard_sync.carried = legs.out;
         }
+        self.see_members();
         self.drop_stale_offers();
         self.drop_files_of_the_gone();
         let ended: Vec<(Person, DeviceId, bool)> = self
@@ -518,8 +519,8 @@ impl Engine {
         self.files_tick();
     }
 
-    /// Takes files off the clipboards here whose PC has left the room or
-    /// may not give us any: they could not be pasted any more.
+    /// Takes files off the clipboards here whose PC has been out of the room
+    /// for a while or may not give us any: they could not be pasted any more.
     fn drop_files_of_the_gone(&mut self) {
         let slots = self.clipboard_sync.slots.iter();
         let gone: Vec<Person> = slots

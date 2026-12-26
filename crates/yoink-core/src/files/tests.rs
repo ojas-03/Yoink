@@ -84,6 +84,14 @@ fn noise(seed: u64, len: usize) -> Vec<u8> {
     std::iter::repeat_with(step).take(len).collect()
 }
 
+/// Both ends of a new connection from `b` to `a`.
+async fn connect(a: &Pc, b: &Pc) -> (PeerConnection, PeerConnection) {
+    let to = a.end.local_addr().unwrap();
+    let fp = a.hello.device.cert_fp;
+    let (here, away) = tokio::join!(b.end.dial(to, Alpn::Yoink, Some(fp)), a.end.accept());
+    (away.unwrap().unwrap(), here.unwrap())
+}
+
 struct Pc {
     end: TransportEndpoint,
     pins: PinSet,
@@ -116,9 +124,14 @@ struct Link {
     away: PeerConnection,
     here: PeerConnection,
     hello: Hello,
+    /// The connection that pastes use, the last one made.
+    current: Arc<Mutex<PeerConnection>>,
+    /// Nobody waits for a broken connection to come back.
+    gives_up: bool,
+    files: Arc<OfferedFiles>,
     /// The transfers as the PC with the files sees them.
-    sending: Arc<Mutex<Vec<Arc<Transfer>>>>,
-    _ends: (Pc, Pc),
+    sending: Log,
+    ends: (Pc, Pc),
 }
 
 impl Link {
@@ -126,17 +139,36 @@ impl Link {
         let (a, b) = (Pc::new(), Pc::new());
         a.pins.insert(b.hello.device.cert_fp);
         b.pins.insert(a.hello.device.cert_fp);
-        let to = a.end.local_addr().unwrap();
-        let fp = a.hello.device.cert_fp;
-        let (here, away) = tokio::join!(b.end.dial(to, Alpn::Yoink, Some(fp)), a.end.accept());
-        let (here, away) = (here.unwrap(), away.unwrap().unwrap());
+        let (away, here) = connect(&a, &b).await;
         let found = FoundFiles {
             files,
             ..FoundFiles::default()
         };
-        let files = Arc::new(OfferedFiles::new(found));
-        let sending = Arc::new(Mutex::new(Vec::new()));
-        let (conn, hello, log) = (away.clone(), a.hello.clone(), Arc::clone(&sending));
+        let link = Self {
+            away,
+            here: here.clone(),
+            hello: b.hello.clone(),
+            current: Arc::new(Mutex::new(here)),
+            gives_up: false,
+            files: Arc::new(OfferedFiles::new(found)),
+            sending: Log::default(),
+            ends: (a, b),
+        };
+        link.answer();
+        link
+    }
+
+    /// Connects them once more.
+    async fn again(&mut self) {
+        (self.away, self.here) = connect(&self.ends.0, &self.ends.1).await;
+        *self.current.lock().unwrap() = self.here.clone();
+        self.answer();
+    }
+
+    /// The first PC serves what is asked for on its connection.
+    fn answer(&self) {
+        let (conn, hello) = (self.away.clone(), self.ends.0.hello.clone());
+        let (files, log) = (Arc::clone(&self.files), Arc::clone(&self.sending));
         tokio::spawn(async move {
             while let Ok(AcceptedChannel::Transfer(mut tx, mut rx, _)) =
                 conn.accept_any_channel(&hello).await
@@ -153,25 +185,26 @@ impl Link {
                 });
             }
         });
-        Self {
-            away,
-            here,
-            hello: b.hello.clone(),
-            sending,
-            _ends: (a, b),
-        }
     }
-}
 
-impl Link {
     /// The copy as the PC sees it that pastes, and the transfers it starts.
     async fn files(&self, copy: u64) -> Result<(Arc<RemoteFiles>, Log), TransferEnd> {
         let manifest = fetch_list(&self.here, &self.hello, copy).await?;
-        let (conn, hello, log) = (self.here.clone(), self.hello.clone(), Log::default());
+        let (current, hello, log) = (
+            Arc::clone(&self.current),
+            self.hello.clone(),
+            Log::default(),
+        );
         let (runtime, pastes) = (tokio::runtime::Handle::current(), Arc::clone(&log));
+        let gives_up = self.gives_up;
         let files = RemoteFiles::new(manifest, move |lane| {
             pastes.lock().unwrap().push(Arc::clone(lane.transfer()));
-            runtime.spawn(fetch(conn.clone(), hello.clone(), copy, lane));
+            let conn = current.lock().unwrap().clone();
+            if gives_up && lane.resumes() {
+                lane.transfer().end(TransferEnd::Unreachable);
+            } else {
+                runtime.spawn(fetch(conn, hello.clone(), copy, lane));
+            }
         });
         Ok((files, log))
     }
@@ -301,7 +334,8 @@ async fn cancel_stops_the_sender() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_connection_ends_the_paste() {
     let dir = Folder::new();
-    let link = Link::new(vec![dir.large("big", 512 << 20)]).await;
+    let mut link = Link::new(vec![dir.large("big", 512 << 20)]).await;
+    link.gives_up = true;
     let (files, pastes) = link.files(COPY).await.unwrap();
     let away = link.away.clone();
     let error = paste(move || {
@@ -315,10 +349,57 @@ async fn a_lost_connection_ends_the_paste() {
             }
         }
     });
-    assert_eq!(error.await, FileReadError::Ended(TransferEnd::LinkLost));
+    assert_eq!(error.await, FileReadError::Ended(TransferEnd::Unreachable));
     let here = Arc::clone(&pastes.lock().unwrap()[0]);
     assert_eq!(end_of(&here).await, TransferEnd::LinkLost);
     assert_eq!(end_of(&link.sending(1)).await, TransferEnd::LinkLost);
+}
+
+/// The connection breaks in the middle of a file and again between two. The
+/// paste goes on where it was each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_paste_goes_on_over_a_new_connection() {
+    let dir = Folder::new();
+    let long = noise(9, 30_000_000);
+    let found = vec![
+        dir.file("a", b"a"),
+        dir.file("long", &long),
+        dir.file("b", b"b"),
+    ];
+    let mut link = Link::new(found).await;
+    let (files, pastes) = link.files(COPY).await.unwrap();
+    let (at_a_break, mut breaks) = tokio::sync::mpsc::channel(1);
+    let (mended, mending) = std::sync::mpsc::channel();
+    let pasting = tokio::task::spawn_blocking(move || {
+        files.set_pasting(true);
+        assert_eq!(read_all(&files, 0), Ok(b"a".to_vec()));
+        let mut file = files.open(1).unwrap();
+        let mut got = vec![0; long.len()];
+        let (mut at, mut broken) = (0, false);
+        while at < long.len() {
+            at += file.read(at as u64, &mut got[at..]).unwrap();
+            if at > 10_000_000 && !broken {
+                broken = true;
+                at_a_break.blocking_send(()).unwrap();
+            }
+        }
+        assert!(got == long);
+        drop(file);
+        at_a_break.blocking_send(()).unwrap();
+        mending.recv().unwrap();
+        assert_eq!(read_all(&files, 2), Ok(b"b".to_vec()));
+    });
+    for _ in 0..2 {
+        breaks.recv().await.unwrap();
+        link.away.close(0, b"gone");
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        link.again().await;
+    }
+    // Only the second one is waited for.
+    mended.send(()).unwrap();
+    pasting.await.unwrap();
+    let last = Arc::clone(pastes.lock().unwrap().last().unwrap());
+    assert_eq!(last.ended(), Some(TransferEnd::Finished));
 }
 
 #[tokio::test(flavor = "multi_thread")]

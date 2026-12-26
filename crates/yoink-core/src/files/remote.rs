@@ -21,6 +21,11 @@ const ASKS: usize = 4;
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a piece of the list may take.
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
+/// How often a file is taken up again after the connection broke, and how
+/// soon. Whoever dials waits for the connection to come back; this is for one
+/// that breaks again at once.
+const RESUMES: usize = 20;
+const RESUME_PAUSE: Duration = Duration::from_millis(250);
 
 /// Why reading a file of a copy failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -110,15 +115,20 @@ impl RemoteFiles {
 
     /// How the paste ended that would come to `entry` next, if it did not
     /// come that far. Told once to programs that take that as the end, and
-    /// for every file to those that go on asking.
+    /// for every file to those that go on asking. A broken connection is not
+    /// the end.
     fn ended_before(&self, entry: usize) -> Option<TransferEnd> {
         let mut idle = self.idle();
         idle.lanes.retain(|lane| !lane.is_over());
         // A paste that still runs and has come as far may be the one.
-        let last = |ended: bool| {
+        let last = |over: bool| {
             let lanes = idle.lanes.iter().enumerate();
+            let is_over = |lane: &Lane| {
+                let how = lane.transfer.ended();
+                how.is_some_and(|how| how != TransferEnd::LinkLost)
+            };
             lanes
-                .filter(|(_, lane)| lane.last < entry && lane.transfer.ended().is_some() == ended)
+                .filter(|(_, lane)| lane.last < entry && is_over(lane) == over)
                 .max_by_key(|(_, lane)| lane.last)
                 .map(|(n, lane)| (n, lane.last))
         };
@@ -163,24 +173,35 @@ impl RemoteFiles {
         self.idle.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// The channel of the paste that comes to `entry` now, or a new one.
-    fn lane(&self, entry: usize) -> Lane {
+    /// The channel of the paste that comes to this place now, or a new one.
+    /// `resumes` when the last one broke.
+    fn lane(&self, (entry, at): (usize, u64), mut resumes: bool) -> Lane {
         let lanes = &mut self.idle().lanes;
         // A paste goes forwards. It may leave files out, or try the last one
         // again. Anything else is another paste.
         let mine = (0..lanes.len())
-            .filter(|n| lanes[*n].last <= entry && lanes[*n].transfer.ended().is_none())
+            .filter(|n| {
+                let ended = lanes[*n].transfer.ended();
+                lanes[*n].last <= entry && matches!(ended, None | Some(TransferEnd::LinkLost))
+            })
             .max_by_key(|n| lanes[*n].last);
-        if let Some(n) = mine {
-            return lanes.swap_remove(n);
+        if let Some(lane) = mine.map(|n| lanes.swap_remove(n)) {
+            if lane.transfer.ended().is_none() {
+                return lane;
+            }
+            resumes = true;
         }
         let (asks, asked) = mpsc::channel(ASKS);
         let (arrived, blocks) = mpsc::channel(WAITING);
         let transfer = Arc::new(Transfer::default());
+        if resumes {
+            transfer.move_to(entry, self.manifest.bytes_before(entry) + at);
+        }
         (self.dial)(LaneTask {
             asked,
             arrived,
             transfer: Arc::clone(&transfer),
+            resumes,
         });
         Lane {
             transfer,
@@ -292,7 +313,8 @@ impl Lane {
     }
 
     fn over(&self) -> FileReadError {
-        FileReadError::Ended(self.transfer.ended().unwrap_or(TransferEnd::LinkLost))
+        // Whoever dials has stopped, if it is not over.
+        FileReadError::Ended(self.transfer.ended().unwrap_or(TransferEnd::Unreachable))
     }
 
     fn broken(&self) -> FileReadError {
@@ -330,18 +352,27 @@ impl RemoteFile {
         if at >= self.size || buf.is_empty() {
             return Ok(0);
         }
+        let mut resumed = 0;
         loop {
             let mut lane = match self.lane.take().filter(|lane| !lane.is_over()) {
                 Some(lane) => lane,
-                None => self.files.lane(self.entry),
+                None => self.files.lane((self.entry, at), resumed > 0),
             };
             lane.transfer.set_awaited(true);
             let got = lane.read(&self.files.manifest, (self.entry, at), self.size, buf);
             lane.transfer.set_awaited(false);
-            // Given up in this very moment: someone does read on.
-            if got != Err(FileReadError::Ended(TransferEnd::GivenUp)) {
-                self.lane = Some(lane);
-                return got;
+            match got {
+                // Given up in this very moment: someone does read on.
+                Err(FileReadError::Ended(TransferEnd::GivenUp)) => {}
+                // It may come back, and then the file goes on from here.
+                Err(FileReadError::Ended(TransferEnd::LinkLost)) if resumed < RESUMES => {
+                    resumed += 1;
+                    std::thread::sleep(RESUME_PAUSE);
+                }
+                got => {
+                    self.lane = Some(lane);
+                    return got;
+                }
             }
         }
     }
@@ -363,6 +394,7 @@ pub struct LaneTask {
     asked: mpsc::Receiver<(usize, u64)>,
     arrived: mpsc::Sender<TransferMessage>,
     transfer: Arc<Transfer>,
+    resumes: bool,
 }
 
 impl fmt::Debug for LaneTask {
@@ -376,6 +408,12 @@ impl LaneTask {
     pub fn transfer(&self) -> &Arc<Transfer> {
         &self.transfer
     }
+
+    /// Whether it takes up a transfer whose connection broke. It is worth
+    /// waiting for that one to come back.
+    pub fn resumes(&self) -> bool {
+        self.resumes
+    }
 }
 
 /// Brings the paste of `lane` what it asks for of the copy offered on `conn`
@@ -385,6 +423,7 @@ pub async fn fetch(conn: PeerConnection, hello: Hello, copy: u64, lane: LaneTask
         mut asked,
         arrived,
         transfer,
+        ..
     } = lane;
     let opened = tokio::select! {
         how = transfer.wait() => Err(how),

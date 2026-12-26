@@ -48,7 +48,10 @@ pub fn room_copies(s: &Snapshot) -> Vec<CopyRow> {
 /// Files are missing for a reason the user has to be told.
 fn in_trouble(t: &TransferInfo, how: TransferEnd) -> bool {
     match how {
-        TransferEnd::LinkLost | TransferEnd::Gone | TransferEnd::Broken => true,
+        TransferEnd::LinkLost
+        | TransferEnd::Unreachable
+        | TransferEnd::Gone
+        | TransferEnd::Broken => true,
         TransferEnd::Finished => t.failed > 0 || t.left_out > 0,
         TransferEnd::Cancelled | TransferEnd::EndedThere | TransferEnd::GivenUp => false,
     }
@@ -75,7 +78,7 @@ impl CopyRow {
             TransferState::Ended(_) => format!("Stopped copying {way}"),
         };
         let (detail, trouble) = match t.state {
-            TransferState::Running => (progress_text(t), false),
+            TransferState::Running => (progress_text(t, &peer), false),
             TransferState::Ended(how) => (end_text(t, how, &peer), in_trouble(t, how)),
         };
         let running = t.state == TransferState::Running;
@@ -95,8 +98,11 @@ impl CopyRow {
 }
 
 /// "312 MB of 668 MB · 16.6 MB/s · about 25 seconds left".
-fn progress_text(t: &TransferInfo) -> String {
+fn progress_text(t: &TransferInfo, peer: &str) -> String {
     let done = format!("{} of {}", format_size(t.done), format_size(t.total));
+    if t.waiting {
+        return format!("{done} · {peer} is out of reach, waiting for it…");
+    }
     let left = t.total.saturating_sub(t.done);
     match left.checked_div(t.bytes_per_sec) {
         Some(secs) => {
@@ -161,10 +167,13 @@ fn end_text(t: &TransferInfo, how: TransferEnd, peer: &str) -> String {
         TransferEnd::Cancelled => "Cancelled.".to_owned(),
         TransferEnd::EndedThere => format!("Stopped on {peer}."),
         TransferEnd::GivenUp => "Stopped.".to_owned(),
-        TransferEnd::LinkLost if t.done == 0 => {
+        TransferEnd::Unreachable if t.done == 0 => {
             format!("{peer} isn't connected, so files copied there can't be pasted right now.")
         }
-        TransferEnd::LinkLost => {
+        TransferEnd::LinkLost if t.direction == ShareDirection::Out => {
+            format!("The connection to {peer} was lost.")
+        }
+        TransferEnd::LinkLost | TransferEnd::Unreachable => {
             format!("The connection to {peer} was lost. What had not arrived is missing.")
         }
         TransferEnd::Gone => {
@@ -200,6 +209,7 @@ mod tests {
             failed: 0,
             left_out: 0,
             ahead: false,
+            waiting: false,
             running_ms: 5_000,
             state: TransferState::Running,
         }
@@ -248,7 +258,18 @@ mod tests {
             bytes_per_sec: 0,
             ..transfer()
         };
-        assert_eq!(row(stuck).detail, "300 MB of 700 MB · waiting…");
+        assert_eq!(row(stuck.clone()).detail, "300 MB of 700 MB · waiting…");
+        let broken = TransferInfo {
+            waiting: true,
+            ..stuck
+        };
+        let copy = row(broken);
+        assert!(
+            copy.detail.contains("Laptop is out of reach"),
+            "{}",
+            copy.detail
+        );
+        assert!(copy.running && !copy.trouble);
     }
 
     #[test]
@@ -334,8 +355,9 @@ mod tests {
                 "Copied 8 of 12 files from",
                 "4 files are missing",
             ),
-            (TransferEnd::LinkLost, 0, 0, stopped, "isn't connected"),
-            (TransferEnd::LinkLost, 5, 0, stopped, "was lost"),
+            (TransferEnd::Unreachable, 0, 0, stopped, "isn't connected"),
+            (TransferEnd::Unreachable, 5, 0, stopped, "is missing"),
+            (TransferEnd::LinkLost, 5, 0, stopped, "is missing"),
             (TransferEnd::Gone, 0, 0, stopped, "copy the files again"),
             (TransferEnd::Broken, 5, 0, stopped, "same Yoink version"),
         ] {

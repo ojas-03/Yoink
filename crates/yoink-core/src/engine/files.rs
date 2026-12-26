@@ -46,6 +46,14 @@ const KEPT_COPIES: usize = 3;
 const LONGEST_PATH: usize = 259;
 /// A paste that has read nothing for this long has been given up.
 const IDLE_MS: u64 = 30_000;
+/// How long a transfer whose connection broke waits for it to come back.
+const RESUME_MS: u64 = 60_000;
+/// How long a PC may be out of the room before its copies are given up. More
+/// than a transfer waits, because the two may notice the loss at different
+/// times. A member that is alone for a moment even makes a room of its own.
+const AWAY_MS: u64 = 75_000;
+/// How soon whoever reads takes such a transfer up again, at the latest.
+const TAKEN_UP_MS: u64 = 3_000;
 /// How long a transfer is still shown after its end.
 const SHOWN_AFTER_MS: u64 = 5_000;
 /// The span the speed is measured over.
@@ -236,17 +244,19 @@ struct Running {
     steps: VecDeque<(u64, u64)>,
     /// Since when a paste has not read on, and where.
     resting: Option<(u64, (usize, u64))>,
+    /// It has no connection yet, or none any more.
+    waiting: bool,
 }
 
 impl Running {
     /// Someone pasted here and did not get everything, for a reason they
     /// cannot know yet.
     fn is_to_be_read(&self) -> bool {
-        use TransferEnd::{Broken, Finished, Gone, LinkLost};
+        use TransferEnd::{Broken, Finished, Gone, LinkLost, Unreachable};
         let pasted = self.direction == ShareDirection::In && self.reader == Reader::Paste;
         pasted
             && match self.transfer.ended() {
-                Some(LinkLost | Gone | Broken) => true,
+                Some(LinkLost | Unreachable | Gone | Broken) => true,
                 Some(Finished) => self.transfer.failed() > 0 || self.list.left_out() > 0,
                 _ => false,
             }
@@ -282,6 +292,12 @@ impl Running {
         let (since, before) = self.steps.front().copied().unwrap_or((now, done));
         let span = self.steps.back().map_or(0, |last| last.0 - since);
         let name = self.list.entries().get(entry).map(|e| e.path.clone());
+        let ended = self.transfer.ended();
+        // A program that still reads takes it up again.
+        let since = self.ended.map_or(0, |at| now - at);
+        let broke = self.direction == ShareDirection::In
+            && ended == Some(TransferEnd::LinkLost)
+            && since < TAKEN_UP_MS;
         TransferInfo {
             id,
             peer: self.peer,
@@ -297,13 +313,24 @@ impl Running {
             failed: self.transfer.failed(),
             left_out: self.list.left_out(),
             ahead: self.reader == Reader::Ahead,
+            waiting: broke || (self.waiting && ended.is_none()),
             running_ms: self.ended.unwrap_or(now) - self.began,
-            state: match self.transfer.ended() {
-                None => TransferState::Running,
-                Some(how) => TransferState::Ended(how),
+            state: match ended {
+                Some(how) if !broke => TransferState::Ended(how),
+                _ => TransferState::Running,
             },
         }
     }
+}
+
+/// A transfer that needs a connection to another PC.
+struct Waiting {
+    peer: DeviceId,
+    /// The copy.
+    id: u64,
+    lane: LaneTask,
+    /// Until when, engine clock, ms.
+    until: u64,
 }
 
 /// The engine's book-keeping on files.
@@ -316,6 +343,10 @@ pub(super) struct FileShare {
     running: Vec<(u64, Running)>,
     /// The last id given out.
     last_id: u64,
+    /// Transfers from other PCs that need a connection.
+    waiting: Vec<Waiting>,
+    /// When each PC was last in the room, engine clock, ms.
+    seen: HashMap<DeviceId, u64>,
     /// Copies from other PCs that may still be pasted.
     remotes: Vec<Weak<RemoteFiles>>,
     /// Where fetched copies are on disk, oldest first, and what copies they
@@ -366,10 +397,20 @@ impl Engine {
         self.may_share_clipboard_with(peer) && allowed.is_none_or(|perms| perms.allow_files)
     }
 
-    /// Whether an offer of files to `peer` still stands. It outlives visits
-    /// and short losses of the connection: the paste may come at any time.
+    /// Whether an offer of files to or from `peer` still stands. It outlives
+    /// visits and short losses of the connection: the paste may come at any
+    /// time. Files move only while `peer` is connected.
     pub(super) fn keeps_offering_files_to(&self, peer: DeviceId) -> bool {
-        self.may_share_files_with(peer) && self.member_name(peer).is_some()
+        self.may_share_files_with(peer) && self.files.seen.contains_key(&peer)
+    }
+
+    /// Notes who is in the room, before offers are looked at.
+    pub(super) fn see_members(&mut self) {
+        let now = self.clock.now_ms();
+        let roster = self.room.iter().flat_map(|room| room.roster());
+        let seen = &mut self.files.seen;
+        seen.extend(roster.map(|member| (member.device_id, now)));
+        seen.retain(|_, at| now - *at <= AWAY_MS);
     }
 
     /// Finds out what a copy made here consists of, before the first PC gets
@@ -515,15 +556,74 @@ impl Engine {
         lane: LaneTask,
     ) {
         let transfer = Arc::clone(lane.transfer());
-        self.watch(peer, ShareDirection::In, list, reader, &transfer);
-        let conn = self.links.get(&peer).cloned();
-        let conn = conn.filter(|_| self.shares_files_with(peer));
-        let (Some(conn), Some(hello)) = (conn, self.local_hello()) else {
-            tracing::info!(peer = %peer.short_hex(), "files cannot be fetched: no connection");
-            transfer.end(TransferEnd::LinkLost);
-            return;
+        let resumed = lane.resumes() && self.take_up(peer, &list, reader, &transfer);
+        if !resumed {
+            self.watch(peer, ShareDirection::In, list, reader, &transfer);
+        }
+        let patience = if lane.resumes() { RESUME_MS } else { 0 };
+        self.files.waiting.push(Waiting {
+            peer,
+            id,
+            lane,
+            until: self.clock.now_ms() + patience,
+        });
+        self.connect_waiting();
+    }
+
+    /// `transfer` goes on with one whose connection broke: for the user they
+    /// are the same. `false` when there is none.
+    fn take_up(
+        &mut self,
+        peer: DeviceId,
+        list: &Arc<Manifest>,
+        reader: Reader,
+        transfer: &Arc<Transfer>,
+    ) -> bool {
+        let mut running = self.files.running.iter_mut().rev();
+        let broken = running.find(|(_, r)| {
+            r.peer == peer
+                && r.reader == reader
+                && r.direction == ShareDirection::In
+                && Arc::ptr_eq(&r.list, list)
+                && r.transfer.ended() == Some(TransferEnd::LinkLost)
+        });
+        let Some((_, broken)) = broken else {
+            return false;
         };
-        tokio::spawn(fetch(conn, hello, id, lane));
+        broken.transfer = Arc::clone(transfer);
+        broken.steps.clear();
+        (broken.ended, broken.resting, broken.waiting) = (None, None, true);
+        true
+    }
+
+    /// Connects the transfers whose PC can be reached, and ends those that
+    /// have waited long enough.
+    fn connect_waiting(&mut self) {
+        let now = self.clock.now_ms();
+        for waiting in std::mem::take(&mut self.files.waiting) {
+            let transfer = Arc::clone(waiting.lane.transfer());
+            if transfer.ended().is_some() {
+                continue;
+            }
+            let peer = waiting.peer;
+            let conn = self.links.get(&peer).cloned();
+            let conn = conn.filter(|c| c.close_reason().is_none() && self.shares_files_with(peer));
+            match (conn, self.local_hello()) {
+                (Some(conn), Some(hello)) => {
+                    let mut running = self.files.running.iter_mut();
+                    let same = running.find(|(_, r)| Arc::ptr_eq(&r.transfer, &transfer));
+                    if let Some((_, running)) = same {
+                        running.waiting = false;
+                    }
+                    tokio::spawn(fetch(conn, hello, waiting.id, waiting.lane));
+                }
+                _ if now >= waiting.until => {
+                    tracing::info!(peer = %peer.short_hex(), "files cannot be fetched: no connection");
+                    transfer.end(TransferEnd::Unreachable);
+                }
+                _ => self.files.waiting.push(waiting),
+            }
+        }
     }
 
     /// Fetches a small copy from `peer` to this PC's disk.
@@ -639,6 +739,7 @@ impl Engine {
             ended: None,
             steps: VecDeque::new(),
             resting: None,
+            waiting: false,
         };
         self.files.running.push((self.files.last_id, running));
     }
@@ -672,6 +773,7 @@ impl Engine {
         for (_, running) in &mut self.files.running {
             running.end_if_resting(now);
         }
+        self.connect_waiting();
         self.files.remotes.retain(|files| {
             let files = files.upgrade();
             files.inspect(|files| files.tidy()).is_some()
@@ -685,7 +787,7 @@ impl Engine {
             let in_vain = info.direction == ShareDirection::In
                 && matches!(
                     info.state,
-                    TransferState::Ended(TransferEnd::LinkLost | TransferEnd::Gone)
+                    TransferState::Ended(TransferEnd::Unreachable | TransferEnd::Gone)
                 );
             let shown = info.done > 0 || info.failed > 0 || in_vain;
             if shown && running.reader != Reader::Relay {
