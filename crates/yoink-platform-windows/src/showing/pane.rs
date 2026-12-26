@@ -20,7 +20,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    GetFocus, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
@@ -32,15 +32,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW,
-    WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_TIMER,
+    WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
-use yoink_platform::{ShownEvent, ShownState};
+use yoink_platform::{ShownAccess, ShownEvent, ShownInput, ShownState};
 
 use super::look::{self, Button, Face};
 use super::places::{self, Bar};
 use super::stage::{Life, Said, Shared, WM_END, WM_NEWS, WM_OPEN, lock};
+use super::touch::{self, Touch};
 
 const CONTROL: PCWSTR = w!("Yoink.Stage");
 pub const PANE: PCWSTR = w!("Yoink.Pane");
@@ -167,16 +168,18 @@ unsafe extern "system" fn content(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
             Some(LRESULT(0))
         }
-        _ => None,
+        _ => touch::on_message(hwnd, msg, w, l),
     })
 }
 
 /// What a window knows about itself.
-struct Pane {
+pub struct Pane {
     shared: Arc<Shared>,
     content: HWND,
     /// What it says at the moment.
-    said: Said,
+    pub said: Said,
+    /// The mouse and the keyboard over the picture.
+    pub touch: Touch,
     /// The user can see it.
     shown: bool,
     active: bool,
@@ -185,12 +188,21 @@ struct Pane {
     held: Option<Button>,
 }
 
+impl Pane {
+    /// The user does this in it. Nothing of that has any effect here.
+    pub fn tell(&self, input: ShownInput) {
+        let event = ShownEvent::Input(self.shared.id, input);
+        let _ = self.shared.events.try_send(event);
+    }
+}
+
 /// Opens a window for `shared`. It stays hidden until there is something to see.
 fn open(shared: &Arc<Shared>) {
     let mut pane = Box::new(Pane {
         shared: Arc::clone(shared),
         content: HWND::default(),
         said: lock(&shared.said).clone(),
+        touch: Touch::default(),
         shown: false,
         active: false,
         hot: None,
@@ -267,7 +279,7 @@ fn open(shared: &Arc<Shared>) {
 
 /// Does `f` with what the window knows about itself. It must not send messages
 /// that need the same.
-fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Pane) -> R) -> Option<R> {
+pub fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Pane) -> R) -> Option<R> {
     // SAFETY: set when the window was made and cleared when it goes. Only this
     // thread uses it, and `f` lets nobody else in.
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Pane).as_mut() }.map(f)
@@ -371,6 +383,12 @@ fn news(hwnd: HWND) {
         }
         let live = now.size.is_some() && now.state == ShownState::Live;
         let _ = ShowWindow(content, if live { SW_SHOWNA } else { SW_HIDE });
+        if live && GetFocus() == hwnd {
+            let _ = SetFocus(Some(content));
+        }
+    }
+    if now.cursor != old.cursor {
+        touch::cursor_changed(content);
     }
     if !shown && (now.size.is_some() || now.state != ShownState::Live) {
         show(hwnd);
@@ -477,6 +495,16 @@ fn late(hwnd: HWND) {
     show(hwnd);
 }
 
+/// A click below the bar while there is no picture: he wants the window back.
+fn ask_for_it(hwnd: HWND, l: LPARAM) {
+    let below = i32::from((l.0 >> 16) as i16) >= bar(hwnd).all.bottom;
+    with(hwnd, |pane| {
+        if below && pane.said.state == ShownState::Minimized {
+            pane.tell(ShownInput::Restore);
+        }
+    });
+}
+
 /// The user does not want to see it any more.
 fn send_back(hwnd: HWND) {
     // SAFETY: a window of this thread. It goes when the engine says so.
@@ -566,7 +594,9 @@ fn paint(hwnd: HWND) {
         let message = match pane.said.state {
             ShownState::Live if pane.said.size.is_some() => None,
             ShownState::Live => Some(format!("Waiting for the window from {from}…")),
-            ShownState::Minimized => Some(format!("This window is minimised on {from}.")),
+            ShownState::Minimized => Some(format!(
+                "This window is minimised on {from}. Click here to bring it back."
+            )),
             ShownState::Away => Some(format!(
                 "{from} is out of reach. The window goes on when it comes back soon."
             )),
@@ -577,6 +607,12 @@ fn paint(hwnd: HWND) {
             dpi,
             from,
             title: &pane.said.title,
+            note: match pane.said.access {
+                ShownAccess::Free => None,
+                ShownAccess::InUse => Some("in use there"),
+                ShownAccess::WatchOnly => Some("only to watch"),
+                ShownAccess::Covered => Some("covered there"),
+            },
             message,
             active: pane.active,
             hot: pane.hot,
@@ -690,7 +726,15 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 match held.filter(|held| button_at(hwnd, l) == Some(*held)) {
                     Some(Button::Minimize) => drop(ShowWindow(hwnd, SW_MINIMIZE)),
                     Some(Button::SendBack) => send_back(hwnd),
+                    None if held.is_none() => ask_for_it(hwnd, l),
                     None => {}
+                }
+                done
+            }
+            WM_SETFOCUS => {
+                // The keys are for the picture.
+                if let Some(content) = with(hwnd, |pane| pane.content) {
+                    let _ = SetFocus(Some(content));
                 }
                 done
             }

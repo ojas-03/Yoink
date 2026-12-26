@@ -9,9 +9,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
 use windows::core::BOOL;
-use yoink_platform::{WindowCatalog, WindowGone, WindowId, WindowInfo, WindowView};
+use yoink_layout::PxPoint;
+use yoink_platform::{
+    CursorShape, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowView,
+};
 
-use super::{is_minimized, title};
+use super::{is_minimized, reach, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
 const SHELL: [&str; 6] = [
@@ -49,6 +52,26 @@ impl WindowCatalog for WinWindowCatalog {
 
     fn view(&self, id: WindowId) -> Result<Box<dyn WindowView>, WindowGone> {
         super::view(HWND(id.0 as _))
+    }
+
+    fn frame(&self, id: WindowId) -> Option<WindowFrame> {
+        reach::frame_of(HWND(id.0 as _))
+    }
+
+    fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool {
+        reach::mouse_reaches(HWND(id.0 as _), at)
+    }
+
+    fn keys_reach(&self, id: WindowId) -> bool {
+        reach::keys_reach(HWND(id.0 as _))
+    }
+
+    fn bring_to_front(&self, id: WindowId) {
+        reach::bring_to_front(HWND(id.0 as _));
+    }
+
+    fn cursor(&self) -> Option<CursorShape> {
+        reach::cursor()
     }
 }
 

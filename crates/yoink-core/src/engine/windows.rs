@@ -4,7 +4,7 @@
 //! one, nor for what windows there are (I7). The window itself stays where it
 //! is, as it is.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,15 +12,22 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use yoink_net::{PeerConnection, WindowReceiver, WindowSender};
-use yoink_platform::{ShownEvent, ShownId, ShownState, ShownWindow, WindowId};
-use yoink_proto::{Capabilities, DeviceId, WindowEnd};
+use yoink_platform::{
+    CursorShape, InputEvent, ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow,
+    WindowId,
+};
+use yoink_proto::{
+    Capabilities, CursorShape as WireShape, DeviceId, WindowAccess, WindowEnd, WindowInput,
+    WindowMessage, WindowUser,
+};
 
 use super::Engine;
 use super::net::NetEvent;
 use crate::contract::{
     Notice, RoomState, ShareDirection, SharedWindow, SharedWindowState, WindowTrouble,
 };
-use crate::windows::{Camera, ChannelEnd, News, show, take_in, turn_down};
+use crate::control::button_code;
+use crate::windows::{Camera, ChannelEnd, Line, News, show, take_in, turn_down};
 
 /// As many windows go out at a time, and as many come in.
 const MAX_WINDOWS: usize = 4;
@@ -52,6 +59,8 @@ struct Shared {
     id: u64,
     title: String,
     state: SharedWindowState,
+    /// For one of this PC: what the other PC was told last.
+    access: WindowAccess,
     side: Side,
     link: Link,
 }
@@ -65,11 +74,42 @@ enum Side {
 
 /// A window here that shows one of another PC. It closes with this, whoever
 /// may still be painting it.
-struct Here(Arc<dyn ShownWindow>);
+struct Here {
+    window: Arc<dyn ShownWindow>,
+    /// The buttons and keys that are down in it.
+    held: HashSet<(u16, u16, bool)>,
+    /// It has the focus.
+    focused: bool,
+    /// The number of our own user's visit to the PC it is from, while he works
+    /// in it.
+    visit: Option<u32>,
+}
 
 impl Drop for Here {
     fn drop(&mut self) {
-        self.0.close();
+        self.window.close();
+    }
+}
+
+impl Here {
+    /// Keeps count of what is down.
+    fn note(&mut self, input: &WindowInput) {
+        let (what, down) = match *input {
+            WindowInput::Button { button, down, .. } => ((button.into(), 0, false), down),
+            WindowInput::Key {
+                scan_code,
+                vk,
+                extended,
+                down,
+            } => ((scan_code, vk, extended), down),
+            WindowInput::Release => return self.held.clear(),
+            _ => return,
+        };
+        if down {
+            self.held.insert(what);
+        } else {
+            self.held.remove(&what);
+        }
     }
 }
 
@@ -78,6 +118,8 @@ enum Link {
     Up {
         channel: u64,
         stop: oneshot::Sender<WindowEnd>,
+        /// Says something else to the other PC.
+        out: mpsc::UnboundedSender<WindowMessage>,
         task: JoinHandle<()>,
     },
     /// There is none. It waits for one until then.
@@ -96,7 +138,7 @@ impl Shared {
     fn set_state(&mut self, state: SharedWindowState) {
         self.state = state;
         if let Side::Theirs(window) = &self.side {
-            window.0.set_state(match state {
+            window.window.set_state(match state {
                 SharedWindowState::Connecting | SharedWindowState::Live => ShownState::Live,
                 SharedWindowState::Minimized => ShownState::Minimized,
                 SharedWindowState::Away => ShownState::Away,
@@ -163,6 +205,8 @@ pub(super) enum WindowsEvent {
     },
     /// The user did something with a window that shows one of another PC.
     Shown(ShownEvent),
+    /// Time to look at the window that is used from another PC.
+    LookAgain,
 }
 
 /// On both sides.
@@ -183,6 +227,11 @@ impl Engine {
                 camera,
             } => self.on_channel_ended(channel, end, camera),
             WindowsEvent::Shown(ShownEvent::Closed(ShownId(number))) => self.end_window(number),
+            // Neither of the two changes what the user sees of windows.
+            WindowsEvent::Shown(ShownEvent::Input(ShownId(number), input)) => {
+                return self.pass_on(number, input);
+            }
+            WindowsEvent::LookAgain => return self.look_at_hands(),
         }
         self.publish_windows();
     }
@@ -198,6 +247,7 @@ impl Engine {
         let Some(at) = self.windows.all.iter().position(|w| w.number == number) else {
             return;
         };
+        self.let_go_of(number);
         let window = self.windows.all.remove(at);
         let (peer, why) = (window.peer, window.why());
         tracing::info!(peer = %peer.short_hex(), ?why, "a window is not shown any more");
@@ -213,10 +263,7 @@ impl Engine {
     }
 
     /// Lets `work` have a channel, and reports what comes of it.
-    fn channel<F>(
-        &mut self,
-        work: impl FnOnce(oneshot::Receiver<WindowEnd>, mpsc::Sender<News>) -> F,
-    ) -> Link
+    fn channel<F>(&mut self, work: impl FnOnce(Line) -> F) -> Link
     where
         F: Future<Output = (ChannelEnd, Option<Camera>)> + Send + 'static,
     {
@@ -224,7 +271,12 @@ impl Engine {
         let (channel, net) = (self.windows.last, self.net_tx.clone());
         let (stop, stopped) = oneshot::channel();
         let (tell, mut told) = mpsc::channel(4);
-        let work = work(stopped, tell);
+        let (out, waiting) = mpsc::unbounded_channel();
+        let work = work(Line {
+            stop: stopped,
+            tell,
+            out: waiting,
+        });
         let task = tokio::spawn(async move {
             let pass_on = async {
                 while let Some(news) = told.recv().await {
@@ -242,6 +294,7 @@ impl Engine {
         Link::Up {
             channel,
             stop,
+            out,
             task,
         }
     }
@@ -252,14 +305,39 @@ impl Engine {
             return;
         };
         match news {
-            News::Taken | News::Minimized(false) => window.set_state(SharedWindowState::Live),
+            News::Taken => {
+                window.access = WindowAccess::Free;
+                window.set_state(SharedWindowState::Live);
+            }
+            News::Minimized(false) => window.set_state(SharedWindowState::Live),
             News::Minimized(true) => window.set_state(SharedWindowState::Minimized),
             News::Title(title) => {
                 if let Side::Theirs(shown) = &window.side {
-                    shown.0.set_title(&title);
+                    shown.window.set_title(&title);
                 }
                 window.title = title;
             }
+            News::Input { by, focused, input } if window.is_ours() => {
+                let number = window.number;
+                self.on_window_input(number, (by, focused), input);
+            }
+            News::Visit(number) => {
+                if let Side::Theirs(shown) = &mut window.side {
+                    shown.visit = number;
+                    self.clipboard_follow();
+                }
+            }
+            News::Cursor(shape) => {
+                if let Side::Theirs(shown) = &window.side {
+                    shown.window.set_cursor(shown_shape(shape));
+                }
+            }
+            News::Access(access) => {
+                if let Side::Theirs(shown) = &window.side {
+                    shown.window.set_access(shown_access(access));
+                }
+            }
+            News::Input { .. } => {}
         }
     }
 
@@ -268,6 +346,7 @@ impl Engine {
         let Some(at) = all.position(|w| w.on_channel(channel)) else {
             return;
         };
+        self.let_go_of(self.windows.all[at].number);
         let now = self.clock.now_ms();
         let window = &mut self.windows.all[at];
         let (peer, ours) = (window.peer, window.is_ours());
@@ -279,6 +358,9 @@ impl Engine {
                 camera,
             };
             window.set_state(SharedWindowState::Away);
+            if let Side::Theirs(here) = &mut window.side {
+                here.visit = None;
+            }
             return;
         }
         self.windows.all.remove(at);
@@ -306,6 +388,18 @@ impl Engine {
             self.end_window(number);
         }
         self.connect_windows();
+        self.hands_tick();
+        for window in &self.windows.all {
+            if let (Side::Theirs(here), Link::Up { out, .. }) = (&window.side, &window.link)
+                && !here.held.is_empty()
+            {
+                let _ = out.send(WindowMessage::Input {
+                    by: WindowUser::Mine,
+                    focused: here.focused,
+                    input: WindowInput::Still,
+                });
+            }
+        }
         self.publish_windows();
     }
 
@@ -320,6 +414,7 @@ impl Engine {
     /// Ends all of them, and waits a moment until the other PCs know. Once
     /// Yoink is gone, they could only wait for it to come back.
     pub(super) async fn end_windows(&mut self) {
+        self.let_go(true);
         let mut tasks = Vec::new();
         for window in std::mem::take(&mut self.windows.all) {
             let why = window.why();
@@ -371,6 +466,7 @@ impl Engine {
             id: rand::random(),
             title: about.title,
             state: SharedWindowState::Connecting,
+            access: WindowAccess::Free,
             side: Side::Ours(window),
             link: Link::Down {
                 until: self.clock.now_ms() + RESUME_MS,
@@ -431,13 +527,111 @@ impl Engine {
     /// Shows a window through a new channel on `conn`.
     fn open_channel(&mut self, conn: PeerConnection, about: (u64, String), camera: Camera) -> Link {
         let hello = self.local_hello();
-        self.channel(move |stop, tell| async move {
+        self.channel(move |line| async move {
             let Some(hello) = hello else {
                 return (ChannelEnd::Lost, Some(camera));
             };
-            let (end, camera) = show(conn, hello, about, camera, stop, tell).await;
+            let (end, camera) = show(conn, hello, about, camera, line).await;
             (end, Some(camera))
         })
+    }
+}
+
+/// What is done in windows on the PC that shows them. The other half is in
+/// `hands`.
+impl Engine {
+    /// The user did this in a window that shows one of another PC. It happens
+    /// there.
+    fn pass_on(&mut self, number: u64, input: ShownInput) {
+        // This PC's own user, or a visitor?
+        let visitor = self.control.as_ref().and_then(|c| c.floor_holder());
+        let mut all = self.windows.all.iter_mut();
+        let Some(window) = all.find(|w| w.number == number) else {
+            return;
+        };
+        let Side::Theirs(here) = &mut window.side else {
+            return;
+        };
+        match input {
+            ShownInput::Focus => here.focused = true,
+            ShownInput::Release => here.focused = false,
+            ShownInput::Event(_) | ShownInput::Restore => {}
+        }
+        let Some(input) = wire_input(input) else {
+            return;
+        };
+        here.note(&input);
+        if let Link::Up { out, .. } = &window.link {
+            let by = match visitor {
+                None => WindowUser::Mine,
+                Some(peer) if peer == window.peer => WindowUser::Yours,
+                Some(_) => WindowUser::Other,
+            };
+            let focused = here.focused;
+            let _ = out.send(WindowMessage::Input { by, focused, input });
+        }
+        let ended = input == WindowInput::Release && here.visit.take().is_some();
+        let presses = matches!(
+            input,
+            WindowInput::Key { down: true, .. } | WindowInput::Button { down: true, .. }
+        );
+        if presses && visitor.is_none() {
+            let (peer, now) = (window.peer, self.clock.now_ms());
+            self.clipboard_sync.worked_there(peer, now);
+        }
+        if ended {
+            self.clipboard_follow();
+        }
+    }
+
+    /// The PC our own user visits by working in one of its windows, and the
+    /// number of the visit.
+    pub(super) fn visit_there(&self) -> Option<(DeviceId, u32)> {
+        let mut visits = self.windows.all.iter().filter_map(|w| match &w.side {
+            Side::Theirs(here) => Some((w.peer, here.visit?)),
+            Side::Ours(_) => None,
+        });
+        visits.next()
+    }
+
+    /// The other PC and the window behind a number, while it is shown there.
+    pub(super) fn shown_window(&self, number: u64) -> Option<(DeviceId, WindowId)> {
+        let window = self.windows.all.iter().find(|w| w.number == number)?;
+        match (&window.side, &window.link) {
+            (Side::Ours(id), Link::Up { .. }) => Some((window.peer, *id)),
+            _ => None,
+        }
+    }
+
+    /// The numbers of those, and where they are shown.
+    pub(super) fn windows_shown_there(&self) -> Vec<(u64, DeviceId)> {
+        let taken = |w: &&Shared| {
+            let there = matches!(
+                w.state,
+                SharedWindowState::Live | SharedWindowState::Minimized
+            );
+            w.is_ours() && there
+        };
+        let all = self.windows.all.iter().filter(taken);
+        all.map(|w| (w.number, w.peer)).collect()
+    }
+
+    /// Says something to the PC that shows window `number`.
+    pub(super) fn tell_window(&self, number: u64, msg: WindowMessage) {
+        let window = self.windows.all.iter().find(|w| w.number == number);
+        if let Some(Link::Up { out, .. }) = window.map(|w| &w.link) {
+            let _ = out.send(msg);
+        }
+    }
+
+    /// Says to it whether the window can be used, if that has changed.
+    pub(super) fn tell_access(&mut self, number: u64, access: WindowAccess) {
+        let mut all = self.windows.all.iter_mut();
+        let window = all.find(|w| w.number == number && w.access != access);
+        if let Some(window) = window {
+            window.access = access;
+            self.tell_window(number, WindowMessage::Access { access });
+        }
     }
 }
 
@@ -463,11 +657,10 @@ impl Engine {
         let Side::Theirs(window) = &self.windows.all[at].side else {
             return;
         };
-        let window = Arc::clone(&window.0);
+        let window = Arc::clone(&window.window);
         window.set_title(&title);
-        let link = self.channel(move |stop, tell| async move {
-            (take_in((tx, rx), window, stop, tell).await, None)
-        });
+        let link =
+            self.channel(move |line| async move { (take_in((tx, rx), window, line).await, None) });
         let shared = &mut self.windows.all[at];
         shared.title = title;
         shared.link = link;
@@ -509,7 +702,13 @@ impl Engine {
             id,
             title: title.to_owned(),
             state: SharedWindowState::Live,
-            side: Side::Theirs(Here(window)),
+            access: WindowAccess::Free,
+            side: Side::Theirs(Here {
+                window,
+                held: HashSet::new(),
+                focused: false,
+                visit: None,
+            }),
             link: Link::Down {
                 until: self.clock.now_ms() + PATIENT_MS,
                 camera: None,
@@ -518,6 +717,71 @@ impl Engine {
         Ok(self.windows.all.len() - 1)
     }
 }
+
+/// What was done in a window here, for the PC it is from.
+fn wire_input(input: ShownInput) -> Option<WindowInput> {
+    let place = |n: i32| n.clamp(0, u16::MAX.into()) as u16;
+    let turn = |n: i32| n.clamp(i16::MIN.into(), i16::MAX.into()) as i16;
+    Some(match input {
+        ShownInput::Focus => return None,
+        ShownInput::Release => WindowInput::Release,
+        ShownInput::Restore => WindowInput::Restore,
+        ShownInput::Event(event) => match event {
+            InputEvent::MouseMove { x, y } => WindowInput::Move {
+                x: place(x),
+                y: place(y),
+            },
+            InputEvent::MouseButton { button, down, x, y } => WindowInput::Button {
+                button: button_code(button),
+                down,
+                x: place(x),
+                y: place(y),
+            },
+            InputEvent::Wheel { dx, dy } => WindowInput::Wheel {
+                dx: turn(dx),
+                dy: turn(dy),
+            },
+            InputEvent::Key {
+                scan_code,
+                vk,
+                extended,
+                down,
+            } => WindowInput::Key {
+                scan_code,
+                vk,
+                extended,
+                down,
+            },
+            InputEvent::MouseDelta { .. } => return None,
+        },
+    })
+}
+
+fn shown_access(access: WindowAccess) -> ShownAccess {
+    match access {
+        WindowAccess::Free => ShownAccess::Free,
+        WindowAccess::InUse => ShownAccess::InUse,
+        WindowAccess::WatchOnly => ShownAccess::WatchOnly,
+        WindowAccess::Covered => ShownAccess::Covered,
+    }
+}
+
+/// The same cursors on both sides of the wire.
+macro_rules! shapes {
+    ($($name:ident),*) => {
+        pub(super) fn wire_shape(shape: CursorShape) -> WireShape {
+            match shape { $(CursorShape::$name => WireShape::$name),* }
+        }
+
+        fn shown_shape(shape: WireShape) -> CursorShape {
+            match shape { $(WireShape::$name => CursorShape::$name),* }
+        }
+    };
+}
+shapes!(
+    Arrow, Text, Hand, Wait, ArrowWait, Cross, SizeWe, SizeNs, SizeNwse, SizeNesw, SizeAll, No,
+    Help
+);
 
 /// An engine that has stopped does not need it.
 async fn report(net: &mpsc::Sender<NetEvent>, event: WindowsEvent) {

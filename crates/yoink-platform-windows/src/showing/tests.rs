@@ -19,19 +19,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
     GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowRect, IsWindow, IsWindowVisible, MSG, PostQuitMessage, RegisterClassW, SW_MAXIMIZE,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, w};
+use yoink_layout::PxPoint;
 use yoink_media::{Picture, Tile};
 use yoink_platform::{
-    Look, PATIENCE, ShownEvent, ShownId, ShownState, ShownWindow, WindowGone, WindowStage as _,
-    WindowView,
+    InputEvent, Look, MouseButton, PATIENCE, ShownEvent, ShownId, ShownInput, ShownState,
+    ShownWindow, WindowCatalog as _, WindowGone, WindowId, WindowStage as _, WindowView,
 };
 
 use super::asked::Asked;
 use super::captured::Captured;
+use super::catalog::WinWindowCatalog;
 use super::frame;
 use super::pane::PANE;
 use super::stage::{Shown, WinWindowStage};
@@ -620,5 +624,235 @@ fn sending_it_back_is_told() {
         }
         // Nobody minds a picture that comes late.
         seen.shown.paint(&picture, &all_of(&picture));
+    }
+}
+
+/// Input for a window only gets there where nothing else lies on it. It comes to
+/// the front when that is wanted, also from the taskbar.
+#[test]
+#[ignore = "opens windows"]
+fn only_what_lies_on_top_is_reached() {
+    let window = Painted::new(200, 150, 400, 300);
+    let id = WindowId(window.hwnd().0 as u64);
+    let windows = WinWindowCatalog;
+    let soon = |what: &str, is: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !is() {
+            assert!(start.elapsed() < Duration::from_secs(2), "{what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let frame = windows.frame(id).unwrap();
+    assert_eq!((frame.width as u32, frame.height as u32), size(&window));
+    let place = |x: i32, y: i32| PxPoint {
+        x: frame.corner.x + x,
+        y: frame.corner.y + y,
+    };
+    let (left, right) = (place(40, 150), place(frame.width - 40, 150));
+    windows.bring_to_front(id);
+    soon("in front", &|| {
+        windows.mouse_reaches(id, left) && windows.keys_reach(id)
+    });
+
+    // The other one lies on its right half.
+    let other = Painted::new(400, 150, 400, 300);
+    let other_id = WindowId(other.hwnd().0 as u64);
+    windows.bring_to_front(other_id);
+    soon("covered", &|| {
+        !windows.mouse_reaches(id, right) && !windows.keys_reach(id)
+    });
+    assert!(windows.mouse_reaches(id, left));
+    assert!(windows.mouse_reaches(other_id, right));
+    windows.bring_to_front(id);
+    soon("in front again", &|| {
+        windows.mouse_reaches(id, right) && windows.keys_reach(id)
+    });
+
+    // SAFETY: our own window.
+    let _ = unsafe { ShowWindow(window.hwnd(), SW_MINIMIZE) };
+    soon("minimised", &|| windows.frame(id).is_none());
+    windows.bring_to_front(id);
+    soon("back", &|| {
+        windows.frame(id) == Some(frame) && windows.mouse_reaches(id, right)
+    });
+    window.close();
+    soon("gone", &|| {
+        !windows.mouse_reaches(id, right) && !windows.keys_reach(id)
+    });
+    assert_eq!(windows.frame(id), None);
+    // Nothing happens to one that is gone.
+    windows.bring_to_front(id);
+}
+
+/// Whatever is done over the picture is told, with places in the picture and
+/// not on the screen. What Windows needs itself is not.
+#[test]
+#[ignore = "opens windows"]
+fn what_is_done_over_the_picture_is_told() {
+    let seen = Seen::new("Touch");
+    let picture = fields(500, 300, 0);
+    seen.shown.paint(&picture, &all_of(&picture));
+    let hwnd = seen.wait();
+    wait_fields(|| seen.picture(hwnd), &picture);
+    // SAFETY: a plain query.
+    let part = unsafe { FindWindowExW(Some(hwnd), None, None, None) }.unwrap();
+    let send = |msg: u32, w: usize, l: isize| {
+        // SAFETY: a message without pointers to our own window.
+        unsafe { SendMessageW(part, msg, Some(WPARAM(w)), Some(LPARAM(l))) };
+    };
+    let at = |x: i32, y: i32| (y as isize) << 16 | (x as isize & 0xFFFF);
+    let events = seen.stage.events();
+    // Whatever the focus does meanwhile is not what this is about.
+    let told = || {
+        let mut all = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            match event {
+                ShownEvent::Input(ShownId(7), ShownInput::Event(event)) => all.push(event),
+                ShownEvent::Input(_, ShownInput::Focus | ShownInput::Release) => {}
+                other => panic!("{other:?}"),
+            }
+        }
+        all
+    };
+    let button = |button, down, (x, y): (i32, i32)| InputEvent::MouseButton { button, down, x, y };
+    let key = |scan_code, vk, extended, down| InputEvent::Key {
+        scan_code,
+        vk,
+        extended,
+        down,
+    };
+    // Passing over it is nothing the other PC has to know.
+    send(WM_MOUSEMOVE, 0, at(200, 200));
+    assert_eq!(told(), []);
+    send(WM_LBUTTONDOWN, 1, at(10, 20));
+    send(WM_MOUSEMOVE, 1, at(30, 40));
+    // The mouse is ours until the button is up, also beside the window.
+    send(WM_MOUSEMOVE, 1, at(-60, 700));
+    send(WM_LBUTTONUP, 0, at(499, 299));
+    let (left, back) = (MouseButton::Left, MouseButton::X1);
+    let wanted = [
+        button(left, true, (10, 20)),
+        InputEvent::MouseMove { x: 30, y: 40 },
+        InputEvent::MouseMove { x: 0, y: 299 },
+        button(left, false, (499, 299)),
+    ];
+    assert_eq!(told(), wanted);
+    send(WM_XBUTTONDOWN, 1 << 16, at(5, 5));
+    send(WM_XBUTTONUP, 1 << 16, at(5, 5));
+    // For the wheel Windows says where that is on the screen.
+    let on = seen.picture(hwnd);
+    let there = at(on.left + 70, on.top + 80);
+    send(WM_MOUSEWHEEL, (-120i16 as u16 as usize) << 16, there);
+    send(WM_MOUSEHWHEEL, 30 << 16, there);
+    let wanted = [
+        button(back, true, (5, 5)),
+        button(back, false, (5, 5)),
+        InputEvent::MouseMove { x: 70, y: 80 },
+        InputEvent::Wheel { dx: 0, dy: -120 },
+        InputEvent::MouseMove { x: 70, y: 80 },
+        InputEvent::Wheel { dx: 30, dy: 0 },
+    ];
+    assert_eq!(told(), wanted);
+
+    // The key A, the right one of the two Enter keys, and Pause, whose scan code
+    // is also the one of Num Lock.
+    let up = 0xC000_0000u32 as isize;
+    for (vk, scan) in [(0x41, 0x1E), (0x0D, 0x11C), (0x13, 0x45)] {
+        send(WM_KEYDOWN, vk, scan << 16 | 1);
+        send(WM_KEYUP, vk, scan << 16 | 1 | up);
+    }
+    let wanted = [
+        key(0x1E, 0x41, false, true),
+        key(0x1E, 0x41, false, false),
+        key(0x1C, 0x0D, true, true),
+        key(0x1C, 0x0D, true, false),
+        key(0, 0x13, false, true),
+        key(0, 0x13, false, false),
+    ];
+    assert_eq!(told(), wanted);
+    // The Windows key, Print, louder: for this PC.
+    for vk in [0x5B, 0x2C, 0xAF] {
+        send(WM_KEYDOWN, vk, 1);
+        send(WM_KEYUP, vk, up);
+    }
+    assert_eq!(told(), []);
+
+    // Twice as large on the screen, the places in the picture stay the same.
+    // SAFETY: our own window.
+    unsafe { SetWindowPos(hwnd, None, 60, 60, 1016, 700, SWP_NOACTIVATE | SWP_NOZORDER) }.unwrap();
+    wait_fields(|| seen.picture(hwnd), &picture);
+    let now = seen.picture(hwnd);
+    let _ = told();
+    send(
+        WM_MOUSEMOVE,
+        0,
+        at((now.right - now.left) / 2, (now.bottom - now.top) / 4),
+    );
+    assert_eq!(told(), [InputEvent::MouseMove { x: 250, y: 75 }]);
+
+    // Alt+F4 is for this window.
+    send(WM_SYSKEYDOWN, 0x73, 0x3E << 16 | 1 << 29 | 1);
+    assert_eq!(events.recv_blocking(), Ok(ShownEvent::Closed(ShownId(7))));
+}
+
+/// Nothing may stay down over there when the window loses the focus, or when a
+/// key goes up without a word to it. It can be asked back when it is minimised
+/// there.
+#[test]
+#[ignore = "opens windows"]
+fn it_lets_go_and_asks_back() {
+    let seen = Seen::new("Release");
+    let picture = fields(500, 300, 0);
+    seen.shown.paint(&picture, &all_of(&picture));
+    let hwnd = seen.wait();
+    wait_fields(|| seen.picture(hwnd), &picture);
+    // SAFETY: a plain query.
+    let part = unsafe { FindWindowExW(Some(hwnd), None, None, None) }.unwrap();
+    let events = seen.stage.events();
+    let wait_told = |wanted: ShownInput| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(2) {
+            match events.try_recv() {
+                Ok(ShownEvent::Input(_, input)) if input == wanted => return,
+                Ok(_) => {}
+                Err(_) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        panic!("never told: {wanted:?}");
+    };
+    // SAFETY: messages without pointers to our own window.
+    unsafe {
+        SendMessageW(
+            part,
+            WM_KEYDOWN,
+            Some(WPARAM(0x41)),
+            Some(LPARAM(0x1E << 16 | 1)),
+        );
+        // Nobody holds that key.
+        wait_told(ShownInput::Event(InputEvent::Key {
+            scan_code: 0x1E,
+            vk: 0x41,
+            extended: false,
+            down: false,
+        }));
+        SendMessageW(part, WM_KILLFOCUS, None, None);
+        wait_told(ShownInput::Release);
+        // Another program takes the mouse in the middle of a click.
+        SendMessageW(
+            part,
+            WM_LBUTTONDOWN,
+            Some(WPARAM(1)),
+            Some(LPARAM(5 << 16 | 5)),
+        );
+        SendMessageW(part, WM_CAPTURECHANGED, None, None);
+        wait_told(ShownInput::Release);
+        seen.shown.set_state(ShownState::Minimized);
+        while IsWindowVisible(part).as_bool() {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let below = LPARAM(200 << 16 | 200);
+        SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(below));
+        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(below));
+        wait_told(ShownInput::Restore);
     }
 }

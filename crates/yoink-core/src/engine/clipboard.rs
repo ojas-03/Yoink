@@ -399,6 +399,14 @@ impl ClipboardSync {
         }
     }
 
+    /// Our own user works in a window of `peer`: what is copied there may be
+    /// his, also before `peer` has said that it takes him for a visitor.
+    pub(super) fn worked_there(&mut self, peer: DeviceId, now: u64) {
+        let out = &mut self.contacts.entry(peer).or_default().out;
+        let session = out.map_or(0, |(_, session)| session);
+        *out = Some((now, session));
+    }
+
     /// Whether the Windows clipboard holds `person`'s newest content.
     fn shows(&self, person: Person) -> bool {
         self.on_os.0 == person
@@ -442,13 +450,21 @@ impl Engine {
             } => Some((target, session)),
             _ => None,
         };
+        // Whoever uses a window from afar is a visitor too, without a cursor.
+        let out = match control.phase() {
+            ControlPhase::Local => self.visit_there(),
+            _ => out,
+        };
+        let visitors = control.in_leg_peers();
+        let from_afar = self.visit_here();
+        let from_afar = from_afar.filter(|(peer, _)| !visitors.contains(peer));
         Legs {
             out: out.filter(|(peer, _)| self.shares_clipboard_with(*peer)),
-            inside: control
-                .in_leg_peers()
+            inside: visitors
                 .into_iter()
-                .filter(|peer| self.shares_clipboard_with(*peer))
                 .filter_map(|peer| Some((peer, control.in_leg_session(peer)?)))
+                .chain(from_afar)
+                .filter(|(peer, _)| self.shares_clipboard_with(*peer))
                 .collect(),
         }
     }
@@ -456,7 +472,10 @@ impl Engine {
     /// Who is using this PC: the visitor holding the floor, or its own
     /// user. A visitor we do not share with uses the user's clipboard.
     fn person_here(&self) -> Person {
-        let holder = self.control.as_ref()?.floor_holder()?;
+        let holder = match self.hands_here() {
+            Some(user) => user,
+            None => self.control.as_ref()?.floor_holder(),
+        }?;
         self.shares_clipboard_with(holder).then_some(holder)
     }
 
@@ -467,10 +486,16 @@ impl Engine {
     }
 
     /// The clipboard's share of the control tick, also run whenever the
-    /// control state changes: carries the clipboard along on a crossing,
-    /// shows the clipboard of whoever is using this PC, and drops what
-    /// has run out of time.
+    /// control state changes, and that of files and windows.
     pub(super) fn clipboard_tick(&mut self) {
+        self.clipboard_follow();
+        self.files_tick();
+        self.windows_tick();
+    }
+
+    /// Carries the clipboard along on a crossing, shows the clipboard of
+    /// whoever is using this PC, and drops what has run out of time.
+    pub(super) fn clipboard_follow(&mut self) {
         let now = self.clock.now_ms();
         let legs = self.clipboard_legs();
         let here = self.person_here();
@@ -526,8 +551,6 @@ impl Engine {
             self.finish_incoming(person);
         }
         self.show_clipboard();
-        self.files_tick();
-        self.windows_tick();
     }
 
     /// Takes files off the clipboards here whose PC has been out of the room

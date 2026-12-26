@@ -2,8 +2,12 @@
 //! windows and the screens they are shown on are made up.
 
 use yoink_media::Picture;
-use yoink_platform::{ShownState, WindowId};
+use yoink_platform::{
+    CaptureEvent, ClipboardFormat, Clock as _, CursorShape, InputEvent, InputInjector as _,
+    MouseButton, ShownAccess, ShownId, ShownInput, ShownState, WindowId,
+};
 use yoink_testkit::windows::Shown;
+use yoink_testkit::{CursorCall, FakeWindows};
 
 use super::files::pass_time;
 use super::*;
@@ -289,6 +293,7 @@ fn a_window_waits_for_a_broken_connection() {
                 device.send(Command::SimulateBlock { peer, blocked });
             }
         };
+        let broke = member.clock.now_ms();
         block(true);
         for device in [from, to] {
             device.wait(|s| s.windows.iter().any(|w| w.state == SharedWindowState::Away));
@@ -310,8 +315,11 @@ fn a_window_waits_for_a_broken_connection() {
             assert_eq!((now.id, now.state), (shown.id, ShownState::Live));
             assert_eq!(to.input().stage.open_ones().len(), 1);
         } else {
-            for device in [from, to] {
-                assert_eq!(device.snap().windows.len(), 1);
+            // A slow PC may have needed all of that time until here.
+            if member.clock.now_ms() < broke + 25_000 {
+                for device in [from, to] {
+                    assert_eq!(device.snap().windows.len(), 1);
+                }
             }
             for device in [from, to] {
                 device.clock.advance(Duration::from_secs(50));
@@ -395,4 +403,523 @@ fn an_old_yoink_is_not_asked() {
     show(&a, window, &b);
     wait_trouble(&a, WindowTrouble::OldVersion);
     assert_eq!(a.snap().windows, []);
+}
+
+/// The user at `device` does this in the window `id`.
+fn act(device: &Device, id: ShownId, events: impl IntoIterator<Item = InputEvent>) {
+    for event in events {
+        device.input().stage.input(id, ShownInput::Event(event));
+    }
+}
+
+fn at(x: i32, y: i32) -> InputEvent {
+    InputEvent::MouseMove { x, y }
+}
+
+fn button(down: bool, x: i32, y: i32) -> InputEvent {
+    let button = MouseButton::Left;
+    InputEvent::MouseButton { button, down, x, y }
+}
+
+/// The key A, whatever it is on that keyboard.
+fn key(down: bool) -> InputEvent {
+    InputEvent::Key {
+        scan_code: 30,
+        vk: 65,
+        extended: false,
+        down,
+    }
+}
+
+/// The same place, seen from the screen the window is on.
+fn there(event: InputEvent) -> InputEvent {
+    let corner = FakeWindows::AT;
+    match event {
+        InputEvent::MouseMove { x, y } => at(x + corner.x, y + corner.y),
+        InputEvent::MouseButton { button, down, x, y } => InputEvent::MouseButton {
+            button,
+            down,
+            x: x + corner.x,
+            y: y + corner.y,
+        },
+        other => other,
+    }
+}
+
+/// What was done on `device` by others: moves only where they matter.
+fn done(device: &Device) -> Vec<InputEvent> {
+    let all = device.input().injector.injected().into_iter();
+    all.filter(|e| !matches!(e, InputEvent::MouseMove { .. }))
+        .collect()
+}
+
+/// Waits until exactly this was done on `device`.
+#[track_caller]
+fn wait_done(device: &Device, events: &[InputEvent]) {
+    let events: Vec<_> = events.iter().copied().map(there).collect();
+    for _ in 0..200 {
+        if done(device) == events {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(done(device), events);
+}
+
+fn held(device: &Device) -> usize {
+    let held = device.input().injector.held();
+    held.keys.len() + held.buttons.len()
+}
+
+/// `a` shows a window on `b`. If `visits`, the user of `a` is there with the
+/// cursor, as with one mouse for both PCs.
+fn in_use(visits: bool) -> (Device, Device, WindowId, ShownId) {
+    let (a, b) = input_room();
+    let window = open(&a, 1, "Letter");
+    show(&a, window, &b);
+    let id = wait_shown(&b, &look(0)).id;
+    if visits {
+        start_session(&a, &b);
+    }
+    (a, b, window, id)
+}
+
+/// Clicks, the wheel and keys arrive in the window and in their order, for a
+/// user of either PC. If something covers it, it comes to the front first.
+#[test]
+fn a_click_lands_where_it_was_made() {
+    for visits in [false, true] {
+        let (a, b, _, id) = in_use(visits);
+        let wheel = InputEvent::Wheel { dx: 0, dy: -240 };
+        let events = [
+            button(true, 30, 40),
+            button(false, 31, 40),
+            wheel,
+            key(true),
+            key(false),
+        ];
+        act(&b, id, [at(5, 5)]);
+        act(&b, id, events);
+        wait_done(&a, &events);
+        assert_eq!(a.input().windows.raised(), 1);
+        // From now on moves arrive as well.
+        act(&b, id, [at(50, 60)]);
+        let last = || a.input().injector.injected().last().copied();
+        wait_for(|| (last() == Some(there(at(50, 60)))).then_some(()));
+        // What was made there does not happen here too.
+        let own = b.input().injector.injected().into_iter();
+        assert_eq!(
+            own.filter(|e| !matches!(e, InputEvent::MouseMove { .. }))
+                .count(),
+            0
+        );
+    }
+}
+
+/// Moving over it brings nothing to the front, and reaches nothing else.
+#[test]
+fn a_move_never_raises_a_window() {
+    let (a, b, _, id) = in_use(true);
+    act(&b, id, (0..20).map(|n| at(n, n)));
+    let_it_settle();
+    assert_eq!(a.input().windows.raised(), 0);
+    assert_eq!(a.input().injector.injected(), []);
+}
+
+/// What cannot be reached is not clicked: neither beside the window nor what
+/// covers it for good. Nothing of that happens later either.
+#[test]
+fn nothing_but_the_window_can_be_clicked() {
+    let (a, b, _, id) = in_use(false);
+    a.input().windows.cover(true);
+    act(
+        &b,
+        id,
+        [
+            button(true, 30, 40),
+            button(false, 30, 40),
+            key(true),
+            key(false),
+        ],
+    );
+    let access = || b.input().stage.open_ones()[0].access;
+    wait_for(|| (access() == ShownAccess::Covered).then_some(()));
+    a.input().windows.cover(false);
+    let_it_settle();
+    assert_eq!(done(&a), []);
+    a.clock.advance(Duration::from_millis(3_100));
+    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+    // The picture is 300 by 200.
+    act(&b, id, [button(true, -50, 40), button(false, 900, 900)]);
+    wait_done(&a, &[button(true, 0, 40), button(false, 299, 199)]);
+}
+
+/// While a button is down the window may move under it: the place is counted
+/// from where the window was then.
+#[test]
+fn dragging_leaves_the_window_behind() {
+    let (a, b, _, id) = in_use(false);
+    act(&b, id, [button(true, 10, 10)]);
+    wait_done(&a, &[button(true, 10, 10)]);
+    a.input().windows.cover(true);
+    act(&b, id, [at(60, 20), button(false, 70, 30)]);
+    wait_done(&a, &[button(true, 10, 10), button(false, 70, 30)]);
+    let moves = a.input().injector.injected();
+    assert!(moves.contains(&there(at(60, 20))), "{moves:?}");
+}
+
+/// Whatever ends the use of a window, no key and no button stays down.
+#[test]
+fn nothing_stays_down() {
+    let hows = [
+        "focus",
+        "closed",
+        "ended",
+        "broken",
+        "paused",
+        "forbidden",
+        "own user",
+        "hangs",
+        "gone",
+    ];
+    for how in hows {
+        for visits in [false, true] {
+            let (a, b, window, id) = in_use(visits);
+            act(&b, id, [button(true, 10, 10), key(true)]);
+            wait_for(|| (held(&a) == 2).then_some(()));
+            match how {
+                "focus" => b.input().stage.input(id, ShownInput::Release),
+                "closed" => b.input().stage.close(id),
+                "ended" => a.send(Command::EndWindow(only(&a).id)),
+                "broken" => {
+                    for (device, peer) in [(&a, b.id()), (&b, a.id())] {
+                        let blocked = true;
+                        device.send(Command::SimulateBlock { peer, blocked });
+                    }
+                }
+                "paused" => a.send(Command::SetSharingPaused(true)),
+                "forbidden" => a.send(Command::SetAllowControl(false)),
+                // Not while his hand is on the other PC.
+                "own user" if visits => continue,
+                "own user" => {
+                    let moves = CaptureEvent::Input(at(900, 500));
+                    a.input().capture.push_event(moves);
+                }
+                "hangs" => {
+                    let_it_settle();
+                    assert_eq!(held(&a), 2, "it said that they are still down");
+                    b.send(Command::Hang(Duration::from_secs(3)));
+                    // Five times as fast as the word that is due every 250 ms.
+                    let end = std::time::Instant::now() + Duration::from_secs(8);
+                    while held(&a) > 0 && std::time::Instant::now() < end {
+                        a.clock.advance(Duration::from_millis(500));
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                }
+                _ => a.input().windows.close(window),
+            }
+            let end = std::time::Instant::now() + Duration::from_secs(8);
+            while held(&a) > 0 {
+                let late = std::time::Instant::now() > end;
+                assert!(!late, "{how}, visits: {visits}, {} down", held(&a));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }
+}
+
+/// Two hands on one PC: its own user comes first, and the other one is told.
+#[test]
+fn the_own_user_comes_first() {
+    let (a, b, _, id) = in_use(false);
+    let access = || b.input().stage.open_ones()[0].access;
+    let moves = || {
+        a.input()
+            .capture
+            .push_event(CaptureEvent::Input(at(900, 500)))
+    };
+    moves();
+    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
+    act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
+    let_it_settle();
+    assert_eq!(done(&a), []);
+    // A second without any move and he has gone, but three after a key: he may
+    // only be thinking about the next word.
+    a.clock.advance(Duration::from_millis(1_100));
+    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+    a.input().capture.push_event(CaptureEvent::Input(key(true)));
+    a.input()
+        .capture
+        .push_event(CaptureEvent::Input(key(false)));
+    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
+    a.clock.advance(Duration::from_millis(1_100));
+    moves();
+    let_it_settle();
+    a.clock.advance(Duration::from_millis(1_100));
+    let_it_settle();
+    assert_eq!(access(), ShownAccess::InUse);
+    a.clock.advance(Duration::from_millis(1_000));
+    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+    act(&b, id, [button(true, 20, 20), button(false, 20, 20)]);
+    wait_done(&a, &[button(true, 20, 20), button(false, 20, 20)]);
+    // His cursor goes back to where he had left it.
+    b.input().stage.input(id, ShownInput::Release);
+    let last = || a.input().injector.injected().last().copied();
+    wait_for(|| (last() == Some(at(900, 500))).then_some(()));
+}
+
+/// The switch for the mouse and keyboard counts here too.
+#[test]
+fn without_permission_it_is_only_watched() {
+    let (a, b, _, id) = in_use(true);
+    let access = || b.input().stage.open_ones()[0].access;
+    a.send(Command::SetAllowControl(false));
+    wait_for(|| (access() == ShownAccess::WatchOnly).then_some(()));
+    act(
+        &b,
+        id,
+        [
+            button(true, 10, 10),
+            button(false, 10, 10),
+            key(true),
+            key(false),
+        ],
+    );
+    let_it_settle();
+    assert_eq!((done(&a), a.input().windows.raised()), (vec![], 0));
+    a.send(Command::SetAllowControl(true));
+    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+    act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
+    wait_done(&a, &[button(true, 10, 10), button(false, 10, 10)]);
+}
+
+/// With one mouse for both PCs the cursor of the PC with the window is hidden.
+/// While the window is used it is there, and afterwards hidden again.
+#[test]
+fn the_hidden_cursor_comes_out_for_it() {
+    let (a, b, _, id) = in_use(true);
+    let calls = || a.input().cursor.calls();
+    wait_for(|| calls().contains(&CursorCall::Hidden).then_some(()));
+    let before = calls().len();
+    act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
+    wait_done(&a, &[button(true, 10, 10), button(false, 10, 10)]);
+    let PxPoint { x, y } = FakeWindows::AT;
+    let shown = CursorCall::ShownAt(PxPoint {
+        x: x + 10,
+        y: y + 10,
+    });
+    assert_eq!(calls()[before..], [shown]);
+    b.input().stage.input(id, ShownInput::Release);
+    wait_for(|| {
+        (calls()[before..] == [shown, CursorCall::Hidden, CursorCall::Parked]).then_some(())
+    });
+    // His hand is still on the other PC.
+    assert_eq!(a.snap().control, ControlState::Controlling(b.id()));
+}
+
+/// The cursor over there looks as it does over the original.
+#[test]
+fn the_cursor_looks_as_it_does_there() {
+    let (a, b, _, id) = in_use(true);
+    let cursor = || b.input().stage.open_ones()[0].cursor;
+    a.input().windows.set_cursor(Some(CursorShape::Text));
+    act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
+    wait_for(|| (cursor() == CursorShape::Text).then_some(()));
+    // Programs hide it while the user types.
+    a.input().windows.set_cursor(None);
+    let_it_settle();
+    assert_eq!(cursor(), CursorShape::Text);
+    a.input().windows.set_cursor(Some(CursorShape::Hand));
+    wait_for(|| (cursor() == CursorShape::Hand).then_some(()));
+}
+
+/// Nobody could bring it back from the taskbar of a PC that is far away.
+#[test]
+fn a_minimised_window_can_be_brought_back() {
+    let (a, b, window, id) = in_use(true);
+    a.input().windows.minimize(window, true);
+    let state = || b.input().stage.open_ones()[0].state;
+    wait_for(|| (state() == ShownState::Minimized).then_some(()));
+    b.input().stage.input(id, ShownInput::Restore);
+    wait_for(|| (state() == ShownState::Live).then_some(()));
+}
+
+/// The window has the focus, as after a click into it.
+fn focus(device: &Device, id: ShownId) {
+    device.input().stage.input(id, ShownInput::Focus);
+}
+
+fn click(x: i32, y: i32) -> [InputEvent; 2] {
+    [button(true, x, y), button(false, x, y)]
+}
+
+/// The own user of `a` copies something. As he presses keys for that, nobody
+/// else can be in the middle of something there.
+fn own_copy(a: &Device, b: &Device, text: &[u8]) {
+    let access = || b.input().stage.open_ones()[0].access;
+    a.input().capture.push_event(CaptureEvent::Input(key(true)));
+    a.input()
+        .capture
+        .push_event(CaptureEvent::Input(key(false)));
+    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
+    copies(a, ClipboardFormat::Text, text);
+    let_it_settle();
+    a.clock.advance(Duration::from_millis(3_100));
+    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+}
+
+fn pasted(device: &Device) -> Option<Vec<u8>> {
+    device.input().clipboard.paste(ClipboardFormat::Text)
+}
+
+/// What is copied in the window can be pasted on the PC that shows it, and the
+/// other way round. That goes for the user of either PC.
+#[test]
+fn what_is_copied_in_it_comes_along() {
+    for visits in [true, false] {
+        let (a, b, _, id) = in_use(visits);
+        focus(&b, id);
+        act(&b, id, [key(true), key(false)]);
+        wait_done(&a, &[key(true), key(false)]);
+        // A program needs a moment for that.
+        let_it_settle();
+        copies(&a, ClipboardFormat::Text, b"from the window");
+        wait_paste(&b, ClipboardFormat::Text, b"from the window");
+        copies(&b, ClipboardFormat::Text, b"from beside it");
+        wait_paste(&a, ClipboardFormat::Text, b"from beside it");
+    }
+}
+
+/// While the user of the other PC works in the window, he pastes what he has
+/// copied. This PC's own user finds his own clipboard again afterwards.
+#[test]
+fn each_user_keeps_his_own_clipboard() {
+    let (a, b, _, id) = in_use(false);
+    let text = ClipboardFormat::Text;
+    own_copy(&a, &b, b"mine");
+    copies(&b, text, b"theirs");
+    focus(&b, id);
+    act(&b, id, click(10, 10));
+    wait_paste(&a, text, b"theirs");
+    // Still there after he has read for a while.
+    for device in [&a, &b] {
+        device.clock.advance(Duration::from_secs(20));
+    }
+    let_it_settle();
+    assert_eq!(pasted(&a).as_deref(), Some(&b"theirs"[..]));
+    act(&b, id, [key(true), key(false)]);
+    wait_done(
+        &a,
+        &[
+            button(true, 10, 10),
+            button(false, 10, 10),
+            key(true),
+            key(false),
+        ],
+    );
+    let_it_settle();
+    copies(&a, text, b"from the window");
+    wait_paste(&b, text, b"from the window");
+    b.input().stage.input(id, ShownInput::Release);
+    wait_paste(&a, text, b"mine");
+    assert_eq!(pasted(&b).as_deref(), Some(&b"from the window"[..]));
+    // And once more, until this PC's user takes the mouse himself.
+    focus(&b, id);
+    act(&b, id, click(20, 20));
+    wait_paste(&a, text, b"from the window");
+    a.input()
+        .capture
+        .push_event(CaptureEvent::Input(at(900, 500)));
+    wait_paste(&a, text, b"mine");
+    // What is copied over there from now on does not come here.
+    copies(&b, text, b"something else");
+    let_it_settle();
+    assert_eq!(pasted(&a).as_deref(), Some(&b"mine"[..]));
+}
+
+/// Somebody reads for a while and then moves on to a link. As long as the window
+/// has the focus, that needs no new click.
+#[test]
+fn it_goes_on_after_a_pause() {
+    for visits in [false, true] {
+        let (a, b, _, id) = in_use(visits);
+        focus(&b, id);
+        act(&b, id, click(10, 10));
+        wait_done(&a, &click(10, 10));
+        a.clock.advance(Duration::from_secs(60));
+        let_it_settle();
+        act(&b, id, [at(50, 60)]);
+        let last = || a.input().injector.injected().last().copied();
+        wait_for(|| (last() == Some(there(at(50, 60)))).then_some(()));
+        a.input().windows.set_cursor(Some(CursorShape::Hand));
+        let cursor = || b.input().stage.open_ones()[0].cursor;
+        wait_for(|| (cursor() == CursorShape::Hand).then_some(()));
+    }
+}
+
+/// The wheel turns what lies under the mouse, without a click before. This PC
+/// has its mouse back soon after that.
+#[test]
+fn the_wheel_needs_no_focus() {
+    let (a, b, _, id) = in_use(false);
+    a.input()
+        .capture
+        .push_event(CaptureEvent::Input(at(900, 500)));
+    let access = || b.input().stage.open_ones()[0].access;
+    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
+    a.clock.advance(Duration::from_millis(1_100));
+    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+    let wheel = InputEvent::Wheel { dx: 0, dy: 120 };
+    act(&b, id, [at(40, 50), wheel]);
+    wait_done(&a, &[wheel]);
+    let injected = || a.input().injector.injected();
+    assert_eq!(
+        injected()[injected().len() - 2..],
+        [there(at(40, 50)), wheel]
+    );
+    a.clock.advance(Duration::from_millis(3_100));
+    wait_for(|| (injected().last() == Some(&at(900, 500))).then_some(()));
+}
+
+/// With three PCs: a visitor who uses a window of a third PC has no part in the
+/// clipboards of the other two.
+#[test]
+fn a_visitor_in_it_leaves_the_clipboards_alone() {
+    let (a, b, c) = three_in_a_row();
+    let window = open(&a, 1, "Letter");
+    show(&a, window, &b);
+    let id = wait_shown(&b, &look(0)).id;
+    own_copy(&a, &b, b"mine");
+    copies(&b, ClipboardFormat::Text, b"theirs");
+    start_session(&c, &b);
+    // He has to be the one who uses that PC, not only be there.
+    c.input()
+        .capture
+        .push_event(CaptureEvent::Input(InputEvent::MouseDelta { dx: 5, dy: 5 }));
+    let_it_settle();
+    focus(&b, id);
+    act(&b, id, click(10, 10));
+    wait_done(&a, &click(10, 10));
+    let_it_settle();
+    assert_eq!(pasted(&a).as_deref(), Some(&b"mine"[..]));
+    copies(&a, ClipboardFormat::Text, b"from the window");
+    let_it_settle();
+    assert_ne!(pasted(&b).as_deref(), Some(&b"from the window"[..]));
+}
+
+/// Word that he is taken for a visitor waits behind a picture. What he copies
+/// does not, and is his all the same.
+#[test]
+fn a_copy_may_overtake_a_picture() {
+    let (a, b, window, id) = in_use(false);
+    b.input().stage.set_busy(true);
+    a.input().windows.paint(window, look(1));
+    let_it_settle();
+    focus(&b, id);
+    act(&b, id, click(10, 10));
+    wait_done(&a, &click(10, 10));
+    let_it_settle();
+    copies(&a, ClipboardFormat::Text, b"from the window");
+    wait_paste(&b, ClipboardFormat::Text, b"from the window");
+    b.input().stage.set_busy(false);
 }

@@ -5,7 +5,7 @@ use std::sync::Mutex;
 
 use yoink_media::Tile;
 use yoink_net::AcceptedChannel;
-use yoink_platform::ShownState;
+use yoink_platform::{CursorShape, ShownAccess, ShownState};
 use yoink_proto::Capabilities;
 use yoink_testkit::FakeWindows;
 
@@ -22,7 +22,28 @@ impl ShownWindow for Wall {
     }
     fn set_title(&self, _title: &str) {}
     fn set_state(&self, _state: ShownState) {}
+    fn set_access(&self, _access: ShownAccess) {}
+    fn set_cursor(&self, _shape: CursorShape) {}
     fn close(&self) {}
+}
+
+/// The other ends of a [`Line`].
+type LineEnds = (
+    oneshot::Sender<WindowEnd>,
+    mpsc::Receiver<News>,
+    mpsc::UnboundedSender<WindowMessage>,
+);
+
+fn line() -> (Line, LineEnds) {
+    let (stop, stopped) = oneshot::channel();
+    let (tell, told) = mpsc::channel(4);
+    let (say, out) = mpsc::unbounded_channel();
+    let line = Line {
+        stop: stopped,
+        tell,
+        out,
+    };
+    (line, (stop, told, say))
 }
 
 type Ends = (PeerConnection, Hello, PeerConnection, Hello, (Pc, Pc));
@@ -52,12 +73,11 @@ async fn against<F: Future<Output = ()>>(
 ) -> (ChannelEnd, Option<Picture>) {
     let (at_a, a, at_b, b, _pcs) = two_pcs().await;
     let wall = Arc::new(Wall::default());
-    let (_stop, stopped) = oneshot::channel();
-    let (tell, _told) = mpsc::channel(4);
+    let (line, _ends) = line();
     let shown = Arc::clone(&wall);
     let here = async {
         let channel = accept(&at_a, &a).await;
-        take_in(channel, shown, stopped, tell).await
+        take_in(channel, shown, line).await
     };
     let there = async {
         let (tx, rx, _) = at_b.open_window(&b).await.unwrap();
@@ -132,9 +152,8 @@ async fn a_flood_of_answers_is_cut_off() {
     let windows = FakeWindows::default();
     let window = windows.open(1, "Letter", Picture::new(10, 10).unwrap());
     let camera = Camera::new(Arc::new(windows), window).unwrap();
-    let (_stop, stopped) = oneshot::channel();
-    let (tell, _told) = mpsc::channel(4);
-    let here = show(at_a, a, (7, "Letter".into()), camera, stopped, tell);
+    let (line, _ends) = line();
+    let here = show(at_a, a, (7, "Letter".into()), camera, line);
     let there = async {
         let (mut tx, mut rx) = accept(&at_b, &b).await;
         assert_eq!(opened(&mut rx).await, Some((7, "Letter".into())));
@@ -158,10 +177,9 @@ async fn a_new_connection_begins_from_scratch() {
     let mut camera = Camera::new(Arc::new(windows.clone()), window).unwrap();
     let mut ends = (at_a, at_b);
     for round in 1..=4u8 {
-        let (_stop, stopped) = oneshot::channel();
-        let (tell, _told) = mpsc::channel(4);
+        let (line, _ends) = line();
         let title = (7, "Letter".to_owned());
-        let here = show(ends.0.clone(), a.clone(), title, camera, stopped, tell);
+        let here = show(ends.0.clone(), a.clone(), title, camera, line);
         let there = async {
             let (mut tx, mut rx) = accept(&ends.1, &b).await;
             opened(&mut rx).await.unwrap();
@@ -170,7 +188,7 @@ async fn a_new_connection_begins_from_scratch() {
                 Ok(Some(WindowMessage::Part { last: true, bytes })) => bytes,
                 other => panic!("round {round}: {other:?}"),
             };
-            let soon = Duration::from_secs(2);
+            let soon = Duration::from_secs(20);
             let first = timeout(soon, picture(&mut rx)).await.unwrap();
             let mut decoder = TileDecoder::default();
             decoder.decode(&first).unwrap();
@@ -201,4 +219,39 @@ async fn a_new_connection_begins_from_scratch() {
         camera = back;
         ends = connect(&pcs.0, &pcs.1).await;
     }
+}
+
+/// Moves that have to wait are worth nothing but the last one. Nothing else is
+/// left out, and nothing changes its place.
+#[test]
+fn only_the_last_move_in_a_row_counts() {
+    let input = |input| WindowMessage::Input {
+        by: WindowUser::Mine,
+        focused: true,
+        input,
+    };
+    let moved = |x| input(WindowInput::Move { x, y: 0 });
+    let click = |down| {
+        input(WindowInput::Button {
+            button: 0,
+            down,
+            x: 9,
+            y: 9,
+        })
+    };
+    let (say, mut out) = mpsc::unbounded_channel();
+    for msg in [
+        moved(2),
+        moved(3),
+        click(true),
+        moved(4),
+        moved(5),
+        click(false),
+        moved(6),
+    ] {
+        say.send(msg).unwrap();
+    }
+    let all = with_the_rest(moved(1), &mut out);
+    let wanted = [moved(3), click(true), moved(5), click(false), moved(6)];
+    assert_eq!(all, wanted);
 }

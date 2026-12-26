@@ -1,9 +1,13 @@
 //! Windows that can be shown on another PC (phase 6).
 
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use yoink_layout::PxPoint;
 use yoink_media::{Picture, Tile};
+
+use crate::input::InputEvent;
 
 /// Names a window of this PC for as long as it is open. It never leaves this
 /// PC.
@@ -34,6 +38,35 @@ pub trait WindowCatalog: Send + Sync {
 
     /// Begins to take pictures of one. That may take a second.
     fn view(&self, id: WindowId) -> Result<Box<dyn WindowView>, WindowGone>;
+
+    /// Where it is on the screen; `None` while it is minimised or when it is
+    /// gone.
+    fn frame(&self, id: WindowId) -> Option<WindowFrame>;
+
+    /// Whether the mouse reaches this window at a place on the screen.
+    fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool;
+
+    /// Whether keys go to this window.
+    fn keys_reach(&self, id: WindowId) -> bool;
+
+    /// Brings it to the front, also from the taskbar, and the keyboard to it.
+    /// Does not wait until it is there.
+    fn bring_to_front(&self, id: WindowId);
+
+    /// How the cursor looks now, wherever it is. `None` while a program hides
+    /// it, as many do while the user types.
+    fn cursor(&self) -> Option<CursorShape>;
+}
+
+/// Where a window of this PC is on the screen. Its picture is as large.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowFrame {
+    /// The upper left corner.
+    pub corner: PxPoint,
+    /// Pixels in a row.
+    pub width: i32,
+    /// Rows.
+    pub height: i32,
 }
 
 /// Why a window cannot be shown (any more).
@@ -87,11 +120,74 @@ pub enum ShownState {
     Away,
 }
 
+/// What the user does with the mouse and the keyboard inside a window that shows
+/// one of another PC. Places are in pixels of its picture.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ShownInput {
+    /// The mouse or the keyboard, as everywhere else. The wheel turns where the
+    /// cursor was last. There is no [`InputEvent::MouseDelta`].
+    Event(InputEvent),
+    /// The window has got the focus.
+    Focus,
+    /// It has lost the focus: nothing is held any more.
+    Release,
+    /// It is minimised over there, and the user wants to have it back.
+    Restore,
+}
+
+impl fmt::Debug for ShownInput {
+    /// Not even which key is said by [`InputEvent`].
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Event(event) => write!(f, "{event:?}"),
+            Self::Focus => f.write_str("Focus"),
+            Self::Release => f.write_str("Release"),
+            Self::Restore => f.write_str("Restore"),
+        }
+    }
+}
+
+/// Whether a window that shows one of another PC can be used.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ShownAccess {
+    /// It can.
+    #[default]
+    Free,
+    /// Somebody is using its PC just now.
+    InUse,
+    /// The user of its PC does not allow that.
+    WatchOnly,
+    /// Something else lies on that part of it there.
+    Covered,
+}
+
+/// How a cursor looks: one of Windows' own.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(missing_docs, reason = "the names of Windows' own cursors")]
+pub enum CursorShape {
+    #[default]
+    Arrow,
+    Text,
+    Hand,
+    Wait,
+    ArrowWait,
+    Cross,
+    SizeWe,
+    SizeNs,
+    SizeNwse,
+    SizeNesw,
+    SizeAll,
+    No,
+    Help,
+}
+
 /// What the user does with a window that shows one of another PC.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShownEvent {
     /// The user has closed it.
     Closed(ShownId),
+    /// The user does something in it.
+    Input(ShownId, ShownInput),
 }
 
 /// Where windows of other PCs are shown.
@@ -114,6 +210,12 @@ pub trait ShownWindow: Send + Sync {
 
     /// Says how things are.
     fn set_state(&self, state: ShownState);
+
+    /// Says whether it can be used.
+    fn set_access(&self, access: ShownAccess);
+
+    /// How the cursor is to look over the picture.
+    fn set_cursor(&self, shape: CursorShape);
 
     /// Closes it. Whatever comes after that does nothing.
     fn close(&self);
