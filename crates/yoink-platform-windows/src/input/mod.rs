@@ -61,5 +61,6 @@ pub use cursor::WinCursorPresenter;
 pub use devices::input_devices;
 pub use foreground::WinForegroundState;
 pub use inject::WinInputInjector;
+pub(crate) use inject::left_button;
 pub use overlay::WinTopologyOverlay;
 pub use sys_events::WinSessionEvents;

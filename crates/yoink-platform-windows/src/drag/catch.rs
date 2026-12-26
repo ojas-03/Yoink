@@ -25,7 +25,7 @@ use windows::core::{PCWSTR, Result, w};
 use yoink_layout::PxPoint;
 use yoink_platform::DragEvent;
 
-use super::{Origin, dragging_thread, lock, show_around, unseen_window};
+use super::{Origin, dragging_thread, lock, show, show_everywhere, unseen_window};
 use crate::files::dropped_paths;
 
 const CLASS: PCWSTR = w!("Yoink.DragCatch");
@@ -34,11 +34,13 @@ const WM_TAKE: u32 = WM_APP;
 /// How the list of files gets from one program to another. It has no name in
 /// the Windows headers.
 const WM_COPYGLOBALDATA: u32 = 0x49;
-/// How far the window reaches around the cursor, in pixels. The hand goes on
-/// moving.
-const REACH: i32 = 100;
 /// How often the end of the drag is looked for.
 const CHECK_MS: u32 = 10;
+/// After this long, the window only covers the place where the button was
+/// released: the user may want to click elsewhere.
+const EVERYWHERE: Duration = Duration::from_millis(200);
+/// How far it reaches from there, in pixels.
+const REACH: i32 = 32;
 /// A program that has not ended its drag by now is not going to.
 const GIVE_UP: Duration = Duration::from_secs(10);
 /// Bound on starting and ending the thread.
@@ -78,8 +80,8 @@ impl Catcher {
         })
     }
 
-    /// Is under the cursor at `at` when this returns `true`, for the drag of
-    /// `thread`.
+    /// Is there when this returns `true`, for the drag of `thread` to end at
+    /// `at`.
     pub fn take(&self, at: PxPoint, thread: u32) -> bool {
         let place = u64::from(at.x as u32) | u64::from(at.y as u32) << 32;
         let (w, l) = (WPARAM(thread as usize), LPARAM(place as isize));
@@ -113,8 +115,8 @@ impl Drop for Catcher {
 struct Catch {
     events: async_channel::Sender<DragEvent>,
     origin: Arc<Mutex<Option<Origin>>>,
-    /// Whose drag is being taken, and since when.
-    taking: Option<(u32, Instant)>,
+    /// Whose drag is being taken, since when, and where it ends.
+    taking: Option<(u32, Instant, PxPoint)>,
 }
 
 thread_local! {
@@ -188,8 +190,8 @@ impl Catch {
                     x: place as u32 as i32,
                     y: (place >> 32) as u32 as i32,
                 };
-                self.taking = Some((w.0 as u32, Instant::now()));
-                let shown = show_around(hwnd, at, REACH).is_ok();
+                self.taking = Some((w.0 as u32, Instant::now(), at));
+                let shown = show_everywhere(hwnd).is_ok();
                 // SAFETY: our own window.
                 unsafe { SetTimer(Some(hwnd), 1, CHECK_MS, None) };
                 Some(LRESULT(shown.into()))
@@ -207,11 +209,13 @@ impl Catch {
                 Some(LRESULT(0))
             }
             WM_TIMER => {
-                let (thread, since) = self.taking?;
+                let (thread, since, at) = self.taking?;
                 // Files would have come first: a timer waits for every other
                 // message.
                 if dragging_thread() != Some(thread) || since.elapsed() > GIVE_UP {
                     self.done(hwnd, Vec::new());
+                } else if since.elapsed() > EVERYWHERE {
+                    let _ = show(hwnd, at.x - REACH, at.y - REACH, 2 * REACH, 2 * REACH);
                 }
                 Some(LRESULT(0))
             }
@@ -221,7 +225,7 @@ impl Catch {
 
     /// The drag is over, or it was not a drag of files.
     fn done(&mut self, hwnd: HWND, files: Vec<PathBuf>) {
-        let Some((thread, _)) = self.taking.take() else {
+        let Some((thread, ..)) = self.taking.take() else {
             return;
         };
         // SAFETY: our own window.

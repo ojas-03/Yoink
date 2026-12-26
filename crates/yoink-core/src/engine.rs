@@ -12,6 +12,7 @@
 //! run loop selects over commands, network events and a one-second tick.
 
 mod clipboard;
+mod drag;
 mod edges;
 mod files;
 mod input;
@@ -302,6 +303,8 @@ struct Engine {
     clipboard_sync: clipboard::ClipboardSync,
     /// Copies of files, and those under way (phase 5).
     files: files::FileShare,
+    /// Files that cursors carry from PC to PC (phase 5b).
+    drag: drag::DragShare,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -536,6 +539,9 @@ impl Engine {
                 // open fetch channels.
                 if devices.clipboard.is_some() {
                     caps |= Capabilities::CLIPBOARD.0 | Capabilities::FILES.0;
+                    if devices.drags.is_some() {
+                        caps |= Capabilities::DRAG.0;
+                    }
                 }
                 Capabilities(caps)
             }
@@ -568,6 +574,7 @@ impl Engine {
             control,
             clipboard_sync: clipboard::ClipboardSync::default(),
             files: files::FileShare::default(),
+            drag: drag::DragShare::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -646,6 +653,9 @@ impl Engine {
                 input.session_events.events(),
                 engine.net_tx.clone(),
             ));
+            if let Some(drags) = &input.drags {
+                tokio::spawn(net::forward_drags(drags.events(), engine.net_tx.clone()));
+            }
         }
         // The clipboard moves onto its own worker thread: no clipboard
         // call ever runs on (and stalls) the engine loop.
@@ -4657,6 +4667,7 @@ mod tests {
         });
     }
 
+    mod drag;
     mod files;
 
     /// How many shares went `direction` on `device`.
@@ -5930,10 +5941,10 @@ mod tests {
     }
 
     /// §1.11 end to end: a key and a button held across the crossing
-    /// and released while `Remote` reach the target, so the local OS
-    /// never saw their ups — the return injects both locally, the
-    /// button at the exit point rather than dragging the restored
-    /// cursor back.
+    /// and released while `Remote`: the local OS never saw their ups, so
+    /// the return injects both locally, the button at the exit point rather
+    /// than dragging the restored cursor back. The key's release reaches the
+    /// target; the button's does not, since nobody pressed it there.
     #[test]
     fn headless_return_releases_keys_and_buttons_held_across_the_crossing() {
         use yoink_platform::{CaptureEvent, InputEvent, MouseButton};
@@ -5968,11 +5979,7 @@ mod tests {
         push(button(false));
         wait_for(|| {
             let injected = b.input().injector.injected();
-            (injected.contains(&key(false))
-                && injected
-                    .iter()
-                    .any(|e| matches!(e, InputEvent::MouseButton { down: false, .. })))
-            .then_some(())
+            injected.contains(&key(false)).then_some(())
         });
         let exit = PxPoint { x: 1910, y: 500 };
         a.send(Command::SimulateCrossing {
@@ -5982,6 +5989,12 @@ mod tests {
         });
 
         a.wait(|s| s.control == ControlState::Local);
+        let on_b = b.input().injector.injected();
+        assert!(
+            !on_b
+                .iter()
+                .any(|e| matches!(e, InputEvent::MouseButton { .. }))
+        );
         assert_eq!(
             a.input().injector.injected(),
             [

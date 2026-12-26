@@ -212,6 +212,7 @@ impl Engine {
         // I3/I10: a live control leg ends before the endpoint stops —
         // held injected keys are released and the `Leave` can still
         // flush during `wait_idle`.
+        self.drop_loads();
         self.end_control_sessions();
         self.advertiser = None;
         self.browser = None;
@@ -1029,6 +1030,9 @@ impl Engine {
                     }
                     _ => {}
                 }
+                if self.on_drag_message(peer, &msg, opened) {
+                    return;
+                }
                 let now = self.clock.now_ms();
                 self.drive_control_ctx(|machine, ctx| {
                     machine.on_input(peer, &msg, opened, now, ctx)
@@ -1053,6 +1057,7 @@ impl Engine {
             }
             NetEvent::LocalInput(event) => self.on_capture_event(event),
             NetEvent::SystemEvent(event) => self.on_session_event(event),
+            NetEvent::Drag(event) => self.on_drag_event(event),
             NetEvent::LocalDisplays(result) => self.on_local_displays(result),
             NetEvent::DiscoveryChanged => self.refresh_discovered(),
             NetEvent::ClipboardChanged(change) => self.on_clipboard_change(change),
@@ -1631,9 +1636,7 @@ impl Engine {
                     // bookkeeping runs here: a rejoin re-sends the
                     // catch-up and hears the member's restarted
                     // generation counter. No-ops for peers that were
-                    // never members (denied or pending joiners). Any
-                    // input legs to the peer end fail-open through the
-                    // session's channel teardown (`InputDown`).
+                    // never members (denied or pending joiners).
                     if self.room_state() == RoomState::Hosting {
                         self.layout.on_member_offline(layout_device(peer));
                         self.catchup_sent.remove(&peer);
@@ -1827,6 +1830,9 @@ impl Engine {
         }
         // Dropping the session's queue lets its writer flush and close.
         drop(session);
+        // Nothing of the peer is heard any more, not even that its input
+        // channels have ended.
+        self.drive_control_ctx(|machine, ctx| machine.on_link_down(peer, ctx));
     }
 
     /// Starts or updates the mDNS advert for the hosted room.

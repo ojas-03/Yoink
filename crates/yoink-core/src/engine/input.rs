@@ -11,6 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
+use yoink_layout::crossing::Crossing;
 use yoink_layout::{Monitor, PxPoint, PxVector};
 use yoink_net::endpoint::PeerConnection;
 use yoink_platform::{
@@ -224,7 +225,7 @@ impl Engine {
     }
 
     /// What our own cursor is up to.
-    fn control_phase(&self) -> ControlPhase {
+    pub(super) fn control_phase(&self) -> ControlPhase {
         self.control
             .as_ref()
             .map_or(ControlPhase::Local, ControlMachine::phase)
@@ -278,6 +279,7 @@ impl Engine {
         let now = self.clock.now_ms();
         self.drive_control_ctx(|machine, ctx| machine.tick(now, ctx));
         self.clipboard_tick();
+        self.drag_tick();
     }
 
     /// A capture event from the input thread: input events feed the
@@ -306,7 +308,9 @@ impl Engine {
                     InputEvent::MouseDelta { .. } => self.edge_watch.moved(true),
                     InputEvent::MouseButton { button, down, .. } => {
                         self.edge.on_button(button, down);
+                        self.on_own_button(button, down);
                     }
+                    InputEvent::Key { vk, down, .. } if self.escape_ends_load(vk, down) => return,
                     _ => {}
                 }
                 if presses(&input) && !matches!(self.control_phase(), ControlPhase::Remote { .. }) {
@@ -322,6 +326,7 @@ impl Engine {
             CaptureEvent::PanicHotkey => {
                 // I2: the hook already restored `Observe` without
                 // waiting for this; the machine ends every leg.
+                self.drop_loads();
                 self.drive_control(ControlMachine::on_panic);
             }
             CaptureEvent::WatchdogTripped => {
@@ -382,6 +387,14 @@ impl Engine {
             self.edge_watch.held(&self.edge, &ctx, pos, delta, now);
             return;
         };
+        if !self.edge.is_held() || self.leaves_with_button(&crossing) {
+            self.cross(crossing);
+        }
+    }
+
+    /// Our cursor leaves the PC it is on.
+    pub(super) fn cross(&mut self, crossing: Crossing) {
+        let now = self.clock.now_ms();
         self.last_crossing = Some(proto_device(crossing.to));
         let at = self.cursor_pos;
         self.drive_control(|machine| {
@@ -393,6 +406,7 @@ impl Engine {
     /// sessions fail-open.
     pub(super) fn on_session_event(&mut self, event: SessionEvent) {
         tracing::info!(?event, "session event; ending input sessions");
+        self.drop_loads();
         self.drive_control(ControlMachine::on_session_event);
         if let Some(input) = &self.input {
             input.capture.forget_held();
@@ -644,6 +658,9 @@ impl Engine {
                 }
                 ControlAction::SendMotion(at) => self.send_motion(at),
                 ControlAction::Inject(event) => {
+                    let Some(event) = self.visitor_event(event) else {
+                        continue;
+                    };
                     if presses(&event) {
                         self.clipboard_actor(true);
                     }
@@ -672,6 +689,7 @@ impl Engine {
                 }
                 ControlAction::InjectLocal(held) => self.inject_local(held),
                 ControlAction::ReleaseAll => {
+                    self.before_release_all();
                     if let Some(input) = &mut self.input {
                         input.injector.release_all();
                     }
@@ -715,6 +733,7 @@ impl Engine {
         self.reap_input_channels();
         if !quiet {
             self.clipboard_tick();
+            self.drag_tick();
         }
         if !quiet || self.control_view() != (self.view.control, self.view.floor) {
             self.dirty = true;
@@ -772,7 +791,7 @@ impl Engine {
     /// 0013: both legs can carry the same session tag); `!inbound`
     /// rides our channel, or queues until its `InputUp` while the
     /// channel is still opening.
-    fn send_input(&mut self, to: DeviceId, msg: InputMessage, inbound: bool) {
+    pub(super) fn send_input(&mut self, to: DeviceId, msg: InputMessage, inbound: bool) {
         let Some(session) = self.sessions.get_mut(&to) else {
             // An attempt waiting for its member link: the messages
             // follow the deferred open. An inbound-channel message is

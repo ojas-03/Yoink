@@ -129,6 +129,15 @@ impl ClipFiles {
     pub(super) fn known(&self) -> bool {
         self.state().offered.is_some()
     }
+
+    /// What there is, once that is known.
+    pub(super) fn list(&self) -> Option<Arc<Manifest>> {
+        let state = self.state();
+        state
+            .offered
+            .as_ref()
+            .map(|files| Arc::clone(files.manifest()))
+    }
 }
 
 /// Files on another PC, for the clipboard here.
@@ -367,6 +376,14 @@ pub(super) struct FileShare {
 }
 
 impl FileShare {
+    /// Whether a PC is getting files of this list right now.
+    pub(super) fn is_sending(&self, list: &Arc<Manifest>) -> bool {
+        let mut running = self.running.iter();
+        running.any(|(_, r)| {
+            r.direction == ShareDirection::Out && r.ended.is_none() && Arc::ptr_eq(&r.list, list)
+        })
+    }
+
     /// The folders of fetched copies to remove now: all that nobody has on a
     /// clipboard any more, but for the last few.
     fn no_longer_needed(&mut self) -> Vec<PathBuf> {
@@ -474,7 +491,7 @@ impl Engine {
         let Some((peer, waiting)) = self.files.looking.remove(&id) else {
             return;
         };
-        let clip = self.clipboard_sync.clip(id);
+        let (clip, offered) = (self.copy(id), result.is_ok());
         match (result, clip.as_ref().and_then(|clip| clip.files.as_ref())) {
             (Ok(offered), Some(files)) => {
                 tracing::info!(
@@ -495,12 +512,21 @@ impl Engine {
         for (peer, channel) in waiting {
             self.on_files_asked(peer, id, channel);
         }
+        self.on_dragged_files_found(id, offered);
+    }
+
+    /// The copy with this id, on a clipboard or carried by a cursor.
+    fn copy(&self, id: u64) -> Option<Arc<Clip>> {
+        let clip = self.clipboard_sync.clip(id);
+        clip.or_else(|| self.drag.clip(id))
     }
 
     /// A peer wants files. It gets those it was offered and no others (I7).
     fn on_files_asked(&mut self, peer: DeviceId, id: u64, channel: Channel) {
         let allowed = self.shares_files_with(peer);
-        let clip = self.clipboard_sync.offered_to(peer, id).filter(|_| allowed);
+        let clip = self.clipboard_sync.offered_to(peer, id);
+        let clip = clip.or_else(|| self.drag.offered_to(peer, id));
+        let clip = clip.filter(|_| allowed);
         let files = clip.as_ref().and_then(|clip| clip.files.as_ref());
         let offered = files.and_then(|files| files.state().offered.clone());
         if files.is_some()
@@ -718,8 +744,9 @@ impl Engine {
                 return;
             }
         };
-        let clip = self.clipboard_sync.clip(id);
+        let clip = self.copy(id);
         if let Some(files) = clip.as_ref().and_then(|clip| clip.files.as_ref()) {
+            self.on_dragged_files_fetched(id, &top);
             tracing::info!(
                 bytes = offered.manifest().total_bytes(),
                 "a small copy is here"

@@ -560,6 +560,17 @@ impl ControlMachine {
         self.controlled.get(&peer).map(|leg| leg.session)
     }
 
+    /// Where the cursor of the inbound leg `peer` holds is on our screens.
+    pub fn in_leg_pos(&self, peer: DeviceId) -> Option<PxPoint> {
+        self.controlled.get(&peer).map(|leg| leg.pos)
+    }
+
+    /// The local OS has already seen a release of this button, though the
+    /// hand still holds it: a `Remote` return need not make up for it.
+    pub fn released_here(&mut self, button: MouseButton) {
+        self.local_pressed.buttons.remove(&button);
+    }
+
     /// The floor ruling for our `Remote` leg (ADR 0011), or `None`
     /// outside `Remote` — the snapshot's floor surface.
     pub fn remote_floor(&self) -> Option<RemoteFloor> {

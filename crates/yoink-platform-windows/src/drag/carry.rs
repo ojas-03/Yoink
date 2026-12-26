@@ -7,7 +7,7 @@
 //! object.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
@@ -25,22 +25,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
 use windows::Win32::UI::Shell::CFSTR_PREFERREDDROPEFFECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowThreadProcessId, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, SW_HIDE, SetTimer,
-    ShowWindow, WM_CLOSE, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN, WM_TIMER,
-    WindowFromPoint,
+    GetWindowThreadProcessId, KillTimer, MA_NOACTIVATE, MSG, SW_HIDE, SetTimer, ShowWindow,
+    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN, WM_TIMER, WindowFromPoint,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Result, implement, w};
-use yoink_layout::PxPoint;
 use yoink_platform::{ClipboardFiles, DragEvent};
 
-use super::{show_around, unseen_window};
+use super::{show_everywhere, unseen_window};
 use crate::files::{drag_object, drop_list};
+use crate::input::left_button;
 
 const CLASS: PCWSTR = w!("Yoink.DragCarry");
-/// How far the window reaches around the cursor, in pixels.
-const REACH: i32 = 32;
-/// How long it waits for the press.
-const PRESS_MS: u32 = 3_000;
+/// How long the press may take to arrive. The window is in everybody's way
+/// meanwhile.
+const PRESS_MS: u32 = 500;
 /// How often it is checked whether a program still has the files.
 const CHECK_MS: u32 = 500;
 
@@ -51,8 +49,6 @@ pub struct Carried {
     /// The list of the files on this PC, once there is one. The data object
     /// holds it too.
     real: Arc<OnceLock<Vec<u8>>>,
-    /// The window, as long as it waits for the press.
-    hwnd: AtomicIsize,
     /// The thread whose window the files were dragged out of, if they are
     /// back on their own PC.
     origin: Option<u32>,
@@ -62,7 +58,6 @@ impl Carried {
     pub fn start(
         number: u64,
         files: ClipboardFiles,
-        at: PxPoint,
         origin: Option<u32>,
         events: async_channel::Sender<DragEvent>,
     ) -> Arc<Self> {
@@ -70,14 +65,13 @@ impl Carried {
             number,
             cancelled: AtomicBool::new(false),
             real: Arc::default(),
-            hwnd: AtomicIsize::new(0),
             origin,
         });
         let own = Arc::clone(&carried);
         let spawned = thread::Builder::new()
             .name("yoink-drag".to_string())
             .spawn(move || {
-                if let Err(error) = own.run(files, at, &events) {
+                if let Err(error) = own.run(files, &events) {
                     tracing::warn!(%error, "files cannot be dragged here");
                 }
             });
@@ -93,18 +87,12 @@ impl Carried {
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
-        let hwnd = self.hwnd.load(Ordering::SeqCst);
-        if hwnd != 0 {
-            // SAFETY: posting to a window that may be gone fails harmlessly.
-            let _ = unsafe { PostMessageW(Some(HWND(hwnd as _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-        }
     }
 
     /// The whole life of the drag, on its thread.
     fn run(
         self: &Arc<Self>,
         files: ClipboardFiles,
-        at: PxPoint,
         events: &async_channel::Sender<DragEvent>,
     ) -> Result<()> {
         let _ole = Ole::start()?;
@@ -116,15 +104,23 @@ impl Carried {
             ClipboardFiles::Away(files) => Some(files),
         };
         let window = Window(unseen_window(CLASS, Some(wndproc))?);
-        show_around(window.0, at, REACH)?;
-        self.hwnd.store(window.0.0 as isize, Ordering::SeqCst);
         // SAFETY: our own window.
         unsafe { SetTimer(Some(window.0), 1, PRESS_MS, None) };
-        let _ = events.try_send(DragEvent::Ready(self.number));
-        if self.cancelled.load(Ordering::SeqCst) || !pressed(window.0) {
+        if self.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
-        self.hwnd.store(0, Ordering::SeqCst);
+        show_everywhere(window.0)?;
+        if let Err(error) = left_button(true) {
+            tracing::warn!(%error, "the button cannot be pressed for the drag");
+            return Ok(());
+        }
+        if !pressed(window.0) {
+            // It has gone somewhere else, or nowhere.
+            tracing::warn!("the press for the drag did not arrive");
+            let _ = left_button(false);
+            return Ok(());
+        }
+        let _ = events.try_send(DragEvent::Begun(self.number));
         // SAFETY: a static name; registering only looks its number up.
         let preferred = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
         let blocks = Arc::new(vec![(preferred, DROPEFFECT_COPY.0.to_le_bytes().to_vec())]);
@@ -181,7 +177,7 @@ fn pressed(window: HWND) -> bool {
         match msg.message {
             // The other one for those who have the buttons swapped.
             WM_LBUTTONDOWN | WM_RBUTTONDOWN if msg.hwnd == window => return true,
-            WM_CLOSE | WM_TIMER if msg.hwnd == window => return false,
+            WM_TIMER if msg.hwnd == window => return false,
             _ => {}
         }
         // SAFETY: as above.

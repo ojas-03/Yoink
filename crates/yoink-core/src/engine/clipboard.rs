@@ -140,7 +140,7 @@ pub(super) struct Clip {
     /// Unguessable; what fetches name.
     pub(super) id: u64,
     /// The peer it came from; `None` when it was made here.
-    from: Option<DeviceId>,
+    pub(super) from: Option<DeviceId>,
     /// Payloads in the order the copying app placed them.
     formats: Vec<(ClipboardFormat, Vec<u8>)>,
     /// Copied files and folders.
@@ -148,6 +148,16 @@ pub(super) struct Clip {
 }
 
 impl Clip {
+    /// Nothing but files.
+    pub(super) fn of_files(id: u64, from: Option<DeviceId>, files: ClipFiles) -> Self {
+        Self {
+            id,
+            from,
+            formats: Vec::new(),
+            files: Some(files),
+        }
+    }
+
     /// `(wire format id, byte size)` pairs: what offers advertise and
     /// what may be logged.
     fn sizes(&self) -> Vec<(u8, u64)> {
@@ -1263,6 +1273,7 @@ impl Engine {
         let (files, bytes) = list.map_or((0, 0), |l| (l.files(), l.total_bytes()));
         tracing::info!(peer = %peer.short_hex(), files, bytes, failed = ?list.err(), "list of copied files");
         let Some(person) = self.incoming_for(peer, id) else {
+            self.on_dragged_files_listed(peer, id, result);
             return;
         };
         let files = result.ok().and_then(|l| self.incoming_files(peer, id, l));
