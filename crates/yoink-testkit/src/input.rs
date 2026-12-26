@@ -12,7 +12,7 @@ use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     GuestSprite, HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent,
     InputHeartbeat, InputInjector, MapPlacement, MouseButton, RoomMap, SessionEvent, SessionEvents,
-    TopologyOverlay,
+    StayOn, TopologyOverlay,
 };
 
 /// Locks `mutex`, recovering it if a holder panicked: the scripted
@@ -508,8 +508,8 @@ impl TopologyOverlay for FakeOverlay {
 pub struct FakeSessionEvents {
     /// What `remote_session()` reports.
     remote: Arc<AtomicBool>,
-    /// The last `keep_awake()`.
-    awake: Arc<AtomicBool>,
+    /// The last `stay_on()`.
+    on: Arc<Mutex<StayOn>>,
     /// Produces session events.
     tx: async_channel::Sender<SessionEvent>,
     /// The single queue every `events()` call clones.
@@ -522,7 +522,7 @@ impl FakeSessionEvents {
         let (tx, rx) = async_channel::unbounded();
         Self {
             remote: Arc::new(AtomicBool::new(remote)),
-            awake: Arc::default(),
+            on: Arc::default(),
             tx,
             rx,
         }
@@ -533,9 +533,9 @@ impl FakeSessionEvents {
         self.remote.store(remote, Ordering::SeqCst);
     }
 
-    /// Whether the PC may not go to sleep by itself right now.
-    pub fn is_kept_awake(&self) -> bool {
-        self.awake.load(Ordering::SeqCst)
+    /// What the PC may not turn off by itself right now.
+    pub fn stays_on(&self) -> StayOn {
+        *self.on.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Queues a session event, as a `WTS_SESSION_*` notification or
@@ -560,8 +560,8 @@ impl SessionEvents for FakeSessionEvents {
         self.rx.clone()
     }
 
-    fn keep_awake(&self, on: bool) {
-        self.awake.store(on, Ordering::SeqCst);
+    fn stay_on(&self, what: StayOn) {
+        *self.on.lock().unwrap_or_else(PoisonError::into_inner) = what;
     }
 }
 

@@ -30,7 +30,7 @@
 //! Session and power notifications (phase-3 P3-T8, §1.14) are
 //! [`sys_events`]: [`WinSessionEvents`] runs its own hidden window and
 //! pump, independent of whether capture is started. [`awake`] keeps the PC
-//! from going to sleep during a copy.
+//! from going to sleep while another one needs it.
 //!
 //! Pure, separately testable pieces: [`state`] (the shared atomics the
 //! callbacks read), [`ringbuf`] (the two SPSC rings by drop policy),
@@ -56,6 +56,7 @@ mod state;
 mod sys_events;
 mod watchdog;
 
+pub(crate) use awake::touch;
 pub use capture::{WinInputCapture, WinInputHeartbeat};
 pub use cursor::WinCursorPresenter;
 pub use devices::input_devices;

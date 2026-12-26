@@ -9,6 +9,7 @@ mod look;
 mod pane;
 mod places;
 mod reach;
+mod sight;
 mod stage;
 mod surface;
 #[cfg(test)]

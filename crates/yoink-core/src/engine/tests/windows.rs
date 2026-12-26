@@ -3,9 +3,9 @@
 
 use yoink_media::Picture;
 use yoink_platform::{
-    CaptureEvent, ClipboardFormat, Clock as _, CursorShape, InputEvent, InputInjector as _,
-    MouseButton, SessionEvent, ShownAccess, ShownId, ShownInput, ShownState, WindowCatalog as _,
-    WindowId,
+    CaptureEvent, ClipboardFormat, Clock as _, CursorShape, Hitch, InputEvent, InputInjector as _,
+    MouseButton, SessionEvent, ShownAccess, ShownId, ShownInput, ShownState, StayOn,
+    WindowCatalog as _, WindowId,
 };
 use yoink_testkit::windows::Shown;
 use yoink_testkit::{CursorCall, FakeWindows};
@@ -938,7 +938,7 @@ fn a_hotkey_sends_the_window_in_front() {
     hotkey(&a);
     wait_trouble(&a, WindowTrouble::NothingInFront);
     let window = open(&a, 1, "Letter");
-    a.input().windows.bring_to_front(window);
+    a.input().windows.bring_to_front(window, None);
     hotkey(&a);
     assert_eq!(wait_shown(&b, &look(0)).title, "Letter");
     hotkey(&a);
@@ -958,9 +958,9 @@ fn a_hotkey_sends_the_window_in_front() {
 fn the_hotkey_counts_where_the_cursor_is() {
     let (a, b) = input_room();
     let here = open(&a, 1, "Letter");
-    a.input().windows.bring_to_front(here);
+    a.input().windows.bring_to_front(here, None);
     let there = open(&b, 2, "Notes");
-    b.input().windows.bring_to_front(there);
+    b.input().windows.bring_to_front(there, None);
     start_session(&a, &b);
     hotkey(&a);
     assert_eq!(wait_shown(&a, &look(0)).title, "Notes");
@@ -982,7 +982,7 @@ fn the_hotkey_counts_where_the_cursor_is() {
 fn the_hotkey_remembers_the_other_pc() {
     let (a, b, c) = three_in_a_row();
     let window = open(&c, 1, "Letter");
-    c.input().windows.bring_to_front(window);
+    c.input().windows.bring_to_front(window, None);
     hotkey(&c);
     wait_shown(&b, &look(0));
     hotkey(&c);
@@ -1001,7 +1001,7 @@ fn the_hotkey_remembers_the_other_pc() {
 fn the_hotkey_says_why_nothing_happens() {
     let alone = Device::spawn_with_input("alone", vec![monitor("a1", 0, 0, 1920, 1080)]);
     let window = open(&alone, 1, "Letter");
-    alone.input().windows.bring_to_front(window);
+    alone.input().windows.bring_to_front(window, None);
     hotkey(&alone);
     wait_trouble(&alone, WindowTrouble::NoOtherPc);
     let a = Device::spawn_with_input("old-a", vec![monitor("a1", 0, 0, 1920, 1080)]);
@@ -1145,4 +1145,73 @@ fn a_broken_film_begins_anew_once() {
     let gone = play(&a, &b, window, |shown| shown.pictures > second.pictures + 5);
     let last = play(&a, &b, window, |shown| shown.pictures > gone.pictures + 10);
     assert_eq!(last.films, gone.films);
+}
+
+/// Nobody may be touching a PC whose window is used on another one, but asleep or
+/// with its screen off it would draw nothing. While it is locked it may do both.
+#[test]
+fn it_stays_on_for_its_windows() {
+    let (a, b, _, _) = in_use(false);
+    let wait_on = |what: StayOn| {
+        let on = || a.input().session_events.stays_on();
+        wait_for(|| (on() == what).then_some(()));
+    };
+    wait_on(StayOn::WithScreen);
+    assert_eq!(b.input().session_events.stays_on(), StayOn::Nothing);
+    a.input().session_events.push_event(SessionEvent::Locked);
+    wait_on(StayOn::Nothing);
+    a.input().session_events.push_event(SessionEvent::Unlocked);
+    wait_on(StayOn::WithScreen);
+    a.send(Command::EndWindow(only(&a).id));
+    wait_on(StayOn::Nothing);
+}
+
+/// The picture has all of a window, but the mouse does not get beyond the screen.
+/// A click there brings the window in, and lands where it was made.
+#[test]
+fn a_window_half_beyond_its_screen_can_be_used() {
+    let (a, b, _, id) = in_use(false);
+    let windows = &a.input().windows;
+    let out = PxPoint {
+        x: FakeWindows::SCREEN.x - 100,
+        y: 300,
+    };
+    windows.move_to(out);
+    let clicked_at = |corner: PxPoint, (x, y): (i32, i32)| {
+        let last = button(false, corner.x + x, corner.y + y);
+        wait_for(|| (done(&a).last() == Some(&last)).then_some(()));
+    };
+    act(&b, id, click(50, 20));
+    clicked_at(out, (50, 20));
+    // Keys do not care where it is.
+    act(&b, id, [key(true), key(false)]);
+    wait_for(|| (done(&a).last() == Some(&key(false))).then_some(()));
+    act(&b, id, click(200, 20));
+    clicked_at(FakeWindows::AT, (200, 20));
+}
+
+/// What is not in the picture is said in its bar.
+#[test]
+fn a_hitch_is_said() {
+    let (a, b, _, _) = in_use(false);
+    let wait_access = |access: ShownAccess| {
+        let now = || b.input().stage.open_ones()[0].access;
+        wait_for(|| (now() == access).then_some(()));
+    };
+    for (hitch, access) in [
+        (Some(Hitch::Dialog), ShownAccess::Dialog),
+        (Some(Hitch::Covered), ShownAccess::Covered),
+        (None, ShownAccess::Free),
+    ] {
+        a.input().windows.set_hitch(hitch);
+        wait_access(access);
+    }
+    // Whoever only watches has to know that it stands still, but not more.
+    a.send(Command::SetAllowControl(false));
+    wait_access(ShownAccess::WatchOnly);
+    a.input().windows.set_hitch(Some(Hitch::Dialog));
+    let_it_settle();
+    wait_access(ShownAccess::WatchOnly);
+    a.input().windows.set_hitch(Some(Hitch::Covered));
+    wait_access(ShownAccess::Covered);
 }

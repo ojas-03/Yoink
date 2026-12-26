@@ -8,7 +8,7 @@ use std::time::Instant;
 use yoink_layout::PxPoint;
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
-    CursorShape, FilmLook, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput,
+    CursorShape, FilmLook, Hitch, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput,
     ShownState, ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo,
     WindowStage, WindowView,
 };
@@ -36,6 +36,9 @@ struct Desk {
     raised: u32,
     /// From now on none comes to the front.
     stuck: bool,
+    /// The upper left corner of all of them, if not [`FakeWindows::AT`].
+    corner: Option<PxPoint>,
+    hitch: Option<Hitch>,
     cursor: Option<CursorShape>,
     /// This PC can make films, whose parts are as large as this.
     films: Option<usize>,
@@ -105,6 +108,16 @@ impl FakeWindows {
         self.change(|desk| (desk.front, desk.stuck) = (None, stuck));
     }
 
+    /// From now on they lie here. The mouse only gets to [`FakeWindows::SCREEN`].
+    pub fn move_to(&self, corner: PxPoint) {
+        self.change(|desk| desk.corner = Some(corner));
+    }
+
+    /// Something is not in their pictures from now on.
+    pub fn set_hitch(&self, hitch: Option<Hitch>) {
+        self.change(|desk| desk.hitch = hitch);
+    }
+
     /// How often a window was brought to the front.
     pub fn raised(&self) -> u32 {
         lock(&self.0.0).raised
@@ -160,31 +173,39 @@ impl WindowCatalog for FakeWindows {
         }))
     }
 
-    /// Every window lies at [`FakeWindows::AT`].
     fn frame(&self, id: WindowId) -> Option<WindowFrame> {
         let desk = lock(&self.0.0);
         let window = desk.open.get(&id).filter(|window| !window.minimized)?;
         Some(WindowFrame {
-            corner: Self::AT,
+            corner: desk.corner.unwrap_or(Self::AT),
             width: window.picture.width() as i32,
             height: window.picture.height() as i32,
         })
     }
 
-    fn mouse_reaches(&self, id: WindowId, _at: PxPoint) -> bool {
-        self.keys_reach(id)
+    fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool {
+        let PxPoint { x, y } = Self::SCREEN;
+        (0..x).contains(&at.x) && (0..y).contains(&at.y) && self.keys_reach(id)
     }
 
     fn keys_reach(&self, id: WindowId) -> bool {
         lock(&self.0.0).front == Some(id)
     }
 
-    fn bring_to_front(&self, id: WindowId) {
+    fn hitch(&self, _id: WindowId) -> Option<Hitch> {
+        lock(&self.0.0).hitch
+    }
+
+    fn bring_to_front(&self, id: WindowId, click: Option<PxPoint>) {
         self.minimize(id, false);
         self.change(|desk| {
             desk.raised += 1;
-            if !desk.stuck {
-                desk.front = Some(id);
+            if desk.stuck {
+                return;
+            }
+            desk.front = Some(id);
+            if click.is_some_and(|at| at.x >= Self::SCREEN.x || at.y >= Self::SCREEN.y) {
+                desk.corner = None;
             }
         });
     }
@@ -197,6 +218,8 @@ impl WindowCatalog for FakeWindows {
 impl FakeWindows {
     /// Where the upper left corner of every window is on the screen.
     pub const AT: PxPoint = PxPoint { x: 400, y: 300 };
+    /// How large their screen is.
+    pub const SCREEN: PxPoint = PxPoint { x: 1_920, y: 1_080 };
 }
 
 struct FakeView {

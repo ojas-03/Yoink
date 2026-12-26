@@ -850,6 +850,7 @@ fn shown_access(access: WindowAccess) -> ShownAccess {
         WindowAccess::WatchOnly => ShownAccess::WatchOnly,
         WindowAccess::Covered => ShownAccess::Covered,
         WindowAccess::Locked => ShownAccess::Locked,
+        WindowAccess::Dialog => ShownAccess::Dialog,
     }
 }
 

@@ -655,9 +655,21 @@ pub trait SessionEvents: Send {
     /// use a single consumer.
     fn events(&self) -> async_channel::Receiver<SessionEvent>;
 
-    /// Keeps the PC from going to sleep by itself while `on`: files are on
-    /// their way, and nobody may be touching it.
-    fn keep_awake(&self, on: bool);
+    /// What this PC may not turn off by itself from now on.
+    fn stay_on(&self, what: StayOn);
+}
+
+/// What a PC may not turn off by itself, though nobody may be touching it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum StayOn {
+    /// All of it may be turned off.
+    #[default]
+    Nothing,
+    /// It does not go to sleep: files are on their way.
+    Awake,
+    /// Its screen stays on too: another PC shows a window of it, and Windows
+    /// draws nothing while the screen is off.
+    WithScreen,
 }
 
 /// A monitor in the box around all of its PC's monitors, whose width and

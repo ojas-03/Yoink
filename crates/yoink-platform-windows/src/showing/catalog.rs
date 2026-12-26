@@ -11,10 +11,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 use yoink_layout::PxPoint;
 use yoink_platform::{
-    CursorShape, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowView,
+    CursorShape, Hitch, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowView,
 };
 
-use super::{is_minimized, reach, title};
+use super::{is_minimized, reach, sight, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
 const SHELL: [&str; 6] = [
@@ -66,8 +66,12 @@ impl WindowCatalog for WinWindowCatalog {
         reach::keys_reach(HWND(id.0 as _))
     }
 
-    fn bring_to_front(&self, id: WindowId) {
-        reach::bring_to_front(HWND(id.0 as _));
+    fn hitch(&self, id: WindowId) -> Option<Hitch> {
+        sight::hitch(HWND(id.0 as _))
+    }
+
+    fn bring_to_front(&self, id: WindowId, click: Option<PxPoint>) {
+        reach::bring_to_front(HWND(id.0 as _), click);
     }
 
     fn cursor(&self) -> Option<CursorShape> {

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use yoink_net::{TransferReceiver, TransferSender};
 use yoink_platform::{
-    ClipboardFiles, FindFilesError, FoundFiles, VirtualFile, VirtualFiles, VirtualRead,
+    ClipboardFiles, FindFilesError, FoundFiles, StayOn, VirtualFile, VirtualFiles, VirtualRead,
     VirtualReadError, date_of, find_files, mark_zone,
 };
 use yoink_proto::{
@@ -371,8 +371,8 @@ pub(super) struct FileShare {
     fetched: Vec<(PathBuf, Weak<Clip>)>,
     /// The number of the last one.
     last_fetched: u64,
-    /// The PC may not go to sleep by itself right now.
-    awake: bool,
+    /// What the PC may not turn off by itself right now.
+    on: StayOn,
 }
 
 impl FileShare {
@@ -869,12 +869,18 @@ impl Engine {
             r.is_to_be_read() || r.ended.is_none_or(|at| now - at < SHOWN_AFTER_MS)
         });
         let moving = |t: &TransferInfo| t.state == TransferState::Running && t.bytes_per_sec > 0;
-        let awake = transfers.iter().any(moving);
-        if self.files.awake != awake
+        let on = if self.needs_screen() {
+            StayOn::WithScreen
+        } else if transfers.iter().any(moving) {
+            StayOn::Awake
+        } else {
+            StayOn::Nothing
+        };
+        if self.files.on != on
             && let Some(input) = &self.input
         {
-            self.files.awake = awake;
-            input.session_events.keep_awake(awake);
+            self.files.on = on;
+            input.session_events.stay_on(on);
         }
         if self.view.transfers != transfers {
             self.view.transfers = transfers;

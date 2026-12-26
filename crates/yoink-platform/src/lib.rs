@@ -38,7 +38,7 @@ pub use input::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     GuestSprite, HeldKey, HeldState, Hotkey, InputCapture, InputDevices, InputError, InputEvent,
     InputHeartbeat, InputInjector, MapPlacement, MapRect, MapScreen, MapVisitor, MouseButton,
-    RoomMap, SessionEvent, SessionEvents, TopologyOverlay, guest_color,
+    RoomMap, SessionEvent, SessionEvents, StayOn, TopologyOverlay, guest_color,
 };
 pub use persistence::{
     AppPaths, MAX_QUARANTINE_SUFFIX, PersistenceError, atomic_write, quarantine_corrupt_file,
@@ -49,7 +49,7 @@ pub use time::{Clock, SystemClock};
 pub use user_rights::{OwnRights, UserRights};
 pub use virtual_files::{VirtualFile, VirtualFiles, VirtualRead, VirtualReadError};
 pub use windows::{
-    CursorShape, FilmLook, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput,
+    CursorShape, FilmLook, Hitch, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput,
     ShownState, ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo,
     WindowStage, WindowView,
 };

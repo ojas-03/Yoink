@@ -52,6 +52,7 @@ use windows::core::{Error, GUID, Interface, Result};
 use yoink_media::{FilmPart, Picture};
 
 use super::card::Card;
+use crate::input::touch;
 
 /// Of 100. Scrolling text takes 5 KB a picture, a film 7 to 25 KB.
 const QUALITY: u32 = 80;
@@ -67,6 +68,9 @@ const RING: usize = 3;
 const PATIENCE: Duration = Duration::from_secs(1);
 /// How often it is asked whether it is done.
 const LOOK: Duration = Duration::from_micros(200);
+/// Whoever watches a film does not touch the PC, and its screen may not turn off
+/// meanwhile. This often is enough.
+const STAY_ON: Duration = Duration::from_secs(20);
 /// An encoder that nobody uses is let go after this time.
 const UNUSED: Duration = Duration::from_secs(30);
 
@@ -599,6 +603,8 @@ pub struct Player {
     /// The picture, with an even size.
     picture: ID3D11Texture2D,
     count: i64,
+    /// When the PC was told last that somebody is watching.
+    touched: Option<Instant>,
     _manager: IMFDXGIDeviceManager,
 }
 
@@ -634,6 +640,7 @@ impl Player {
             convert: None,
             picture,
             count: 0,
+            touched: None,
             _manager: manager,
         })
     }
@@ -676,6 +683,10 @@ impl Player {
                     self.convert = None;
                 }
                 Err(error) if error.code() == MF_E_TRANSFORM_NEED_MORE_INPUT && shown => {
+                    if self.touched.is_none_or(|at| at.elapsed() > STAY_ON) {
+                        self.touched = Some(Instant::now());
+                        touch();
+                    }
                     return Ok(&self.picture);
                 }
                 // Also when it keeps the picture back.
