@@ -40,6 +40,8 @@ const LEAVE_MS: u64 = 400;
 /// A release of the button may have come before Yoink's press, and only be
 /// heard of after it, when the two are this close.
 const CLOSE_MS: u64 = 100;
+/// How long the answer counts that nothing is being dragged.
+const STAY_MS: u64 = 50;
 /// How long the tag of a cursor says why it carries nothing.
 const HINT_MS: u64 = 2_500;
 /// How long another PC may take to say what was dragged there.
@@ -116,8 +118,13 @@ struct DragOffer {
 /// The engine's book-keeping on what cursors carry.
 #[derive(Default)]
 pub(super) struct DragShare {
-    /// The first button our user holds, and the PC it was pressed on.
-    pressed: Option<(MouseButton, DeviceId)>,
+    /// The buttons our user holds, last pressed last, and the PC each was
+    /// pressed on. One whose release was missed stays until it is pressed
+    /// again.
+    pressed: Vec<(MouseButton, DeviceId)>,
+    /// Something is held here that cannot leave, and until when that is not
+    /// looked at again.
+    stays: Option<u64>,
     /// A crossing that waits for what is dragged on the PC being left, and
     /// until when.
     leaving: Option<(Crossing, u64)>,
@@ -191,10 +198,16 @@ impl Engine {
         }
         let here = self.pointer_on();
         // It was pressed on another PC, so nothing is dragged with it here.
-        if self.drag.pressed.is_none_or(|(_, on)| Some(on) != here) {
+        let pressed = self.drag.pressed.last();
+        if pressed.is_none_or(|(_, on)| Some(*on) != here) {
             return true;
         }
-        let until = self.clock.now_ms() + LEAVE_MS;
+        let now = self.clock.now_ms();
+        if self.drag.stays.is_some_and(|until| now < until) {
+            self.edge.reset();
+            return false;
+        }
+        let until = now + LEAVE_MS;
         if let ControlPhase::Remote {
             target, session, ..
         } = self.control_phase()
@@ -224,7 +237,10 @@ impl Engine {
     /// The button is held for something that cannot leave this PC: the cursor
     /// stays too, and may be pushed against the edge again.
     fn stay(&mut self) {
-        tracing::info!("cursor stays: a button is held and nothing is dragged with it");
+        let until = self.clock.now_ms() + STAY_MS;
+        if self.drag.stays.replace(until).is_none() {
+            tracing::info!("cursor stays: a button is held and nothing is dragged with it");
+        }
         self.edge.reset();
     }
 
@@ -283,7 +299,7 @@ impl Engine {
         match taker {
             Taker::Own => {
                 // Let go of in the meantime, the files just stay.
-                if let Some((button, _)) = self.drag.pressed {
+                if let Some((button, _)) = self.drag.pressed.last().copied() {
                     let copy = clip.as_ref().map(|clip| clip.id);
                     self.drag.load = Some(Load {
                         what: copy.map_or(Carried::Other, unknown_files),
@@ -421,17 +437,16 @@ impl Engine {
 
     /// Our own user pressed or released a button, on whichever PC.
     pub(super) fn on_own_button(&mut self, button: MouseButton, down: bool) {
+        self.drag.stays = None;
+        self.drag.pressed.retain(|(held, _)| *held != button);
         if down {
             let on = self.pointer_on();
-            let pressed = &mut self.drag.pressed;
-            *pressed = pressed.or(on.map(|on| (button, on)));
+            self.drag.pressed.extend(on.map(|on| (button, on)));
             return;
         }
-        if self.drag.pressed.is_some_and(|(held, _)| held == button) {
-            self.drag.pressed = None;
-        }
         let load = self.drag.load.take_if(|load| load.button == button);
-        if load.is_none_or(|load| load.place != Place::Here) {
+        let files = |load: &Load| matches!(load.what, Carried::Files { .. });
+        if load.is_none_or(|load| load.place != Place::Here || !files(&load)) {
             // On another PC the release goes there as every one does.
             return;
         }
@@ -486,7 +501,7 @@ impl Engine {
         self.drag.guest = None;
         self.drag.leaving = None;
         self.drag.taking = None;
-        self.drag.pressed = None;
+        self.drag.pressed.clear();
     }
 }
 
@@ -653,7 +668,7 @@ impl Engine {
             return;
         }
         let allowed = self.shares_files_with(peer);
-        if let Some((button, _)) = self.drag.pressed {
+        if let Some((button, _)) = self.drag.pressed.last().copied() {
             let what = match what {
                 Carried::Files { copy, .. } if allowed => {
                     self.ask_for_files(peer, copy);

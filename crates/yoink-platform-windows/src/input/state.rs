@@ -22,6 +22,7 @@ use yoink_platform::{CaptureEvent, CaptureMode, Hotkey};
 use super::blend::{HookMove, RawReport};
 use super::hotkey;
 use super::ringbuf::Ring;
+use super::watchdog::swallow_permitted;
 
 /// `dwExtraInfo` marker on every event this process injects (probes
 /// excepted): the callbacks drop events carrying it — but only when the
@@ -211,10 +212,11 @@ impl SharedState {
     }
 
     /// Whether this press or release of Escape is for Yoink alone: a release
-    /// follows its press.
-    pub fn keeps_escape(&self, down: bool) -> bool {
+    /// follows its press. No press is while the engine hangs (I1).
+    pub fn keeps_escape(&self, down: bool, now_ms: u64) -> bool {
         if down {
-            let keep = self.escape.load(Ordering::SeqCst);
+            let alive = swallow_permitted(self.heartbeat_ms(), now_ms, WATCHDOG_MS);
+            let keep = alive && self.escape.load(Ordering::SeqCst);
             self.escape_down.store(keep, Ordering::SeqCst);
             keep
         } else {
@@ -581,13 +583,29 @@ mod tests {
     #[test]
     fn a_release_of_escape_follows_its_press() {
         let state = SharedState::new();
-        assert!(!state.keeps_escape(true) && !state.keeps_escape(false));
+        state.beat(1_000);
+        let keeps = |down| state.keeps_escape(down, 1_100);
+        assert!(!keeps(true) && !keeps(false));
         state.keep_escape(true);
-        assert!(state.keeps_escape(true));
+        assert!(keeps(true));
         // The press has ended the drag, and with it the need for it.
         state.keep_escape(false);
-        assert!(state.keeps_escape(false));
-        assert!(!state.keeps_escape(true) && !state.keeps_escape(false));
+        assert!(keeps(false));
+        assert!(!keeps(true) && !keeps(false));
+    }
+
+    /// I1: an engine that hangs cannot keep a key from the user.
+    #[test]
+    fn escape_comes_back_when_the_engine_hangs() {
+        let state = SharedState::new();
+        state.beat(1_000);
+        state.keep_escape(true);
+        let late = 1_000 + WATCHDOG_MS;
+        assert!(state.keeps_escape(true, late - 1));
+        // The release of a press that nobody saw is not for others either.
+        assert!(state.keeps_escape(false, late + 5_000));
+        assert!(!state.keeps_escape(true, late + 5_000));
+        assert!(!state.keeps_escape(false, late + 5_000));
     }
 
     #[test]

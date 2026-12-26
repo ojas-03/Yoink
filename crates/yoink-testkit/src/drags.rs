@@ -2,6 +2,7 @@
 //! carried on.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use yoink_layout::PxPoint;
@@ -22,6 +23,7 @@ pub struct CarriedHere {
 struct State {
     dragged: Option<Vec<PathBuf>>,
     stuck: bool,
+    asks: Arc<AtomicU32>,
     taken: Vec<PxPoint>,
     carried: Option<CarriedHere>,
     cancels: u32,
@@ -74,6 +76,11 @@ impl FakeDrags {
         let _ = self.tx.try_send(DragEvent::Taken(files));
     }
 
+    /// How often it was asked whether something is dragged.
+    pub fn asks(&self) -> u32 {
+        self.state().asks.load(Ordering::SeqCst)
+    }
+
     /// Where drags were taken, in order.
     pub fn taken(&self) -> Vec<PxPoint> {
         self.state().taken.clone()
@@ -93,6 +100,7 @@ impl FakeDrags {
 impl FileDrags for FakeDrags {
     fn dragging(&self) -> bool {
         let state = self.state();
+        state.asks.fetch_add(1, Ordering::SeqCst);
         state.dragged.is_some() || state.carried.is_some()
     }
 
