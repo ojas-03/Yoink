@@ -1,0 +1,244 @@
+//! [`WindowCatalog`] for Windows.
+
+use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId,
+    InternalGetWindowText, IsIconic, IsWindowVisible, WINDOW_EX_STYLE, WS_EX_APPWINDOW,
+    WS_EX_TOOLWINDOW,
+};
+use windows::core::BOOL;
+use yoink_platform::{WindowCatalog, WindowId, WindowInfo};
+
+/// Windows that are the desktop, the taskbar and the menus around it.
+const SHELL: [&str; 6] = [
+    "Progman",
+    "WorkerW",
+    "Shell_TrayWnd",
+    "Shell_SecondaryTrayWnd",
+    "Windows.UI.Core.CoreWindow",
+    "XamlExplorerHostIslandWindow",
+];
+/// Longer titles are cut.
+const TITLE_MAX: usize = 512;
+
+/// The Win32 [`WindowCatalog`].
+#[derive(Debug, Default)]
+pub struct WinWindowCatalog;
+
+impl WindowCatalog for WinWindowCatalog {
+    fn list(&self) -> Vec<WindowInfo> {
+        let mut all: Vec<HWND> = Vec::new();
+        // SAFETY: `collect` only uses the pointer as the list it is, and only
+        // until this returns.
+        let done = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut all as isize)) };
+        if let Err(error) = done {
+            tracing::warn!(%error, "the open windows cannot be listed");
+        }
+        all.into_iter().filter_map(about).collect()
+    }
+
+    fn in_front(&self) -> Option<WindowInfo> {
+        // SAFETY: plain queries; without a window in front both return none.
+        about(unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) })
+    }
+}
+
+/// Adds a window to the list, from the front to the back.
+unsafe extern "system" fn collect(hwnd: HWND, all: LPARAM) -> BOOL {
+    // SAFETY: the list that `list` passes along, which waits for us.
+    unsafe { (*(all.0 as *mut Vec<HWND>)).push(hwnd) };
+    TRUE
+}
+
+/// What decides whether a window can be shown.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Traits {
+    visible: bool,
+    titled: bool,
+    /// On another virtual desktop, or an app that Windows holds ready.
+    cloaked: bool,
+    /// A palette, without an entry in the taskbar.
+    tool: bool,
+    /// A dialog of another window, also without one.
+    dialog: bool,
+    shell: bool,
+    ours: bool,
+    /// Its program does not want it in pictures.
+    private: bool,
+}
+
+impl Traits {
+    fn can_be_shown(self) -> bool {
+        let hidden = self.cloaked || self.tool || self.dialog || self.private;
+        self.visible && self.titled && !(hidden || self.shell || self.ours)
+    }
+}
+
+fn about(hwnd: HWND) -> Option<WindowInfo> {
+    if hwnd.is_invalid() || !traits(hwnd).can_be_shown() {
+        return None;
+    }
+    Some(WindowInfo {
+        id: WindowId(hwnd.0 as u64),
+        title: title(hwnd),
+        // SAFETY: a plain query about a window that may be gone.
+        minimized: unsafe { IsIconic(hwnd) }.as_bool(),
+    })
+}
+
+/// Does not wait for the program: it may hang.
+fn title(hwnd: HWND) -> String {
+    let mut text = [0u16; TITLE_MAX];
+    // SAFETY: a live buffer that knows its length.
+    let len = unsafe { InternalGetWindowText(hwnd, &mut text) };
+    String::from_utf16_lossy(&text[..len.max(0) as usize])
+}
+
+fn traits(hwnd: HWND) -> Traits {
+    let (mut pid, mut cloaked, mut kept) = (0u32, 0u32, 0u32);
+    let mut class = [0u16; 64];
+    // SAFETY: plain queries into live variables, about a window that may be
+    // gone: then they change nothing.
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let size = size_of_val(&cloaked) as u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size);
+        let _ = GetWindowDisplayAffinity(hwnd, &mut kept);
+        let len = GetClassNameW(hwnd, &mut class).max(0) as usize;
+        let class = String::from_utf16_lossy(&class[..len]);
+        let style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|owner| !owner.is_invalid());
+        let in_taskbar = style.contains(WS_EX_APPWINDOW);
+        Traits {
+            visible: IsWindowVisible(hwnd).as_bool(),
+            titled: !title(hwnd).trim().is_empty(),
+            cloaked: cloaked != 0,
+            tool: style.contains(WS_EX_TOOLWINDOW) && !in_taskbar,
+            dialog: owned && !in_taskbar,
+            shell: SHELL.contains(&class.as_str()),
+            ours: pid == GetCurrentProcessId(),
+            private: kept != 0,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    };
+    use windows::core::w;
+
+    use super::*;
+
+    const NORMAL: Traits = Traits {
+        visible: true,
+        titled: true,
+        cloaked: false,
+        tool: false,
+        dialog: false,
+        shell: false,
+        ours: false,
+        private: false,
+    };
+
+    #[test]
+    fn only_real_windows_are_listed() {
+        assert!(NORMAL.can_be_shown());
+        let others = [
+            Traits {
+                visible: false,
+                ..NORMAL
+            },
+            Traits {
+                titled: false,
+                ..NORMAL
+            },
+            Traits {
+                cloaked: true,
+                ..NORMAL
+            },
+            Traits {
+                tool: true,
+                ..NORMAL
+            },
+            Traits {
+                dialog: true,
+                ..NORMAL
+            },
+            Traits {
+                shell: true,
+                ..NORMAL
+            },
+            Traits {
+                ours: true,
+                ..NORMAL
+            },
+            Traits {
+                private: true,
+                ..NORMAL
+            },
+        ];
+        for other in others {
+            assert!(!other.can_be_shown(), "{other:?}");
+        }
+    }
+
+    /// What Windows says about real windows. They show for a moment.
+    #[test]
+    #[ignore = "opens windows"]
+    fn real_windows_are_told_apart() {
+        let open = |style: WINDOW_EX_STYLE, owner| {
+            let (class, title) = (w!("STATIC"), w!("Told apart"));
+            let look = WS_OVERLAPPEDWINDOW | WS_VISIBLE;
+            // SAFETY: a window of this thread and of a class of Windows.
+            unsafe {
+                CreateWindowExW(
+                    style, class, title, look, 0, 0, 300, 200, owner, None, None, None,
+                )
+            }
+            .unwrap()
+        };
+        let ours = Traits {
+            ours: true,
+            ..NORMAL
+        };
+        let main = open(WINDOW_EX_STYLE(0), None);
+        assert_eq!(traits(main), ours);
+        let dialog = open(WINDOW_EX_STYLE(0), Some(main));
+        assert_eq!(
+            traits(dialog),
+            Traits {
+                dialog: true,
+                ..ours
+            }
+        );
+        let palette = open(WS_EX_TOOLWINDOW, None);
+        assert_eq!(traits(palette), Traits { tool: true, ..ours });
+        // SAFETY: windows of this thread.
+        unsafe {
+            SetWindowDisplayAffinity(main, WDA_EXCLUDEFROMCAPTURE).unwrap();
+            assert_eq!(
+                traits(main),
+                Traits {
+                    private: true,
+                    ..ours
+                }
+            );
+            for hwnd in [palette, dialog, main] {
+                DestroyWindow(hwnd).unwrap();
+            }
+        }
+        assert!(!traits(main).visible);
+        // The windows of others: at least they do not hang or crash it.
+        let catalog = WinWindowCatalog;
+        assert!(catalog.list().iter().all(|w| !w.title.trim().is_empty()));
+        let _ = catalog.in_front();
+    }
+}

@@ -18,6 +18,7 @@ pub mod secret_store;
 pub mod time;
 pub mod user_rights;
 pub mod virtual_files;
+pub mod windows;
 
 pub use clipboard::{
     Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFiles, ClipboardFormat,
@@ -47,6 +48,7 @@ pub use secret_store::{SecretStore, SecretStoreError};
 pub use time::{Clock, SystemClock};
 pub use user_rights::{OwnRights, UserRights};
 pub use virtual_files::{VirtualFile, VirtualFiles, VirtualRead, VirtualReadError};
+pub use windows::{WindowCatalog, WindowId, WindowInfo};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-platform";
