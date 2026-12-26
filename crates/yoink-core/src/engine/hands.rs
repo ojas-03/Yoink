@@ -57,6 +57,8 @@ pub(super) struct Hands {
     visits: u32,
     /// The window that could not be reached, and until when that is said.
     covered: Option<(u64, u64)>,
+    /// The screen of this PC is locked: nothing gets to a window.
+    pub(super) locked: bool,
     /// Until when this PC's own user counts as busy here.
     own_until_ms: u64,
     /// A look at it all is on its way.
@@ -321,6 +323,9 @@ impl Engine {
         let allowed = perms.is_none_or(|perms| perms.allow_control);
         if !self.settings.allow_control || !allowed || self.settings.sharing_paused {
             return WindowAccess::WatchOnly;
+        }
+        if self.hands.locked {
+            return WindowAccess::Locked;
         }
         let now = self.clock.now_ms();
         let recent = |at: u64| now.saturating_sub(at) < HANDOFF_IDLE_MS;

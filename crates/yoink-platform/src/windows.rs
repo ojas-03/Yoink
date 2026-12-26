@@ -159,6 +159,8 @@ pub enum ShownAccess {
     WatchOnly,
     /// Something else lies on that part of it there.
     Covered,
+    /// The screen of its PC is locked. The picture stands still.
+    Locked,
 }
 
 /// How a cursor looks: one of Windows' own.

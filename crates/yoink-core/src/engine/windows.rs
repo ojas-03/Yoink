@@ -37,6 +37,8 @@ const RESUME_MS: u64 = 30_000;
 /// The PC that shows it waits longer, because the two may notice the loss at
 /// different times.
 const PATIENT_MS: u64 = 45_000;
+/// Once that PC is back, its window comes back within this time or not at all.
+const BACK_MS: u64 = 5_000;
 /// Windows that were sent back while their PC was away. It does not know yet.
 const SENT_BACK: usize = 16;
 /// How long the other PCs may take to learn that Yoink quits.
@@ -580,6 +582,10 @@ impl Engine {
             let conn = conn.filter(|conn| conn.close_reason().is_none());
             // Before both have introduced themselves there are no capabilities.
             let conn = conn.filter(|_| caps != Capabilities::default());
+            if conn.is_some() && !ours {
+                // It is back, and would have opened a new channel at once.
+                *until = (*until).min(now + BACK_MS);
+            }
             let why = if conn.is_some() && !caps.contains(Capabilities::WINDOWS) {
                 WindowTrouble::OldVersion
             } else if now >= *until {
@@ -843,6 +849,7 @@ fn shown_access(access: WindowAccess) -> ShownAccess {
         WindowAccess::InUse => ShownAccess::InUse,
         WindowAccess::WatchOnly => ShownAccess::WatchOnly,
         WindowAccess::Covered => ShownAccess::Covered,
+        WindowAccess::Locked => ShownAccess::Locked,
     }
 }
 
