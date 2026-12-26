@@ -11,6 +11,7 @@ mod files;
 mod input;
 mod single_instance;
 mod tray;
+mod user_rights;
 mod window;
 
 pub use clipboard::WinClipboard;
@@ -22,6 +23,7 @@ pub use input::{
 };
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
 pub use tray::{TrayError, TrayEvent, TrayIcon};
+pub use user_rights::WinUserRights;
 pub use window::{WindowError, WindowPlace, fit_own_window, hide_own_window, show_own_window};
 
 /// The name of this crate, for smoke tests and diagnostics.

@@ -3,13 +3,13 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicU32, AtomicUsize};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use yoink_net::identity::DeviceIdentity;
 use yoink_net::{AcceptedChannel, Alpn, PeerConnection, PinSet, TransportEndpoint, TransportError};
-use yoink_platform::{FoundFile, FoundFiles, file_time};
+use yoink_platform::{FoundFile, FoundFiles, OwnRights, UserRights, file_time};
 use yoink_proto::{
     Capabilities, FILE_BLOCK_BYTES, FileTrouble, Hello, ProtocolVersion, TransferMessage,
     WireDeviceInfo,
@@ -137,6 +137,10 @@ struct Link {
 
 impl Link {
     async fn new(files: Vec<FoundFile>) -> Self {
+        Self::with_rights(files, Arc::new(OwnRights)).await
+    }
+
+    async fn with_rights(files: Vec<FoundFile>, rights: Arc<dyn UserRights>) -> Self {
         let (a, b) = (Pc::new(), Pc::new());
         a.pins.insert(b.hello.device.cert_fp);
         b.pins.insert(a.hello.device.cert_fp);
@@ -151,7 +155,7 @@ impl Link {
             hello: b.hello.clone(),
             current: Arc::new(Mutex::new(here)),
             gives_up: false,
-            files: Arc::new(OfferedFiles::new(found)),
+            files: Arc::new(OfferedFiles::new(found, rights)),
             sending: Log::default(),
             ends: (a, b),
         };
@@ -709,6 +713,29 @@ async fn a_paste_that_was_given_up_can_go_on() {
     assert_eq!(end_of(&link.sending(5)).await, TransferEnd::EndedThere);
 }
 
+/// Another program named the files, so each is opened with the rights of the
+/// user, never with those that Yoink itself may have.
+#[tokio::test(flavor = "multi_thread")]
+async fn files_are_opened_with_the_users_rights_or_not_at_all() {
+    /// The user's rights can be had twice.
+    struct Few(AtomicUsize);
+    impl UserRights for Few {
+        fn run(&self, work: &mut dyn FnMut()) {
+            if self.0.fetch_add(1, Ordering::SeqCst) < 2 {
+                work();
+            }
+        }
+    }
+    let dir = Folder::new();
+    let found = ["a", "b", "c"].map(|name| dir.file(name, name.as_bytes()));
+    let rights = Arc::new(Few(AtomicUsize::new(0)));
+    let link = Link::with_rights(found.to_vec(), rights).await;
+    let (files, _) = link.files(COPY).await.unwrap();
+    let all = paste(move || read_every_file(&files)).await;
+    let unreadable = Err(FileReadError::File(FileTrouble::Unreadable));
+    assert_eq!(all, [Ok(b"a".to_vec()), Ok(b"b".to_vec()), unreadable]);
+}
+
 #[test]
 fn names_no_pc_would_take_are_left_out() {
     let dir = Folder::new();
@@ -719,12 +746,13 @@ fn names_no_pc_would_take_are_left_out() {
             ..dir.file(&format!("bad{n}"), b"")
         });
     }
-    let files = OfferedFiles::new(FoundFiles {
+    let found = FoundFiles {
         files: found,
         links: 1,
         unreadable: 2,
         unnamed: 3,
-    });
+    };
+    let files = OfferedFiles::new(found, Arc::new(OwnRights));
     let paths = files.manifest().entries().iter().map(|e| e.path.as_str());
     assert_eq!(paths.collect::<Vec<_>>(), ["d", "d/a", "b"]);
     assert_eq!(files.manifest().left_out(), 4 + 6);

@@ -14,6 +14,7 @@ pub mod input;
 pub mod persistence;
 pub mod secret_store;
 pub mod time;
+pub mod user_rights;
 pub mod virtual_files;
 
 pub use clipboard::{
@@ -40,6 +41,7 @@ pub use persistence::{
 };
 pub use secret_store::{SecretStore, SecretStoreError};
 pub use time::{Clock, SystemClock};
+pub use user_rights::{OwnRights, UserRights};
 pub use virtual_files::{VirtualFile, VirtualFiles, VirtualRead, VirtualReadError};
 
 /// The name of this crate, for smoke tests and diagnostics.

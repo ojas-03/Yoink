@@ -8,7 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use yoink_platform::{ImageFile, MAX_IMAGE_FILES, is_image_name};
+use yoink_platform::{ImageFile, MAX_IMAGE_FILES, UserRights, is_image_name};
 
 /// Largest file that is also offered as a picture.
 const PICTURE_BYTES: u64 = 32 * 1024 * 1024;
@@ -31,14 +31,15 @@ pub fn all_images(paths: &[PathBuf]) -> bool {
 }
 
 /// The contents of `path` if it is a picture of a size worth showing as
-/// one.
-pub fn read_picture(path: &Path) -> Option<Vec<u8>> {
+/// one. Another program may have named it, so it is read with `rights`.
+pub fn read_picture(rights: &dyn UserRights, path: &Path) -> Option<Vec<u8>> {
     let name = path.file_name()?.to_string_lossy();
     let small = |meta: fs::Metadata| meta.is_file() && meta.len() <= PICTURE_BYTES;
-    if !is_image_name(&name) || !fs::metadata(path).is_ok_and(small) {
+    if !is_image_name(&name) {
         return None;
     }
-    fs::read(path).ok()
+    let read = || fs::metadata(path).is_ok_and(small).then(|| fs::read(path));
+    rights.with(read)??.ok()
 }
 
 /// The `CF_HDROP` payload naming `paths`.
@@ -116,6 +117,8 @@ fn remove(folder: &Path) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use yoink_platform::OwnRights;
+
     use super::*;
 
     /// A fresh folder under the temp dir, removed on drop.
@@ -157,18 +160,18 @@ mod tests {
     fn only_a_picture_file_is_read_as_one() {
         let dir = Folder::new("read");
         let picture = dir.file("a.png", b"12345");
-        assert_eq!(read_picture(&picture).unwrap(), b"12345");
-        assert_eq!(read_picture(&dir.file("a.txt", b"12345")), None);
-        assert_eq!(read_picture(&dir.0.join("gone.png")), None);
+        assert_eq!(read_picture(&OwnRights, &picture).unwrap(), b"12345");
+        assert_eq!(read_picture(&OwnRights, &dir.file("a.txt", b"12345")), None);
+        assert_eq!(read_picture(&OwnRights, &dir.0.join("gone.png")), None);
         // A folder that happens to be called like an image.
         let folder = dir.0.join("folder.png");
         fs::create_dir(&folder).unwrap();
-        assert_eq!(read_picture(&folder), None);
+        assert_eq!(read_picture(&OwnRights, &folder), None);
         // One too large to turn into a bitmap on every paste.
         let large = dir.file("large.png", b"");
         let file = fs::File::options().write(true).open(&large).unwrap();
         file.set_len(PICTURE_BYTES + 1).unwrap();
-        assert_eq!(read_picture(&large), None);
+        assert_eq!(read_picture(&OwnRights, &large), None);
     }
 
     #[test]

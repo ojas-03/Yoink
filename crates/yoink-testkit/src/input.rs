@@ -798,6 +798,7 @@ mod tests {
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             enable_mdns: false,
             displays: None,
+            rights: Arc::new(yoink_platform::OwnRights),
             input: Some(fake.bundle()),
         };
         assert!(config.input.is_some());

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use yoink_net::{TransferReceiver, TransferSender};
 use yoink_platform::{
-    ClipboardFiles, FindFilesError, VirtualFile, VirtualFiles, VirtualRead, VirtualReadError,
-    date_of, find_files, mark_zone,
+    ClipboardFiles, FindFilesError, FoundFiles, VirtualFile, VirtualFiles, VirtualRead,
+    VirtualReadError, date_of, find_files, mark_zone,
 };
 use yoink_proto::{
     Capabilities, DeviceId, FILE_BLOCK_BYTES, FileEntry, MAX_FILE_ENTRIES, Manifest,
@@ -449,16 +449,23 @@ impl Engine {
         }
         self.files.looking.insert(id, (peer, Vec::new()));
         let (net, stop) = (self.net_tx.clone(), Arc::clone(&files.stop));
+        let rights = Arc::clone(&self.rights);
         tokio::task::spawn_blocking(move || {
-            let found = find_files(&paths, MAX_FILE_ENTRIES, &stop);
-            let result = found.map(|mut found| {
+            let found = rights.with(|| {
+                let mut found = find_files(&paths, MAX_FILE_ENTRIES, &stop)?;
                 // Windows has no way to pass it on with a larger copy.
                 let bytes = found.files.iter().map(|file| file.size).sum();
                 if is_small(bytes, found.files.len()) {
                     found.note_zones();
                 }
-                OfferedFiles::new(found)
+                Ok(found)
             });
+            let nothing = || FoundFiles {
+                unreadable: paths.len(),
+                ..FoundFiles::default()
+            };
+            let found = found.unwrap_or_else(|| Ok(nothing()));
+            let result = found.map(|found| OfferedFiles::new(found, rights));
             report(&net, FilesEvent::Found { id, result });
         });
     }
@@ -685,7 +692,7 @@ impl Engine {
         self.files.last_fetched = number;
         let ours = (folder.clone(), Arc::downgrade(clip));
         self.files.fetched.push(ours);
-        let net = self.net_tx.clone();
+        let (net, rights) = (self.net_tx.clone(), Arc::clone(&self.rights));
         tokio::task::spawn_blocking(move || {
             for folder in old {
                 remove(&folder);
@@ -693,7 +700,7 @@ impl Engine {
             let stored = store(&remote, &folder, &stop).and_then(|top| {
                 let found = find_files(&top, MAX_FILE_ENTRIES, &stop);
                 let found = found.map_err(io::Error::other)?;
-                Ok((top, OfferedFiles::new(found)))
+                Ok((top, OfferedFiles::new(found, rights)))
             });
             if stored.is_err() {
                 remove(&folder);

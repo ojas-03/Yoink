@@ -55,6 +55,7 @@ use yoink_platform::{
 };
 
 use crate::files::data_object;
+use crate::user_rights::WinUserRights;
 use files::FileCache;
 use formats::{
     CF_DIB, CF_HDROP, CF_UNICODETEXT, FormatIds, excluded, fit, is_block, logical_for_os, names,
@@ -166,6 +167,8 @@ pub struct WinClipboard {
     ids: FormatIds,
     /// Received files, while they may be pasted.
     cache: FileCache,
+    /// For the files that other programs name.
+    rights: WinUserRights,
 }
 
 /// What the clipboard thread reports once it runs.
@@ -213,6 +216,7 @@ impl WinClipboard {
             handle: Some(handle),
             ids: started.ids,
             cache: FileCache::new(cache_dir),
+            rights: WinUserRights::new(),
         })
     }
 
@@ -289,7 +293,7 @@ impl WinClipboard {
             (self.ids.drop_effect, DROPEFFECT_COPY.to_le_bytes().into()),
         ];
         if let [path] = paths
-            && let Some(bytes) = files::read_picture(path)
+            && let Some(bytes) = files::read_picture(&self.rights, path)
             && let Some(dib) = image_to_dib(&bytes, MAX_FILE_BITMAP_PIXELS)
         {
             if is_png(&bytes) {

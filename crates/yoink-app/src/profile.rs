@@ -31,7 +31,7 @@ use std::sync::Arc;
 
 use anyhow::anyhow;
 use yoink_core::{AppPaths, EngineConfig, InputDevices, SecretStore};
-use yoink_platform_windows::WinDisplays;
+use yoink_platform_windows::{WinDisplays, WinUserRights};
 
 /// The environment variable that selects a developer profile.
 #[cfg(any(debug_assertions, test))]
@@ -167,6 +167,7 @@ impl Launch {
             config.bind_addr.set_port(0);
         }
         config.displays = Some(Arc::new(WinDisplays::new()));
+        config.rights = Arc::new(WinUserRights::new());
         config.input = input_stack(&config.paths);
         Ok(config)
     }

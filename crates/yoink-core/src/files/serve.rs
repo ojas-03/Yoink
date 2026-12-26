@@ -1,6 +1,7 @@
 //! The PC that has the files.
 
 use std::convert::Infallible;
+use std::fmt;
 use std::fs::File;
 use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,7 +11,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use yoink_net::{TransferReceiver, TransferSender};
-use yoink_platform::{FoundFiles, file_time};
+use yoink_platform::{FoundFiles, UserRights, file_time};
 use yoink_proto::{FILE_BLOCK_BYTES, FileEntry, FileTrouble, Manifest, TransferMessage};
 
 use super::{FileReadError, RemoteFile, RemoteFiles, Transfer, TransferEnd};
@@ -24,24 +25,32 @@ const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The files of one copy made on this PC, as they were when they were
 /// copied.
-#[derive(Debug)]
 pub struct OfferedFiles {
     manifest: Arc<Manifest>,
     sources: Sources,
 }
 
 /// Where offered files are.
-#[derive(Debug)]
 enum Sources {
-    /// On this PC, one path for each entry.
-    Here(Vec<PathBuf>),
+    /// On this PC, one path for each entry, and the rights to open them
+    /// with.
+    Here(Vec<PathBuf>, Arc<dyn UserRights>),
     /// On yet another one: they only pass through.
     Away(Arc<RemoteFiles>),
 }
 
+impl fmt::Debug for OfferedFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OfferedFiles")
+            .field("manifest", &self.manifest)
+            .finish_non_exhaustive()
+    }
+}
+
 impl OfferedFiles {
     /// Offers what was `found`, without what another PC could not create.
-    pub fn new(found: FoundFiles) -> Self {
+    /// The files are opened with `rights`.
+    pub fn new(found: FoundFiles, rights: Arc<dyn UserRights>) -> Self {
         let mut manifest = Manifest::new();
         let mut sources = Vec::with_capacity(found.files.len());
         let mut left_out = found.links + found.unreadable + found.unnamed;
@@ -61,7 +70,7 @@ impl OfferedFiles {
         manifest.leave_out(left_out.try_into().unwrap_or(u32::MAX));
         Self {
             manifest: Arc::new(manifest),
-            sources: Sources::Here(sources),
+            sources: Sources::Here(sources, rights),
         }
     }
 
@@ -77,7 +86,7 @@ impl OfferedFiles {
     /// channel that ends with it.
     fn for_a_channel(self: Arc<Self>) -> Arc<Self> {
         match &self.sources {
-            Sources::Here(_) => self,
+            Sources::Here(..) => self,
             Sources::Away(files) => Arc::new(Self::relay(files.fork())),
         }
     }
@@ -122,9 +131,10 @@ impl OfferedFiles {
         let wanted = self.manifest.entries().get(entry);
         let wanted = wanted.ok_or(FileTrouble::Unreadable)?;
         let mut file: Box<dyn Source> = match &self.sources {
-            Sources::Here(paths) => {
+            Sources::Here(paths, rights) => {
                 let path = paths.get(entry).ok_or(FileTrouble::Unreadable)?;
-                Box::new(Copied::open(path, wanted, at)?)
+                let opened = rights.with(|| Copied::open(path, wanted, at));
+                Box::new(opened.unwrap_or(Err(FileTrouble::Unreadable))?)
             }
             Sources::Away(files) => Box::new(files.open(entry).map_err(Trouble::All)?),
         };

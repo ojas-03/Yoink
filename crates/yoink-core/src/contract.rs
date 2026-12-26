@@ -15,7 +15,8 @@ use yoink_net::discovery::DiscoveredRoom;
 use yoink_net::pairing::PairingCode;
 use yoink_net::trust::TrustedPeer;
 use yoink_platform::{
-    AppPaths, Clock, Displays, Hotkey, InputDevices, MapPlacement, SecretStore, SystemClock,
+    AppPaths, Clock, Displays, Hotkey, InputDevices, MapPlacement, OwnRights, SecretStore,
+    SystemClock, UserRights,
 };
 use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 
@@ -199,6 +200,8 @@ pub struct EngineConfig {
     /// display reports (spec 3.4). `None` still converges on the shared
     /// layout but this device never reports monitors.
     pub displays: Option<Arc<dyn Displays>>,
+    /// The rights for reading files that another program has named.
+    pub rights: Arc<dyn UserRights>,
     /// The platform input stack (phase-3 §1.15): capture, injection,
     /// cursor presentation, session events
     /// and foreground state. `None` means no hooks are installed and no
@@ -219,6 +222,7 @@ impl EngineConfig {
             // yoink-core cannot name the platform's real implementation;
             // the binary wires it in.
             displays: None,
+            rights: Arc::new(OwnRights),
             input: None,
         }
     }
