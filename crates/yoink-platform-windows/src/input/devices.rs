@@ -42,6 +42,11 @@ pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
     let clipboard = crate::WinClipboard::new(data_dir.join("clipboard"))
         .ok()
         .map(|clip| Box::new(clip) as _);
+    // Nor is this one.
+    let drags = crate::WinFileDrags::new()
+        .inspect_err(|error| tracing::warn!(%error, "files cannot be dragged to other PCs"))
+        .ok()
+        .map(|drags| Box::new(drags) as _);
     Ok(InputDevices {
         capture: Box::new(WinInputCapture::new()),
         injector: Box::new(WinInputInjector::new(data_dir)),
@@ -50,5 +55,6 @@ pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
         session_events: Box::new(session_events),
         foreground: Box::new(WinForegroundState::new()),
         clipboard,
+        drags,
     })
 }

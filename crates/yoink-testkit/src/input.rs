@@ -46,6 +46,8 @@ struct CaptureState {
     stops: u32,
     /// `forget_held` calls.
     forgets: u32,
+    /// The last `keep_escape` call.
+    escape: bool,
     /// Makes `start` fail with this error instead of recording.
     start_error: Option<InputError>,
 }
@@ -60,6 +62,7 @@ impl Default for CaptureState {
             starts: 0,
             stops: 0,
             forgets: 0,
+            escape: false,
             start_error: None,
         }
     }
@@ -134,6 +137,11 @@ impl FakeInputCapture {
         lock(&self.state).forgets
     }
 
+    /// Whether Escape reaches no program right now.
+    pub fn keeps_escape(&self) -> bool {
+        lock(&self.state).escape
+    }
+
     /// The beats the heartbeat handles have written so far (I1).
     pub fn beats(&self) -> u64 {
         self.beats.load(Ordering::SeqCst)
@@ -204,6 +212,10 @@ impl InputCapture for FakeInputCapture {
 
     fn forget_held(&self) {
         lock(&self.state).forgets += 1;
+    }
+
+    fn keep_escape(&self, on: bool) {
+        lock(&self.state).escape = on;
     }
 }
 
@@ -344,6 +356,12 @@ impl InputInjector for FakeInputInjector {
 
     fn held(&self) -> HeldState {
         lock(&self.state).held.clone()
+    }
+
+    fn leave_to_user(&mut self, button: MouseButton) {
+        let mut state = lock(&self.state);
+        state.held.buttons.remove(&button);
+        state.button_pos.remove(&button);
     }
 }
 
@@ -597,6 +615,8 @@ pub struct FakeInput {
     pub foreground: FakeForegroundState,
     /// The fake clipboard (phase-4).
     pub clipboard: crate::FakeClipboard,
+    /// Files dragged with the mouse (phase 5b).
+    pub drags: crate::FakeDrags,
 }
 
 impl FakeInput {
@@ -616,6 +636,7 @@ impl FakeInput {
             session_events: Box::new(self.session_events),
             foreground: Box::new(self.foreground),
             clipboard: Some(Box::new(self.clipboard)),
+            drags: Some(Box::new(self.drags)),
         }
     }
 }

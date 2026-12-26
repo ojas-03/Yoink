@@ -25,7 +25,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput,
-    VIRTUAL_KEY,
+    VIRTUAL_KEY, VK_ESCAPE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetSystemMetrics, HHOOK, KBDLLHOOKSTRUCT,
@@ -511,7 +511,8 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
             down,
         }),
     );
-    if gate_swallow(&STATE, state::now_ms()) {
+    let escape = vk == VK_ESCAPE.0 && STATE.keeps_escape(down);
+    if escape || gate_swallow(&STATE, state::now_ms()) {
         return LRESULT(1);
     }
     // SAFETY: forwarding unchanged.

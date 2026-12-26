@@ -7,6 +7,7 @@
 mod clipboard;
 mod displays;
 mod dpapi;
+mod drag;
 mod files;
 mod input;
 mod single_instance;
@@ -17,6 +18,7 @@ mod window;
 pub use clipboard::WinClipboard;
 pub use displays::WinDisplays;
 pub use dpapi::DpapiSecretStore;
+pub use drag::WinFileDrags;
 pub use input::{
     WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputHeartbeat, WinInputInjector,
     WinSessionEvents, input_devices,

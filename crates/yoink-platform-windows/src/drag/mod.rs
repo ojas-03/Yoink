@@ -1,0 +1,187 @@
+//! [`FileDrags`] for Windows (phase-5b plan T2, ADR 0020).
+//!
+//! Each half is a window under the cursor that nobody sees, there for a
+//! moment only: one catches the release that ends a drag on this PC, the other
+//! the press that lets one go on here.
+
+mod carry;
+mod catch;
+#[cfg(test)]
+mod tests;
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use windows::Win32::Foundation::{COLORREF, ERROR_CLASS_ALREADY_EXISTS, GetLastError, HWND};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, FindWindowExW, GUITHREADINFO, GetGUIThreadInfo, GetWindowThreadProcessId,
+    HWND_MESSAGE, HWND_TOPMOST, LWA_ALPHA, RegisterClassW, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+    SetLayeredWindowAttributes, SetWindowPos, WNDCLASSW, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+};
+use windows::core::{Error, PCWSTR, Result, w};
+use yoink_layout::PxPoint;
+use yoink_platform::{ClipboardFiles, DragEvent, FileDrags, InputError};
+
+use carry::Carried;
+use catch::Catcher;
+
+/// Where the files that were taken last come from.
+struct Origin {
+    /// The thread whose window they were dragged out of. Every folder window
+    /// has one of its own.
+    thread: u32,
+    files: Vec<PathBuf>,
+}
+
+/// The Win32 [`FileDrags`].
+pub struct WinFileDrags {
+    catcher: Catcher,
+    origin: Arc<Mutex<Option<Origin>>>,
+    /// The last drag that went on here.
+    carried: Mutex<Option<Arc<Carried>>>,
+    tx: async_channel::Sender<DragEvent>,
+    rx: async_channel::Receiver<DragEvent>,
+}
+
+impl WinFileDrags {
+    /// Fails when Windows gives it no window; then nothing can be dragged to
+    /// another PC, and all else works.
+    pub fn new() -> std::result::Result<Self, InputError> {
+        let (tx, rx) = async_channel::unbounded();
+        let origin = Arc::default();
+        let catcher = Catcher::new(tx.clone(), Arc::clone(&origin)).map_err(InputError::Os)?;
+        Ok(Self {
+            catcher,
+            origin,
+            carried: Mutex::default(),
+            tx,
+            rx,
+        })
+    }
+}
+
+impl std::fmt::Debug for WinFileDrags {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WinFileDrags").finish_non_exhaustive()
+    }
+}
+
+impl FileDrags for WinFileDrags {
+    fn dragging(&self) -> bool {
+        dragging_thread().is_some()
+    }
+
+    fn take(&self, at: PxPoint) -> bool {
+        dragging_thread().is_some_and(|thread| self.catcher.take(at, thread))
+    }
+
+    fn carry(&self, number: u64, files: ClipboardFiles, at: PxPoint) {
+        let origin = lock(&self.origin);
+        let origin = origin.as_ref().filter(
+            |origin| matches!(&files, ClipboardFiles::Here(paths) if *paths == origin.files),
+        );
+        let carried = Carried::start(
+            number,
+            files,
+            at,
+            origin.map(|origin| origin.thread),
+            self.tx.clone(),
+        );
+        if let Some(last) = lock(&self.carried).replace(carried) {
+            last.cancel();
+        }
+    }
+
+    fn fetched(&self, number: u64, files: Vec<PathBuf>) {
+        if let Some(carried) = lock(&self.carried).as_ref()
+            && carried.number == number
+        {
+            carried.fetched(&files);
+        }
+    }
+
+    fn cancel(&self) {
+        if let Some(carried) = lock(&self.carried).as_ref() {
+            carried.cancel();
+        }
+    }
+
+    fn events(&self) -> async_channel::Receiver<DragEvent> {
+        self.rx.clone()
+    }
+}
+
+impl Drop for WinFileDrags {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The thread that is dragging something, if one is. All programs do it with
+/// OLE, which has the mouse captured by a hidden window meanwhile. Every
+/// thread has its own.
+fn dragging_thread() -> Option<u32> {
+    for parent in [None, Some(HWND_MESSAGE)] {
+        let mut last = None;
+        // SAFETY: plain queries; a window that is gone ends the search.
+        while let Ok(hwnd) =
+            unsafe { FindWindowExW(parent, last, w!("CLIPBRDWNDCLASS"), PCWSTR::null()) }
+        {
+            let mut info = GUITHREADINFO {
+                cbSize: size_of::<GUITHREADINFO>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: as above; `info` is live and says its size.
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+            // SAFETY: as above.
+            let known = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
+            if known && info.hwndCapture == hwnd {
+                return Some(thread);
+            }
+            last = Some(hwnd);
+        }
+    }
+    None
+}
+
+/// A hidden window of the calling thread, topmost and as good as invisible,
+/// that never takes the focus.
+fn unseen_window(class: PCWSTR, wndproc: WNDPROC) -> Result<HWND> {
+    // SAFETY: the class is complete and its name static; the window belongs to
+    // this thread.
+    unsafe {
+        let module = GetModuleHandleW(PCWSTR::null())?;
+        let about = WNDCLASSW {
+            lpfnWndProc: wndproc,
+            hInstance: module.into(),
+            lpszClassName: class,
+            ..Default::default()
+        };
+        if RegisterClassW(&about) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(Error::from_thread());
+        }
+        let style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        let module = Some(module.into());
+        let title = PCWSTR::null();
+        let hwnd = CreateWindowExW(
+            style, class, title, WS_POPUP, 0, 0, 0, 0, None, None, module, None,
+        )?;
+        // Fully transparent, the mouse would go through it.
+        SetLayeredWindowAttributes(hwnd, COLORREF(0), 1, LWA_ALPHA)?;
+        Ok(hwnd)
+    }
+}
+
+/// Shows such a window around `at`, `reach` pixels to each side.
+fn show_around(hwnd: HWND, at: PxPoint, reach: i32) -> Result<()> {
+    let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW;
+    let (x, y) = (at.x.saturating_sub(reach), at.y.saturating_sub(reach));
+    // SAFETY: a window of the calling thread.
+    unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, 2 * reach, 2 * reach, flags) }
+}

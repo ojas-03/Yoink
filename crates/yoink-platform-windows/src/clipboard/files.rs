@@ -4,7 +4,6 @@
 
 use std::fs;
 use std::io;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -16,9 +15,6 @@ const PICTURE_BYTES: u64 = 32 * 1024 * 1024;
 /// Received copies kept on disk. More than one, because an app may still
 /// be reading the previous copy's files when the next arrives.
 const KEPT_COPIES: u32 = 4;
-
-/// Bytes in a `DROPFILES` header.
-const DROPFILES_BYTES: u32 = 20;
 
 /// Whether every one of `paths` is named like an image, and there are
 /// not too many.
@@ -40,21 +36,6 @@ pub fn read_picture(rights: &dyn UserRights, path: &Path) -> Option<Vec<u8>> {
     }
     let read = || fs::metadata(path).is_ok_and(small).then(|| fs::read(path));
     rights.with(read)??.ok()
-}
-
-/// The `CF_HDROP` payload naming `paths`.
-pub fn drop_list(paths: &[PathBuf]) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&DROPFILES_BYTES.to_le_bytes());
-    out.extend_from_slice(&[0; 12]); // drop point, "not client area"
-    out.extend_from_slice(&1u32.to_le_bytes()); // wide characters
-    let names = paths
-        .iter()
-        .flat_map(|path| path.as_os_str().encode_wide().chain([0]));
-    for unit in names.chain([0]) {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out
 }
 
 /// The folder received files live in while they may be pasted. Emptied
@@ -172,21 +153,6 @@ mod tests {
         let file = fs::File::options().write(true).open(&large).unwrap();
         file.set_len(PICTURE_BYTES + 1).unwrap();
         assert_eq!(read_picture(&OwnRights, &large), None);
-    }
-
-    #[test]
-    fn drop_list_is_a_wide_double_nul_terminated_list() {
-        let list = drop_list(&[PathBuf::from(r"C:\é.png"), PathBuf::from("b")]);
-        assert_eq!(&list[..4], &20u32.to_le_bytes());
-        assert_eq!(&list[16..20], &1u32.to_le_bytes());
-        let wide: Vec<u16> = list[20..]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|c| u16::from_le_bytes(*c))
-            .collect();
-        let expected: Vec<u16> = "C:\\é.png\0b\0\0".encode_utf16().collect();
-        assert_eq!(wide, expected);
     }
 
     #[test]
