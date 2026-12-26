@@ -30,11 +30,17 @@ use gpui::{
     Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
     prelude::*, px, size,
 };
-use yoink_core::{Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot};
-use yoink_platform_windows::{SingleInstance, TrayEvent, TrayIcon, show_own_window, take_no_drops};
+use yoink_core::{
+    Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot,
+    WindowCatalog as _, WindowId,
+};
+use yoink_platform_windows::{
+    SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, show_own_window, take_no_drops,
+};
 use yoink_ui_model::{
-    ActiveModal, EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, SLOT_COUNT,
-    ScreenKind, active_modal_from_snapshot, copy_window_rows, is_copying, validate_pairing_code,
+    ActiveModal, EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, MemberRow,
+    SLOT_COUNT, ScreenKind, WindowPicker, active_modal_from_snapshot, copy_window_rows, is_copying,
+    validate_pairing_code,
 };
 
 use crate::state::{
@@ -243,6 +249,9 @@ pub(crate) struct YoinkView {
     pub(crate) linear: LinearEditor,
     /// Which picker pop-up the linear editor has open.
     pub(crate) topology_popup: Option<TopologyPopup>,
+    /// The PC a window is to be shown on, and the windows there were when the
+    /// user asked for that.
+    window_picker: Option<WindowPicker>,
     /// Where a dragged card would land: the gap before this slot
     /// (0..=SLOT_COUNT). `None` when it would not move.
     pub(crate) linear_insert_at: Option<usize>,
@@ -429,6 +438,7 @@ impl YoinkView {
             topology_focus: cx.focus_handle(),
             linear: LinearEditor::new(),
             topology_popup: None,
+            window_picker: None,
             linear_insert_at: None,
             linear_dragging: None,
             card_centers: [0.0; SLOT_COUNT],
@@ -833,6 +843,21 @@ impl YoinkView {
             return Some(ActiveModal::ConfirmQuit);
         }
         active_modal_from_snapshot(snapshot, self.code_prompt.visible_target())
+            .or_else(|| self.window_picker.as_ref()?.modal(snapshot))
+    }
+
+    /// Room screen: "Show a window" in the row of another PC.
+    pub(crate) fn pick_window(&mut self, on: &MemberRow, cx: &mut Context<Self>) {
+        self.window_picker = Some(WindowPicker::new(on, WinWindowCatalog.list()));
+        cx.notify();
+    }
+
+    /// The list of windows: one of them, or none with "Cancel" and Escape.
+    pub(crate) fn picked_window(&mut self, window: Option<WindowId>, cx: &mut Context<Self>) {
+        if let (Some(picker), Some(window)) = (self.window_picker.take(), window) {
+            self.core.send(picker.command(window));
+        }
+        cx.notify();
     }
 
     /// Moves keyboard focus when a dialog opens or closes or the page
@@ -848,6 +873,7 @@ impl YoinkView {
             FocusKey::Modal(ModalKey::Approve(_)) => self.deny_focus.clone(),
             FocusKey::Modal(ModalKey::Reset) => self.reset_focus.clone(),
             FocusKey::Modal(ModalKey::Quit) => self.stay_focus.clone(),
+            FocusKey::Modal(ModalKey::PickWindow) => self.modal_focus.clone(),
             FocusKey::Page(Page::Topology, _) => self.topology_focus.clone(),
             FocusKey::Page(..) => self.focus_handle.clone(),
         };

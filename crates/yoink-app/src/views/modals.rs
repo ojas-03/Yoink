@@ -14,11 +14,14 @@ use gpui::{AnyElement, Context, IntoElement, div, prelude::*};
 use yoink_core::Command;
 use yoink_ui_model::{ActiveModal, JOIN_CONSENT_WARNING};
 
-use super::{error_text, muted};
+use super::{error_text, muted, row};
 use crate::app::YoinkView;
 use crate::state::lockout_text;
-use crate::ui::theme::{self, color};
+use crate::ui::theme::{self, color, space};
 use crate::ui::{Button, ButtonVariant, Modal};
+
+/// The list of windows is not higher than this. More of them scroll.
+const CHOICES_HEIGHT: f32 = 320.0;
 
 impl YoinkView {
     /// Renders `modal`; `locked` is whether a pairing lockout is counting
@@ -131,6 +134,45 @@ impl YoinkView {
                     )
                     .on_cancel(stay!())
                     .into_any_element()
+            }
+            ActiveModal::PickWindow { name, choices, .. } => {
+                let mut list = div()
+                    .id("window-choices")
+                    .flex()
+                    .flex_col()
+                    .gap(space(theme::SPACE_2))
+                    .max_h(space(CHOICES_HEIGHT))
+                    .overflow_y_scroll();
+                if choices.is_empty() {
+                    list = list.child(muted("There is no window open on this PC."));
+                }
+                for (index, choice) in choices.into_iter().enumerate() {
+                    let window = choice.window;
+                    let title = div().flex_1().min_w_0().truncate().child(choice.title);
+                    let line = row().child(title);
+                    list = list.child(match choice.why_not {
+                        Some(why) => line.child(muted(why)),
+                        None => line.child(Button::new(("choose-window", index), "Show").on_press(
+                            cx.listener(move |this, _: &(), _, cx| {
+                                this.picked_window(Some(window), cx)
+                            }),
+                        )),
+                    });
+                }
+                Modal::new(
+                    "pick-window",
+                    format!("Show a window on {name}"),
+                    &self.modal_focus,
+                )
+                .child(muted("It stays open here, and can be used on both PCs."))
+                .child(list)
+                .button(
+                    Button::new("pick-window-cancel", "Cancel")
+                        .variant(ButtonVariant::Secondary)
+                        .on_press(cx.listener(|this, _: &(), _, cx| this.picked_window(None, cx))),
+                )
+                .on_cancel(cx.listener(|this, _: &(), _, cx| this.picked_window(None, cx)))
+                .into_any_element()
             }
             ActiveModal::ConfirmCorruptIdentityReset { explanation } => Modal::new(
                 "identity-reset",

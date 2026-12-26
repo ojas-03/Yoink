@@ -5,7 +5,7 @@
 
 use gpui::{AnyElement, Context, Div, IntoElement, div, prelude::*};
 use yoink_core::{Command, RoomState, Snapshot};
-use yoink_ui_model::{HomeViewModel, MemberRow, RoomScreenViewModel};
+use yoink_ui_model::{HomeViewModel, MemberRow, RoomScreenViewModel, shared_window_rows};
 
 use super::{badge, card, muted, page_column, row, row_text};
 use crate::app::YoinkView;
@@ -116,6 +116,7 @@ impl YoinkView {
                 )
             })
             .child(body)
+            .children(self.render_windows(snapshot))
             .children(self.render_copies())
             .when(!vm.activity.is_empty(), |page| {
                 let mut shares = card("Recent shares");
@@ -173,6 +174,16 @@ impl YoinkView {
             .when(member.is_original_host, |row| {
                 row.child(badge("Original host", false))
             })
+            .when(member.can_show_window, |row| {
+                let member = member.clone();
+                row.child(
+                    Button::new(("show-window", index), "Show a window")
+                        .variant(ButtonVariant::Secondary)
+                        .on_press(
+                            cx.listener(move |this, _: &(), _, cx| this.pick_window(&member, cx)),
+                        ),
+                )
+            })
             .when(member.can_remove, |row| {
                 row.child(
                     Button::new(("remove-member", index), "Remove")
@@ -183,6 +194,24 @@ impl YoinkView {
                         })),
                 )
             })
+    }
+}
+
+impl YoinkView {
+    /// The card with windows that are shown on another PC, either way; `None`
+    /// when there are none.
+    fn render_windows(&self, snapshot: &Snapshot) -> Option<Div> {
+        let rows = shared_window_rows(snapshot);
+        let rows = rows.into_iter().map(|window| {
+            let (core, id) = (self.core.clone(), window.id);
+            row().child(row_text(window.title, window.detail)).child(
+                Button::new(("end-window", id as usize), window.button)
+                    .variant(ButtonVariant::Secondary)
+                    .on_press(move |_, _, _| core.send(Command::EndWindow(id))),
+            )
+        });
+        let rows: Vec<Div> = rows.collect();
+        (!rows.is_empty()).then(|| card("Windows").children(rows))
     }
 }
 

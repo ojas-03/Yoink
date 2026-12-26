@@ -15,6 +15,7 @@ use yoink_proto::{
 
 use crate::display_name;
 use crate::roster_vm::{NoticeBanner, notice_banners, render_notice_text};
+use crate::windows_vm::WindowChoice;
 
 /// Shown wherever the user starts joining a room. Spec 4.6: joining
 /// grants linked members control of this PC, and the join screen must say
@@ -325,6 +326,14 @@ pub enum ActiveModal {
     /// Files are being copied, and the user asked to quit. Shown by the UI
     /// itself, over everything else.
     ConfirmQuit,
+    /// The user wants to show a window of this PC on another one. Shown by the
+    /// UI itself, below everything else.
+    PickWindow {
+        /// The name of the other PC.
+        name: String,
+        /// The windows to choose from.
+        choices: Vec<WindowChoice>,
+    },
 }
 
 /// The dialog to show, if any. In order of precedence:

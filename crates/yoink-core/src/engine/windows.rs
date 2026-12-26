@@ -113,6 +113,10 @@ impl Shared {
             } else {
                 ShareDirection::In
             },
+            window: match self.side {
+                Side::Ours(window) => Some(window),
+                Side::Theirs(_) => None,
+            },
             title: self.title.clone(),
             state: self.state,
         }

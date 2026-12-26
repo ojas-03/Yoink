@@ -99,6 +99,8 @@ pub struct SharedWindow {
     pub peer: DeviceId,
     /// `Out` when it is a window of this PC.
     pub direction: ShareDirection,
+    /// Which one it is then.
+    pub window: Option<WindowId>,
     /// What it calls itself. Shown to the user, never logged (I6).
     pub title: String,
     /// How it stands.
