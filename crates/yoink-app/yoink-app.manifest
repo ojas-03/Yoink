@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-    <assemblyIdentity version="0.2.0.0" name="Yoink.Yoink.app" type="win32"/>
+    <assemblyIdentity version="0.3.0.0" name="Yoink.Yoink.app" type="win32"/>
     <!-- Elevated so injected input reaches elevated foreground windows
          (UIPI: a non-elevated process cannot SendInput into Task
          Manager et al. — owner decision, alpha build 5). -->

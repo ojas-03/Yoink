@@ -18,11 +18,11 @@ workspace = true
 test-hooks = []
 
 [dependencies]
-yoink-proto = { path = "../yoink-proto", version = "0.2.0" }
-yoink-layout = { path = "../yoink-layout", version = "0.2.0" }
-yoink-net = { path = "../yoink-net", version = "0.2.0" }
-yoink-platform = { path = "../yoink-platform", version = "0.2.0" }
-yoink-media = { path = "../yoink-media", version = "0.2.0" }
+yoink-proto = { path = "../yoink-proto", version = "0.3.0-alpha.1" }
+yoink-layout = { path = "../yoink-layout", version = "0.3.0-alpha.1" }
+yoink-net = { path = "../yoink-net", version = "0.3.0-alpha.1" }
+yoink-platform = { path = "../yoink-platform", version = "0.3.0-alpha.1" }
+yoink-media = { path = "../yoink-media", version = "0.3.0-alpha.1" }
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true
@@ -33,9 +33,9 @@ async-channel.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
 
 [dev-dependencies]
-yoink-testkit = { path = "../yoink-testkit", version = "0.2.0" }
+yoink-testkit = { path = "../yoink-testkit", version = "0.3.0-alpha.1" }
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
-yoink-platform-windows = { path = "../yoink-platform-windows", version = "0.2.0" }
+yoink-platform-windows = { path = "../yoink-platform-windows", version = "0.3.0-alpha.1" }
