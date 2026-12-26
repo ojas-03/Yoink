@@ -6,6 +6,9 @@ use std::fmt;
 const MAX_SIDE: u32 = 16_384;
 /// The most pixels of a picture: more than a 5K screen has.
 pub const MAX_PIXELS: u32 = 1 << 24;
+/// No packet of a picture is larger than this. One that cannot be packed grows
+/// by a 255th.
+pub const MAX_PACKET_BYTES: usize = MAX_PIXELS as usize * 3 / 255 * 256 + (1 << 16);
 
 /// A picture: blue, green, red and a byte that means nothing for each pixel,
 /// rows from the top, without gaps.

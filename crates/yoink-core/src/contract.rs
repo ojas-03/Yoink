@@ -16,7 +16,7 @@ use yoink_net::pairing::PairingCode;
 use yoink_net::trust::TrustedPeer;
 use yoink_platform::{
     AppPaths, Clock, Displays, Hotkey, InputDevices, MapPlacement, OwnRights, SecretStore,
-    SystemClock, UserRights,
+    SystemClock, UserRights, WindowId,
 };
 use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 
@@ -75,6 +75,65 @@ pub enum TransferState {
     /// Over. It stays in [`Snapshot::transfers`] for a few seconds, or until
     /// [`Command::DismissTransfer`] if a paste here did not get everything.
     Ended(TransferEnd),
+}
+
+/// How a [`SharedWindow`] stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SharedWindowState {
+    /// The other PC has not answered yet.
+    Connecting,
+    /// It is shown there, or here.
+    Live,
+    /// Its user has minimised it, so there is nothing to see.
+    Minimized,
+    /// The other PC is out of reach. It goes on when it comes back soon.
+    Away,
+}
+
+/// A window of one PC that is shown on another (phase 6).
+#[derive(Clone, PartialEq, Eq)]
+pub struct SharedWindow {
+    /// What [`Command::EndWindow`] names it by.
+    pub id: u64,
+    /// The other PC.
+    pub peer: DeviceId,
+    /// `Out` when it is a window of this PC.
+    pub direction: ShareDirection,
+    /// What it calls itself. Shown to the user, never logged (I6).
+    pub title: String,
+    /// How it stands.
+    pub state: SharedWindowState,
+}
+
+impl fmt::Debug for SharedWindow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SharedWindow")
+            .field("id", &self.id)
+            .field("direction", &self.direction)
+            .field("state", &self.state)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Why a window of this PC is not shown on another one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowTrouble {
+    /// The user of this PC has switched it off for that one.
+    NotAllowed,
+    /// The user of this PC has paused all sharing.
+    Paused,
+    /// The other PC does not take it.
+    Refused,
+    /// As many are shown as can be.
+    TooMany,
+    /// The other PC cannot be reached.
+    Unreachable,
+    /// Its Yoink is too old for this.
+    OldVersion,
+    /// The window is closed.
+    Closed,
+    /// Windows gives no pictures of it.
+    NoPictures,
 }
 
 /// One copy of files between this PC and another (phase 5). Every paste is
@@ -388,6 +447,17 @@ pub enum Command {
     /// The user has read how the copy with this [`TransferInfo::id`] went.
     /// One that did not go well stays in [`Snapshot::transfers`] until then.
     DismissTransfer(u64),
+    /// Shows a window of this PC on another one of the room. It stays here as
+    /// it is.
+    ShowWindow {
+        /// Which.
+        window: WindowId,
+        /// Where.
+        on: DeviceId,
+    },
+    /// Ends the showing of the window with this [`SharedWindow::id`], on
+    /// whichever of the two PCs. The window itself stays open.
+    EndWindow(u64),
     /// Pins or releases the cursor on this device; edge crossings are
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
@@ -631,6 +701,13 @@ pub enum Notice {
         /// controller's display name).
         holder_name: String,
     },
+    /// A window of this PC is not shown on another one, or not any more.
+    WindowNotShown {
+        /// The other PC.
+        peer_name: String,
+        /// Why.
+        why: WindowTrouble,
+    },
     /// The floor came back to this controller after the holder paused
     /// (ADR 0011): its input injects on the target again.
     FloorRegained {
@@ -721,6 +798,7 @@ impl Notice {
             | Self::RemoteSessionUnsupported
             | Self::ClipboardTooLarge { .. }
             | Self::ClipboardNotArrived { .. }
+            | Self::WindowNotShown { .. }
             | Self::EdgeObstructed { .. } => Some(NOTICE_WARNING_MS),
             Self::AlreadyInRoom
             | Self::AuthenticationRequired
@@ -832,6 +910,8 @@ pub struct Snapshot {
     pub activity: Vec<ShareRecord>,
     /// Copies of files under way or just over, oldest first.
     pub transfers: Vec<TransferInfo>,
+    /// Windows of this PC on others, and of others here, oldest first.
+    pub windows: Vec<SharedWindow>,
     /// Current settings.
     pub settings: Settings,
 }
@@ -872,6 +952,7 @@ impl fmt::Debug for Snapshot {
             .field("remote_session", &self.remote_session)
             .field("activity", &self.activity)
             .field("transfers", &self.transfers)
+            .field("windows", &self.windows)
             .field("settings", &self.settings)
             .finish()
     }
@@ -1067,6 +1148,7 @@ impl Snapshot {
             remote_session: false,
             activity: Vec::new(),
             transfers: Vec::new(),
+            windows: Vec::new(),
             settings: Settings {
                 device_name: name,
                 sharing_paused: false,

@@ -6566,6 +6566,7 @@ dependencies = [
  "async-channel",
  "yoink-core",
  "yoink-layout",
+ "yoink-media",
  "yoink-net",
  "yoink-platform",
  "yoink-proto",

@@ -1,0 +1,313 @@
+//! Fakes for windows that are shown on another PC: [`FakeWindows`] has those
+//! of a PC, [`FakeStage`] shows those of others.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::time::Instant;
+
+use yoink_media::{Picture, Tile};
+use yoink_platform::{
+    Look, PATIENCE, ShownEvent, ShownId, ShownState, ShownWindow, WindowCatalog, WindowGone,
+    WindowId, WindowInfo, WindowStage, WindowView,
+};
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[derive(Debug)]
+struct Window {
+    title: String,
+    minimized: bool,
+    picture: Picture,
+    /// Grows with every change of the picture.
+    number: u64,
+}
+
+#[derive(Debug, Default)]
+struct Desk {
+    open: HashMap<WindowId, Window>,
+    /// How many pictures were taken.
+    taken: u64,
+}
+
+/// The windows of a made-up PC. `Arc`-shared, so a clone kept by the test
+/// scripts the engine's copy.
+#[derive(Debug, Clone, Default)]
+pub struct FakeWindows(Arc<(Mutex<Desk>, Condvar)>);
+
+impl FakeWindows {
+    fn change<T>(&self, change: impl FnOnce(&mut Desk) -> T) -> T {
+        let out = change(&mut lock(&self.0.0));
+        self.0.1.notify_all();
+        out
+    }
+
+    /// A program opens a window that looks like this.
+    pub fn open(&self, id: u64, title: &str, picture: Picture) -> WindowId {
+        let id = WindowId(id);
+        let window = Window {
+            title: title.to_owned(),
+            minimized: false,
+            picture,
+            number: 1,
+        };
+        self.change(|desk| desk.open.insert(id, window));
+        id
+    }
+
+    /// Now it looks like this.
+    pub fn paint(&self, id: WindowId, picture: Picture) {
+        self.change(|desk| {
+            if let Some(window) = desk.open.get_mut(&id) {
+                window.picture = picture;
+                window.number += 1;
+            }
+        });
+    }
+
+    /// It calls itself something else.
+    pub fn rename(&self, id: WindowId, title: &str) {
+        self.change(|desk| {
+            if let Some(window) = desk.open.get_mut(&id) {
+                title.clone_into(&mut window.title);
+            }
+        });
+    }
+
+    /// The user minimises it, or brings it back.
+    pub fn minimize(&self, id: WindowId, now: bool) {
+        self.change(|desk| {
+            if let Some(window) = desk.open.get_mut(&id) {
+                window.minimized = now;
+            }
+        });
+    }
+
+    /// The program closes it.
+    pub fn close(&self, id: WindowId) {
+        self.change(|desk| desk.open.remove(&id));
+    }
+
+    /// How many pictures were taken of all windows.
+    pub fn taken(&self) -> u64 {
+        lock(&self.0.0).taken
+    }
+}
+
+impl WindowCatalog for FakeWindows {
+    fn list(&self) -> Vec<WindowInfo> {
+        let desk = lock(&self.0.0);
+        let about = |(id, window): (&WindowId, &Window)| WindowInfo {
+            id: *id,
+            title: window.title.clone(),
+            minimized: window.minimized,
+        };
+        desk.open.iter().map(about).collect()
+    }
+
+    fn info(&self, id: WindowId) -> Option<WindowInfo> {
+        self.list().into_iter().find(|window| window.id == id)
+    }
+
+    fn in_front(&self) -> Option<WindowInfo> {
+        self.list().into_iter().min_by_key(|window| window.id.0)
+    }
+
+    fn view(&self, id: WindowId) -> Result<Box<dyn WindowView>, WindowGone> {
+        if !lock(&self.0.0).open.contains_key(&id) {
+            return Err(WindowGone::Closed);
+        }
+        let windows = self.clone();
+        Ok(Box::new(FakeView {
+            windows,
+            id,
+            seen: 0,
+        }))
+    }
+}
+
+struct FakeView {
+    windows: FakeWindows,
+    id: WindowId,
+    seen: u64,
+}
+
+impl WindowView for FakeView {
+    fn next(&mut self, picture: &mut Picture) -> Result<Look, WindowGone> {
+        let (desk, news) = &*self.windows.0;
+        let end = Instant::now() + PATIENCE;
+        let mut desk = lock(desk);
+        loop {
+            let window = desk.open.get(&self.id).ok_or(WindowGone::Closed)?;
+            if !window.minimized && window.number != self.seen {
+                self.seen = window.number;
+                picture.clone_from(&window.picture);
+                desk.taken += 1;
+                return Ok(Look::New);
+            }
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Ok(if window.minimized {
+                    Look::Minimized
+                } else {
+                    Look::Same
+                });
+            }
+            let waited = news.wait_timeout(desk, left);
+            desk = waited.unwrap_or_else(PoisonError::into_inner).0;
+        }
+    }
+
+    fn title(&self) -> String {
+        let desk = lock(&self.windows.0.0);
+        let window = desk.open.get(&self.id);
+        window
+            .map(|window| window.title.clone())
+            .unwrap_or_default()
+    }
+}
+
+/// A window here that shows one of another PC.
+#[derive(Debug, Clone)]
+pub struct Shown {
+    /// Its name here.
+    pub id: ShownId,
+    /// What it says it is.
+    pub title: String,
+    /// The PC it says it is from.
+    pub from: String,
+    /// What it shows; `None` before the first picture.
+    pub picture: Option<Picture>,
+    /// What it says about that.
+    pub state: ShownState,
+    /// How many pictures it was given.
+    pub pictures: usize,
+}
+
+#[derive(Debug, Default)]
+struct Shows {
+    open: Vec<Shown>,
+    /// Painting takes until this is over.
+    busy: bool,
+    refuses: bool,
+}
+
+/// Where windows of other PCs are shown. `Arc`-shared, so a clone kept by the
+/// test looks at the engine's copy.
+#[derive(Debug, Clone)]
+pub struct FakeStage {
+    shows: Arc<(Mutex<Shows>, Condvar)>,
+    tx: async_channel::Sender<ShownEvent>,
+    rx: async_channel::Receiver<ShownEvent>,
+}
+
+impl Default for FakeStage {
+    fn default() -> Self {
+        let (tx, rx) = async_channel::unbounded();
+        let shows = Arc::default();
+        Self { shows, tx, rx }
+    }
+}
+
+impl FakeStage {
+    /// The windows that are open, the oldest first.
+    pub fn open_ones(&self) -> Vec<Shown> {
+        lock(&self.shows.0).open.clone()
+    }
+
+    /// The user closes one of them. The window itself waits for the engine.
+    pub fn close(&self, id: ShownId) {
+        let _ = self.tx.try_send(ShownEvent::Closed(id));
+    }
+
+    /// While this is so, painting does not come to an end.
+    pub fn set_busy(&self, busy: bool) {
+        lock(&self.shows.0).busy = busy;
+        self.shows.1.notify_all();
+    }
+
+    /// From now on no window can be opened.
+    pub fn refuse(&self) {
+        lock(&self.shows.0).refuses = true;
+    }
+}
+
+impl WindowStage for FakeStage {
+    fn open(&mut self, id: ShownId, title: &str, from: &str) -> Option<Arc<dyn ShownWindow>> {
+        let mut shows = lock(&self.shows.0);
+        if shows.refuses {
+            return None;
+        }
+        shows.open.push(Shown {
+            id,
+            title: title.to_owned(),
+            from: from.to_owned(),
+            picture: None,
+            state: ShownState::Live,
+            pictures: 0,
+        });
+        let shows = Arc::clone(&self.shows);
+        Some(Arc::new(FakeShown { shows, id }))
+    }
+
+    fn events(&self) -> async_channel::Receiver<ShownEvent> {
+        self.rx.clone()
+    }
+}
+
+struct FakeShown {
+    shows: Arc<(Mutex<Shows>, Condvar)>,
+    id: ShownId,
+}
+
+impl FakeShown {
+    fn change(&self, change: impl FnOnce(&mut Shown)) {
+        let mut shows = lock(&self.shows.0);
+        if let Some(shown) = shows.open.iter_mut().find(|shown| shown.id == self.id) {
+            change(shown);
+        }
+    }
+}
+
+impl ShownWindow for FakeShown {
+    /// Takes over only what is said to be different, so that a part that was
+    /// forgotten shows.
+    fn paint(&self, picture: &Picture, changed: &[Tile]) {
+        let mut shows = lock(&self.shows.0);
+        while shows.busy {
+            let waited = self.shows.1.wait(shows);
+            shows = waited.unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(shows);
+        self.change(|shown| {
+            shown.pictures += 1;
+            let (width, height) = (picture.width(), picture.height());
+            let fits = |old: &Picture| (old.width(), old.height()) == (width, height);
+            let mut now = shown.picture.take().filter(fits);
+            let now = now.get_or_insert_with(|| {
+                Picture::new(width, height).unwrap_or_else(|| picture.clone())
+            });
+            for tile in changed {
+                for y in tile.y..tile.y + tile.height {
+                    let from = ((y * width + tile.x) * 4) as usize;
+                    let row = from..from + (tile.width * 4) as usize;
+                    now.bytes_mut()[row.clone()].copy_from_slice(&picture.bytes()[row]);
+                }
+            }
+            shown.picture = Some(now.clone());
+        });
+    }
+
+    fn set_title(&self, title: &str) {
+        self.change(|shown| title.clone_into(&mut shown.title));
+    }
+
+    fn set_state(&self, state: ShownState) {
+        self.change(|shown| shown.state = state);
+    }
+
+    fn close(&self) {
+        lock(&self.shows.0).open.retain(|shown| shown.id != self.id);
+    }
+}

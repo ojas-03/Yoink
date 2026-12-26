@@ -38,6 +38,10 @@ impl WindowCatalog for WinWindowCatalog {
         all.into_iter().filter_map(about).collect()
     }
 
+    fn info(&self, id: WindowId) -> Option<WindowInfo> {
+        about(HWND(id.0 as _))
+    }
+
     fn in_front(&self) -> Option<WindowInfo> {
         // SAFETY: plain queries; without a window in front both return none.
         about(unsafe { GetAncestor(GetForegroundWindow(), GA_ROOT) })

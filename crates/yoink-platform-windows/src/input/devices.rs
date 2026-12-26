@@ -56,5 +56,8 @@ pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
         foreground: Box::new(WinForegroundState::new()),
         clipboard,
         drags,
+        windows: Some(std::sync::Arc::new(crate::WinWindowCatalog)),
+        // Comes with the window that shows them.
+        stage: None,
     })
 }

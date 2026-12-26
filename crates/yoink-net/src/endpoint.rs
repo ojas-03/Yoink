@@ -32,10 +32,10 @@ use quinn::{ReadExactError, VarInt};
 use rustls::pki_types::CertificateDer;
 use yoink_proto::{
     Capabilities, CertFingerprint, ClipboardMessage, CodecError, ControlMessage, DeviceId, Hello,
-    InputMessage, PairMessage, ProtocolVersion, TransferMessage, WireErrorCode,
+    InputMessage, PairMessage, ProtocolVersion, TransferMessage, WindowMessage, WireErrorCode,
     check_frame_len_within, decode_clipboard_payload, decode_control_payload, decode_input_payload,
-    decode_pair_payload, decode_transfer_payload, encode_clipboard, encode_control, encode_input,
-    encode_pair, encode_transfer,
+    decode_pair_payload, decode_transfer_payload, decode_window_payload, encode_clipboard,
+    encode_control, encode_input, encode_pair, encode_transfer, encode_window,
 };
 
 use crate::congestion::ShortQueueConfig;
@@ -114,8 +114,11 @@ pub const ERR_DUPLICATE: u32 = 4;
 /// Stream reset code: the user cancelled what the stream was for.
 pub const ERR_CANCELLED: u32 = 5;
 
-/// The priority of file contents. Everything else has 0 and goes first.
-const FILES_PRIORITY: i32 = -1;
+/// The priority of pictures of windows. Everything else but files has 0 and
+/// goes first.
+const PICTURES_PRIORITY: i32 = -1;
+/// The priority of file contents.
+const FILES_PRIORITY: i32 = -2;
 
 /// The two application protocols (spec 3.6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -726,6 +729,45 @@ impl ChannelKind for TransferKind {
     }
 }
 
+/// The channel of one window that is shown on another PC (phase 6), `yoink/1`:
+/// opened by the PC that has the window.
+struct WindowKind;
+
+impl ChannelKind for WindowKind {
+    type Msg = WindowMessage;
+    const ALPN: Alpn = Alpn::Yoink;
+    const TAG: u8 = 6;
+    const REQUIRED_CAPS: Capabilities = Capabilities::WINDOWS;
+    const MAX_FRAME_PAYLOAD: usize = yoink_proto::MAX_WINDOW_FRAME_BYTES;
+
+    fn encode(msg: &WindowMessage) -> Result<Vec<u8>, CodecError> {
+        encode_window(msg)
+    }
+
+    fn decode(payload: &[u8]) -> Result<WindowMessage, CodecError> {
+        decode_window_payload(payload)
+    }
+
+    fn hello(hello: Hello) -> WindowMessage {
+        WindowMessage::Hello(hello)
+    }
+
+    fn reject(code: WireErrorCode, local_version: ProtocolVersion) -> WindowMessage {
+        WindowMessage::HelloReject {
+            code,
+            local_version,
+        }
+    }
+
+    fn hello_step(msg: WindowMessage) -> HelloStep {
+        match msg {
+            WindowMessage::Hello(hello) => HelloStep::Hello(hello),
+            WindowMessage::HelloReject { code, .. } => HelloStep::Reject(code),
+            _ => HelloStep::Other,
+        }
+    }
+}
+
 /// Writes whole frames to a stream.
 struct FrameWriter {
     /// The stream.
@@ -869,6 +911,12 @@ pub struct TransferSender(TypedSender<TransferKind>);
 /// Receives [`TransferMessage`]s on a `yoink/1` file-transfer channel.
 pub struct TransferReceiver(TypedReceiver<TransferKind>);
 
+/// Sends [`WindowMessage`]s on the `yoink/1` channel of a window.
+pub struct WindowSender(TypedSender<WindowKind>);
+
+/// Receives [`WindowMessage`]s on the `yoink/1` channel of a window.
+pub struct WindowReceiver(TypedReceiver<WindowKind>);
+
 /// One accepted stream after [`PeerConnection::accept_any_channel`]
 /// sorted it by tag — the channel halves and the peer's `Hello`.
 pub enum AcceptedChannel {
@@ -878,6 +926,8 @@ pub enum AcceptedChannel {
     Clipboard(ClipboardSender, ClipboardReceiver, Hello),
     /// A peer-opened file-transfer channel.
     Transfer(TransferSender, TransferReceiver, Hello),
+    /// The channel of a window that the peer shows here.
+    Window(WindowSender, WindowReceiver, Hello),
 }
 
 /// Implements `Debug` without fields for a channel half.
@@ -902,6 +952,8 @@ opaque_debug!(
     ClipboardReceiver,
     TransferSender,
     TransferReceiver,
+    WindowSender,
+    WindowReceiver,
     AcceptedChannel
 );
 
@@ -1013,6 +1065,35 @@ impl TransferReceiver {
     /// The next validated message; `None` when the peer finished the
     /// channel cleanly.
     pub async fn recv(&mut self) -> Result<Option<TransferMessage>, TransportError> {
+        self.0.recv().await
+    }
+}
+
+impl WindowSender {
+    /// Sends one message after checking its limits.
+    pub async fn send(&mut self, msg: &WindowMessage) -> Result<(), TransportError> {
+        self.0.send(msg).await
+    }
+
+    /// Lets the mouse, the keyboard and the clipboard go first.
+    pub fn go_later(&self) {
+        let _ = self.0.writer.send.set_priority(PICTURES_PRIORITY);
+    }
+
+    /// Ends the channel, and waits until the peer has everything that was
+    /// sent. Its receiver then returns `None`.
+    pub async fn finish_and_wait(&mut self) -> Result<(), TransportError> {
+        self.0.finish()?;
+        let done = self.0.writer.send.stopped().await;
+        done.map(drop)
+            .map_err(|e| TransportError::Stream(e.to_string()))
+    }
+}
+
+impl WindowReceiver {
+    /// The next validated message; `None` when the peer finished the
+    /// channel cleanly.
+    pub async fn recv(&mut self) -> Result<Option<WindowMessage>, TransportError> {
         self.0.recv().await
     }
 }
@@ -1168,6 +1249,19 @@ impl PeerConnection {
         Ok((TransferSender(tx), TransferReceiver(rx), hello))
     }
 
+    /// Opens the channel of a window to the PC that is to show it, running the
+    /// same `Hello` exchange as [`open_control`](Self::open_control).
+    /// `yoink/1` only; both `Hello`s must advertise `Capabilities::WINDOWS`.
+    /// The other side takes it from
+    /// [`accept_any_channel`](Self::accept_any_channel).
+    pub async fn open_window(
+        &self,
+        local_hello: &Hello,
+    ) -> Result<(WindowSender, WindowReceiver, Hello), TransportError> {
+        let (tx, rx, hello) = self.open_channel::<WindowKind>(local_hello).await?;
+        Ok((WindowSender(tx), WindowReceiver(rx), hello))
+    }
+
     /// Fails unless the connection negotiated `expected`.
     fn require_alpn(&self, expected: Alpn) -> Result<(), TransportError> {
         if self.alpn == expected {
@@ -1272,6 +1366,12 @@ impl PeerConnection {
                 .await
                 .map(|(tx, rx, peer)| {
                     AcceptedChannel::Transfer(TransferSender(tx), TransferReceiver(rx), peer)
+                }),
+            WindowKind::TAG => self
+                .accept_typed::<WindowKind>(send, recv, local_hello)
+                .await
+                .map(|(tx, rx, peer)| {
+                    AcceptedChannel::Window(WindowSender(tx), WindowReceiver(rx), peer)
                 }),
             _ => Err(wrong_tag(send, recv)),
         }
@@ -1847,6 +1947,50 @@ mod tests {
         match c.open_transfer(client.hello()).await {
             Err(TransportError::MissingCapability(caps)) => {
                 assert_eq!(caps, Capabilities::FILES);
+            }
+            other => panic!("expected MissingCapability, got {other:?}"),
+        }
+        assert!(c.close_reason().is_none());
+    }
+
+    /// The channel of a window, and a peer that knows nothing of them.
+    #[tokio::test]
+    async fn window_channel_hello_and_capability() {
+        let (client, server, c, s) = pinned_pair().await;
+        let mut client_hello = client.hello().clone();
+        client_hello.capabilities = Capabilities::WINDOWS;
+        let mut server_hello = server.hello().clone();
+        server_hello.capabilities = Capabilities::WINDOWS;
+        let (opened, accepted) = guard(async {
+            tokio::join!(
+                c.open_window(&client_hello),
+                s.accept_any_channel(&server_hello)
+            )
+        })
+        .await;
+        let (mut ctx, mut crx, peer_hello) = opened.unwrap();
+        assert_eq!(&peer_hello, &server_hello);
+        let Ok(AcceptedChannel::Window(mut stx, mut srx, peer_hello)) = accepted else {
+            panic!("{accepted:?}");
+        };
+        assert_eq!(&peer_hello, &client_hello);
+        ctx.go_later();
+        let part = WindowMessage::Part {
+            last: true,
+            bytes: vec![5; yoink_proto::PICTURE_PART_BYTES],
+        };
+        guard(ctx.send(&part)).await.unwrap();
+        assert_eq!(guard(srx.recv()).await.unwrap(), Some(part));
+        let arrived = WindowMessage::Arrived { start_over: false };
+        guard(stx.send(&arrived)).await.unwrap();
+        assert_eq!(guard(crx.recv()).await.unwrap(), Some(arrived));
+        let (done, end) = guard(async { tokio::join!(stx.finish_and_wait(), crx.recv()) }).await;
+        assert_eq!((done.unwrap(), end.unwrap()), ((), None));
+
+        // The other channels of the connection are not affected.
+        match c.open_window(client.hello()).await {
+            Err(TransportError::MissingCapability(caps)) => {
+                assert_eq!(caps, Capabilities::WINDOWS);
             }
             other => panic!("expected MissingCapability, got {other:?}"),
         }

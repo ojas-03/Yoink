@@ -2,6 +2,7 @@
 
 use std::path::Path;
 
+use yoink_platform::Clock as _;
 use yoink_platform::{ClipboardFiles, VirtualReadError};
 
 use super::*;
@@ -748,6 +749,7 @@ fn a_paste_waits_for_a_broken_connection() {
         });
         reading.recv().unwrap();
         let id = wait_for(|| Some(transfers(to).first()?.id));
+        let broke = to.clock.now_ms();
         block(true);
         drop((reading, broken));
         to.wait(|s| s.transfers.iter().any(|t| t.id == id && t.waiting));
@@ -766,10 +768,13 @@ fn a_paste_waits_for_a_broken_connection() {
             // What had arrived is read first.
             let_it_settle();
             let still = |t: &TransferInfo| t.state == TransferState::Running;
-            to.clock.advance(Duration::from_secs(25));
+            // Some of the time has passed already.
+            let left = (broke + 25_000).saturating_sub(to.clock.now_ms());
+            to.clock.advance(Duration::from_millis(left));
             let_it_settle();
             assert!(transfers(to).iter().any(still));
-            to.clock.advance(Duration::from_secs(6));
+            // It counts from when the loss was noticed.
+            to.clock.advance(Duration::from_secs(30));
             wait_for(|| pasting.is_finished().then_some(()));
             assert_eq!(pasting.join().unwrap(), Err(VirtualReadError::Ended));
             assert_eq!(wait_ended(to, TransferEnd::Unreachable).id, id);

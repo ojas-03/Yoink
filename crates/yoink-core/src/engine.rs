@@ -19,6 +19,7 @@ mod input;
 mod mesh;
 mod net;
 mod rooms;
+mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::SocketAddr;
@@ -305,6 +306,8 @@ struct Engine {
     files: files::FileShare,
     /// Files that cursors carry from PC to PC (phase 5b).
     drag: drag::DragShare,
+    /// Windows that are shown on another PC (phase 6).
+    windows: windows::WindowShare,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -543,6 +546,9 @@ impl Engine {
                         caps |= Capabilities::DRAG.0;
                     }
                 }
+                if devices.stage.is_some() {
+                    caps |= Capabilities::WINDOWS.0;
+                }
                 Capabilities(caps)
             }
             _ => LOCAL_CAPABILITIES,
@@ -575,6 +581,7 @@ impl Engine {
             clipboard_sync: clipboard::ClipboardSync::default(),
             files: files::FileShare::default(),
             drag: drag::DragShare::default(),
+            windows: windows::WindowShare::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -655,6 +662,10 @@ impl Engine {
             ));
             if let Some(drags) = &input.drags {
                 tokio::spawn(net::forward_drags(drags.events(), engine.net_tx.clone()));
+            }
+            if let Some(stage) = &input.stage {
+                let (events, net) = (stage.events(), engine.net_tx.clone());
+                tokio::spawn(windows::forward_shown(events, net));
             }
         }
         // The clipboard moves onto its own worker thread: no clipboard
@@ -782,6 +793,11 @@ impl Engine {
                 }
             }
             Command::CancelTransfer(id) => self.cancel_transfer(id),
+            Command::ShowWindow { window, on } => self.show_window(window, on),
+            Command::EndWindow(id) => {
+                self.end_window(id);
+                self.windows_tick();
+            }
             Command::DismissTransfer(id) => self.dismiss_transfer(id),
             Command::SetClipboardSharing(on) => {
                 self.update_settings(|s| s.clipboard_sharing = on);
@@ -1124,6 +1140,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetMinimapPlacement(_) => "SetMinimapPlacement",
         Command::SetClipboardSharing(_) => "SetClipboardSharing",
         Command::CancelTransfer(_) => "CancelTransfer",
+        Command::ShowWindow { .. } => "ShowWindow",
+        Command::EndWindow(_) => "EndWindow",
         Command::DismissTransfer(_) => "DismissTransfer",
         Command::SetCursorLocked(_) => "SetCursorLocked",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
@@ -1186,6 +1204,7 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::ClipboardTooLarge { .. } => "ClipboardTooLarge",
         Notice::ClipboardNotArrived { .. } => "ClipboardNotArrived",
         Notice::EdgeObstructed { .. } => "EdgeObstructed",
+        Notice::WindowNotShown { .. } => "WindowNotShown",
     }
 }
 
@@ -4669,6 +4688,7 @@ mod tests {
 
     mod drag;
     mod files;
+    mod windows;
 
     /// How many shares went `direction` on `device`.
     fn shares(device: &Device, direction: crate::contract::ShareDirection) -> usize {

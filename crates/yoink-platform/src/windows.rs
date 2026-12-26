@@ -1,8 +1,9 @@
 //! Windows that can be shown on another PC (phase 6).
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use yoink_media::Picture;
+use yoink_media::{Picture, Tile};
 
 /// Names a window of this PC for as long as it is open. It never leaves this
 /// PC.
@@ -21,14 +22,17 @@ pub struct WindowInfo {
 }
 
 /// Which windows of this PC can be shown on another one.
-pub trait WindowCatalog: Send {
+pub trait WindowCatalog: Send + Sync {
     /// All of them, the one used last first.
     fn list(&self) -> Vec<WindowInfo>;
+
+    /// One of them; `None` when it is not there any more.
+    fn info(&self, id: WindowId) -> Option<WindowInfo>;
 
     /// The one the user is working in, if it is one of them.
     fn in_front(&self) -> Option<WindowInfo>;
 
-    /// Begins to take pictures of one.
+    /// Begins to take pictures of one. That may take a second.
     fn view(&self, id: WindowId) -> Result<Box<dyn WindowView>, WindowGone>;
 }
 
@@ -66,4 +70,51 @@ pub trait WindowView: Send {
 
     /// What it calls itself now.
     fn title(&self) -> String;
+}
+
+/// Names a window here that shows one of another PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ShownId(pub u64);
+
+/// What a window that shows one of another PC has to say to the user.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownState {
+    /// It shows what the other PC sends.
+    Live,
+    /// The window is minimised over there, so nothing new comes.
+    Minimized,
+    /// The other PC is out of reach. It may come back.
+    Away,
+}
+
+/// What the user does with a window that shows one of another PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ShownEvent {
+    /// The user has closed it.
+    Closed(ShownId),
+}
+
+/// Where windows of other PCs are shown.
+pub trait WindowStage: Send {
+    /// Opens a window that shows `title` of the PC called `from`. `None` when
+    /// that is not possible here.
+    fn open(&mut self, id: ShownId, title: &str, from: &str) -> Option<Arc<dyn ShownWindow>>;
+
+    /// What users do with these windows. Every call returns the same queue.
+    fn events(&self) -> async_channel::Receiver<ShownEvent>;
+}
+
+/// A window here that shows one of another PC.
+pub trait ShownWindow: Send + Sync {
+    /// Shows `picture`. Only the parts in `changed` differ from the one before.
+    fn paint(&self, picture: &Picture, changed: &[Tile]);
+
+    /// The window calls itself something else now.
+    fn set_title(&self, title: &str);
+
+    /// Says how things are.
+    fn set_state(&self, state: ShownState);
+
+    /// Closes it. Whatever comes after that does nothing.
+    fn close(&self);
 }

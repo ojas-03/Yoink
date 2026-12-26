@@ -11,6 +11,7 @@ pub mod drags;
 pub mod input;
 pub mod secret_store;
 pub mod sim_net;
+pub mod windows;
 
 pub use clipboard::FakeClipboard;
 pub use clock::FakeClock;
@@ -22,6 +23,7 @@ pub use input::{
 };
 pub use secret_store::MemSecretStore;
 pub use sim_net::{SimNetwork, SimPacket};
+pub use windows::{FakeStage, FakeWindows};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-testkit";

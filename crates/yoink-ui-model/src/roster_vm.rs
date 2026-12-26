@@ -4,7 +4,9 @@
 
 use std::fmt;
 
-use yoink_core::{ControlState, MemberInfo, Notice, RoomState, Snapshot, format_size};
+use yoink_core::{
+    ControlState, MemberInfo, Notice, RoomState, Snapshot, WindowTrouble, format_size,
+};
 use yoink_layout::Side;
 use yoink_proto::{DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, MAX_ROOM_DEVICES};
 
@@ -418,6 +420,7 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::RemoteSessionUnsupported
         | Notice::ClipboardTooLarge { .. }
         | Notice::ClipboardNotArrived { .. }
+        | Notice::WindowNotShown { .. }
         | Notice::EdgeObstructed { .. } => Severity::Warning,
         Notice::AlreadyInRoom
         | Notice::AuthenticationRequired
@@ -541,6 +544,35 @@ pub fn render_notice_text(notice: &Notice) -> String {
             "What you copied on {} didn't arrive here. Please copy it again.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
+        Notice::WindowNotShown { peer_name, why } => {
+            let name = display_name(peer_name, DEFAULT_DEVICE_NAME);
+            match why {
+                WindowTrouble::NotAllowed => format!(
+                    "Windows of this PC aren't shown on {name}, because that is switched off for it in the settings."
+                ),
+                WindowTrouble::Paused => format!(
+                    "Sharing is paused on this PC, so no window is shown on {name}."
+                ),
+                WindowTrouble::Refused => format!(
+                    "{name} doesn't show windows of this PC. Its user can allow that in the settings there."
+                ),
+                WindowTrouble::TooMany => format!(
+                    "{name} can't show any more windows. Send one back first."
+                ),
+                WindowTrouble::Unreachable => format!(
+                    "Your window isn't shown on {name} any more, because that PC can't be reached."
+                ),
+                WindowTrouble::OldVersion => format!(
+                    "{name} needs a newer version of Yoink to show windows."
+                ),
+                WindowTrouble::Closed => format!(
+                    "The window you wanted to show on {name} is closed."
+                ),
+                WindowTrouble::NoPictures => format!(
+                    "Windows doesn't let Yoink show that window on {name}."
+                ),
+            }
+        }
         Notice::EdgeObstructed { peer_name, side } => format!(
             "Your cursor can't get to {} {}: another monitor of this PC is connected there. \
              The host can change that on the Layout page.",
@@ -571,7 +603,7 @@ mod tests {
     /// One value of every notice variant. The exhaustive match in
     /// `variant_number` fails to compile when a variant is added.
     fn every_notice() -> Vec<Notice> {
-        vec![
+        [
             Notice::IdentityCorrupted,
             Notice::SettingsRecoveredFromCorruption,
             Notice::StorageUnavailable,
@@ -640,6 +672,26 @@ mod tests {
                 side: Side::Left,
             },
         ]
+        .into_iter()
+        .chain(every_window_trouble())
+        .collect()
+    }
+
+    fn every_window_trouble() -> impl Iterator<Item = Notice> {
+        let all = [
+            WindowTrouble::NotAllowed,
+            WindowTrouble::Paused,
+            WindowTrouble::Refused,
+            WindowTrouble::TooMany,
+            WindowTrouble::Unreachable,
+            WindowTrouble::OldVersion,
+            WindowTrouble::Closed,
+            WindowTrouble::NoPictures,
+        ];
+        all.into_iter().map(|why| Notice::WindowNotShown {
+            peer_name: "Office PC".to_owned(),
+            why,
+        })
     }
 
     fn variant_number(notice: &Notice) -> usize {
@@ -680,6 +732,7 @@ mod tests {
             Notice::ClipboardTooLarge { .. } => 33,
             Notice::ClipboardNotArrived { .. } => 34,
             Notice::EdgeObstructed { .. } => 35,
+            Notice::WindowNotShown { .. } => 36,
         }
     }
 
@@ -723,7 +776,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 36);
+        assert_eq!(covered.len(), 37);
 
         let mut texts = HashSet::new();
         for notice in &notices {

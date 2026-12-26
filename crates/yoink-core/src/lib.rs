@@ -17,12 +17,13 @@ pub mod minimap;
 pub mod persistence;
 pub mod room;
 pub mod succession;
+mod windows;
 
 pub use contract::{
     Command, ControlState, CoreHandle, DEFAULT_PORT, DeviceInfo, EngineConfig, Event,
     EventReceiver, FloorState, MAX_ACTIVITY, MAX_NOTICES, Notice, RecvEventError, RoomState,
-    RoomTarget, Settings, ShareDirection, ShareRecord, Snapshot, TransferInfo, TransferState,
-    TryRecvEventError,
+    RoomTarget, Settings, ShareDirection, ShareRecord, SharedWindow, SharedWindowState, Snapshot,
+    TransferInfo, TransferState, TryRecvEventError, WindowTrouble,
 };
 
 pub use files::TransferEnd;
