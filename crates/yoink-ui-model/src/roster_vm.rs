@@ -563,6 +563,12 @@ pub fn render_notice_text(notice: &Notice) -> String {
                 WindowTrouble::TooMany => format!(
                     "{name} can't show any more windows. Send one back first."
                 ),
+                WindowTrouble::NothingInFront => format!(
+                    "There is no window in front that could be shown on {name}."
+                ),
+                WindowTrouble::NoOtherPc => {
+                    "There is no other PC here to show the window on.".to_owned()
+                }
                 WindowTrouble::Unreachable => format!(
                     "Your window isn't shown on {name} any more, because that PC can't be reached."
                 ),
@@ -687,6 +693,8 @@ mod tests {
             WindowTrouble::Paused,
             WindowTrouble::Refused,
             WindowTrouble::TooMany,
+            WindowTrouble::NothingInFront,
+            WindowTrouble::NoOtherPc,
             WindowTrouble::Unreachable,
             WindowTrouble::OldVersion,
             WindowTrouble::Closed,

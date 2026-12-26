@@ -57,6 +57,14 @@ pub struct WindowChoice {
     pub why_not: Option<&'static str>,
 }
 
+/// The PCs a window can be shown on, by their names on the room page: for the
+/// tray menu.
+pub fn window_targets(s: &Snapshot) -> Vec<String> {
+    let members = RoomScreenViewModel::from_snapshot(s).members.into_iter();
+    let there = members.filter(|m| m.can_show_window);
+    there.map(|m| m.display_name).collect()
+}
+
 /// The user wants to show a window of this PC on another one, and chooses it
 /// from a list.
 #[derive(Debug, Clone)]
@@ -221,10 +229,12 @@ mod tests {
         let (name, there) = list(&s, 1);
         assert_eq!((name.as_str(), there[0].window), ("Office PC", WindowId(1)));
         assert_eq!(there[0].why_not, None);
+        assert_eq!(window_targets(&s), ["Laptop", "Office PC"]);
         // Nothing to choose for a PC that has gone.
         let members = RoomScreenViewModel::from_snapshot(&s).members;
         let picker = WindowPicker::new(&members[0], open.to_vec());
         s.roster[0].online = false;
         assert_eq!(picker.modal(&s), None);
+        assert_eq!(window_targets(&s), ["Office PC"]);
     }
 }

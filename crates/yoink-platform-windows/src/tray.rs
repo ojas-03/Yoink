@@ -57,7 +57,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_OVERLAPPED,
 };
-use windows::core::{GUID, HRESULT, PCWSTR, w};
+use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, w};
 
 /// Callback message the shell sends to the host window for icon events.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
@@ -84,6 +84,8 @@ const MENU_OPEN: u32 = 1;
 const MENU_TOGGLE_PAUSE: u32 = 2;
 const MENU_QUIT: u32 = 3;
 const MENU_LEAVE_ROOM: u32 = 4;
+/// The first of the PCs a window can be shown on.
+const MENU_SHOW_ON: u32 = 100;
 
 /// Icon resource id tried first in the executable; the stock application
 /// icon is used if it is missing.
@@ -98,7 +100,7 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What the user asked for through the tray icon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     /// Show and focus the main window: left click, double click, keyboard
     /// selection, a click on a notification, or "Open Yoink" in the menu.
@@ -108,6 +110,9 @@ pub enum TrayEvent {
     /// "Pause sharing" or "Resume sharing" in the menu. The app decides
     /// the new state and reports it back with [`TrayIcon::set_paused`].
     TogglePauseSharing,
+    /// "Show a window on" one of the PCs that the app has named with
+    /// [`TrayIcon::set_others`].
+    ShowWindowOn(String),
     /// "Leave room" in the menu. Offered (enabled) only while the app
     /// reports being in a room with [`TrayIcon::set_in_room`].
     LeaveRoom,
@@ -151,6 +156,8 @@ enum Command {
     SetPaused(bool),
     /// Enable or grey out "Leave room".
     SetInRoom(bool),
+    /// The PCs a window can be shown on.
+    SetOthers(Vec<String>),
 }
 
 /// A live tray icon. Dropping it removes the icon and stops its thread.
@@ -256,6 +263,12 @@ impl TrayIcon {
         self.send(Command::SetInRoom(in_room));
     }
 
+    /// Tells the tray the names of the PCs a window can be shown on: each gets
+    /// an entry. Best effort, like [`TrayIcon::show_balloon`].
+    pub fn set_others(&self, names: Vec<String>) {
+        self.send(Command::SetOthers(names));
+    }
+
     /// Queues `command` and wakes the tray thread.
     fn send(&self, command: Command) {
         if self.commands.send(command).is_ok() {
@@ -343,6 +356,7 @@ fn run_tray_thread(
         tooltip,
         paused: Cell::new(false),
         in_room: Cell::new(false),
+        others: RefCell::default(),
         version_4: Cell::new(false),
         // SAFETY: the argument is a static NUL-terminated string. Zero
         // (failure) is never a real message id and is ignored below.
@@ -587,6 +601,8 @@ struct TrayState {
     paused: Cell<bool>,
     /// Whether this PC is in a room, as last reported by the app.
     in_room: Cell<bool>,
+    /// The PCs a window can be shown on.
+    others: RefCell<Vec<String>>,
     /// Whether the shell accepted `NOTIFYICON_VERSION_4`.
     version_4: Cell<bool>,
     /// Id of the `TaskbarCreated` broadcast, or 0 if unavailable.
@@ -683,6 +699,9 @@ impl TrayState {
                     self.update_tooltip();
                 }
                 Command::SetInRoom(in_room) => self.in_room.set(in_room),
+                Command::SetOthers(names) => {
+                    self.others.replace(names);
+                }
             }
         }
     }
@@ -690,7 +709,10 @@ impl TrayState {
     /// Shows the popup menu at `anchor` (screen coordinates) and sends the
     /// chosen item's event.
     fn show_menu(&self, anchor: POINT) {
-        let Some(menu) = PopupMenu::build(self.paused.get(), self.in_room.get()) else {
+        // Another list may come while the menu is open.
+        let others = self.others.borrow().clone();
+        let menu = PopupMenu::build(self.paused.get(), self.in_room.get(), &others);
+        let Some(menu) = menu else {
             return;
         };
         // SAFETY: `menu` and `self.hwnd` are live and owned by this thread.
@@ -714,7 +736,8 @@ impl TrayState {
             chosen
         };
         drop(menu);
-        if let Some(event) = u32::try_from(chosen.0).ok().and_then(menu_event) {
+        let chosen = u32::try_from(chosen.0).ok();
+        if let Some(event) = chosen.and_then(|id| menu_event(id, &others)) {
             self.emit(event);
         }
     }
@@ -731,7 +754,7 @@ struct PopupMenu(HMENU);
 
 impl PopupMenu {
     /// Builds the tray menu for the given sharing and room state.
-    fn build(paused: bool, in_room: bool) -> Option<Self> {
+    fn build(paused: bool, in_room: bool, others: &[String]) -> Option<Self> {
         // SAFETY: creates an empty menu owned by the returned wrapper.
         let menu = Self(unsafe { CreatePopupMenu() }.ok()?);
         let pause_label = if paused {
@@ -743,6 +766,12 @@ impl PopupMenu {
         // NUL-terminated string, and a separator takes no label.
         unsafe {
             AppendMenuW(menu.0, MF_STRING, MENU_OPEN as usize, w!("&Open Yoink")).ok()?;
+            for (id, name) in (MENU_SHOW_ON..).zip(others) {
+                // A single `&` would underline what follows.
+                let name = name.replace('&', "&&");
+                let label = HSTRING::from(format!("Show a window on {name}…"));
+                AppendMenuW(menu.0, MF_STRING, id as usize, &label).ok()?;
+            }
             AppendMenuW(menu.0, MF_STRING, MENU_TOGGLE_PAUSE as usize, pause_label).ok()?;
             AppendMenuW(
                 menu.0,
@@ -847,14 +876,17 @@ fn leave_flags(in_room: bool) -> MENU_ITEM_FLAGS {
     }
 }
 
-/// The event for a chosen menu command id.
-fn menu_event(id: u32) -> Option<TrayEvent> {
+/// The event for a chosen menu command id, of a menu with `others`.
+fn menu_event(id: u32, others: &[String]) -> Option<TrayEvent> {
     match id {
         MENU_OPEN => Some(TrayEvent::OpenWindow),
         MENU_TOGGLE_PAUSE => Some(TrayEvent::TogglePauseSharing),
         MENU_LEAVE_ROOM => Some(TrayEvent::LeaveRoom),
         MENU_QUIT => Some(TrayEvent::Quit),
-        _ => None,
+        _ => {
+            let name = others.get(id.checked_sub(MENU_SHOW_ON)? as usize)?;
+            Some(TrayEvent::ShowWindowOn(name.clone()))
+        }
     }
 }
 
@@ -1099,6 +1131,8 @@ mod tests {
         assert_eq!(classify(WM_LBUTTONUP, false), Some(Gesture::Open));
         assert_eq!(classify(WM_RBUTTONUP, false), Some(Gesture::Menu));
 
+        let others = ["Laptop".to_owned(), "Office PC".to_owned()];
+        let menu_event = |id| menu_event(id, &others);
         assert_eq!(menu_event(0), None);
         assert_eq!(menu_event(MENU_OPEN), Some(TrayEvent::OpenWindow));
         assert_eq!(
@@ -1107,6 +1141,10 @@ mod tests {
         );
         assert_eq!(menu_event(MENU_QUIT), Some(TrayEvent::Quit));
         assert_eq!(menu_event(MENU_LEAVE_ROOM), Some(TrayEvent::LeaveRoom));
+        let there = |name: &str| Some(TrayEvent::ShowWindowOn(name.to_owned()));
+        assert_eq!(menu_event(MENU_SHOW_ON), there("Laptop"));
+        assert_eq!(menu_event(MENU_SHOW_ON + 1), there("Office PC"));
+        assert_eq!(menu_event(MENU_SHOW_ON + 2), None);
         assert_eq!(leave_flags(true), MF_STRING);
         assert_eq!(leave_flags(false), MF_STRING | MF_GRAYED);
 

@@ -116,7 +116,7 @@ impl InputCapture for WinInputCapture {
     }
 
     fn configure(&self, config: CaptureConfig) {
-        STATE.set_hotkeys(config.panic_hotkey, config.lock_cursor_hotkey);
+        STATE.set_hotkeys(config);
     }
 
     fn stop(&mut self) {

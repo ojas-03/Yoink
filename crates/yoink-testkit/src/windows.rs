@@ -135,7 +135,8 @@ impl WindowCatalog for FakeWindows {
     }
 
     fn in_front(&self) -> Option<WindowInfo> {
-        self.list().into_iter().min_by_key(|window| window.id.0)
+        let front = lock(&self.0.0).front?;
+        self.info(front)
     }
 
     fn view(&self, id: WindowId) -> Result<Box<dyn WindowView>, WindowGone> {
@@ -254,6 +255,7 @@ pub struct Shown {
 #[derive(Debug, Default)]
 struct Shows {
     open: Vec<Shown>,
+    front: Option<ShownId>,
     /// Painting takes until this is over.
     busy: bool,
     refuses: bool,
@@ -285,6 +287,11 @@ impl FakeStage {
     /// The user closes one of them. The window itself waits for the engine.
     pub fn close(&self, id: ShownId) {
         let _ = self.tx.try_send(ShownEvent::Closed(id));
+    }
+
+    /// One of them is in front now.
+    pub fn set_front(&self, id: Option<ShownId>) {
+        lock(&self.shows.0).front = id;
     }
 
     /// The user does something in one of them.
@@ -322,6 +329,12 @@ impl WindowStage for FakeStage {
         });
         let shows = Arc::clone(&self.shows);
         Some(Arc::new(FakeShown { shows, id }))
+    }
+
+    fn in_front(&self) -> Option<ShownId> {
+        let shows = lock(&self.shows.0);
+        let there = |id: &ShownId| shows.open.iter().any(|shown| shown.id == *id);
+        shows.front.filter(there)
     }
 
     fn events(&self) -> async_channel::Receiver<ShownEvent> {

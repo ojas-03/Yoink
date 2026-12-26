@@ -99,6 +99,8 @@ pub struct PersistedSettings {
     pub panic_hotkey: Hotkey,
     /// The lock-cursor hotkey, in the same text form.
     pub lock_cursor_hotkey: Hotkey,
+    /// The send-window hotkey, in the same text form.
+    pub send_window_hotkey: Hotkey,
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B): top centre, or left middle.
     pub minimap_placement: MapPlacement,
@@ -121,6 +123,7 @@ impl Default for PersistedSettings {
             allow_control: true,
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
+            send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
             clipboard_sharing: true,
@@ -347,11 +350,14 @@ fn parse_settings(bytes: &[u8]) -> Result<PersistedSettings, &'static str> {
     let hotkeys = CaptureConfig {
         panic_hotkey: settings.panic_hotkey,
         lock_cursor_hotkey: settings.lock_cursor_hotkey,
+        send_window_hotkey: settings.send_window_hotkey,
     };
     if !hotkeys.is_usable() {
-        tracing::warn!("saved hotkeys cannot work; using the defaults");
-        settings.panic_hotkey = Hotkey::DEFAULT_PANIC;
-        settings.lock_cursor_hotkey = Hotkey::DEFAULT_LOCK_CURSOR;
+        tracing::warn!("saved hotkeys cannot work; using others");
+        let hotkeys = hotkeys.repaired();
+        settings.panic_hotkey = hotkeys.panic_hotkey;
+        settings.lock_cursor_hotkey = hotkeys.lock_cursor_hotkey;
+        settings.send_window_hotkey = hotkeys.send_window_hotkey;
     }
     Ok(settings)
 }
@@ -778,6 +784,7 @@ mod tests {
         );
         assert_eq!(loaded.value.panic_hotkey.to_string(), "ctrl+alt+shift+h");
         assert_eq!(loaded.value.lock_cursor_hotkey.to_string(), "ctrl+alt+l");
+        assert_eq!(loaded.value.send_window_hotkey.to_string(), "ctrl+alt+w");
 
         // An override parses through the same `ctrl+alt+shift+h` form. What
         // only an older build knew, such as a size limit, is ignored.
@@ -794,6 +801,20 @@ mod tests {
         // And the values round-trip through save.
         save_settings(&paths, &loaded.value).unwrap();
         assert_eq!(load_settings(&paths, &clock).unwrap().value, loaded.value);
+
+        // A user of an older build has chosen what is the default for windows
+        // now. He keeps it, and windows get another one.
+        plant(
+            &paths.config_toml(),
+            b"schema_version = 1
+panic_hotkey = \"ctrl+shift+f9\"
+lock_cursor_hotkey = \"ctrl+alt+w\"
+",
+        );
+        let kept = load_settings(&paths, &clock).unwrap().value;
+        assert_eq!(kept.panic_hotkey.to_string(), "ctrl+shift+f9");
+        assert_eq!(kept.lock_cursor_hotkey.to_string(), "ctrl+alt+w");
+        assert_eq!(kept.send_window_hotkey.to_string(), "ctrl+alt+win+w");
 
         // A hand-edited pair that cannot work resets only the hotkeys.
         plant(

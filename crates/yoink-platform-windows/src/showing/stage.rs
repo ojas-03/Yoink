@@ -7,12 +7,12 @@
 //! the graphics card from the thread that brings them.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, WM_APP};
 use yoink_media::{Picture, Tile};
 use yoink_platform::{
     CursorShape, ShownAccess, ShownEvent, ShownId, ShownState, ShownWindow, WindowStage,
@@ -180,6 +180,8 @@ pub struct WinWindowStage {
     thread: Option<JoinHandle<()>>,
     ended: mpsc::Receiver<()>,
     to_open: Arc<Mutex<VecDeque<Arc<Shared>>>>,
+    /// All that were opened and may still be there.
+    opened: Mutex<Vec<Weak<Shared>>>,
     tx: async_channel::Sender<ShownEvent>,
     rx: async_channel::Receiver<ShownEvent>,
 }
@@ -204,6 +206,7 @@ impl WinWindowStage {
             thread: Some(thread),
             ended,
             to_open,
+            opened: Mutex::default(),
             tx,
             rx,
         })
@@ -229,6 +232,10 @@ impl WinWindowStage {
             events: self.tx.clone(),
         });
         lock(&self.to_open).push_back(Arc::clone(&shared));
+        let mut opened = lock(&self.opened);
+        opened.retain(|shared| shared.strong_count() > 0);
+        opened.push(Arc::downgrade(&shared));
+        drop(opened);
         post(self.control, WM_OPEN);
         Shown(shared)
     }
@@ -237,6 +244,15 @@ impl WinWindowStage {
 impl WindowStage for WinWindowStage {
     fn open(&mut self, id: ShownId, title: &str, from: &str) -> Option<Arc<dyn ShownWindow>> {
         Some(Arc::new(self.add(id, title, from)))
+    }
+
+    fn in_front(&self) -> Option<ShownId> {
+        // SAFETY: a plain query.
+        let front = unsafe { GetForegroundWindow() }.0 as isize;
+        let opened = lock(&self.opened);
+        let mut opened = opened.iter().filter_map(Weak::upgrade);
+        let is_front = |shared: &Arc<Shared>| matches!(*lock(&shared.life), Life::Open(window, _) if window == front);
+        opened.find(is_front).map(|shared| shared.id)
     }
 
     fn events(&self) -> async_channel::Receiver<ShownEvent> {

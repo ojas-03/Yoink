@@ -39,8 +39,8 @@ use yoink_platform_windows::{
 };
 use yoink_ui_model::{
     ActiveModal, EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, MemberRow,
-    SLOT_COUNT, ScreenKind, WindowPicker, active_modal_from_snapshot, copy_window_rows, is_copying,
-    validate_pairing_code,
+    RoomScreenViewModel, SLOT_COUNT, ScreenKind, WindowPicker, active_modal_from_snapshot,
+    copy_window_rows, is_copying, validate_pairing_code, window_targets,
 };
 
 use crate::state::{
@@ -163,6 +163,10 @@ fn on_tray_event(
                 view.core.send(Command::SetSharingPaused(!paused));
             })
             .is_ok(),
+        TrayEvent::ShowWindowOn(name) => {
+            let picks = window.update(cx, |view, _, cx| view.pick_window_for(&name, cx));
+            picks.is_ok() && reveal_window(window, title, cx)
+        }
         TrayEvent::LeaveRoom => window
             .update(cx, |view, _, cx| {
                 // The menu item is greyed out outside a room; a click
@@ -300,8 +304,10 @@ pub(crate) struct YoinkView {
     panic_hotkey_input: Entity<TextInput>,
     /// Settings: the lock-cursor hotkey field.
     lock_hotkey_input: Entity<TextInput>,
+    /// Settings: the send-window hotkey field.
+    window_hotkey_input: Entity<TextInput>,
     /// Why the typed hotkey was refused, per [`HotkeyField::ALL`] slot.
-    hotkey_errors: [Option<String>; 2],
+    hotkey_errors: [Option<String>; 3],
     /// The copy window, while files are pasted here.
     pub(crate) copies: Copies,
     /// The quit sequence.
@@ -385,6 +391,7 @@ impl YoinkView {
         };
         let panic_hotkey_input = hotkey_input(Hotkey::DEFAULT_PANIC, cx);
         let lock_hotkey_input = hotkey_input(Hotkey::DEFAULT_LOCK_CURSOR, cx);
+        let window_hotkey_input = hotkey_input(Hotkey::DEFAULT_SEND_WINDOW, cx);
         let subscriptions = vec![
             cx.subscribe(
                 &room_name_input,
@@ -422,6 +429,7 @@ impl YoinkView {
             }),
             Self::subscribe_hotkey(&panic_hotkey_input, HotkeyField::Panic, cx),
             Self::subscribe_hotkey(&lock_hotkey_input, HotkeyField::LockCursor, cx),
+            Self::subscribe_hotkey(&window_hotkey_input, HotkeyField::SendWindow, cx),
         ];
 
         let focus_handle = cx.focus_handle();
@@ -461,7 +469,8 @@ impl YoinkView {
             device_name_input,
             panic_hotkey_input,
             lock_hotkey_input,
-            hotkey_errors: [None, None],
+            window_hotkey_input,
+            hotkey_errors: Default::default(),
             copies: Copies::default(),
             quit: QuitFlow::default(),
             quit_timer: None,
@@ -558,11 +567,13 @@ impl YoinkView {
                 self.quit.stay();
             }
         }
-        let menu = TrayMenu::new(snapshot.room, snapshot.settings.sharing_paused);
-        if self.tray_menu != Some(menu) {
+        let paused = snapshot.settings.sharing_paused;
+        let menu = TrayMenu::new(snapshot.room, paused, window_targets(&snapshot));
+        if self.tray_menu.as_ref() != Some(&menu) {
             if let Some(tray) = &self.tray {
                 tray.set_paused(menu.paused);
                 tray.set_in_room(menu.leave_enabled);
+                tray.set_others(menu.others.clone());
             }
             self.tray_menu = Some(menu);
         }
@@ -686,7 +697,7 @@ impl YoinkView {
                 self.hotkey_input(field)
                     .update(cx, |input, cx| input.set_text(&text, cx));
             }
-            self.hotkey_errors = [None, None];
+            self.hotkey_errors = Default::default();
         }
         self.page = page;
         cx.notify();
@@ -792,6 +803,7 @@ impl YoinkView {
         match field {
             HotkeyField::Panic => &self.panic_hotkey_input,
             HotkeyField::LockCursor => &self.lock_hotkey_input,
+            HotkeyField::SendWindow => &self.window_hotkey_input,
         }
     }
 
@@ -850,6 +862,18 @@ impl YoinkView {
     pub(crate) fn pick_window(&mut self, on: &MemberRow, cx: &mut Context<Self>) {
         self.window_picker = Some(WindowPicker::new(on, WinWindowCatalog.list()));
         cx.notify();
+    }
+
+    /// Tray menu: the same for the PC with this name, if it is still there.
+    fn pick_window_for(&mut self, name: &str, cx: &mut Context<Self>) {
+        let room = RoomScreenViewModel::from_snapshot(&self.core.snapshot());
+        let mut members = room.members.iter().filter(|m| m.can_show_window);
+        if let Some(member) = members.find(|m| m.display_name == name) {
+            if self.page != Page::Main {
+                self.navigate(Nav::Back, cx);
+            }
+            self.pick_window(member, cx);
+        }
     }
 
     /// The list of windows: one of them, or none with "Cancel" and Escape.

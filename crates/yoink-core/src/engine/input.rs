@@ -108,10 +108,11 @@ fn clamp_to_union(monitors: &[Monitor], point: PxPoint) -> Option<PxPoint> {
 
 impl Engine {
     /// The `CaptureConfig` the current settings ask for (§1.2, §1.10).
-    fn capture_config(&self) -> CaptureConfig {
+    pub(super) fn capture_config(&self) -> CaptureConfig {
         CaptureConfig {
             panic_hotkey: self.settings.panic_hotkey,
             lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
+            send_window_hotkey: self.settings.send_window_hotkey,
         }
     }
 
@@ -161,7 +162,7 @@ impl Engine {
         }
     }
 
-    /// Saves and applies a hotkey pair, refusing one that would leave
+    /// Saves and applies hotkeys, refusing a set that would leave
     /// the panic hotkey unreachable (I2). The UI checks too, but the
     /// command is the boundary every caller crosses.
     pub(super) fn set_hotkeys(&mut self, hotkeys: CaptureConfig) {
@@ -172,6 +173,7 @@ impl Engine {
         self.update_settings(|s| {
             s.panic_hotkey = hotkeys.panic_hotkey;
             s.lock_cursor_hotkey = hotkeys.lock_cursor_hotkey;
+            s.send_window_hotkey = hotkeys.send_window_hotkey;
         });
         self.reconfigure_capture();
     }
@@ -338,6 +340,7 @@ impl Engine {
                 self.drive_control(ControlMachine::on_session_event);
             }
             CaptureEvent::HookReinstalled => {}
+            CaptureEvent::SendWindow => self.send_window_hotkey(),
             CaptureEvent::LockCursorToggled => {
                 // §1.10: a runtime toggle, not a persisted setting.
                 self.view.cursor_locked = !self.view.cursor_locked;

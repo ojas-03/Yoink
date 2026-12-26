@@ -17,8 +17,8 @@ use yoink_platform::{
     WindowId,
 };
 use yoink_proto::{
-    Capabilities, CursorShape as WireShape, DeviceId, WindowAccess, WindowEnd, WindowInput,
-    WindowMessage, WindowUser,
+    Capabilities, CursorShape as WireShape, DeviceId, InputMessage, WindowAccess, WindowEnd,
+    WindowInput, WindowMessage, WindowUser,
 };
 
 use super::Engine;
@@ -26,7 +26,8 @@ use super::net::NetEvent;
 use crate::contract::{
     Notice, RoomState, ShareDirection, SharedWindow, SharedWindowState, WindowTrouble,
 };
-use crate::control::button_code;
+use crate::control::{ControlPhase, button_code};
+use crate::layout_wire::proto_device;
 use crate::windows::{Camera, ChannelEnd, Line, News, show, take_in, turn_down};
 
 /// As many windows go out at a time, and as many come in.
@@ -48,6 +49,8 @@ pub(super) struct WindowShare {
     /// The last number given to a window or a channel.
     last: u64,
     sent_back: VecDeque<(DeviceId, u64)>,
+    /// The PC a window of this one went to last.
+    target: Option<DeviceId>,
 }
 
 /// One of them.
@@ -440,6 +443,79 @@ impl Engine {
         self.windows_tick();
     }
 
+    /// The hotkey for windows. It is about the window the user looks at: the
+    /// one in front on the PC where his cursor is.
+    pub(super) fn send_window_hotkey(&mut self) {
+        let ControlPhase::Remote {
+            target, session, ..
+        } = self.control_phase()
+        else {
+            return self.send_window_in_front(None);
+        };
+        let knows = |caps: Capabilities| caps.contains(Capabilities::WINDOWS);
+        if self
+            .sessions
+            .get(&target)
+            .is_some_and(|s| knows(s.capabilities))
+        {
+            self.send_input(target, InputMessage::SendWindow { session }, false);
+        } else {
+            self.raise_trouble(target, WindowTrouble::OldVersion);
+        }
+    }
+
+    /// A visitor has pressed it on his own PC.
+    pub(super) fn on_send_window(&mut self, peer: DeviceId, session: u32) {
+        let control = self.control.as_ref();
+        if control.is_some_and(|control| control.in_leg_session(peer) == Some(session)) {
+            self.send_window_in_front(Some(peer));
+        }
+    }
+
+    /// Shows the window in front on another PC: on `to`, or on the one that is
+    /// likely meant. One that is shown there comes back, and one from there goes
+    /// back.
+    fn send_window_in_front(&mut self, to: Option<DeviceId>) {
+        let input = self.input.as_ref();
+        let shown = input.and_then(|input| input.stage.as_ref()?.in_front());
+        if let Some(ShownId(number)) = shown {
+            self.end_window(number);
+            return self.publish_windows();
+        }
+        let front = self.catalog().and_then(|windows| windows.in_front());
+        let front = front.map(|window| window.id);
+        let same = |w: &&Shared| matches!(w.side, Side::Ours(id) if Some(id) == front);
+        if let Some(number) = self.windows.all.iter().find(same).map(|w| w.number) {
+            self.end_window(number);
+            return self.publish_windows();
+        }
+        match (to.or_else(|| self.window_target()), front) {
+            (Some(peer), Some(window)) => self.show_window(window, peer),
+            (None, _) => self.raise_trouble(None, WindowTrouble::NoOtherPc),
+            (peer, None) => self.raise_trouble(peer, WindowTrouble::NothingInFront),
+        }
+    }
+
+    /// The PC the last window went to, or the next one to this PC, of those that
+    /// are there.
+    fn window_target(&self) -> Option<DeviceId> {
+        let own = self.identity.as_ref()?.device_id();
+        let members = self.room.iter().flat_map(|room| room.roster());
+        let there = members.filter(|m| m.online && m.device_id != own);
+        let there: Vec<DeviceId> = there.map(|m| m.device_id).collect();
+        let next = self.layout.layout().links.iter().filter_map(|link| {
+            let ends = [&link.a, &link.b].map(|end| proto_device(end.device));
+            match ends {
+                [a, b] if a == own => Some(b),
+                [a, b] if b == own => Some(a),
+                _ => None,
+            }
+        });
+        let mut likely = self.windows.target.into_iter().chain(next);
+        let likely = likely.find(|peer| there.contains(peer));
+        likely.or_else(|| there.first().copied())
+    }
+
     fn start_showing(&mut self, window: WindowId, peer: DeviceId) -> Result<(), WindowTrouble> {
         let ours = || self.windows.all.iter().filter(|w| w.is_ours());
         let same = |w: &Shared| matches!(w.side, Side::Ours(id) if id == window);
@@ -473,14 +549,18 @@ impl Engine {
                 camera: Some(camera),
             },
         });
+        self.windows.target = Some(peer);
         // Two members of a room need not be connected yet.
         self.ensure_peer_link(peer);
         Ok(())
     }
 
-    fn raise_trouble(&mut self, peer: DeviceId, why: WindowTrouble) {
-        tracing::info!(peer = %peer.short_hex(), ?why, "a window is not shown there");
-        let peer_name = self.member_name(peer).unwrap_or_default();
+    fn raise_trouble(&mut self, peer: impl Into<Option<DeviceId>>, why: WindowTrouble) {
+        let peer = peer.into();
+        let id = peer.map(|peer| peer.short_hex());
+        tracing::info!(peer = id, ?why, "a window is not shown there");
+        let name = peer.and_then(|peer| self.member_name(peer));
+        let peer_name = name.unwrap_or_default();
         self.raise(Notice::WindowNotShown { peer_name, why });
     }
 

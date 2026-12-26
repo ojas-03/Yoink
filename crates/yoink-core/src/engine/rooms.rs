@@ -1031,7 +1031,11 @@ impl Engine {
                     }
                     _ => {}
                 }
-                if self.on_drag_message(peer, &msg, opened) {
+                if let InputMessage::SendWindow { session } = msg {
+                    if !opened {
+                        self.on_send_window(peer, session);
+                    }
+                } else if self.on_drag_message(peer, &msg, opened) {
                     return;
                 }
                 let now = self.clock.now_ms();

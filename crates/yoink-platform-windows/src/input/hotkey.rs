@@ -7,7 +7,7 @@
 //! callback only feeds it a vk, a "down" flag and the held-modifier
 //! bitmask it tracks.
 
-use yoink_platform::Hotkey;
+use yoink_platform::{CaptureConfig, Hotkey};
 
 /// Bit in a held-modifier mask: any Ctrl (left or right) is down.
 pub const HELD_CTRL: u8 = 1;
@@ -90,19 +90,21 @@ pub enum Matched {
     Panic,
     /// The lock-cursor hotkey: toggle the engine-side cursor lock.
     LockCursor,
+    /// The send-window hotkey: the window in front goes to the other PC.
+    SendWindow,
 }
 
 /// Matches a key-down of `vk` while `held` modifiers are down against
-/// the configured chords. Panic wins if both chords are identical —
-/// restoring control is never the wrong answer.
-pub fn classify(vk: u16, held: u8, panic: &Hotkey, lock_cursor: &Hotkey) -> Option<Matched> {
-    if combo_matches(panic, vk, held) {
-        return Some(Matched::Panic);
-    }
-    if combo_matches(lock_cursor, vk, held) {
-        return Some(Matched::LockCursor);
-    }
-    None
+/// the configured chords. Panic wins if chords are identical — restoring
+/// control is never the wrong answer.
+pub fn classify(vk: u16, held: u8, config: &CaptureConfig) -> Option<Matched> {
+    let hotkeys = [
+        (config.panic_hotkey, Matched::Panic),
+        (config.lock_cursor_hotkey, Matched::LockCursor),
+        (config.send_window_hotkey, Matched::SendWindow),
+    ];
+    let mut matched = hotkeys.iter().filter(|(k, _)| combo_matches(k, vk, held));
+    matched.next().map(|(_, matched)| *matched)
 }
 
 #[cfg(test)]
@@ -136,12 +138,7 @@ mod tests {
         // callback's response (clear_swallow) restores local control in
         // the same callback — no engine round-trip (I2).
         assert_eq!(
-            classify(
-                VK_H,
-                state.held_mask(),
-                &state.panic_hotkey(),
-                &state.lock_hotkey()
-            ),
+            classify(VK_H, state.held_mask(), &state.hotkeys()),
             Some(Matched::Panic)
         );
         state.clear_swallow();
@@ -153,34 +150,22 @@ mod tests {
             state.note_key(vk, false);
         }
         assert_eq!(state.held_mask(), 0);
-        assert_eq!(
-            classify(
-                VK_H,
-                state.held_mask(),
-                &state.panic_hotkey(),
-                &state.lock_hotkey()
-            ),
-            None
-        );
+        assert_eq!(classify(VK_H, state.held_mask(), &state.hotkeys()), None);
     }
 
     #[test]
     fn non_matching_chords_ignored() {
         let state = SharedState::new();
-        let panic = state.panic_hotkey();
-        let lock = state.lock_hotkey();
+        let hotkeys = state.hotkeys();
 
         // Right key, one modifier short.
         hold(&state, &[VK_LCONTROL, VK_LMENU]);
-        assert_eq!(classify(VK_H, state.held_mask(), &panic, &lock), None);
+        assert_eq!(classify(VK_H, state.held_mask(), &hotkeys), None);
         // Right key, an extra modifier held.
         hold(&state, &[VK_LSHIFT, VK_LWIN]);
-        assert_eq!(classify(VK_H, state.held_mask(), &panic, &lock), None);
+        assert_eq!(classify(VK_H, state.held_mask(), &hotkeys), None);
         // Wrong key on the full chord.
-        assert_eq!(
-            classify(0x4A /* 'j' */, state.held_mask(), &panic, &lock),
-            None
-        );
+        assert_eq!(classify(0x4A /* 'j' */, state.held_mask(), &hotkeys), None);
 
         // The lock-cursor chord (Ctrl+Alt+L) does match when held
         // exactly — it is not the panic chord, but it must not be
@@ -188,8 +173,12 @@ mod tests {
         let lock_state = SharedState::new();
         hold(&lock_state, &[VK_LCONTROL, VK_LMENU]);
         assert_eq!(
-            classify(0x4C, lock_state.held_mask(), &panic, &lock),
+            classify(0x4C, lock_state.held_mask(), &hotkeys),
             Some(Matched::LockCursor)
+        );
+        assert_eq!(
+            classify(0x57, lock_state.held_mask(), &hotkeys),
+            Some(Matched::SendWindow)
         );
     }
 }

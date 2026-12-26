@@ -63,7 +63,7 @@ impl PermissionKind {
     }
 }
 
-/// One of the two hotkey text fields. The text is parsed by
+/// One of the hotkey text fields. The text is parsed by
 /// [`Hotkey::parse`] (`ctrl+alt+shift+h`); text that does not parse, or
 /// that would make a poor hotkey, shows an error and is not sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,17 +72,20 @@ pub enum HotkeyField {
     Panic,
     /// Toggles keeping the cursor on this PC.
     LockCursor,
+    /// Shows the window in front on the other PC, or sends it back.
+    SendWindow,
 }
 
 impl HotkeyField {
-    /// Both fields, in the order the settings screen lists them.
-    pub const ALL: [Self; 2] = [Self::Panic, Self::LockCursor];
+    /// All fields, in the order the settings screen lists them.
+    pub const ALL: [Self; 3] = [Self::Panic, Self::LockCursor, Self::SendWindow];
 
     /// The field's caption.
     pub fn label(self) -> &'static str {
         match self {
             Self::Panic => "Take back control",
             Self::LockCursor => "Keep the cursor on this PC",
+            Self::SendWindow => "Show the window on the other PC",
         }
     }
 
@@ -93,6 +96,9 @@ impl HotkeyField {
             Self::LockCursor => {
                 "Press it to stop the cursor crossing to other PCs; press it again to unlock."
             }
+            Self::SendWindow => {
+                "Press it to show the window in front on the other PC; press it again to take it back."
+            }
         }
     }
 
@@ -101,21 +107,14 @@ impl HotkeyField {
         match self {
             Self::Panic => settings.panic_hotkey,
             Self::LockCursor => settings.lock_cursor_hotkey,
-        }
-    }
-
-    /// The other field's hotkey, which this one must not repeat.
-    fn other(self, settings: &Settings) -> Hotkey {
-        match self {
-            Self::Panic => settings.lock_cursor_hotkey,
-            Self::LockCursor => settings.panic_hotkey,
+            Self::SendWindow => settings.send_window_hotkey,
         }
     }
 
     /// Parses `text` for this field. `Err` is the message to show under
     /// the field. Besides parsing, the hotkey must pass
     /// [`Hotkey::is_usable`] — Ctrl, Alt or Win plus one ordinary key —
-    /// and differ from the other hotkey; the engine enforces the same.
+    /// and differ from the other hotkeys; the engine enforces the same.
     pub fn parse(self, text: &str, settings: &Settings) -> Result<Hotkey, String> {
         let hotkey = Hotkey::parse(text)
             .ok_or_else(|| "Type a key combination such as ctrl+alt+shift+h.".to_owned())?;
@@ -124,10 +123,12 @@ impl HotkeyField {
                 "Use ctrl, alt or win plus one ordinary key, such as ctrl+alt+shift+h.".to_owned(),
             );
         }
-        if hotkey == self.other(settings) {
-            return Err(
-                "That's already the other hotkey. Choose a different combination.".to_owned(),
-            );
+        let taken = |field: &Self| *field != self && field.current(settings) == hotkey;
+        if let Some(field) = Self::ALL.into_iter().find(taken) {
+            return Err(format!(
+                "That's already the hotkey for \"{}\". Choose a different combination.",
+                field.label()
+            ));
         }
         Ok(hotkey)
     }
@@ -137,6 +138,7 @@ impl HotkeyField {
         match self {
             Self::Panic => Command::SetPanicHotkey(hotkey),
             Self::LockCursor => Command::SetLockCursorHotkey(hotkey),
+            Self::SendWindow => Command::SetSendWindowHotkey(hotkey),
         }
     }
 }
@@ -375,22 +377,43 @@ mod tests {
                 "{bare:?}"
             );
         }
-        // The two hotkeys must differ.
-        assert!(
-            HotkeyField::Panic
-                .parse("ctrl+alt+l", &s.settings)
-                .unwrap_err()
-                .contains("other hotkey")
-        );
-        assert!(
-            HotkeyField::LockCursor
-                .parse("CTRL+ALT+SHIFT+H", &s.settings)
-                .unwrap_err()
-                .contains("other hotkey")
-        );
+        // All hotkeys must differ, and the message says from which.
+        for (field, text, other) in [
+            (HotkeyField::Panic, "ctrl+alt+l", HotkeyField::LockCursor),
+            (
+                HotkeyField::LockCursor,
+                "CTRL+ALT+SHIFT+H",
+                HotkeyField::Panic,
+            ),
+            (
+                HotkeyField::LockCursor,
+                "ctrl+alt+w",
+                HotkeyField::SendWindow,
+            ),
+            (
+                HotkeyField::SendWindow,
+                "ctrl+alt+l",
+                HotkeyField::LockCursor,
+            ),
+        ] {
+            let error = field.parse(text, &s.settings).unwrap_err();
+            assert!(error.contains(other.label()), "{error}");
+        }
+        let window = Hotkey::parse("win+f3").unwrap();
+        assert!(matches!(
+            HotkeyField::SendWindow.command(window),
+            Command::SetSendWindowHotkey(h) if h == window
+        ));
 
         let labels: Vec<&str> = HotkeyField::ALL.iter().map(|f| f.label()).collect();
-        assert_eq!(labels, ["Take back control", "Keep the cursor on this PC"]);
+        assert_eq!(
+            labels,
+            [
+                "Take back control",
+                "Keep the cursor on this PC",
+                "Show the window on the other PC"
+            ]
+        );
         assert!(HotkeyField::ALL.iter().all(|f| f.hint().ends_with('.')));
     }
 }

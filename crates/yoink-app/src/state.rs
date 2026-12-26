@@ -275,21 +275,24 @@ pub enum TopologyPopup {
 
 /// What the tray menu reflects, so the root view tells the tray only
 /// about changes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TrayMenu {
     /// "Resume sharing" instead of "Pause sharing".
     pub paused: bool,
     /// "Leave room" is enabled: this PC is in a room, joining included
     /// (leaving then cancels the join, like the room screen's Cancel).
     pub leave_enabled: bool,
+    /// The PCs a window can be shown on, by the names on the room page.
+    pub others: Vec<String>,
 }
 
 impl TrayMenu {
-    /// The menu for this room state and sharing pause.
-    pub fn new(room: RoomState, paused: bool) -> Self {
+    /// The menu for this room state, sharing pause and other PCs.
+    pub fn new(room: RoomState, paused: bool, others: Vec<String>) -> Self {
         Self {
             paused,
             leave_enabled: room != RoomState::Idle,
+            others,
         }
     }
 }
@@ -539,14 +542,19 @@ mod tests {
             (RoomState::Joined, true),
             (RoomState::Reconnecting, true),
         ] {
-            let menu = TrayMenu::new(room, false);
+            let menu = TrayMenu::new(room, false, Vec::new());
             assert_eq!(menu.leave_enabled, enabled, "{room:?}");
             assert!(!menu.paused);
         }
-        assert!(TrayMenu::new(RoomState::Idle, true).paused);
+        assert!(TrayMenu::new(RoomState::Idle, true, Vec::new()).paused);
         assert_ne!(
-            TrayMenu::new(RoomState::Idle, false),
-            TrayMenu::new(RoomState::Joined, false)
+            TrayMenu::new(RoomState::Idle, false, Vec::new()),
+            TrayMenu::new(RoomState::Joined, false, Vec::new())
+        );
+        // Another PC changes the menu.
+        assert_ne!(
+            TrayMenu::new(RoomState::Joined, false, vec!["Laptop".to_owned()]),
+            TrayMenu::new(RoomState::Joined, false, Vec::new())
         );
     }
 

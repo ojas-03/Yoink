@@ -782,11 +782,15 @@ impl Engine {
             // setting is what `CaptureConfig` is built from.
             Command::SetPanicHotkey(hotkey) => self.set_hotkeys(CaptureConfig {
                 panic_hotkey: hotkey,
-                lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
+                ..self.capture_config()
             }),
             Command::SetLockCursorHotkey(hotkey) => self.set_hotkeys(CaptureConfig {
-                panic_hotkey: self.settings.panic_hotkey,
                 lock_cursor_hotkey: hotkey,
+                ..self.capture_config()
+            }),
+            Command::SetSendWindowHotkey(hotkey) => self.set_hotkeys(CaptureConfig {
+                send_window_hotkey: hotkey,
+                ..self.capture_config()
             }),
             Command::SetMinimapPlacement(placement) => {
                 self.update_settings(|s| s.minimap_placement = placement);
@@ -1067,6 +1071,7 @@ impl Engine {
             allow_control: self.settings.allow_control,
             panic_hotkey: self.settings.panic_hotkey,
             lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
+            send_window_hotkey: self.settings.send_window_hotkey,
             minimap_placement: self.settings.minimap_placement,
             per_device,
             clipboard_sharing: self.settings.clipboard_sharing,
@@ -1143,6 +1148,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetAllowControl(_) => "SetAllowControl",
         Command::SetPanicHotkey(_) => "SetPanicHotkey",
         Command::SetLockCursorHotkey(_) => "SetLockCursorHotkey",
+        Command::SetSendWindowHotkey(_) => "SetSendWindowHotkey",
         Command::SetMinimapPlacement(_) => "SetMinimapPlacement",
         Command::SetClipboardSharing(_) => "SetClipboardSharing",
         Command::CancelTransfer(_) => "CancelTransfer",

@@ -263,6 +263,12 @@ pub enum InputMessage {
         /// What there is.
         what: Carried,
     },
+    /// The controller wants the window that is in front on the target shown on
+    /// its own PC, or sent back if it is from there (minor 8).
+    SendWindow {
+        /// The session the cursor belongs to.
+        session: u32,
+    },
 }
 
 impl InputMessage {
@@ -298,7 +304,8 @@ impl InputMessage {
             | Self::Fault { .. }
             | Self::Floor { .. }
             | Self::Grab { .. }
-            | Self::Carry { .. } => Ok(()),
+            | Self::Carry { .. }
+            | Self::SendWindow { .. } => Ok(()),
         }
     }
 
@@ -426,6 +433,10 @@ impl fmt::Debug for InputMessage {
                 .debug_struct("Carry")
                 .field("session", session)
                 .field("what", what)
+                .finish(),
+            Self::SendWindow { session } => f
+                .debug_struct("SendWindow")
+                .field("session", session)
                 .finish(),
         }
     }
