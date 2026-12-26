@@ -734,8 +734,11 @@ fn a_dialog_is_used_or_said() {
     let at = PxPoint { x: 400, y: 300 };
     soon("in front", || windows.mouse_reaches(id, at));
     soon("the keys too", || windows.keys_reach(id));
-    // Inside it is in the picture, if Windows can do that.
+    // Inside it is in the picture, but not when the window paints that itself.
     println!("inside: {:?}", windows.hitch(id));
+    let view = Asked::new(window.hwnd()).unwrap();
+    assert_eq!(windows.hitch(id), Some(Hitch::Dialog));
+    drop(view);
     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
     // SAFETY: our own window.
     unsafe { SetWindowPos(dialog.hwnd(), None, 600, 250, 200, 100, flags) }.unwrap();

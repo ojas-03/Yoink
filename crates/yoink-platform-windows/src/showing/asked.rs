@@ -3,6 +3,7 @@
 //! time, and menus are missing.
 
 use std::ffi::c_void;
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -95,6 +96,15 @@ impl Drop for Canvas {
     }
 }
 
+/// The windows whose pictures come this way now.
+static ASKED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+
+/// Whether the pictures of a window come this way, so without its dialogs.
+pub fn is_asked(hwnd: HWND) -> bool {
+    let all = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    all.contains(&(hwnd.0 as isize))
+}
+
 /// See the module documentation.
 pub struct Asked {
     /// As an integer: `HWND` is not `Send`.
@@ -112,6 +122,9 @@ impl Asked {
         if !is_open(hwnd) {
             return Err(WindowGone::Closed);
         }
+        let mut all = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+        all.push(hwnd.0 as isize);
+        drop(all);
         Ok(Self {
             hwnd: hwnd.0 as isize,
             canvas: None,
@@ -189,6 +202,14 @@ impl Asked {
         } else {
             Look::Same
         })
+    }
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        let mut all = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+        let own = all.iter().position(|hwnd| *hwnd == self.hwnd);
+        own.map(|own| all.swap_remove(own));
     }
 }
 
