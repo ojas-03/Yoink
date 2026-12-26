@@ -46,9 +46,10 @@ const STAY_MS: u64 = 50;
 const HINT_MS: u64 = 2_500;
 /// How long another PC may take to say what was dragged there.
 const ANSWER_MS: u64 = 5_000;
-/// How long dragged files stay on offer once nobody needs them any more. As
-/// long as a PC may be away before its copies are given up.
-const OFFER_MS: u64 = 75_000;
+/// How long dragged files stay on offer once nobody reads them any more. After
+/// the drop, Windows may be waiting for the user to say whether to replace a
+/// file.
+const OFFER_MS: u64 = 600_000;
 /// The virtual-key code of Escape.
 const ESCAPE: u16 = 0x1B;
 

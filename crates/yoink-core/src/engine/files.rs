@@ -48,11 +48,11 @@ const LONGEST_PATH: usize = 259;
 /// A paste that has read nothing for this long has been given up.
 const IDLE_MS: u64 = 30_000;
 /// How long a transfer whose connection broke waits for it to come back.
-const RESUME_MS: u64 = 60_000;
+const RESUME_MS: u64 = 30_000;
 /// How long a PC may be out of the room before its copies are given up. More
 /// than a transfer waits, because the two may notice the loss at different
 /// times. A member that is alone for a moment even makes a room of its own.
-const AWAY_MS: u64 = 75_000;
+const AWAY_MS: u64 = 45_000;
 /// How soon whoever reads takes such a transfer up again, at the latest.
 const TAKEN_UP_MS: u64 = 3_000;
 /// How long programs that paste may take to notice that Yoink quits.

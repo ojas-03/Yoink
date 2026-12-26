@@ -472,8 +472,8 @@ fn a_drag_that_is_interrupted_drops_nothing() {
     }
 }
 
-/// What was dropped can still be read when the connection has been away, and
-/// what never was dropped is forgotten after a while (I7).
+/// What was dropped can still be read when the user takes minutes to answer
+/// whether to replace a file, and is forgotten some time after that (I7).
 #[test]
 fn dragged_files_are_on_offer_for_a_while() {
     let (a, b) = input_room();
@@ -484,13 +484,14 @@ fn dragged_files_are_on_offer_for_a_while() {
     let here = carried(&b);
     release(&a);
     cross_home(&a, &b);
-    a.clock.advance(Duration::from_secs(70));
+    a.clock.advance(Duration::from_secs(9 * 60));
     let_it_settle();
     let mut got = paste(&here.files).unwrap();
     got.retain(|(path, _)| path != "large.bin");
     assert_eq!(got, copied.contents);
     wait_ended(&b, TransferEnd::Finished);
-    a.clock.advance(Duration::from_secs(80));
+    wait_ended(&a, TransferEnd::Finished);
+    a.clock.advance(Duration::from_secs(11 * 60));
     let_it_settle();
     assert_eq!(paste(&here.files), Err(VirtualReadError::Ended));
 }
