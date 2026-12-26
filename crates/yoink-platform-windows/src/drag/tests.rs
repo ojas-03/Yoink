@@ -2,7 +2,7 @@
 //! desktop.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -18,10 +18,10 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, HDROP};
+use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, DragAcceptFiles, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, MSG, PostThreadMessageW,
-    SetForegroundWindow, WM_QUIT, WS_CAPTION, WS_VISIBLE,
+    SetForegroundWindow, WM_DROPFILES, WM_QUIT, WS_CAPTION, WS_VISIBLE,
 };
 use windows::core::{Ref, implement};
 use yoink_platform::{
@@ -78,19 +78,36 @@ struct Program {
     got: Receiver<Got>,
 }
 
+/// What a program takes.
+#[derive(Clone, Copy, PartialEq)]
+enum Takes {
+    All,
+    /// Only files on disk; it asks for them once, when the drag comes in.
+    OnDisk,
+    /// The same, but it is told the old way.
+    OldWay,
+}
+
 #[implement(IDropTarget)]
 struct Target {
     got: Sender<Got>,
+    takes: Takes,
+    willing: Cell<bool>,
 }
 
 thread_local! {
     static DROPPED: RefCell<Vec<IDataObject>> = const { RefCell::new(Vec::new()) };
+    static OLD_WAY: RefCell<Option<Sender<Got>>> = const { RefCell::new(None) };
 }
 
 const AT: (i32, i32) = (500, 300);
 
 impl Program {
     fn new() -> Self {
+        Self::that(Takes::All)
+    }
+
+    fn that(takes: Takes) -> Self {
         let (ready, started) = mpsc::channel();
         let (tx, got) = mpsc::channel();
         std::thread::spawn(move || {
@@ -124,8 +141,18 @@ impl Program {
                 );
                 let hwnd = hwnd.unwrap();
                 let _ = SetForegroundWindow(hwnd);
-                let target: IDropTarget = Target { got: tx.clone() }.into();
-                RegisterDragDrop(hwnd, &target).unwrap();
+                if takes == Takes::OldWay {
+                    OLD_WAY.with(|cell| *cell.borrow_mut() = Some(tx.clone()));
+                    DragAcceptFiles(hwnd, true);
+                } else {
+                    let (got, willing) = (tx.clone(), Cell::new(false));
+                    let target = Target {
+                        got,
+                        takes,
+                        willing,
+                    };
+                    RegisterDragDrop(hwnd, &IDropTarget::from(target)).unwrap();
+                }
                 ready.send((hwnd.0 as isize, GetCurrentThreadId())).unwrap();
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -158,6 +185,15 @@ unsafe extern "system" fn plain(
     w: WPARAM,
     l: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    if msg == WM_DROPFILES {
+        // SAFETY: Windows hands over the list.
+        let paths = unsafe { dropped_paths(HDROP(w.0 as _)) };
+        OLD_WAY.with(|cell| {
+            if let Some(got) = cell.borrow().as_ref() {
+                let _ = got.send(Got::Paths(paths));
+            }
+        });
+    }
     // SAFETY: the arguments of this call.
     unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
@@ -199,19 +235,26 @@ fn read(object: &IDataObject) -> Got {
 impl IDropTarget_Impl for Target_Impl {
     fn DragEnter(
         &self,
-        _: Ref<'_, IDataObject>,
-        _: MODIFIERKEYS_FLAGS,
-        _: &POINTL,
+        object: Ref<'_, IDataObject>,
+        keys: MODIFIERKEYS_FLAGS,
+        at: &POINTL,
         effect: *mut DROPEFFECT,
     ) -> Result<()> {
-        // SAFETY: OLE passes a writable effect.
-        unsafe { *effect &= DROPEFFECT_COPY };
-        Ok(())
+        let on_disk = format(CF_HDROP.0.into(), TYMED_HGLOBAL.0, -1);
+        // SAFETY: a valid format.
+        let there = unsafe { object.ok()?.QueryGetData(&on_disk) }.is_ok();
+        self.willing.set(self.takes == Takes::All || there);
+        self.DragOver(keys, at, effect)
     }
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        // SAFETY: as above.
-        unsafe { *effect &= DROPEFFECT_COPY };
+        let mine = if self.willing.get() {
+            DROPEFFECT_COPY
+        } else {
+            DROPEFFECT_NONE
+        };
+        // SAFETY: OLE passes a writable effect.
+        unsafe { *effect &= mine };
         Ok(())
     }
 
@@ -379,6 +422,46 @@ fn carried_files_are_dropped() {
     let got = program.got.recv_timeout(Duration::from_secs(1));
     assert!(got.is_err() || got.unwrap() == hello);
     wait(|| !drags.dragging());
+}
+
+/// Many programs only take files on disk, and decide once whether they take
+/// a drag. The files get there while the cursor is over them already.
+#[test]
+#[ignore = "moves the real mouse"]
+fn programs_are_asked_again_once_the_files_are_here() {
+    let real = vec![PathBuf::from("C:/here.txt")];
+    let (mut mouse, drags) = (Mouse::new(), WinFileDrags::new().unwrap());
+    for takes in [Takes::OnDisk, Takes::OldWay] {
+        let program = Program::that(takes);
+        for fetched in [true, false, true] {
+            mouse.to(200, 200);
+            begin(&drags, away());
+            mouse.to(AT.0 + 150, AT.1 + 150);
+            if fetched {
+                drags.fetched(7, real.clone());
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            mouse.button(false);
+            let got = program.got.recv_timeout(Duration::from_secs(1));
+            assert_eq!(got.ok(), fetched.then(|| Got::Paths(real.clone())));
+            wait(|| !drags.dragging());
+        }
+    }
+    // Let go in that same moment, they are dropped all the same.
+    let program = Program::new();
+    for round in 0..20 {
+        mouse.to(200, 200);
+        begin(&drags, away());
+        mouse.to(AT.0 + 150, AT.1 + 150);
+        drags.fetched(7, real.clone());
+        std::thread::sleep(Duration::from_millis(round / 4));
+        mouse.button(false);
+        assert!(
+            program.got.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "{round}"
+        );
+        wait(|| !drags.dragging());
+    }
 }
 
 /// The hand does not hold still for Yoink.

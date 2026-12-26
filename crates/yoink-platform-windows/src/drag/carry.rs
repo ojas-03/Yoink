@@ -6,8 +6,9 @@
 //! of its own, which stays for as long as a program has the files' data
 //! object.
 
+use std::cell::Cell;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 
@@ -20,13 +21,15 @@ use windows::Win32::System::Ole::{
     DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize,
     OleUninitialize,
 };
-use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
 use windows::Win32::UI::Shell::CFSTR_PREFERREDDROPEFFECT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW,
-    GetWindowThreadProcessId, KillTimer, MA_NOACTIVATE, MSG, SW_HIDE, SetTimer, ShowWindow,
-    WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_RBUTTONDOWN, WM_TIMER, WindowFromPoint,
+    DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO, GetCursorPos, GetGUIThreadInfo,
+    GetMessageW, GetWindowThreadProcessId, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, SW_HIDE,
+    SetTimer, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
+    WindowFromPoint,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Result, implement, w};
 use yoink_platform::{ClipboardFiles, DragEvent};
@@ -46,6 +49,10 @@ const CHECK_MS: u32 = 500;
 pub struct Carried {
     pub number: u64,
     cancelled: AtomicBool,
+    /// Files on this PC have been added while the drag was under way.
+    renew: AtomicBool,
+    /// The thread it runs on, 0 before it has begun.
+    thread: AtomicU32,
     /// The list of the files on this PC, once there is one. The data object
     /// holds it too.
     real: Arc<OnceLock<Vec<u8>>>,
@@ -64,6 +71,8 @@ impl Carried {
         let carried = Arc::new(Self {
             number,
             cancelled: AtomicBool::new(false),
+            renew: AtomicBool::new(false),
+            thread: AtomicU32::new(0),
             real: Arc::default(),
             origin,
         });
@@ -82,11 +91,31 @@ impl Carried {
     }
 
     pub fn fetched(&self, files: &[PathBuf]) {
-        let _ = self.real.set(drop_list(files));
+        if self.real.set(drop_list(files)).is_ok() {
+            self.renew.store(true, Ordering::SeqCst);
+            self.look_up();
+        }
     }
 
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
+        self.look_up();
+    }
+
+    /// The drag only asks how to go on when something happens with the mouse.
+    /// This tells it that something has.
+    fn look_up(&self) {
+        let mut info = GUITHREADINFO {
+            cbSize: size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        let thread = self.thread.load(Ordering::SeqCst);
+        // SAFETY: a plain query about a thread that may be gone; `info` says
+        // its size.
+        let known = thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
+        if known && !info.hwndCapture.is_invalid() {
+            pretend_to_move(info.hwndCapture);
+        }
     }
 
     /// The whole life of the drag, on its thread.
@@ -98,7 +127,7 @@ impl Carried {
         let _ole = Ole::start()?;
         let away = match files {
             ClipboardFiles::Here(paths) | ClipboardFiles::Fetched(paths) => {
-                self.fetched(&paths);
+                let _ = self.real.set(drop_list(&paths));
                 None
             }
             ClipboardFiles::Away(files) => Some(files),
@@ -124,21 +153,34 @@ impl Carried {
         // SAFETY: a static name; registering only looks its number up.
         let preferred = unsafe { RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT) };
         let blocks = Arc::new(vec![(preferred, DROPEFFECT_COPY.0.to_le_bytes().to_vec())]);
-        let object = drag_object(away, blocks, Arc::clone(&self.real));
-        let source: IDropSource = Source(Arc::clone(self)).into();
-        let mut effect = DROPEFFECT::default();
-        // SAFETY: our own window, objects of this thread, and OLE runs on it.
-        let how = unsafe {
+        // SAFETY: our own window.
+        unsafe {
             let _ = KillTimer(Some(window.0), 1);
-            // A release that comes before the drag has begun is for this
-            // thread too, and ends it.
+            // From now on the mouse is this thread's, also until the drag has
+            // begun.
             SetCapture(window.0);
             let _ = ShowWindow(window.0, SW_HIDE);
-            DoDragDrop(&object, &source, DROPEFFECT_COPY, &mut effect)
-        };
-        let dropped = how == DRAGDROP_S_DROP && effect != DROPEFFECT::default();
-        tracing::info!(dropped, how = how.0, "dragged files let go");
-        drop(object);
+            self.thread.store(GetCurrentThreadId(), Ordering::SeqCst);
+        }
+        loop {
+            self.renew.store(false, Ordering::SeqCst);
+            let object = drag_object(away.clone(), Arc::clone(&blocks), Arc::clone(&self.real));
+            let source: IDropSource = Source::new(self).into();
+            let mut effect = DROPEFFECT::default();
+            // SAFETY: objects of this thread, and OLE runs on it.
+            let how = unsafe { DoDragDrop(&object, &source, DROPEFFECT_COPY, &mut effect) };
+            let anew = how == DRAGDROP_S_CANCEL && self.renew.load(Ordering::SeqCst);
+            if !anew || self.cancelled.load(Ordering::SeqCst) {
+                let dropped = how == DRAGDROP_S_DROP && effect != DROPEFFECT::default();
+                tracing::info!(dropped, how = how.0, "dragged files let go");
+                break;
+            }
+            // Many programs decide once, when a drag comes in, whether they
+            // take it. So it comes in again.
+            // SAFETY: our own window.
+            unsafe { SetCapture(window.0) };
+            pretend_to_move(window.0);
+        }
         self.stay_for_the_program(window.0);
         Ok(())
     }
@@ -168,6 +210,13 @@ impl Carried {
     }
 }
 
+/// Tells a window that drags, or is about to, that the mouse has moved.
+fn pretend_to_move(hwnd: HWND) {
+    let held = WPARAM(MK_LBUTTON.0 as usize);
+    // SAFETY: a message without pointers, to a window that may be gone.
+    let _ = unsafe { PostMessageW(Some(hwnd), WM_MOUSEMOVE, held, LPARAM(0)) };
+}
+
 /// Waits for the button to be pressed over `window`; `false` when it is not
 /// going to be.
 fn pressed(window: HWND) -> bool {
@@ -175,8 +224,7 @@ fn pressed(window: HWND) -> bool {
     // SAFETY: `msg` is live and filled in by `GetMessageW`.
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         match msg.message {
-            // The other one for those who have the buttons swapped.
-            WM_LBUTTONDOWN | WM_RBUTTONDOWN if msg.hwnd == window => return true,
+            WM_LBUTTONDOWN if msg.hwnd == window => return true,
             WM_TIMER if msg.hwnd == window => return false,
             _ => {}
         }
@@ -197,16 +245,35 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 
 /// Says when the drag is over.
 #[implement(IDropSource)]
-struct Source(Arc<Carried>);
+struct Source {
+    drag: Arc<Carried>,
+    /// Asked before, so there is a program that the files can go to.
+    asked: Cell<bool>,
+}
+
+impl Source {
+    fn new(drag: &Arc<Carried>) -> Self {
+        Self {
+            drag: Arc::clone(drag),
+            asked: Cell::new(false),
+        }
+    }
+}
 
 #[allow(non_snake_case, reason = "named by COM")]
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        if escape.as_bool() || self.0.cancelled.load(Ordering::SeqCst) {
+        let held = keys.0 & MK_LBUTTON.0 != 0;
+        let set = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
+        if escape.as_bool() || set(&self.drag.cancelled) {
             DRAGDROP_S_CANCEL
-        } else if keys.0 & (MK_LBUTTON.0 | MK_RBUTTON.0) != 0 {
+        } else if !self.asked.replace(true) {
             S_OK
-        } else if self.0.is_back_where_it_began() {
+        } else if held {
+            // Called off here, it begins anew at once.
+            let anew = set(&self.drag.renew);
+            if anew { DRAGDROP_S_CANCEL } else { S_OK }
+        } else if self.drag.is_back_where_it_began() {
             DRAGDROP_S_CANCEL
         } else {
             DRAGDROP_S_DROP

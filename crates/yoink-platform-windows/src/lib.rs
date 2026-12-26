@@ -26,7 +26,9 @@ pub use input::{
 pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
 pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;
-pub use window::{WindowError, WindowPlace, fit_own_window, hide_own_window, show_own_window};
+pub use window::{
+    WindowError, WindowPlace, fit_own_window, hide_own_window, show_own_window, take_no_drops,
+};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-platform-windows";

@@ -856,15 +856,26 @@ fn a_paste_does_not_wait_for_a_pc_that_has_left() {
     }
 }
 
-/// Programs that paste hear of the end before Yoink is gone. All they could
-/// say otherwise is that a call has failed.
+/// Programs that paste hear of the end before Yoink is gone, so they can
+/// remove what is incomplete. All they could say otherwise is that a call has
+/// failed. The same while they wait for a PC that has dropped out.
 #[test]
 fn quitting_waits_until_a_paste_has_ended() {
-    let (a, b) = input_room();
-    let paste = begin_paste(&a, &b);
-    assert!(b.core.stop(HANG_GUARD));
-    let stopped = std::time::Instant::now();
-    let (each, done) = paste.join().unwrap();
-    assert!(done < stopped, "{:?} too late", done - stopped);
-    assert_eq!(each.last(), Some(&Err(VirtualReadError::Ended)));
+    for lost in [false, true] {
+        let (a, b) = input_room();
+        let paste = begin_paste(&a, &b);
+        if lost {
+            for (device, peer) in [(&a, b.id()), (&b, a.id())] {
+                let blocked = true;
+                device.send(Command::SimulateBlock { peer, blocked });
+            }
+            b.wait(|s| s.transfers.iter().any(|t| t.waiting));
+        }
+        assert!(b.core.stop(HANG_GUARD));
+        let stopped = std::time::Instant::now();
+        let (each, done) = paste.join().unwrap();
+        assert!(done < stopped, "{:?} too late", done - stopped);
+        let end = Some(&Err(VirtualReadError::Ended));
+        assert_eq!(each.last(), end, "lost: {lost}, {each:?}");
+    }
 }
