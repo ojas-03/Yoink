@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use yoink_layout::PxPoint;
 use yoink_platform::{
-    CursorShape, InputError, InputEvent, MouseButton, WindowCatalog, WindowFrame, WindowId,
+    CursorShape, Hitch, InputError, InputEvent, MouseButton, WindowCatalog, WindowFrame, WindowId,
 };
 use yoink_proto::{DeviceId, WindowAccess, WindowInput, WindowMessage, WindowUser};
 
@@ -273,7 +273,7 @@ impl Engine {
         if input == WindowInput::Restore
             && let Some(windows) = self.catalog()
         {
-            windows.bring_to_front(window);
+            windows.bring_to_front(window, None);
         }
         let Some(event) = event_of(input) else {
             return;
@@ -315,6 +315,12 @@ impl Engine {
 
     pub(super) fn catalog(&self) -> Option<Arc<dyn WindowCatalog>> {
         self.input.as_ref()?.windows.clone()
+    }
+
+    /// Whether another PC shows something that Windows only draws with the
+    /// screen on. A locked one draws nothing anyway.
+    pub(super) fn needs_screen(&self) -> bool {
+        !self.hands.locked && !self.windows_shown_there().is_empty()
     }
 
     /// Whether whoever has window `number` may use it now.
@@ -362,9 +368,11 @@ impl Engine {
                 Next::Wait if using.tries < TRIES => {
                     using.tries += 1;
                     if using.tries == 1 {
-                        windows.bring_to_front(using.window);
-                        // What hides the cursor may be what lies there.
                         let spot = using.spot(&*windows);
+                        // Keys get there wherever the window is.
+                        let click = spot.filter(|_| !matches!(event, InputEvent::Key { .. }));
+                        windows.bring_to_front(using.window, click);
+                        // What hides the cursor may be what lies there.
                         self.cursor_out(spot);
                     }
                     return self.wake(TRY_AGAIN);
@@ -575,11 +583,19 @@ impl Engine {
         }
         self.look_at_cursor();
         self.hands.covered = self.hands.covered.filter(|(_, until)| now < *until);
+        let windows = self.catalog();
         for (number, peer) in self.windows_shown_there() {
             let covered = self.hands.covered.is_some_and(|(n, _)| n == number);
-            let access = match self.window_access(number, peer) {
-                WindowAccess::Free if covered => WindowAccess::Covered,
-                access => access,
+            let window = self.shown_window(number).map(|(_, window)| window);
+            let hitch = windows.as_ref().zip(window);
+            let hitch = hitch.and_then(|(windows, window)| windows.hitch(window));
+            // What stands still matters also to those who only watch.
+            let access = match (self.window_access(number, peer), hitch) {
+                (WindowAccess::Locked, _) => WindowAccess::Locked,
+                (_, Some(Hitch::Covered)) => WindowAccess::Covered,
+                (WindowAccess::Free, _) if covered => WindowAccess::Covered,
+                (WindowAccess::Free, Some(Hitch::Dialog)) => WindowAccess::Dialog,
+                (access, _) => access,
             };
             self.tell_access(number, access);
         }

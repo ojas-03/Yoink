@@ -15,22 +15,25 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, DPI_AWARENESS_CONTEXT_UNAWARE,
     SetProcessDpiAwarenessContext, SetThreadDpiAwarenessContext,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, IsWindow, IsWindowVisible, MSG, PostQuitMessage, RegisterClassW, SW_MAXIMIZE,
-    SW_MINIMIZE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
-    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
+    GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, MSG,
+    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
+    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{HSTRING, w};
 use yoink_layout::PxPoint;
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
-    FilmLook, InputEvent, Look, MouseButton, PATIENCE, ShownEvent, ShownId, ShownInput, ShownState,
-    ShownWindow, WindowCatalog as _, WindowGone, WindowId, WindowStage as _, WindowView,
+    FilmLook, Hitch, InputEvent, Look, MouseButton, PATIENCE, ShownEvent, ShownId, ShownInput,
+    ShownState, ShownWindow, WindowCatalog as _, WindowGone, WindowId, WindowStage as _,
+    WindowView,
 };
 
 use super::asked::Asked;
@@ -40,6 +43,7 @@ use super::catalog::WinWindowCatalog;
 use super::film::Maker;
 use super::frame;
 use super::pane::PANE;
+use super::sight::is_covered;
 use super::stage::{Shown, WinWindowStage};
 
 /// A window of one colour, on a thread of its own. It never takes the focus.
@@ -137,6 +141,24 @@ impl Painted {
     fn close(&self) {
         // SAFETY: as above.
         unsafe { SendMessageW(self.hwnd(), WM_CLOSE, None, None) };
+    }
+
+    /// From now on it is a dialog of `owner`, which waits for it.
+    fn ask_for(self, owner: &Self) -> Self {
+        // SAFETY: our own windows.
+        unsafe {
+            SetWindowLongPtrW(self.hwnd(), GWLP_HWNDPARENT, owner.hwnd);
+            let _ = EnableWindow(owner.hwnd(), false);
+        }
+        self
+    }
+
+    /// Those of programs have no such style, and only they count as covers.
+    fn no_tool(self) -> Self {
+        let style = (WS_EX_TOPMOST | WS_EX_NOACTIVATE).0 as isize;
+        // SAFETY: our own window.
+        unsafe { SetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE, style) };
+        self
     }
 }
 
@@ -629,6 +651,129 @@ fn sending_it_back_is_told() {
     }
 }
 
+/// Waits until this is so.
+#[track_caller]
+fn soon(what: &str, is: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !is() {
+        assert!(start.elapsed() < Duration::from_secs(2), "{what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// The mouse does not get beyond the screen, though the picture has all of the
+/// window. A click there brings the window in, and nothing else does.
+#[test]
+#[ignore = "opens windows"]
+fn a_window_beyond_the_screen_comes_in() {
+    // SAFETY: a plain setting, and a plain query of the size of the screen.
+    let (wide, high) = unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN))
+    };
+    let windows = WinWindowCatalog;
+    let window = Painted::new(wide - 150, high - 100, 400, 300);
+    let id = WindowId(window.hwnd().0 as u64);
+    let place = |x: i32, y: i32| {
+        let PxPoint { x: left, y: top } = windows.frame(id).unwrap().corner;
+        PxPoint {
+            x: left + x,
+            y: top + y,
+        }
+    };
+    let before = place(0, 0);
+    windows.bring_to_front(id, Some(place(50, 50)));
+    soon("in front", || windows.mouse_reaches(id, place(50, 50)));
+    windows.bring_to_front(id, None);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(place(0, 0), before);
+    assert!(!windows.mouse_reaches(id, place(390, 50)));
+    windows.bring_to_front(id, Some(place(390, 290)));
+    soon("on the screen", || {
+        windows.mouse_reaches(id, place(390, 290))
+    });
+    let frame = windows.frame(id).unwrap();
+    assert_eq!((frame.width, frame.height), (400, 300));
+    assert_eq!(frame.corner.x, wide - 400);
+    // It may be higher because of the taskbar.
+    assert!(frame.corner.y <= high - 300 && frame.corner.y > high - 500);
+}
+
+/// A window is covered when nothing of it is in sight, whatever lies on it.
+#[test]
+#[ignore = "opens windows"]
+fn a_window_knows_that_it_is_covered() {
+    let covered = |window: &Painted| {
+        let hwnd = window.hwnd();
+        is_covered(hwnd, frame(hwnd).unwrap())
+    };
+    let window = Painted::new(300, 200, 400, 300);
+    let left = Painted::new(290, 190, 210, 320).no_tool();
+    assert!(!covered(&window));
+    let right = Painted::new(500, 190, 190, 320).no_tool();
+    assert!(!covered(&window), "ten columns are left");
+    // SAFETY: our own window.
+    unsafe { SetWindowPos(right.hwnd(), None, 500, 190, 300, 320, SWP_NOACTIVATE) }.unwrap();
+    soon("covered", || covered(&window));
+    // What lies below does not matter.
+    assert!(!covered(&left) && !covered(&right));
+    WinWindowCatalog.bring_to_front(WindowId(window.hwnd as u64), None);
+    soon("in front", || !covered(&window));
+}
+
+/// A dialog belongs to its window, and is said when it is not in the picture.
+#[test]
+#[ignore = "opens windows"]
+fn a_dialog_is_used_or_said() {
+    let windows = WinWindowCatalog;
+    let window = Painted::new(300, 200, 400, 300);
+    let id = WindowId(window.hwnd as u64);
+    assert_eq!(windows.hitch(id), None);
+    let dialog = Painted::new(350, 250, 200, 100).ask_for(&window);
+    windows.bring_to_front(WindowId(dialog.hwnd as u64), None);
+    let at = PxPoint { x: 400, y: 300 };
+    soon("in front", || windows.mouse_reaches(id, at));
+    soon("the keys too", || windows.keys_reach(id));
+    // Inside it is in the picture, if Windows can do that.
+    println!("inside: {:?}", windows.hitch(id));
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: our own window.
+    unsafe { SetWindowPos(dialog.hwnd(), None, 600, 250, 200, 100, flags) }.unwrap();
+    soon("said", || windows.hitch(id) == Some(Hitch::Dialog));
+    drop(dialog);
+    // SAFETY: as above.
+    let _ = unsafe { EnableWindow(window.hwnd(), true) };
+    soon("done", || windows.hitch(id).is_none());
+}
+
+/// Windows' own capture has a dialog in the picture, as far as it lies in the
+/// window.
+#[test]
+#[ignore = "opens windows"]
+fn a_dialog_is_in_the_picture() {
+    // SAFETY: as in `each`.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let window = Painted::new(300, 200, 400, 300);
+    window.show(200);
+    let Ok(mut view) = Captured::new(window.hwnd()) else {
+        return println!("not with Windows' own capture here");
+    };
+    let mut picture = blank();
+    wait_for(&mut view, &mut picture, 200);
+    let dialog = Painted::new(600, 300, 200, 100).ask_for(&window);
+    dialog.show(50);
+    let start = Instant::now();
+    loop {
+        view.next(&mut picture).unwrap();
+        let shade = |x: u32, y: u32| picture.bytes()[((y * picture.width() + x) * 4) as usize];
+        if (shade(290, 150), shade(310, 150), shade(390, 150)) == (200, 50, 50) {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "no dialog");
+    }
+    assert_eq!((picture.width(), picture.height()), (400, 300));
+}
+
 /// Input for a window only gets there where nothing else lies on it. It comes to
 /// the front when that is wanted, also from the taskbar.
 #[test]
@@ -637,13 +782,6 @@ fn only_what_lies_on_top_is_reached() {
     let window = Painted::new(200, 150, 400, 300);
     let id = WindowId(window.hwnd().0 as u64);
     let windows = WinWindowCatalog;
-    let soon = |what: &str, is: &dyn Fn() -> bool| {
-        let start = Instant::now();
-        while !is() {
-            assert!(start.elapsed() < Duration::from_secs(2), "{what}");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
     let frame = windows.frame(id).unwrap();
     assert_eq!((frame.width as u32, frame.height as u32), size(&window));
     let place = |x: i32, y: i32| PxPoint {
@@ -651,39 +789,39 @@ fn only_what_lies_on_top_is_reached() {
         y: frame.corner.y + y,
     };
     let (left, right) = (place(40, 150), place(frame.width - 40, 150));
-    windows.bring_to_front(id);
-    soon("in front", &|| {
+    windows.bring_to_front(id, None);
+    soon("in front", || {
         windows.mouse_reaches(id, left) && windows.keys_reach(id)
     });
 
     // The other one lies on its right half.
     let other = Painted::new(400, 150, 400, 300);
     let other_id = WindowId(other.hwnd().0 as u64);
-    windows.bring_to_front(other_id);
-    soon("covered", &|| {
+    windows.bring_to_front(other_id, None);
+    soon("covered", || {
         !windows.mouse_reaches(id, right) && !windows.keys_reach(id)
     });
     assert!(windows.mouse_reaches(id, left));
     assert!(windows.mouse_reaches(other_id, right));
-    windows.bring_to_front(id);
-    soon("in front again", &|| {
+    windows.bring_to_front(id, None);
+    soon("in front again", || {
         windows.mouse_reaches(id, right) && windows.keys_reach(id)
     });
 
     // SAFETY: our own window.
     let _ = unsafe { ShowWindow(window.hwnd(), SW_MINIMIZE) };
-    soon("minimised", &|| windows.frame(id).is_none());
-    windows.bring_to_front(id);
-    soon("back", &|| {
+    soon("minimised", || windows.frame(id).is_none());
+    windows.bring_to_front(id, None);
+    soon("back", || {
         windows.frame(id) == Some(frame) && windows.mouse_reaches(id, right)
     });
     window.close();
-    soon("gone", &|| {
+    soon("gone", || {
         !windows.mouse_reaches(id, right) && !windows.keys_reach(id)
     });
     assert_eq!(windows.frame(id), None);
     // Nothing happens to one that is gone.
-    windows.bring_to_front(id);
+    windows.bring_to_front(id, None);
 }
 
 /// Whatever is done over the picture is told, with places in the picture and

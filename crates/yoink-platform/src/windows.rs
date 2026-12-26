@@ -49,13 +49,28 @@ pub trait WindowCatalog: Send + Sync {
     /// Whether keys go to this window.
     fn keys_reach(&self, id: WindowId) -> bool;
 
-    /// Brings it to the front, also from the taskbar, and the keyboard to it.
+    /// What whoever only sees its picture misses now.
+    fn hitch(&self, id: WindowId) -> Option<Hitch>;
+
+    /// Brings it to the front, also from the taskbar, and the keyboard to it. If
+    /// it is to be clicked at a place beyond the screen, it comes in as well.
     /// Does not wait until it is there.
-    fn bring_to_front(&self, id: WindowId);
+    fn bring_to_front(&self, id: WindowId, click: Option<PxPoint>);
 
     /// How the cursor looks now, wherever it is. `None` while a program hides
     /// it, as many do while the user types.
     fn cursor(&self) -> Option<CursorShape>;
+}
+
+/// Why the picture of a window is not all there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Hitch {
+    /// A dialog of it waits for an answer, and is not in the picture or not all
+    /// of it.
+    Dialog,
+    /// Other windows lie on all of it, and its program is one that stops drawing
+    /// then. The picture stands still.
+    Covered,
 }
 
 /// Where a window of this PC is on the screen. Its picture is as large.
@@ -183,6 +198,8 @@ pub enum ShownAccess {
     Covered,
     /// The screen of its PC is locked. The picture stands still.
     Locked,
+    /// A dialog of it is open there that is not to be seen here.
+    Dialog,
 }
 
 /// How a cursor looks: one of Windows' own.

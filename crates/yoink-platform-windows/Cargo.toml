@@ -22,6 +22,7 @@ tracing.workspace = true
 windows-core.workspace = true
 windows = { workspace = true, features = [
     "Foundation",
+    "Foundation_Metadata",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",

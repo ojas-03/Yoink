@@ -54,7 +54,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-use yoink_platform::{InputError, SessionEvent, SessionEvents};
+use yoink_platform::{InputError, SessionEvent, SessionEvents, StayOn};
 
 use super::awake::Awake;
 
@@ -224,8 +224,8 @@ impl SessionEvents for WinSessionEvents {
         self.events.clone()
     }
 
-    fn keep_awake(&self, on: bool) {
-        self.awake.set(on);
+    fn stay_on(&self, what: StayOn) {
+        self.awake.set(what);
     }
 }
 

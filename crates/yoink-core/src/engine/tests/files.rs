@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use yoink_platform::Clock as _;
-use yoink_platform::{ClipboardFiles, VirtualReadError};
+use yoink_platform::{ClipboardFiles, StayOn, VirtualReadError};
 
 use super::*;
 use crate::contract::{ShareDirection, TransferInfo, TransferState};
@@ -617,7 +617,7 @@ fn the_pcs_stay_awake_during_a_copy() {
     let ClipboardFiles::Away(files) = files_on(&b) else {
         panic!("fetched before anyone pasted");
     };
-    let awake = || [&a, &b].map(|d| d.input().session_events.is_kept_awake());
+    let awake = || [&a, &b].map(|d| d.input().session_events.stays_on() == StayOn::Awake);
     assert_eq!(awake(), [false; 2]);
     let large = files.list().iter().position(|f| f.size == LARGE).unwrap();
     let mut file = files.open(large).unwrap();

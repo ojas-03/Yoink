@@ -149,6 +149,8 @@ pub enum WindowAccess {
     Covered,
     /// The screen of its PC is locked.
     Locked,
+    /// A dialog of it is open that is not in the picture.
+    Dialog,
 }
 
 /// Messages on the channel of one window, `yoink/1` only.
