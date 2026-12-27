@@ -11,14 +11,15 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
+use yoink_layout::PxPoint;
 use yoink_net::{PeerConnection, WindowReceiver, WindowSender};
 use yoink_platform::{
     AwayEvent, CursorShape, InputEvent, Return, ShownAccess, ShownEvent, ShownId, ShownInput,
     ShownState, ShownWindow, WindowId,
 };
 use yoink_proto::{
-    Capabilities, CursorShape as WireShape, DeviceId, InputMessage, WindowAccess, WindowEnd,
-    WindowInput, WindowMessage, WindowUser,
+    BUTTON_LEFT, Capabilities, CursorShape as WireShape, DeviceId, InputMessage, WindowAccess,
+    WindowEnd, WindowInput, WindowMessage, WindowUser,
 };
 
 use super::Engine;
@@ -64,7 +65,7 @@ struct Shared {
     id: u64,
     title: String,
     state: SharedWindowState,
-    /// For one of this PC: what the other PC was told last.
+    /// Whether it can be used on the other PC. For one of that PC: whether here.
     access: WindowAccess,
     /// It was pulled there with the mouse, so it leaves before the other PC has
     /// taken it.
@@ -360,6 +361,15 @@ impl Engine {
             News::Access(access) => {
                 if let Side::Theirs(shown) = &window.side {
                     shown.window.set_access(shown_access(access));
+                    window.access = access;
+                }
+            }
+            News::Carry(what) => {
+                let (number, peer) = (window.number, window.peer);
+                if window.is_ours() {
+                    self.on_dragged_in(number, peer, what);
+                } else {
+                    self.on_dragged_out(peer, what);
                 }
             }
             News::Pulled => {
@@ -668,7 +678,13 @@ impl Engine {
 impl Engine {
     /// The user did this in a window that shows one of another PC. It happens
     /// there.
-    fn pass_on(&mut self, number: u64, input: ShownInput) {
+    pub(super) fn pass_on(&mut self, number: u64, input: ShownInput) {
+        let input = match input {
+            ShownInput::Beside(PxPoint { x, y }) if !self.knows_of_drags(number) => {
+                ShownInput::Event(InputEvent::MouseMove { x, y })
+            }
+            input => input,
+        };
         // This PC's own user, or a visitor?
         let visitor = self.control.as_ref().and_then(|c| c.floor_holder());
         let mut all = self.windows.all.iter_mut();
@@ -681,7 +697,7 @@ impl Engine {
         match input {
             ShownInput::Focus => here.focused = true,
             ShownInput::Release => here.focused = false,
-            ShownInput::Event(_) | ShownInput::Restore => {}
+            ShownInput::Event(_) | ShownInput::Beside(_) | ShownInput::Restore => {}
         }
         let Some(input) = wire_input(input) else {
             return;
@@ -707,6 +723,65 @@ impl Engine {
         }
         if ended {
             self.clipboard_follow();
+        }
+    }
+
+    /// Whether the PC of a window that is shown here knows of files that are dragged out
+    /// of its windows and into them.
+    fn knows_of_drags(&self, number: u64) -> bool {
+        let window = self.windows.all.iter().find(|w| w.number == number);
+        window.is_some_and(|window| self.can_pull(window.peer))
+    }
+
+    /// Whether any window of another PC is shown here.
+    pub(super) fn shows_windows(&self) -> bool {
+        self.windows.all.iter().any(|window| !window.is_ours())
+    }
+
+    /// The PC of one that is shown here, if it can be used now.
+    pub(super) fn usable_here(&self, number: u64) -> Option<DeviceId> {
+        let window = self.windows.all.iter().find(|w| w.number == number)?;
+        let there = !window.is_ours() && matches!(window.link, Link::Up { .. });
+        let never = matches!(
+            window.access,
+            WindowAccess::WatchOnly | WindowAccess::Locked
+        );
+        let live = window.state == SharedWindowState::Live;
+        (there && live && !never).then_some(window.peer)
+    }
+
+    /// Whether a button is held in one of them.
+    pub(super) fn is_held_in_picture(&self) -> bool {
+        let held = |here: &Here| here.held.iter().any(is_button);
+        self.windows.all.iter().any(|w| match &w.side {
+            Side::Theirs(here) => held(here),
+            Side::Ours(_) => false,
+        })
+    }
+
+    /// The left button holds something in this one, or no longer: files that were
+    /// brought into it.
+    pub(super) fn set_held_in_picture(&mut self, number: u64, down: bool) {
+        let window = self.windows.all.iter_mut().find(|w| w.number == number);
+        if let Some(Side::Theirs(here)) = window.map(|window| &mut window.side) {
+            let (button, x, y) = (BUTTON_LEFT, 0, 0);
+            here.note(&WindowInput::Button { button, down, x, y });
+        }
+    }
+
+    /// What is held in one of them goes on beside it, on this PC.
+    pub(super) fn take_mouse_from_windows(&mut self) {
+        if !self.is_held_in_picture() {
+            return;
+        }
+        let stage = self.input.as_ref().and_then(|input| input.stage.as_ref());
+        if let Some(stage) = stage {
+            stage.let_go();
+        }
+        for window in &mut self.windows.all {
+            if let Side::Theirs(here) = &mut window.side {
+                here.held.retain(|what| !is_button(what));
+            }
         }
     }
 
@@ -928,6 +1003,11 @@ impl Engine {
     }
 }
 
+/// Of what is held: a button has no virtual key.
+fn is_button((_, vk, _): &(u16, u16, bool)) -> bool {
+    *vk == 0
+}
+
 /// What was done in a window here, for the PC it is from.
 fn wire_input(input: ShownInput) -> Option<WindowInput> {
     let place = |n: i32| n.clamp(0, u16::MAX.into()) as u16;
@@ -936,6 +1016,10 @@ fn wire_input(input: ShownInput) -> Option<WindowInput> {
         ShownInput::Focus => return None,
         ShownInput::Release => WindowInput::Release,
         ShownInput::Restore => WindowInput::Restore,
+        ShownInput::Beside(PxPoint { x, y }) => WindowInput::Beside {
+            x: place(x),
+            y: place(y),
+        },
         ShownInput::Event(event) => match event {
             InputEvent::MouseMove { x, y } => WindowInput::Move {
                 x: place(x),

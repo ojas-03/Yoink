@@ -6,6 +6,7 @@
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::Ime::{HIMC, ImmAssociateContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
@@ -18,9 +19,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_SYSCHAR, WM_SYSDEADCHAR, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
     WindowFromPoint,
 };
+use yoink_layout::PxPoint;
 use yoink_platform::{InputEvent, MouseButton, ShownInput};
 
 use super::pane::with;
+use super::places::scaled;
 use super::reach::cursor_of;
 
 const F4: u16 = 0x73;
@@ -43,6 +46,10 @@ const MODIFIERS: [(u16, u16, bool); 6] = [
 /// word to the window, as after Alt+Tab.
 const STILL_DOWN: usize = 1;
 const STILL_DOWN_MS: u32 = 100;
+
+/// From how far beside the picture on the cursor has left it with what it holds, at 96
+/// dpi: a hand that drags something around in there may shoot over the edge a little.
+const BESIDE: i32 = 12;
 
 /// What is down over the picture.
 #[derive(Debug, Default)]
@@ -67,9 +74,16 @@ pub fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT>
             // Only passing over it is nothing the other PC has to know.
             // SAFETY: a plain query.
             let focused = unsafe { GetFocus() } == hwnd;
-            if focused || touch(hwnd, |touch| !touch.buttons.is_empty()) == Some(true) {
+            let holds = touch(hwnd, |touch| !touch.buttons.is_empty()) == Some(true);
+            if focused || holds {
                 let (x, y) = place(hwnd, l)?;
-                tell(hwnd, InputEvent::MouseMove { x, y });
+                // SAFETY: a plain query.
+                let near = scaled(BESIDE, unsafe { GetDpiForWindow(hwnd) });
+                if holds && beside(hwnd, l) > near {
+                    tell_all(hwnd, ShownInput::Beside(PxPoint { x, y }));
+                } else {
+                    tell(hwnd, InputEvent::MouseMove { x, y });
+                }
             }
         }
         WM_LBUTTONDOWN => press(hwnd, MouseButton::Left, l),
@@ -149,8 +163,21 @@ fn touch<R>(hwnd: HWND, f: impl FnOnce(&mut Touch) -> R) -> Option<R> {
 }
 
 fn tell(hwnd: HWND, event: InputEvent) {
+    tell_all(hwnd, ShownInput::Event(event));
+}
+
+fn tell_all(hwnd: HWND, input: ShownInput) {
     if let Some(owner) = owner(hwnd) {
-        with(owner, |pane| pane.tell(ShownInput::Event(event)));
+        with(owner, |pane| pane.tell(input));
+    }
+}
+
+/// What is held in this one goes on beside it: from now on the mouse is not its own.
+pub fn lose_mouse(hwnd: HWND) {
+    let held = touch(hwnd, |touch| std::mem::take(&mut touch.buttons));
+    if held.is_some_and(|held| !held.is_empty()) {
+        // SAFETY: no pointers.
+        let _ = unsafe { ReleaseCapture() };
     }
 }
 
@@ -167,17 +194,41 @@ fn let_go(hwnd: HWND) {
 /// A place in the picture, which may be shown larger or smaller than it is.
 /// With a button down the mouse can also be beside it.
 fn place(hwnd: HWND, l: LPARAM) -> Option<(i32, i32)> {
-    let (w, h) = with(owner(hwnd)?, |pane| pane.said.size)??;
-    let mut area = RECT::default();
-    // SAFETY: a live variable.
-    unsafe { GetClientRect(hwnd, &mut area) }.ok()?;
-    let at = |n: i16, shown: i32, size: u32| {
+    let size = with(owner(hwnd)?, |pane| pane.said.size)??;
+    place_in(hwnd, size, point(l))
+}
+
+fn point(l: LPARAM) -> POINT {
+    POINT {
+        x: i32::from(l.0 as i16),
+        y: i32::from((l.0 >> 16) as i16),
+    }
+}
+
+/// The same for a picture of this size and a place seen from the corner of its window,
+/// from any thread.
+pub fn place_in(hwnd: HWND, (w, h): (u32, u32), at: POINT) -> Option<(i32, i32)> {
+    let area = inside(hwnd)?;
+    let place = |n: i32, shown: i32, size: u32| {
         let (shown, size) = (i64::from(shown.max(1)), i64::from(size));
         let at = (i64::from(n) * 2 + 1) * size / (2 * shown);
         at.clamp(0, size - 1) as i32
     };
-    let (x, y) = (l.0 as i16, (l.0 >> 16) as i16);
-    Some((at(x, area.right, w), at(y, area.bottom, h)))
+    Some((place(at.x, area.right, w), place(at.y, area.bottom, h)))
+}
+
+fn inside(hwnd: HWND) -> Option<RECT> {
+    let mut area = RECT::default();
+    // SAFETY: a live variable.
+    unsafe { GetClientRect(hwnd, &mut area) }.ok()?;
+    Some(area)
+}
+
+/// How far a place is beside the picture.
+fn beside(hwnd: HWND, l: LPARAM) -> i32 {
+    let (at, area) = (point(l), inside(hwnd).unwrap_or_default());
+    let out = |n: i32, shown: i32| (-n).max(n - shown + 1).max(0);
+    out(at.x, area.right).max(out(at.y, area.bottom))
 }
 
 fn press(hwnd: HWND, button: MouseButton, l: LPARAM) {
@@ -203,15 +254,24 @@ fn press(hwnd: HWND, button: MouseButton, l: LPARAM) {
 }
 
 fn release(hwnd: HWND, button: MouseButton, l: LPARAM) {
-    let last = touch(hwnd, |touch| {
+    let about = touch(hwnd, |touch| {
+        let known = touch.buttons.contains(&button);
         touch.buttons.retain(|held| *held != button);
-        touch.buttons.is_empty()
+        (known, touch.buttons.is_empty())
     });
-    if last == Some(true) {
+    let Some((true, last)) = about else {
+        // It went down somewhere else.
+        return;
+    };
+    if last {
         // SAFETY: no pointers.
         let _ = unsafe { ReleaseCapture() };
     }
     if let Some((x, y)) = place(hwnd, l) {
+        if beside(hwnd, l) > 0 {
+            // Not let go of in the window, however near.
+            tell_all(hwnd, ShownInput::Beside(PxPoint { x, y }));
+        }
         let down = false;
         tell(hwnd, InputEvent::MouseButton { button, down, x, y });
     }

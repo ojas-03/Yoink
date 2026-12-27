@@ -84,8 +84,8 @@ impl Capabilities {
     pub const WINDOWS: Capabilities = Capabilities(0b1000_0000);
 
     /// The device takes windows that a cursor pulls along (minor 9, phase 7):
-    /// `Carried::Window` and `Home`, and `WindowMessage::Pulled` may be sent to
-    /// it, and only then.
+    /// `Carried::Window` and `Home`, `WindowMessage::Pulled` and `Carry`, and
+    /// `WindowInput::Beside` may be sent to it, and only then.
     pub const PULL: Capabilities = Capabilities(0b1_0000_0000);
 
     /// Whether every flag set in `other` is also set in `self`.

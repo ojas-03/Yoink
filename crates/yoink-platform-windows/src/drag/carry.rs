@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, HWND, LPARAM, LRESULT, POINT,
@@ -18,8 +19,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Ole::{
-    DROPEFFECT, DROPEFFECT_COPY, DoDragDrop, IDropSource, IDropSource_Impl, OleInitialize,
-    OleUninitialize,
+    DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop, IDropSource, IDropSource_Impl,
+    OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::GetCurrentThreadId;
@@ -27,21 +28,33 @@ use windows::Win32::UI::Input::KeyboardAndMouse::SetCapture;
 use windows::Win32::UI::Shell::CFSTR_PREFERREDDROPEFFECT;
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GUITHREADINFO, GetCursorPos, GetGUIThreadInfo,
-    GetMessageW, GetWindowThreadProcessId, KillTimer, MA_NOACTIVATE, MSG, PostMessageW, SW_HIDE,
-    SetTimer, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_TIMER,
-    WindowFromPoint,
+    GetMessageW, GetWindowThreadProcessId, IDC_NO, LoadCursorW, MA_NOACTIVATE, MSG,
+    MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE, PeekMessageW, PostMessageW,
+    QS_ALLINPUT, SW_HIDE, SetCursor, SetTimer, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WindowFromPoint,
 };
 use windows::core::{BOOL, HRESULT, PCWSTR, Result, implement, w};
-use yoink_platform::{ClipboardFiles, DragEvent};
+use yoink_layout::PxPoint;
+use yoink_platform::{ClipboardFiles, DragEvent, MouseButton};
 
 use super::{show_everywhere, unseen_window};
 use crate::files::{drag_object, drop_list};
-use crate::input::left_button;
+use crate::input::{is_down, left_button, move_cursor};
 
 const CLASS: PCWSTR = w!("Yoink.DragCarry");
-/// How long the press may take to arrive. The window is in everybody's way
-/// meanwhile.
-const PRESS_MS: u32 = 500;
+/// How long the press may take to arrive, and how often it is tried. The
+/// window is in everybody's way meanwhile.
+const PRESS: Duration = Duration::from_millis(250);
+const PRESS_TRIES: u32 = 2;
+/// How often it is looked at in between whether the window is above all others.
+const LOOK: Duration = Duration::from_millis(2);
+/// A program may not know yet whether it takes files that have come in less long ago
+/// than this. How long it is given after the button went up, with which pauses, and
+/// how far the cursor may move meanwhile.
+const NEW: Duration = Duration::from_millis(700);
+const ANSWER: Duration = Duration::from_millis(400);
+const ANSWER_PAUSE: Duration = Duration::from_millis(5);
+const STAYS_PX: i32 = 12;
 /// How often it is checked whether a program still has the files.
 const CHECK_MS: u32 = 500;
 
@@ -133,20 +146,12 @@ impl Carried {
             ClipboardFiles::Away(files) => Some(files),
         };
         let window = Window(unseen_window(CLASS, Some(wndproc))?);
-        // SAFETY: our own window.
-        unsafe { SetTimer(Some(window.0), 1, PRESS_MS, None) };
         if self.cancelled.load(Ordering::SeqCst) {
             return Ok(());
         }
-        show_everywhere(window.0)?;
-        if let Err(error) = left_button(true) {
-            tracing::warn!(%error, "the button cannot be pressed for the drag");
-            return Ok(());
-        }
-        if !pressed(window.0) {
-            // It has gone somewhere else, or nowhere.
+        // Another window that is always on top may come up and get it.
+        if !(0..PRESS_TRIES).any(|_| gets_press(window.0)) {
             tracing::warn!("the press for the drag did not arrive");
-            let _ = left_button(false);
             return Ok(());
         }
         let _ = events.try_send(DragEvent::Begun(self.number));
@@ -155,7 +160,6 @@ impl Carried {
         let blocks = Arc::new(vec![(preferred, DROPEFFECT_COPY.0.to_le_bytes().to_vec())]);
         // SAFETY: our own window.
         unsafe {
-            let _ = KillTimer(Some(window.0), 1);
             // From now on the mouse is this thread's, also until the drag has
             // begun.
             SetCapture(window.0);
@@ -210,6 +214,39 @@ impl Carried {
     }
 }
 
+/// Whether the mouse gets to this window.
+fn is_on_top(window: HWND) -> bool {
+    let mut at = POINT::default();
+    // SAFETY: plain queries; `at` is live.
+    unsafe { GetCursorPos(&mut at).is_ok() && WindowFromPoint(at) == window }
+}
+
+/// Presses the button over the window, which lies above all others for that. `false`
+/// when the press did not get there; then nothing is down any more.
+fn gets_press(window: HWND) -> bool {
+    let begun = Instant::now();
+    while !(show_everywhere(window).is_ok() && is_on_top(window)) {
+        if begun.elapsed() > PRESS {
+            return false;
+        }
+        thread::sleep(LOOK);
+    }
+    // While it is down, the mouse belongs to the window it went down in, though that
+    // has let go of it.
+    if is_down(MouseButton::Left) {
+        let _ = left_button(false);
+    }
+    if let Err(error) = left_button(true) {
+        tracing::warn!(%error, "the button cannot be pressed for the drag");
+        return false;
+    }
+    let there = pressed(window);
+    if !there {
+        let _ = left_button(false);
+    }
+    there
+}
+
 /// Tells a window that drags, or is about to, that the mouse has moved.
 fn pretend_to_move(hwnd: HWND) {
     let held = WPARAM(MK_LBUTTON.0 as usize);
@@ -218,18 +255,25 @@ fn pretend_to_move(hwnd: HWND) {
 }
 
 /// Waits for the button to be pressed over `window`; `false` when it is not
-/// going to be.
+/// going to be. Where a press goes is only decided when it arrives, so the
+/// window stays above all others until then.
 fn pressed(window: HWND) -> bool {
-    let mut msg = MSG::default();
-    // SAFETY: `msg` is live and filled in by `GetMessageW`.
-    while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
-        match msg.message {
-            WM_LBUTTONDOWN if msg.hwnd == window => return true,
-            WM_TIMER if msg.hwnd == window => return false,
-            _ => {}
+    let (begun, mut msg) = (Instant::now(), MSG::default());
+    while begun.elapsed() < PRESS {
+        // SAFETY: `msg` is live, and the messages are those of this thread.
+        while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {
+            if msg.message == WM_LBUTTONDOWN && msg.hwnd == window {
+                return true;
+            }
+            // SAFETY: as above.
+            unsafe { DispatchMessageW(&msg) };
         }
-        // SAFETY: as above.
-        unsafe { DispatchMessageW(&msg) };
+        if !is_on_top(window) {
+            let _ = show_everywhere(window);
+        }
+        let pause = LOOK.as_millis() as u32;
+        // SAFETY: only waits.
+        unsafe { MsgWaitForMultipleObjectsEx(None, pause, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
     }
     false
 }
@@ -249,6 +293,12 @@ struct Source {
     drag: Arc<Carried>,
     /// Asked before, so there is a program that the files can go to.
     asked: Cell<bool>,
+    /// When it came in, and what the program under the cursor has said last.
+    entered: Instant,
+    effect: Cell<DROPEFFECT>,
+    /// When and where the button was released.
+    released: Cell<Option<(Instant, POINT)>>,
+    nudged: Cell<bool>,
 }
 
 impl Source {
@@ -256,14 +306,45 @@ impl Source {
         Self {
             drag: Arc::clone(drag),
             asked: Cell::new(false),
+            entered: Instant::now(),
+            effect: Cell::new(DROPEFFECT_NONE),
+            released: Cell::new(None),
+            nudged: Cell::new(false),
         }
+    }
+
+    /// The button is up over a program that does not take the files, but may only not
+    /// know it yet: browsers have to ask the page first. Whether it is given a moment
+    /// longer. The hand must not have gone on, or they would be dropped elsewhere.
+    fn waits_for_answer(&self) -> bool {
+        let mut now = POINT::default();
+        // SAFETY: a live variable.
+        let _ = unsafe { GetCursorPos(&mut now) };
+        let (since, at) = self.released.get().unwrap_or((Instant::now(), now));
+        self.released.set(Some((since, at)));
+        let stays = (now.x - at.x).abs().max((now.y - at.y).abs()) <= STAYS_PX;
+        let is_new = since.duration_since(self.entered) < NEW;
+        let waits = self.effect.get() == DROPEFFECT_NONE && is_new && since.elapsed() < ANSWER;
+        if waits && stays {
+            thread::sleep(ANSWER_PAUSE);
+            // The program is only asked again once the cursor has moved.
+            let to_and_fro = if self.nudged.replace(!self.nudged.get()) {
+                -1
+            } else {
+                1
+            };
+            let (x, y) = (now.x + to_and_fro, now.y);
+            let _ = move_cursor(PxPoint { x, y });
+        }
+        waits && stays
     }
 }
 
 #[allow(non_snake_case, reason = "named by COM")]
 impl IDropSource_Impl for Source_Impl {
     fn QueryContinueDrag(&self, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-        let held = keys.0 & MK_LBUTTON.0 != 0;
+        // What tells it to look up says that it is held.
+        let held = keys.0 & MK_LBUTTON.0 != 0 && self.released.get().is_none();
         let set = |flag: &AtomicBool| flag.load(Ordering::SeqCst);
         if escape.as_bool() || set(&self.drag.cancelled) {
             DRAGDROP_S_CANCEL
@@ -275,13 +356,23 @@ impl IDropSource_Impl for Source_Impl {
             if anew { DRAGDROP_S_CANCEL } else { S_OK }
         } else if self.drag.is_back_where_it_began() {
             DRAGDROP_S_CANCEL
+        } else if self.waits_for_answer() {
+            S_OK
         } else {
             DRAGDROP_S_DROP
         }
     }
 
-    fn GiveFeedback(&self, _: DROPEFFECT) -> HRESULT {
-        DRAGDROP_S_USEDEFAULTCURSORS
+    fn GiveFeedback(&self, effect: DROPEFFECT) -> HRESULT {
+        self.effect.set(effect);
+        if effect != DROPEFFECT_NONE {
+            return DRAGDROP_S_USEDEFAULTCURSORS;
+        }
+        // The same as OLE's own, but known to everybody: whoever drags in a window of this
+        // PC from afar sees it too.
+        // SAFETY: a cursor of Windows' own.
+        unsafe { SetCursor(LoadCursorW(None, IDC_NO).ok()) };
+        S_OK
     }
 }
 

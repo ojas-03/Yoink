@@ -21,8 +21,8 @@ use yoink_platform::{
     FilmLook, Look, ShownWindow, WindowCatalog, WindowGone, WindowId, WindowView,
 };
 use yoink_proto::{
-    CursorShape, Hello, PICTURE_PART_BYTES, WindowAccess, WindowEnd, WindowInput, WindowMessage,
-    WindowUser,
+    Carried, CursorShape, Hello, PICTURE_PART_BYTES, WindowAccess, WindowEnd, WindowInput,
+    WindowMessage, WindowUser,
 };
 
 /// How long the last word of either side may take.
@@ -55,6 +55,8 @@ pub enum News {
     Access(WindowAccess),
     /// On the other side: it was taken by its own title bar.
     Pulled,
+    /// Files that are dragged out of it, or into it.
+    Carry(Carried),
 }
 
 /// Why its channel is over.
@@ -381,6 +383,10 @@ async fn hear(
                 let _ = tell.send(News::Input { by, focused, input }).await;
                 continue;
             }
+            Ok(Some(WindowMessage::Carry { what })) => {
+                let _ = tell.send(News::Carry(what)).await;
+                continue;
+            }
             Ok(Some(WindowMessage::End { why })) => return ChannelEnd::Said(why),
             Ok(Some(_)) => return ChannelEnd::Broken,
             Ok(None) | Err(_) => return ChannelEnd::Lost,
@@ -525,6 +531,7 @@ pub async fn take_in(
                         WindowMessage::Cursor { shape } => News::Cursor(shape),
                         WindowMessage::Access { access } => News::Access(access),
                         WindowMessage::Pulled => News::Pulled,
+                        WindowMessage::Carry { what } => News::Carry(what),
                         WindowMessage::End { why } => return ChannelEnd::Said(why),
                         _ => return ChannelEnd::Broken,
                     };
@@ -578,7 +585,7 @@ fn with_the_rest(
         let WindowMessage::Input { input, .. } = msg else {
             return false;
         };
-        matches!(input, WindowInput::Move { .. })
+        matches!(input, WindowInput::Move { .. } | WindowInput::Beside { .. })
     };
     let mut all = vec![first];
     while let Ok(next) = out.try_recv() {

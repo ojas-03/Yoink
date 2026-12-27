@@ -4717,6 +4717,7 @@ mod tests {
 
     mod away;
     mod drag;
+    mod drag_windows;
     mod files;
     mod pull;
     mod two_hands;

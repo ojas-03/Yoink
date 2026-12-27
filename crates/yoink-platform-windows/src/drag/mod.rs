@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, FindWindowExW, GUITHREADINFO, GetGUIThreadInfo, GetSystemMetrics,
+    CreateWindowExW, FindWindowExW, GUITHREADINFO, GetGUIThreadInfo, GetPropW, GetSystemMetrics,
     GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, RegisterClassW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
     SetPropW, SetWindowPos, WNDCLASSW, WNDPROC, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
@@ -172,8 +172,18 @@ fn unseen_window(class: PCWSTR, wndproc: WNDPROC) -> Result<HWND> {
         // It covers the whole screen for a moment. The taskbar need not make
         // way for it.
         SetPropW(hwnd, w!("NonRudeHWND"), Some(HANDLE(1 as _)))?;
+        SetPropW(hwnd, MINE, Some(HANDLE(1 as _)))?;
         Ok(hwnd)
     }
+}
+
+/// On the windows that nobody ever sees.
+const MINE: PCWSTR = w!("Yoink.Drag");
+
+/// Whether it is one of those. They lie above all others for a moment, and have to.
+pub fn is_drag_window(hwnd: HWND) -> bool {
+    // SAFETY: a plain query, also about a window that is gone.
+    !unsafe { GetPropW(hwnd, MINE) }.is_invalid()
 }
 
 /// Shows such a window all over the desktop. The hand goes on moving, so

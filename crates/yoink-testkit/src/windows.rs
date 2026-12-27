@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use yoink_layout::{PxPoint, Side};
+use yoink_layout::{PxPoint, PxRect, Side};
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
     AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, InHand, Look, PATIENCE, Return,
@@ -380,6 +380,10 @@ struct Shows {
     slow_hands: bool,
     /// The cursor is not on its bar.
     beside: bool,
+    /// Where the pictures are to be seen on the screen.
+    places: Vec<(ShownId, PxRect)>,
+    /// How often the mouse was taken from all of them.
+    let_go: u32,
 }
 
 /// Where windows of other PCs are shown. `Arc`-shared, so a clone kept by the
@@ -423,6 +427,18 @@ impl FakeStage {
     /// One of them is in front now.
     pub fn set_front(&self, id: Option<ShownId>) {
         lock(&self.shows.0).front = id;
+    }
+
+    /// From now on the picture of one is to be seen here, as large as it is.
+    pub fn lay(&self, id: ShownId, at: PxRect) {
+        let places = &mut lock(&self.shows.0).places;
+        places.retain(|(known, _)| *known != id);
+        places.push((id, at));
+    }
+
+    /// How often the mouse was taken from all of them.
+    pub fn lets_go(&self) -> u32 {
+        lock(&self.shows.0).let_go
     }
 
     /// The user does something in one of them.
@@ -504,6 +520,21 @@ impl WindowStage for FakeStage {
         let shows = lock(&self.shows.0);
         let there = |id: &ShownId| shows.open.iter().any(|shown| shown.id == *id);
         shows.front.filter(there)
+    }
+
+    fn under(&self, at: PxPoint) -> Option<(ShownId, PxPoint)> {
+        let shows = lock(&self.shows.0);
+        let there = |id: ShownId| shows.open.iter().any(|shown| shown.id == id);
+        let mut places = shows.places.iter().filter(|(id, _)| there(*id));
+        let (id, area) = places.find(|(_, area)| {
+            (area.left..area.right).contains(&at.x) && (area.top..area.bottom).contains(&at.y)
+        })?;
+        let (x, y) = (at.x - area.left, at.y - area.top);
+        Some((*id, PxPoint { x, y }))
+    }
+
+    fn let_go(&self) {
+        lock(&self.shows.0).let_go += 1;
     }
 
     fn events(&self) -> async_channel::Receiver<ShownEvent> {

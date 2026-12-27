@@ -12,7 +12,7 @@ use crate::files::TransferEnd;
 /// The left edge of `b`'s screen, the right one of `a`'s.
 pub(super) const EDGE: i32 = 1920;
 
-fn feel(device: &Device, event: InputEvent) {
+pub(super) fn feel(device: &Device, event: InputEvent) {
     let capture = &device.input().capture;
     capture.push_event(CaptureEvent::Input(event));
 }
@@ -95,7 +95,7 @@ fn wait_ended_there(device: &Device) {
     });
 }
 
-fn allow_files(this: &Device, other: &Device, allow_files: bool) {
+pub(super) fn allow_files(this: &Device, other: &Device, allow_files: bool) {
     this.send(Command::UpdateDevicePermissions {
         device: other.id(),
         perms: crate::persistence::DevicePermissions {
@@ -497,7 +497,7 @@ fn dragged_files_are_on_offer_for_a_while() {
 }
 
 /// What the tags beside the cursors on `device` say of what they carry.
-fn tags(device: &Device) -> Vec<(String, String)> {
+pub(super) fn tags(device: &Device) -> Vec<(String, String)> {
     let shown = device.input().overlay.guests().pop().unwrap_or_default();
     let said = shown.into_iter();
     said.filter_map(|tag| Some((tag.name, tag.load?.to_string())))

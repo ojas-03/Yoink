@@ -18,20 +18,23 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS;
 use windows::Win32::System::Threading::GetCurrentThreadId;
-use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, DragAcceptFiles, HDROP};
+use windows::Win32::UI::Shell::{CFSTR_FILECONTENTS, DragAcceptFiles, HDROP, SHDoDragDrop};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, MSG, PostThreadMessageW,
-    SetForegroundWindow, WM_DROPFILES, WM_QUIT, WS_CAPTION, WS_VISIBLE,
+    DefWindowProcW, DispatchMessageW, GetForegroundWindow, GetMessageW, MSG, PostMessageW,
+    PostThreadMessageW, SWP_ASYNCWINDOWPOS, SWP_NOMOVE, SWP_NOSIZE, SetForegroundWindow, WM_APP,
+    WM_DROPFILES, WM_LBUTTONDOWN, WM_QUIT, WS_CAPTION, WS_VISIBLE,
 };
 use windows::core::{Ref, implement};
+use yoink_media::{Picture, Tile};
 use yoink_platform::{
-    InputEvent, InputInjector as _, MouseButton, VirtualFile, VirtualFiles, VirtualRead,
-    VirtualReadError,
+    InputEvent, InputInjector as _, MouseButton, ShownEvent, ShownId, ShownInput, ShownWindow,
+    VirtualFile, VirtualFiles, VirtualRead, VirtualReadError, WindowStage as _,
 };
 
 use super::*;
-use crate::files::dropped_paths;
+use crate::files::{drag_object, drop_list, dropped_paths};
 use crate::input::WinInputInjector;
+use crate::showing::WinWindowStage;
 
 /// The mouse, as Yoink moves it.
 struct Mouse(WinInputInjector, PxPoint);
@@ -86,6 +89,9 @@ enum Takes {
     OnDisk,
     /// The same, but it is told the old way.
     OldWay,
+    /// All, but it only knows that so many milliseconds after a drag has come in, as
+    /// browsers do.
+    Late(u64),
 }
 
 #[implement(IDropTarget)]
@@ -93,12 +99,16 @@ struct Target {
     got: Sender<Got>,
     takes: Takes,
     willing: Cell<bool>,
+    entered: Cell<Option<Instant>>,
 }
 
 thread_local! {
     static DROPPED: RefCell<Vec<IDataObject>> = const { RefCell::new(Vec::new()) };
     static OLD_WAY: RefCell<Option<Sender<Got>>> = const { RefCell::new(None) };
 }
+
+/// The program does nothing else for so many milliseconds.
+const BUSY: u32 = WM_APP + 1;
 
 const AT: (i32, i32) = (500, 300);
 
@@ -145,11 +155,11 @@ impl Program {
                     OLD_WAY.with(|cell| *cell.borrow_mut() = Some(tx.clone()));
                     DragAcceptFiles(hwnd, true);
                 } else {
-                    let (got, willing) = (tx.clone(), Cell::new(false));
                     let target = Target {
-                        got,
+                        got: tx.clone(),
                         takes,
-                        willing,
+                        willing: Cell::new(false),
+                        entered: Cell::new(None),
                     };
                     RegisterDragDrop(hwnd, &IDropTarget::from(target)).unwrap();
                 }
@@ -185,6 +195,9 @@ unsafe extern "system" fn plain(
     w: WPARAM,
     l: LPARAM,
 ) -> windows::Win32::Foundation::LRESULT {
+    if msg == BUSY {
+        std::thread::sleep(Duration::from_millis(w.0 as u64));
+    }
     if msg == WM_DROPFILES {
         // SAFETY: Windows hands over the list.
         let paths = unsafe { dropped_paths(HDROP(w.0 as _)) };
@@ -243,12 +256,22 @@ impl IDropTarget_Impl for Target_Impl {
         let on_disk = format(CF_HDROP.0.into(), TYMED_HGLOBAL.0, -1);
         // SAFETY: a valid format.
         let there = unsafe { object.ok()?.QueryGetData(&on_disk) }.is_ok();
-        self.willing.set(self.takes == Takes::All || there);
+        self.willing.set(self.takes != Takes::OnDisk || there);
+        self.entered.set(Some(Instant::now()));
         self.DragOver(keys, at, effect)
     }
 
     fn DragOver(&self, _: MODIFIERKEYS_FLAGS, _: &POINTL, effect: *mut DROPEFFECT) -> Result<()> {
-        let mine = if self.willing.get() {
+        let since = self
+            .entered
+            .get()
+            .map(|at| at.elapsed())
+            .unwrap_or_default();
+        let knows = match self.takes {
+            Takes::Late(ms) => since >= Duration::from_millis(ms),
+            _ => true,
+        };
+        let mine = if self.willing.get() && knows {
             DROPEFFECT_COPY
         } else {
             DROPEFFECT_NONE
@@ -322,8 +345,8 @@ fn wait(mut done: impl FnMut() -> bool) {
 /// A drag of `files` begins at the mouse.
 fn begin(drags: &WinFileDrags, files: ClipboardFiles) {
     drags.carry(7, files);
-    let begun = drags.events().recv_blocking().unwrap();
-    assert_eq!(begun, DragEvent::Begun(7));
+    let events = drags.events();
+    wait(|| events.try_recv() == Ok(DragEvent::Begun(7)));
     wait(|| drags.dragging());
 }
 
@@ -464,6 +487,50 @@ fn programs_are_asked_again_once_the_files_are_here() {
     }
 }
 
+/// A browser needs a moment to find out whether the page takes files, and a drag comes in
+/// anew when those are here. A quick hand has let go by then.
+#[test]
+#[ignore = "moves the real mouse"]
+fn a_quick_drop_waits_for_the_answer() {
+    let real = vec![PathBuf::from("C:/here.txt")];
+    let (mut mouse, drags) = (Mouse::new(), WinFileDrags::new().unwrap());
+    let program = Program::that(Takes::Late(150));
+    for round in 0..20 {
+        mouse.to(200, 200);
+        begin(&drags, away());
+        mouse.to(AT.0 + 150, AT.1 + 150);
+        if round % 2 == 0 {
+            std::thread::sleep(Duration::from_millis(200));
+            drags.fetched(7, real.clone());
+            std::thread::sleep(Duration::from_millis(round));
+        }
+        mouse.button(false);
+        let got = program.got.recv_timeout(Duration::from_secs(1));
+        let contents = Got::Contents(b"hello".to_vec());
+        let wanted = if round % 2 == 0 {
+            Got::Paths(real.clone())
+        } else {
+            contents
+        };
+        assert_eq!(got.ok(), Some(wanted), "{round}");
+        wait(|| !drags.dragging());
+    }
+    // But never at another place than where it was let go of.
+    for _ in 0..5 {
+        mouse.to(AT.0 + 150, AT.1 - 60);
+        begin(&drags, away());
+        mouse.button(false);
+        mouse.to(AT.0 + 150, AT.1 + 150);
+        wait(|| !drags.dragging());
+        assert!(
+            program
+                .got
+                .recv_timeout(Duration::from_millis(500))
+                .is_err()
+        );
+    }
+}
+
 /// The hand does not hold still for Yoink.
 #[test]
 #[ignore = "moves the real mouse"]
@@ -538,5 +605,185 @@ fn dropped_where_they_came_from_nothing_is_copied() {
         mouse.button(false);
         let got = program.got.recv_timeout(Duration::from_secs(1));
         assert_eq!(got.is_ok(), dropped);
+    }
+}
+
+/// A window that drags a file as soon as it is pressed, with Windows' own code for that,
+/// as File Explorer does.
+fn source(file: PathBuf) -> Program {
+    let (ready, started) = mpsc::channel();
+    let (_, got) = mpsc::channel();
+    std::thread::spawn(move || {
+        // SAFETY: a window of this thread, which pumps its messages.
+        unsafe {
+            OleInitialize(None).unwrap();
+            let hwnd = unseen_window(w!("Yoink.DragSource"), Some(plain)).unwrap();
+            show(hwnd, AT.0, AT.1, 300, 300).unwrap();
+            ready.send((hwnd.0 as isize, GetCurrentThreadId())).unwrap();
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                if msg.message == WM_LBUTTONDOWN {
+                    let real = Arc::new(std::sync::OnceLock::new());
+                    real.set(drop_list(std::slice::from_ref(&file))).unwrap();
+                    let object = drag_object(None, Arc::default(), real);
+                    let _ = SHDoDragDrop(Some(hwnd), &object, None, DROPEFFECT_COPY);
+                }
+                DispatchMessageW(&msg);
+            }
+        }
+    });
+    let (hwnd, thread) = started.recv_timeout(Duration::from_secs(5)).unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    Program { hwnd, thread, got }
+}
+
+/// A quick hand has left the window when the program has only just begun to drag.
+#[test]
+#[ignore = "moves the real mouse"]
+fn a_drag_is_taken_from_its_very_beginning() {
+    let (mut mouse, drags) = (Mouse::new(), WinFileDrags::new().unwrap());
+    let file = a_file();
+    let _program = source(file.clone());
+    for round in 0..30 {
+        mouse.to(AT.0 + 150, AT.1 + 150);
+        assert!(!drags.dragging());
+        mouse.button(true);
+        // As the engine does it, which looks again and again.
+        wait(|| {
+            std::thread::sleep(Duration::from_millis(round % 5));
+            drags.dragging()
+        });
+        assert!(drags.take(mouse.1));
+        mouse.to(AT.0 + 150, AT.1 + 151);
+        mouse.button(false);
+        let taken = drags.events().recv_blocking().unwrap();
+        assert_eq!(taken, DragEvent::Taken(vec![file.clone()]), "round {round}");
+        wait(|| !drags.dragging());
+    }
+}
+
+/// Another window that is always on top comes up while the drag is about to begin. It
+/// begins all the same.
+#[test]
+#[ignore = "moves the real mouse"]
+fn another_window_on_top_does_not_stop_it() {
+    let (mut mouse, drags) = (Mouse::new(), WinFileDrags::new().unwrap());
+    let program = Program::new();
+    for round in 0..40 {
+        mouse.to(AT.0 + 150, AT.1 + 100 + round);
+        let hwnd = HWND(program.hwnd as _);
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS;
+        // SAFETY: a window of ours, which is busy for a moment before it comes up.
+        unsafe {
+            PostMessageW(Some(hwnd), BUSY, WPARAM(round as usize % 8), LPARAM(0)).unwrap();
+            SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags).unwrap();
+        }
+        begin(&drags, away());
+        mouse.button(false);
+        wait(|| !drags.dragging());
+        while program.got.recv_timeout(Duration::from_millis(400)).is_ok() {}
+    }
+}
+
+/// A window of another PC, with a place in its picture and one beside it.
+fn picture() -> (WinWindowStage, Arc<dyn ShownWindow>, PxPoint, PxPoint) {
+    let mut stage = WinWindowStage::new().unwrap();
+    let shown = stage.open(ShownId(1), "Files", "OTHER").unwrap();
+    let picture = Picture::new(400, 300).unwrap();
+    let (x, y, width, height) = (0, 0, 400, 300);
+    let whole = Tile {
+        x,
+        y,
+        width,
+        height,
+    };
+    shown.paint(&picture, &[whole]);
+    let places = (0..40).flat_map(|row| (0..60).map(move |n| (n * 30 + 10, row * 25 + 10)));
+    let mut inside = None;
+    wait(|| {
+        let mut places = places.clone().map(|(x, y)| PxPoint { x, y });
+        inside = places.find(|at| {
+            stage
+                .under(*at)
+                .is_some_and(|(_, at)| at.x > 60 && at.y > 60)
+        });
+        inside.is_some()
+    });
+    let inside = inside.unwrap();
+    let x = (0..2_000).find(|x| {
+        let at = PxPoint {
+            x: inside.x + x,
+            ..inside
+        };
+        stage.under(at).is_none()
+    });
+    let beside = PxPoint {
+        x: inside.x + x.unwrap() + 40,
+        ..inside
+    };
+    (stage, shown, inside, beside)
+}
+
+/// The picture says that the cursor is beside it only once that is so by more than a
+/// little, but whatever is let go of beyond its edge was not let go of in there.
+#[test]
+#[ignore = "moves the real mouse"]
+fn a_picture_says_when_the_cursor_has_left_it() {
+    let (stage, _shown, inside, beside) = picture();
+    let (mut mouse, events) = (Mouse::new(), stage.events());
+    let (id, place) = stage.under(inside).unwrap();
+    assert_eq!((id, stage.under(beside)), (ShownId(1), None));
+    let said = |wanted: &str| {
+        wait(|| match events.try_recv() {
+            Ok(ShownEvent::Input(_, input)) => format!("{input:?}").starts_with(wanted),
+            _ => false,
+        });
+    };
+    mouse.to(inside.x, inside.y);
+    mouse.button(true);
+    said(&format!(
+        "MouseButton {{ button: Left, down: true, x: {}, y: {}",
+        place.x, place.y
+    ));
+    mouse.to(beside.x - 38, beside.y);
+    said("MouseMove { x: 399");
+    mouse.to(beside.x, beside.y);
+    said("Beside(PxPoint { x: 399");
+    mouse.to(beside.x - 38, beside.y);
+    said("MouseMove { x: 399");
+    mouse.button(false);
+    said("Beside(PxPoint { x: 399");
+    said("MouseButton { button: Left, down: false, x: 399");
+}
+
+/// Files that are dragged in the picture go on beside it, though the button went down for
+/// the picture and never came up.
+#[test]
+#[ignore = "moves the real mouse"]
+fn a_drag_goes_on_beside_a_picture() {
+    let (stage, _shown, inside, beside) = picture();
+    let (mut mouse, drags) = (Mouse::new(), WinFileDrags::new().unwrap());
+    let (program, events) = (Program::new(), stage.events());
+    for round in 0..20 {
+        mouse.to(inside.x, inside.y);
+        mouse.button(true);
+        mouse.to(beside.x, beside.y);
+        let is_beside = |event| matches!(event, Ok(ShownEvent::Input(_, ShownInput::Beside(_))));
+        wait(|| is_beside(events.try_recv()));
+        stage.let_go();
+        while events.try_recv().is_ok() {}
+        begin(&drags, away());
+        mouse.to(AT.0 + 150, AT.1 + 150);
+        mouse.button(false);
+        let got = program.got.recv_timeout(Duration::from_secs(3));
+        assert_eq!(got.ok(), Some(Got::Contents(b"hello".to_vec())), "{round}");
+        wait(|| !drags.dragging());
+        while let Ok(event) = events.try_recv() {
+            let pressed = matches!(
+                event,
+                ShownEvent::Input(_, ShownInput::Event(InputEvent::MouseButton { .. }))
+            );
+            assert!(!pressed, "the picture has heard of it: {event:?}");
+        }
     }
 }

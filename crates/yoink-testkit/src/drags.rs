@@ -23,6 +23,8 @@ pub struct CarriedHere {
 struct State {
     dragged: Option<Vec<PathBuf>>,
     stuck: bool,
+    /// A drag that goes on here takes a while to begin.
+    slow: bool,
     asks: Arc<AtomicU32>,
     taken: Vec<PxPoint>,
     carried: Option<CarriedHere>,
@@ -76,6 +78,20 @@ impl FakeDrags {
         let _ = self.tx.try_send(DragEvent::Taken(files));
     }
 
+    /// From now on a drag that goes on here takes a while to begin.
+    pub fn begin_late(&self) {
+        self.state().slow = true;
+    }
+
+    /// Now it does.
+    pub fn begin_now(&self) {
+        let mut state = self.state();
+        state.slow = false;
+        if let Some(carried) = &state.carried {
+            let _ = self.tx.try_send(DragEvent::Begun(carried.number));
+        }
+    }
+
     /// How often it was asked whether something is dragged.
     pub fn asks(&self) -> u32 {
         self.state().asks.load(Ordering::SeqCst)
@@ -119,12 +135,15 @@ impl FileDrags for FakeDrags {
     }
 
     fn carry(&self, number: u64, files: ClipboardFiles) {
-        self.state().carried = Some(CarriedHere {
+        let mut state = self.state();
+        state.carried = Some(CarriedHere {
             number,
             files,
             fetched: None,
         });
-        let _ = self.tx.try_send(DragEvent::Begun(number));
+        if !state.slow {
+            let _ = self.tx.try_send(DragEvent::Begun(number));
+        }
     }
 
     fn fetched(&self, number: u64, files: Vec<PathBuf>) {

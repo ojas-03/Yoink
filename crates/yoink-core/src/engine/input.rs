@@ -703,6 +703,9 @@ impl Engine {
                         },
                         None => false,
                     };
+                    if let InputEvent::MouseMove { x, y } = event {
+                        self.visitor_drag_moved(PxPoint { x, y });
+                    }
                     if blocked {
                         let now = self.clock.now_ms();
                         pending.extend(
