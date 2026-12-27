@@ -11,6 +11,7 @@
 //! what the thread knows about them is borrowed: most of them come back to it
 //! with a message.
 
+mod edge;
 mod look;
 mod places;
 mod window;

@@ -11,8 +11,9 @@ use windows::Win32::Graphics::Gdi::{
     DIB_RGB_COLORS, DeleteDC, GdiFlush, SRCCOPY, SelectObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, IsIconic, LWA_ALPHA, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SetLayeredWindowAttributes, SystemParametersInfoW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
+    GetClassNameW, GetWindowTextW, IsIconic, LWA_ALPHA, SPI_GETWORKAREA,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SystemParametersInfoW,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
 };
 use yoink_layout::Side;
 use yoink_platform::{AwayEvent, AwayWindows as _, Return, Used};
@@ -51,7 +52,7 @@ pub fn id(window: &Painted) -> WindowId {
 
 /// The windows of this kind, or only those that can be seen, the one in front
 /// first.
-fn of_kind(name: &str, seen: bool) -> Vec<HWND> {
+pub fn of_kind(name: &str, seen: bool) -> Vec<HWND> {
     let mut all = all_windows();
     all.retain(|hwnd| {
         let mut class = [0u16; 64];
@@ -158,7 +159,7 @@ const AT: RECT = RECT {
     bottom: 500,
 };
 
-fn window() -> Painted {
+pub fn window() -> Painted {
     Painted::new(AT.left, AT.top, 400, 300)
 }
 
@@ -173,6 +174,17 @@ pub fn wait_arrived(count: usize) -> HWND {
         before == all() && before.iter().all(|at| at.right - at.left < 390)
     });
     widgets()[0]
+}
+
+/// The button on a widget that is called this, or only if it can be seen.
+pub fn button(name: &str, seen: bool) -> Option<HWND> {
+    let mut all = of_kind("Yoink.Widget.Button", seen).into_iter();
+    all.find(|hwnd| {
+        let mut text = [0u16; 16];
+        // SAFETY: a live buffer that knows its length.
+        let len = unsafe { GetWindowTextW(*hwnd, &mut text) }.max(0) as usize;
+        String::from_utf16_lossy(&text[..len]) == name
+    })
 }
 
 /// Off the screen, though its picture goes on. The mouse goes through it, but
@@ -439,7 +451,7 @@ fn the_expand_icon_brings_it_back() {
         "only with the mouse"
     );
     // It is there, though not to be seen: nobody moves a real mouse here.
-    let button = of_kind("Yoink.Widget.Button", false)[0];
+    let button = button("back", false).unwrap();
     let click = |hwnd: HWND, at: POINT, to: POINT| {
         mouse(hwnd, WM_LBUTTONDOWN, at.x, at.y);
         // The widget has the mouse from here on.

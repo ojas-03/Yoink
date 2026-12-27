@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod away;
+mod icon;
 mod pull;
 
 use std::sync::atomic::{AtomicU32, Ordering};

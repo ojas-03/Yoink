@@ -20,9 +20,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetPropW, GetWindowLongPtrW,
     HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    LWA_COLORKEY, RemovePropW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
-    SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
-    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    LWA_COLORKEY, RemovePropW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSIZE, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, SetWindowPos,
+    WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, Result, w};
 
@@ -179,6 +179,15 @@ fn wanted(style: WINDOW_EX_STYLE, before: Before, opacity: u8) -> WINDOW_EX_STYL
         style | WS_EX_LAYERED | WS_EX_TRANSPARENT
     } else {
         (style | WS_EX_LAYERED) & !WS_EX_TRANSPARENT
+    }
+}
+
+/// Above all others that are always on top. Never waits for the program.
+pub fn raise(hwnd: HWND) {
+    if mark(hwnd).is_some() {
+        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        // SAFETY: a plain window call.
+        let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
     }
 }
 
