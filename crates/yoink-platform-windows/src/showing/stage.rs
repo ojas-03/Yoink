@@ -225,6 +225,10 @@ impl ShownWindow for Shown {
         true
     }
 
+    fn size(&self) -> Option<(u32, u32)> {
+        lock(&self.0.said).size
+    }
+
     fn set_title(&self, title: &str) {
         self.0.say(|said| title.clone_into(&mut said.title));
     }

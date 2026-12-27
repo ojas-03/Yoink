@@ -22,6 +22,10 @@ impl ShownWindow for Wall {
     fn paint(&self, picture: &Picture, _changed: &[Tile]) {
         *self.0.lock().unwrap() = Some(picture.clone());
     }
+    fn size(&self) -> Option<(u32, u32)> {
+        None
+    }
+
     fn set_title(&self, _title: &str) {}
     fn set_state(&self, _state: ShownState) {}
     fn shows_films(&self) -> bool {

@@ -261,7 +261,13 @@ impl Engine {
             }
             let at = self.control.as_ref().map(ControlMachine::vpos);
             let PxPoint { x, y } = at.unwrap_or_default();
-            self.send_input(target, InputMessage::Grab { session, x, y }, false);
+            let to = proto_device(crossing.to);
+            let grab = if self.can_pull(target) {
+                InputMessage::GrabFor { session, x, y, to }
+            } else {
+                InputMessage::Grab { session, x, y }
+            };
+            self.send_input(target, grab, false);
             self.drag.asked = Some((target, session, until + ANSWER_MS));
             self.drag.leaving = Some((*crossing, until));
             return false;
@@ -429,7 +435,10 @@ fn unknown_files(copy: u64) -> Carried {
 }
 
 fn is_window(what: Carried) -> bool {
-    matches!(what, Carried::Window { .. } | Carried::Home { .. })
+    matches!(
+        what,
+        Carried::Window { .. } | Carried::Home { .. } | Carried::Handed { .. }
+    )
 }
 
 /// What a cursor that carries `clip` says of it; `None` while it is not known.
@@ -760,7 +769,13 @@ impl Engine {
         match *msg {
             InputMessage::Grab { session, x, y } => {
                 if !opened {
-                    self.on_grab(peer, session, PxPoint { x, y });
+                    self.on_grab(peer, session, PxPoint { x, y }, peer);
+                }
+                true
+            }
+            InputMessage::GrabFor { session, x, y, to } => {
+                if !opened {
+                    self.on_grab(peer, session, PxPoint { x, y }, to);
                 }
                 true
             }
@@ -800,8 +815,8 @@ impl Engine {
         }
     }
 
-    /// A visitor's cursor leaves over the edge at `at`, with a button held.
-    fn on_grab(&mut self, peer: DeviceId, session: u32, at: PxPoint) {
+    /// A visitor's cursor leaves for `to` over the edge at `at`, with a button held.
+    fn on_grab(&mut self, peer: DeviceId, session: u32, at: PxPoint, to: DeviceId) {
         let control = self.control.as_ref();
         let moves_cursor = control.is_some_and(|control| {
             control.in_leg_session(peer) == Some(session) && control.floor_holder() == Some(peer)
@@ -813,7 +828,7 @@ impl Engine {
         let dragging = drags.is_some_and(|drags| drags.dragging());
         let taker = Taker::Visitor(peer, session);
         // It is told of a window once that is out of sight.
-        if dragging && self.take_here(at, taker) || self.takes_window(peer, taker) {
+        if dragging && self.take_here(at, taker) || self.takes_window(to, taker) {
             return;
         }
         let what = Carried::Nothing;
@@ -1205,6 +1220,7 @@ fn why_not(what: Carried) -> Option<CursorLoad> {
         Carried::Nothing
         | Carried::Files { .. }
         | Carried::Window { .. }
+        | Carried::Handed { .. }
         | Carried::Home { .. } => None,
     }
 }

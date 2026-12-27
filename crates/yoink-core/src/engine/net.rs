@@ -1093,6 +1093,7 @@ pub(super) fn msg_session(msg: &InputMessage) -> Option<u32> {
         | InputMessage::Pong { session, .. }
         | InputMessage::Floor { session, .. }
         | InputMessage::Grab { session, .. }
+        | InputMessage::GrabFor { session, .. }
         | InputMessage::Carry { session, .. }
         | InputMessage::SendWindow { session }
         | InputMessage::Fault { session, .. } => Some(session),

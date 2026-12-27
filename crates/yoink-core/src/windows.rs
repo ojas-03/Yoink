@@ -21,8 +21,8 @@ use yoink_platform::{
     FilmLook, Look, ShownWindow, WindowCatalog, WindowGone, WindowId, WindowView,
 };
 use yoink_proto::{
-    Carried, CursorShape, Hello, PICTURE_PART_BYTES, WindowAccess, WindowEnd, WindowInput,
-    WindowMessage, WindowUser,
+    Carried, CursorShape, DeviceId, Hello, PICTURE_PART_BYTES, WindowAccess, WindowEnd,
+    WindowInput, WindowMessage, WindowUser,
 };
 
 /// How long the last word of either side may take.
@@ -57,6 +57,14 @@ pub enum News {
     Pulled,
     /// Files that are dragged out of it, or into it.
     Carry(Carried),
+    /// On the side of the window: it is to be shown on this PC now, under this name,
+    /// and no longer there.
+    GoOn {
+        /// Where.
+        to: DeviceId,
+        /// Its new name.
+        id: u64,
+    },
 }
 
 /// Why its channel is over.
@@ -385,6 +393,10 @@ async fn hear(
             }
             Ok(Some(WindowMessage::Carry { what })) => {
                 let _ = tell.send(News::Carry(what)).await;
+                continue;
+            }
+            Ok(Some(WindowMessage::GoOn { to, id })) => {
+                let _ = tell.send(News::GoOn { to, id }).await;
                 continue;
             }
             Ok(Some(WindowMessage::End { why })) => return ChannelEnd::Said(why),

@@ -620,6 +620,13 @@ impl ShownWindow for FakeShown {
         done
     }
 
+    fn size(&self) -> Option<(u32, u32)> {
+        let shows = lock(&self.shows.0);
+        let shown = shows.open.iter().find(|shown| shown.id == self.id)?;
+        let picture = shown.picture.as_ref()?;
+        Some((picture.width(), picture.height()))
+    }
+
     fn set_title(&self, title: &str) {
         self.change(|shown| title.clone_into(&mut shown.title));
     }
