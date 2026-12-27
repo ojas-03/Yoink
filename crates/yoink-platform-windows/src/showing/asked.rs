@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, SelectObject,
+    DeleteDC, DeleteObject, GdiFlush, HALFTONE, HBITMAP, HDC, SRCCOPY, SelectObject,
+    SetStretchBltMode, StretchBlt,
 };
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
+use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow};
 use yoink_media::Picture;
 use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
@@ -78,6 +80,31 @@ impl Canvas {
         }
     }
 
+    /// The same as `from`, larger or smaller.
+    fn stretch(&self, from: &Self) -> bool {
+        let (width, height) = (self.width as i32, self.height as i32);
+        let (w, h) = (from.width as i32, from.height as i32);
+        // SAFETY: two canvases of our own.
+        unsafe {
+            SetStretchBltMode(self.dc, HALFTONE);
+            StretchBlt(
+                self.dc,
+                0,
+                0,
+                width,
+                height,
+                Some(from.dc),
+                0,
+                0,
+                w,
+                h,
+                SRCCOPY,
+            )
+            .as_bool()
+                && GdiFlush().as_bool()
+        }
+    }
+
     /// The part of it that starts at `x` and `y`, as large as `picture`.
     fn copy(&self, (x, y): (u32, u32), picture: &mut Picture) {
         let (width, row) = (picture.width() as usize * 4, self.width as usize * 4);
@@ -105,6 +132,8 @@ pub struct Asked {
     /// As an integer: `HWND` is not `Send`.
     hwnd: isize,
     canvas: Option<Canvas>,
+    /// For a window that is larger on the screen than its program knows.
+    larger: Option<Canvas>,
     /// What was given last as a picture, and as a part of a film.
     last: Option<Picture>,
     filmed: Option<Picture>,
@@ -120,6 +149,7 @@ impl Asked {
         Ok(Self {
             hwnd: hwnd.0 as isize,
             canvas: None,
+            larger: None,
             last: None,
             filmed: None,
             films: Films::default(),
@@ -138,10 +168,6 @@ impl Asked {
             return None;
         }
         let seen = frame(hwnd)?;
-        let size = |r: &RECT| {
-            let (w, h) = (r.right - r.left, r.bottom - r.top);
-            Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
-        };
         let ((width, height), (w, h)) = (size(&whole)?, size(&seen)?);
         let x = u32::try_from(seen.left - whole.left).ok()?;
         let y = u32::try_from(seen.top - whole.top).ok()?;
@@ -149,19 +175,56 @@ impl Asked {
         if x + w > width || y + h > height {
             return None;
         }
-        let canvas = self.canvas.take();
-        let canvas = canvas.filter(|c| (c.width, c.height) == (width, height));
-        let canvas = canvas.or_else(|| Canvas::new(width, height))?;
+        let painted_size = own_size(hwnd)?;
+        let canvas = canvas_of(self.canvas.take(), painted_size)?;
         // SAFETY: a canvas of our own. A program that hangs is not asked.
         let painted = unsafe {
             let ok = !IsHungAppWindow(hwnd).as_bool()
                 && PrintWindow(hwnd, canvas.dc, PW_RENDERFULLCONTENT).as_bool();
             ok && GdiFlush().as_bool()
         };
-        canvas.copy((x, y), &mut picture);
+        let done = if painted_size == (width, height) {
+            canvas.copy((x, y), &mut picture);
+            painted
+        } else {
+            let larger = canvas_of(self.larger.take(), (width, height))?;
+            let done = painted && larger.stretch(&canvas);
+            larger.copy((x, y), &mut picture);
+            self.larger = Some(larger);
+            done
+        };
         self.canvas = Some(canvas);
-        painted.then_some(picture)
+        done.then_some(picture)
     }
+}
+
+fn size(r: &RECT) -> Option<(u32, u32)> {
+    let (w, h) = (r.right - r.left, r.bottom - r.top);
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
+}
+
+/// The last one if it is as large as this, or else a new one.
+fn canvas_of(last: Option<Canvas>, (width, height): (u32, u32)) -> Option<Canvas> {
+    let last = last.filter(|c| (c.width, c.height) == (width, height));
+    last.or_else(|| Canvas::new(width, height))
+}
+
+/// How large a window is for its own program. An old one knows nothing of scaling:
+/// Windows shows it larger, but it paints itself as large as it believes to be.
+fn own_size(hwnd: HWND) -> Option<(u32, u32)> {
+    let mut whole = RECT::default();
+    // SAFETY: a live variable. For this one question the thread counts as the window's
+    // program does.
+    let known = unsafe {
+        let before = SetThreadDpiAwarenessContext(GetWindowDpiAwarenessContext(hwnd));
+        let known = GetWindowRect(hwnd, &mut whole);
+        if !before.is_invalid() {
+            SetThreadDpiAwarenessContext(before);
+        }
+        known
+    };
+    known.ok()?;
+    size(&whole)
 }
 
 impl Asked {

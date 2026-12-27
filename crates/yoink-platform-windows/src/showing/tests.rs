@@ -292,6 +292,23 @@ fn each(test: impl Fn(&Painted, &mut dyn WindowView)) {
     }
 }
 
+/// All of it, up to the last corner: Windows shows an old one larger than it paints
+/// itself.
+#[test]
+#[ignore = "opens windows"]
+fn a_window_fills_its_picture() {
+    each(|window, view| {
+        let mut picture = blank();
+        window.show(200);
+        wait_for(view, &mut picture, 200);
+        assert_eq!((picture.width(), picture.height()), size(window));
+        let (w, h) = (picture.width(), picture.height());
+        // Its lower corners may be round.
+        let at = |x: u32, y: u32| picture.bytes()[((y * w + x) * 4) as usize];
+        assert_eq!((at(w - 20, h - 2), at(w - 2, h - 20)), (200, 200));
+    });
+}
+
 #[test]
 #[ignore = "opens windows"]
 fn every_change_arrives() {
