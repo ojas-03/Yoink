@@ -124,13 +124,17 @@ fn follow(hwnd: HWND) {
                 });
             }
         }
+        if !hand().is_some_and(|hand| !hand.pressed) {
+            // Meanwhile Windows has moved it, or it was let go of.
+            return;
+        }
         let down = is_down(MouseButton::Left);
         let is_over = match since_down {
             // Nobody presses it.
             None => !down && since.elapsed() > FOLLOWS_FOR,
             Some(_) => !down,
         };
-        if is_over && hand().is_some_and(|hand| !hand.pressed) {
+        if is_over {
             return let_go(hwnd);
         }
         // If it does arrive, Windows moves it from where it was then.

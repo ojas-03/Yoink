@@ -98,13 +98,16 @@ fn holds(hwnd: HWND, x: i32, y: i32) -> bool {
 #[track_caller]
 fn wait_inside(hwnd: HWND) {
     let screen = work_area();
-    soon("all of it on the screen", || {
+    let is_inside = || {
         let at = frame(hwnd).unwrap();
         at.left >= screen.left
             && at.top >= screen.top
             && at.right <= screen.right
             && at.bottom <= screen.bottom
-    });
+    };
+    soon("all of it on the screen", is_inside);
+    std::thread::sleep(Duration::from_millis(60));
+    assert!(is_inside(), "and it stays there");
 }
 
 #[track_caller]
@@ -266,6 +269,7 @@ fn a_thrown_picture_lies_on_the_screen() {
     soon("at hand", || seen.stage.is_at_hand(ShownId(7)));
     left_button(true).unwrap();
     left_button(false).unwrap();
+    std::thread::sleep(Duration::from_millis(400));
     wait_inside(hwnd);
     assert_eq!(seen.stage.moved(), None);
 }
