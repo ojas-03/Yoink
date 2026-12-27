@@ -1,9 +1,8 @@
 //! Pictures of a window without Windows' own capture: the window is asked to
 //! paint itself into our memory. That works everywhere, but costs the program
-//! time, and menus are missing.
+//! time.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
@@ -16,6 +15,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow};
 use yoink_media::Picture;
 use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 
+use super::card::Card;
+use super::family::Source;
 use super::film::Films;
 use super::{frame, is_minimized, is_open, title};
 
@@ -99,15 +100,6 @@ impl Drop for Canvas {
     }
 }
 
-/// The windows whose pictures come this way now.
-static ASKED: Mutex<Vec<isize>> = Mutex::new(Vec::new());
-
-/// Whether the pictures of a window come this way, so without its dialogs.
-pub fn is_asked(hwnd: HWND) -> bool {
-    let all = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-    all.contains(&(hwnd.0 as isize))
-}
-
 /// See the module documentation.
 pub struct Asked {
     /// As an integer: `HWND` is not `Send`.
@@ -125,9 +117,6 @@ impl Asked {
         if !is_open(hwnd) {
             return Err(WindowGone::Closed);
         }
-        let mut all = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-        all.push(hwnd.0 as isize);
-        drop(all);
         Ok(Self {
             hwnd: hwnd.0 as isize,
             canvas: None,
@@ -178,9 +167,9 @@ impl Asked {
 impl Asked {
     /// Asks until it looks different from the last time, as a picture or for a
     /// film: those do not count for each other.
-    fn wait(&mut self, film: bool) -> Result<Look, WindowGone> {
+    fn wait(&mut self, film: bool, patience: Duration) -> Result<Look, WindowGone> {
         let start = Instant::now();
-        while start.elapsed() < PATIENCE {
+        while start.elapsed() < patience {
             let rest = self.asked.and_then(|at| PAUSE.checked_sub(at.elapsed()));
             std::thread::sleep(rest.unwrap_or_default());
             self.asked = Some(Instant::now());
@@ -211,22 +200,32 @@ impl Asked {
     }
 }
 
-impl Drop for Asked {
-    fn drop(&mut self) {
-        let mut all = ASKED.lock().unwrap_or_else(PoisonError::into_inner);
-        let own = all.iter().position(|hwnd| *hwnd == self.hwnd);
-        own.map(|own| all.swap_remove(own));
+impl Source for Asked {
+    fn next_within(
+        &mut self,
+        picture: &mut Picture,
+        patience: Duration,
+    ) -> Result<Look, WindowGone> {
+        self.films.rest();
+        let look = self.wait(false, patience)?;
+        if let (Look::New, Some(last)) = (look, &self.last) {
+            picture.clone_from(last);
+        }
+        Ok(look)
+    }
+
+    fn again(&mut self) {
+        self.last = None;
+    }
+
+    fn card(&self) -> Option<Card> {
+        None
     }
 }
 
 impl WindowView for Asked {
     fn next(&mut self, picture: &mut Picture) -> Result<Look, WindowGone> {
-        self.films.rest();
-        let look = self.wait(false)?;
-        if let (Look::New, Some(last)) = (look, &self.last) {
-            picture.clone_from(last);
-        }
-        Ok(look)
+        self.next_within(picture, PATIENCE)
     }
 
     fn can_film(&mut self) -> bool {
@@ -235,7 +234,7 @@ impl WindowView for Asked {
     }
 
     fn next_as_film(&mut self, anew: bool) -> Result<FilmLook, WindowGone> {
-        Ok(match (self.wait(true)?, &self.filmed) {
+        Ok(match (self.wait(true, PATIENCE)?, &self.filmed) {
             (Look::New, Some(now)) => {
                 let size = (now.width(), now.height());
                 let seen = self.films.see(size, |maker| maker.look_at(now));

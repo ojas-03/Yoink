@@ -4,6 +4,7 @@ mod asked;
 mod captured;
 mod card;
 mod catalog;
+mod family;
 mod film;
 mod look;
 mod pane;
@@ -21,16 +22,24 @@ use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAtt
 use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, IsIconic, IsWindow};
 use yoink_platform::{WindowGone, WindowView};
 
+use card::Card;
+use family::{Source, Whole};
+
 pub use catalog::WinWindowCatalog;
 pub use stage::WinWindowStage;
 
 /// Longer titles are cut.
 const TITLE_MAX: usize = 512;
 
-/// Begins to take pictures of a window, the best way that works for it.
+/// Begins to take pictures of a window and all that belongs to it.
 fn view(hwnd: HWND) -> Result<Box<dyn WindowView>, WindowGone> {
-    match captured::Captured::new(hwnd) {
-        Ok(view) => Ok(Box::new(view)),
+    Ok(Box::new(Whole::new(hwnd, source(hwnd, None)?)?))
+}
+
+/// Begins to take pictures of a single window, the best way that works for it.
+fn source(hwnd: HWND, card: Option<Card>) -> Result<Box<dyn Source>, WindowGone> {
+    match captured::Captured::new(hwnd, card) {
+        Ok(source) => Ok(Box::new(source)),
         Err(WindowGone::Closed) => Err(WindowGone::Closed),
         Err(WindowGone::Refused) => Ok(Box::new(asked::Asked::new(hwnd)?)),
     }

@@ -17,13 +17,15 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, FindWindowExW, FindWindowW,
-    GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA, GetClientRect, GetForegroundWindow, GetMessageW,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, MSG,
-    PostQuitMessage, RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_MAXIMIZE, SW_MINIMIZE,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWLP_HWNDPARENT, GWLP_USERDATA,
+    GetClientRect, GetForegroundWindow, GetMessageW, GetSystemMetrics, GetWindowLongPtrW,
+    GetWindowRect, IsWindow, IsWindowVisible, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY,
-    WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_TOPALIGN,
+    TrackPopupMenu, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_PAINT, WM_SIZING, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
     WMSZ_BOTTOMRIGHT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -40,11 +42,15 @@ use super::asked::Asked;
 use super::captured::Captured;
 use super::card::Card;
 use super::catalog::WinWindowCatalog;
+use super::family::family;
 use super::film::Maker;
-use super::frame;
 use super::pane::PANE;
 use super::sight::is_covered;
 use super::stage::{Shown, WinWindowStage};
+use super::{frame, view};
+
+/// Opens a menu at this place of the screen.
+const OPEN_MENU: u32 = WM_APP + 1;
 
 /// A window of one colour, on a thread of its own. It never takes the focus.
 struct Painted {
@@ -71,6 +77,16 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
             WM_APP => {
                 let _ = InvalidateRect(Some(hwnd), None, false);
                 let _ = UpdateWindow(hwnd);
+                LRESULT(0)
+            }
+            OPEN_MENU => {
+                // Takes the messages of this thread until the menu closes.
+                let menu = CreatePopupMenu().unwrap();
+                AppendMenuW(menu, MF_STRING, 1, w!("An entry of a menu")).unwrap();
+                let (x, y) = (w.0 as i32, l.0 as i32);
+                let how = TPM_LEFTALIGN | TPM_TOPALIGN | TPM_NONOTIFY;
+                let _ = TrackPopupMenu(menu, how, x, y, None, hwnd, None);
+                let _ = DestroyMenu(menu);
                 LRESULT(0)
             }
             WM_CLOSE => {
@@ -143,6 +159,28 @@ impl Painted {
         unsafe { SendMessageW(self.hwnd(), WM_CLOSE, None, None) };
     }
 
+    /// Opens a menu there, and says which window that is.
+    fn open_menu(&self, x: i32, y: i32) -> HWND {
+        let (w, l) = (WPARAM(x as usize), LPARAM(y as isize));
+        // SAFETY: a message of ours without pointers.
+        unsafe { PostMessageW(Some(self.hwnd()), OPEN_MENU, w, l) }.unwrap();
+        let start = Instant::now();
+        loop {
+            // The last one may still be on its way out.
+            let menus = family(self.hwnd());
+            std::thread::sleep(Duration::from_millis(5));
+            match menus[..] {
+                [menu] if menus == family(self.hwnd()) => return menu,
+                _ => assert!(start.elapsed() < Duration::from_secs(2), "no menu"),
+            }
+        }
+    }
+
+    fn close_menu(&self) {
+        // SAFETY: as above.
+        unsafe { PostMessageW(Some(self.hwnd()), WM_CANCELMODE, WPARAM(0), LPARAM(0)) }.unwrap();
+    }
+
     /// From now on it is a dialog of `owner`, which waits for it.
     fn ask_for(self, owner: &Self) -> Self {
         // SAFETY: our own windows.
@@ -206,7 +244,7 @@ fn each(test: impl Fn(&Painted, &mut dyn WindowView)) {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     for old in [false, true] {
         let window = Painted::open((200, 150), (400, 300), old);
-        match Captured::new(window.hwnd()) {
+        match Captured::new(window.hwnd(), None) {
             Ok(mut view) => test(&window, &mut view),
             Err(gone) => println!("not with Windows' own capture here: {gone}"),
         }
@@ -384,7 +422,7 @@ fn a_closed_window_ends_it() {
             assert!(start.elapsed() < Duration::from_secs(1));
         }
     });
-    let gone = Captured::new(HWND(1 as _)).err();
+    let gone = Captured::new(HWND(1 as _), None).err();
     assert!(gone.is_some() && Asked::new(HWND(1 as _)).is_err());
 }
 
@@ -568,7 +606,7 @@ fn a_lost_graphics_card_costs_nothing() {
     drop(seen);
 
     let window = Painted::new(200, 150, 400, 300);
-    match Captured::new(window.hwnd()) {
+    match Captured::new(window.hwnd(), None) {
         Ok(mut view) => {
             let mut picture = blank();
             for shade in [30, 60, 90] {
@@ -807,11 +845,7 @@ fn a_dialog_is_used_or_said() {
     let at = PxPoint { x: 400, y: 300 };
     soon("in front", || windows.mouse_reaches(id, at));
     soon("the keys too", || windows.keys_reach(id));
-    // Inside it is in the picture, but not when the window paints that itself.
-    println!("inside: {:?}", windows.hitch(id));
-    let view = Asked::new(window.hwnd()).unwrap();
-    assert_eq!(windows.hitch(id), Some(Hitch::Dialog));
-    drop(view);
+    assert_eq!(windows.hitch(id), None, "it is in the picture");
     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
     // SAFETY: our own window.
     unsafe { SetWindowPos(dialog.hwnd(), None, 600, 250, 200, 100, flags) }.unwrap();
@@ -822,8 +856,33 @@ fn a_dialog_is_used_or_said() {
     soon("done", || windows.hitch(id).is_none());
 }
 
-/// Windows' own capture has a dialog in the picture, as far as it lies in the
-/// window.
+/// The shade at some places of the picture.
+fn shades<const N: usize>(picture: &Picture, places: [(u32, u32); N]) -> [u8; N] {
+    places.map(|(x, y)| picture.bytes()[((y * picture.width() + x) * 4) as usize])
+}
+
+/// Waits until the picture of all that belongs to a window has these shades, and
+/// says how long that took.
+#[track_caller]
+fn wait_shades<const N: usize>(
+    view: &mut dyn WindowView,
+    picture: &mut Picture,
+    places: [(u32, u32); N],
+    wanted: [u8; N],
+) -> Duration {
+    let start = Instant::now();
+    loop {
+        view.next(picture).unwrap();
+        let now = shades(picture, places);
+        if now == wanted {
+            return start.elapsed();
+        }
+        assert!(start.elapsed() < Duration::from_secs(2), "{now:?}");
+    }
+}
+
+/// A dialog is in the picture as far as it lies in the window, wherever it goes,
+/// and what is below it goes on.
 #[test]
 #[ignore = "opens windows"]
 fn a_dialog_is_in_the_picture() {
@@ -831,23 +890,91 @@ fn a_dialog_is_in_the_picture() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let window = Painted::new(300, 200, 400, 300);
     window.show(200);
-    let Ok(mut view) = Captured::new(window.hwnd()) else {
-        return println!("not with Windows' own capture here");
-    };
-    let mut picture = blank();
-    wait_for(&mut view, &mut picture, 200);
+    let (mut view, mut picture) = (view(window.hwnd()).unwrap(), blank());
+    let places = [(10, 10), (290, 150), (310, 150), (390, 150)];
+    wait_shades(&mut *view, &mut picture, places, [200; 4]);
+
     let dialog = Painted::new(600, 300, 200, 100).ask_for(&window);
     dialog.show(50);
-    let start = Instant::now();
-    loop {
-        view.next(&mut picture).unwrap();
-        let shade = |x: u32, y: u32| picture.bytes()[((y * picture.width() + x) * 4) as usize];
-        if (shade(290, 150), shade(310, 150), shade(390, 150)) == (200, 50, 50) {
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(2), "no dialog");
-    }
+    let took = wait_shades(&mut *view, &mut picture, places, [200, 200, 50, 50]);
+    println!("a dialog comes after {took:?}");
     assert_eq!((picture.width(), picture.height()), (400, 300));
+    assert!(!view.can_film(), "a film has none");
+    dialog.show(90);
+    let took = wait_shades(&mut *view, &mut picture, places, [200, 200, 90, 90]);
+    println!("it changes after {took:?}");
+    window.show(180);
+    wait_shades(&mut *view, &mut picture, places, [180, 180, 90, 90]);
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: our own window.
+    unsafe { SetWindowPos(dialog.hwnd(), None, 580, 300, 60, 100, flags) }.unwrap();
+    wait_shades(&mut *view, &mut picture, places, [180, 90, 90, 180]);
+    drop(dialog);
+    let took = wait_shades(&mut *view, &mut picture, places, [180; 4]);
+    println!("it goes after {took:?}");
+    let start = Instant::now();
+    while view.next(&mut picture).unwrap() == Look::New {
+        assert!(start.elapsed() < Duration::from_secs(1), "it never rests");
+    }
+}
+
+/// A menu that nobody owns belongs to the window it was opened in, and not to
+/// others.
+#[test]
+#[ignore = "opens windows"]
+fn a_menu_is_in_the_picture() {
+    // SAFETY: as in `each`.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let window = Painted::new(300, 200, 400, 300);
+    let other = Painted::new(320, 220, 400, 300);
+    window.show(0);
+    let (mut view, mut picture) = (view(window.hwnd()).unwrap(), blank());
+    // Menus are light.
+    let places = [(20, 20), (108, 108)];
+    wait_shades(&mut *view, &mut picture, places, [0; 2]);
+    for round in 0..3 {
+        let start = Instant::now();
+        let menu = window.open_menu(400, 300);
+        assert_eq!(family(window.hwnd()), [menu]);
+        assert_eq!(family(other.hwnd()), []);
+        loop {
+            view.next(&mut picture).unwrap();
+            let [beside, inside] = shades(&picture, places);
+            assert_eq!(beside, 0);
+            if inside > 150 {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(2), "{inside}");
+        }
+        println!("menu {round} is there after {:?}", start.elapsed());
+        window.close_menu();
+        let took = wait_shades(&mut *view, &mut picture, places, [0; 2]);
+        println!("  and gone after {took:?}");
+    }
+}
+
+/// Many programs only hide their window when it is closed.
+#[test]
+#[ignore = "opens windows"]
+fn a_hidden_window_is_closed() {
+    let window = Painted::new(300, 200, 400, 300);
+    window.show(80);
+    let (mut view, mut picture) = (view(window.hwnd()).unwrap(), blank());
+    wait_shades(&mut *view, &mut picture, [(20, 20)], [80]);
+    // SAFETY: our own window.
+    let _ = unsafe { ShowWindow(window.hwnd(), SW_HIDE) };
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(300));
+    // SAFETY: as above.
+    let _ = unsafe { ShowWindow(window.hwnd(), SW_SHOWNOACTIVATE) };
+    window.show(90);
+    wait_shades(&mut *view, &mut picture, [(20, 20)], [90]);
+    // SAFETY: as above.
+    let _ = unsafe { ShowWindow(window.hwnd(), SW_HIDE) };
+    while view.next(&mut picture).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(5), "still there");
+    }
+    assert_eq!(view.next(&mut picture), Err(WindowGone::Closed));
 }
 
 /// Input for a window only gets there where nothing else lies on it. It comes to
