@@ -1215,3 +1215,30 @@ fn a_hitch_is_said() {
     a.input().windows.set_hitch(Some(Hitch::Covered));
     wait_access(ShownAccess::Covered);
 }
+
+/// Whoever sends a window away with the hotkey goes on over there, maybe with the
+/// mouse of that PC. The keys he pressed for it do not count as typing.
+#[test]
+fn after_the_hotkey_the_other_pc_goes_on_at_once() {
+    let (a, b) = input_room();
+    let window = open(&a, 1, "Letter");
+    a.input().windows.bring_to_front(window, None);
+    let press = |down| a.input().capture.push_event(CaptureEvent::Input(key(down)));
+    press(true);
+    hotkey(&a);
+    press(false);
+    let id = wait_shown(&b, &look(0)).id;
+    let access = || b.input().stage.open_ones()[0].access;
+    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
+    a.clock.advance(Duration::from_millis(1_100));
+    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+    act(&b, id, click(20, 20));
+    wait_done(&a, &click(20, 20));
+    // Somebody who types is not to be disturbed so soon.
+    press(true);
+    press(false);
+    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
+    a.clock.advance(Duration::from_millis(1_100));
+    let_it_settle();
+    assert_eq!(access(), ShownAccess::InUse);
+}

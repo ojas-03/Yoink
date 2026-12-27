@@ -290,7 +290,7 @@ impl Engine {
     pub(super) fn on_capture_event(&mut self, event: CaptureEvent) {
         match event {
             CaptureEvent::Input(input) => {
-                self.own_input_here(matches!(input, InputEvent::Key { .. }));
+                self.own_input_here(matches!(input, InputEvent::Key { down: true, .. }));
                 match input {
                     InputEvent::MouseMove { x, y } => {
                         // Clamp into the local monitor union: some
