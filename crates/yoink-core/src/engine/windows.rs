@@ -387,6 +387,11 @@ impl Engine {
                     shown.window.move_along();
                 }
             }
+            News::Minimize => {
+                if let Side::Theirs(shown) = &window.side {
+                    shown.window.minimize();
+                }
+            }
             News::Input { .. } => {}
         }
     }

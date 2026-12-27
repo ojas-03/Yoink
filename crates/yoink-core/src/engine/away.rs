@@ -95,6 +95,7 @@ impl Engine {
             // Its program did that by itself. Nobody can see what he types there.
             AwayEvent::InFront(window) => self.set_used_there(window, Used::No),
             AwayEvent::Left(window) => self.on_window_left(window),
+            AwayEvent::Minimized(window) => self.minimized_from_afar(window),
             AwayEvent::Placed(at) => self.update_settings(|s| s.widgets = Some(SavedPlace(at))),
             AwayEvent::InHand(window) => self.on_home_in_hand(window),
             AwayEvent::Moved(window) => self.moved_by_its_bar(window),

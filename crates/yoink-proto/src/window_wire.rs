@@ -253,6 +253,9 @@ pub enum WindowMessage {
         /// What. Never a window.
         what: Carried,
     },
+    /// Whoever uses the window has pressed its own button for minimising it (minor 9). It
+    /// goes on out of sight, and its picture is to be minimised instead.
+    Minimize,
     /// The PC that shows the window has no part in it any more, as a cursor has pulled
     /// it on (minor 9). It is to be shown on another one from now on, or comes home.
     GoOn {
@@ -301,6 +304,7 @@ impl WindowMessage {
             | Self::Access { .. }
             | Self::End { .. }
             | Self::Pulled
+            | Self::Minimize
             | Self::GoOn { .. }
             | Self::Carry { .. } => Ok(()),
         }
@@ -353,6 +357,7 @@ impl fmt::Debug for WindowMessage {
             Self::Access { access } => f.debug_struct("Access").field("access", access).finish(),
             Self::End { why } => f.debug_struct("End").field("why", why).finish(),
             Self::Pulled => f.write_str("Pulled"),
+            Self::Minimize => f.write_str("Minimize"),
             Self::Carry { what } => f.debug_struct("Carry").field("what", what).finish(),
             Self::GoOn { to, .. } => f.debug_struct("GoOn").field("to", to).finish(),
         }
@@ -434,6 +439,7 @@ mod tests {
                 why: WindowEnd::SentBack,
             },
             WindowMessage::Pulled,
+            WindowMessage::Minimize,
             WindowMessage::GoOn {
                 to: DeviceId([3; 32]),
                 id: u64::MAX,

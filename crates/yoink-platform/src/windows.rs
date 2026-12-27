@@ -158,6 +158,9 @@ pub enum AwayEvent {
     InHand(WindowId),
     /// Whoever uses it from afar has begun to move it by its title bar.
     Moved(WindowId),
+    /// He has minimised it. It goes on out of sight all the same, or there would be no
+    /// picture of it.
+    Minimized(WindowId),
     /// The user of this PC has put the widgets there.
     Placed(WidgetPlace),
 }
@@ -422,6 +425,9 @@ pub trait ShownWindow: Send + Sync {
     /// It is on its way to another PC in somebody's hand, and no longer to be seen
     /// here. The button is still down, but no longer for this.
     fn leave_hand(&self);
+
+    /// The user has minimised the window, so its picture goes to the taskbar here.
+    fn minimize(&self);
 
     /// Closes it. Whatever comes after that does nothing.
     fn close(&self);

@@ -279,3 +279,21 @@ fn the_widgets_stay_where_they_were_put() {
     let device = device.restart();
     wait_for(|| (placed(&device) == Some(at)).then_some(()));
 }
+
+/// The button that a window has for that minimises the picture of it, as that is what its
+/// user sees. If its own program does so, nothing happens over there.
+#[test]
+fn its_own_button_minimises_the_picture() {
+    for visits in [false, true] {
+        let (a, b, window, id) = in_use(visits);
+        let minimized = || b.input().stage.open_ones()[0].minimized;
+        a.input().away.tell(AwayEvent::Minimized(window));
+        let_it_settle();
+        assert!(!minimized(), "nobody uses it");
+        act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
+        wait_done(&a, &[button(true, 10, 10), button(false, 10, 10)]);
+        a.input().away.tell(AwayEvent::Minimized(window));
+        wait_for(|| minimized().then_some(()));
+        assert_eq!(b.snap().windows.len(), 1);
+    }
+}
