@@ -72,9 +72,9 @@ const DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 64 * 1024;
 const DATAGRAM_SEND_BUFFER_BYTES: usize = 64 * 1024;
 
 /// Bidirectional streams a peer may have open at once: the control or
-/// pairing channel, a few short-lived extras and some file copies, small
-/// so a peer cannot make us track many streams.
-const MAX_CONCURRENT_BIDI_STREAMS: u32 = 16;
+/// pairing channel, a few short-lived extras, some file copies and a
+/// dozen windows, small so a peer cannot make us track many streams.
+const MAX_CONCURRENT_BIDI_STREAMS: u32 = 32;
 
 /// No channel uses unidirectional streams yet; later phases raise this.
 const MAX_CONCURRENT_UNI_STREAMS: u32 = 0;

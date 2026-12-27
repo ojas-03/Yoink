@@ -18,7 +18,7 @@ use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
 use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Graphics::SizeInt32;
 use windows::Security::Authorization::AppCapabilityAccess::AppCapabilityAccessStatus;
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{ERROR_NOT_SUPPORTED, HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
     D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, ID3D11Texture2D,
@@ -26,6 +26,10 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
+use windows::Win32::System::StationsAndDesktops::{
+    GetThreadDesktop, GetUserObjectInformationW, UOI_NAME,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
@@ -113,6 +117,9 @@ impl Captured {
     }
 
     fn begin(hwnd: HWND, card: Option<Card>) -> Result<Self> {
+        if !is_usual_desktop() {
+            return Err(ERROR_NOT_SUPPORTED.into());
+        }
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         // SAFETY: a window that may be gone by now only gives an error.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }?;
@@ -209,6 +216,24 @@ impl Captured {
         }
         Ok(())
     }
+}
+
+/// Whether this is the desktop on which a user has his windows. On any other one Windows
+/// refuses to capture them, but only in the middle of it, and not every driver of a
+/// graphics card gets over that.
+fn is_usual_desktop() -> bool {
+    let mut name = [0u16; 16];
+    // SAFETY: plain queries, and a live buffer that says its size.
+    let known = unsafe {
+        let Ok(desktop) = GetThreadDesktop(GetCurrentThreadId()) else {
+            return true;
+        };
+        let (to, size) = (name.as_mut_ptr().cast(), size_of_val(&name) as u32);
+        GetUserObjectInformationW(HANDLE(desktop.0), UOI_NAME, Some(to), size, None)
+    };
+    // A name that is too long for it is another one.
+    let len = name.iter().position(|c| *c == 0).unwrap_or_default();
+    known.is_ok() && String::from_utf16_lossy(&name[..len]) == "Default"
 }
 
 /// How large the frames are to be: as the screen, so that the window hardly

@@ -42,7 +42,7 @@ use super::super::places::{fitted, height, scaled, width};
 use super::super::{frame, is_minimized, is_open, title};
 use super::edge::{self, Way};
 use super::look::{self, Row, Tone};
-use super::pile::{self, Place};
+use super::pile::{self, Place, Steps};
 use super::places::{self, area};
 use super::{LOOK, Order, Tools};
 use crate::input::own_cursor;
@@ -137,7 +137,7 @@ struct Screen {
 
 /// All widgets together.
 struct Pile {
-    /// Where the first one lies on that screen.
+    /// Where it lies on that screen.
     place: Place,
     screen: Screen,
     /// Somebody has put it there, so it stays there when it is empty for a while. The
@@ -155,7 +155,7 @@ struct Pile {
     /// It was only just put down. Before it spreads out the mouse has to leave it.
     rests: bool,
     press: Option<Press>,
-    /// The first one of them lies on top.
+    /// The first one of these lies on top of all others.
     order: Vec<HWND>,
     /// When the icon has moved last.
     glided: Instant,
@@ -198,11 +198,15 @@ struct Widget {
     /// As in [`BUTTONS`].
     buttons: [HWND; 2],
     source: HWND,
-    /// The live picture.
+    /// The live picture, and where in the widget it is now and how strong. Windows needs a
+    /// while to change that when it has much to do, so it only hears of what is different.
     picture: isize,
+    shows: Option<(RECT, u8)>,
     /// The sides of the window.
     shape: (i32, i32),
     icon: HICON,
+    /// The colour of that, if it has one.
+    tint: Option<u32>,
     title: String,
     to: String,
     reachable: bool,
@@ -393,13 +397,12 @@ impl Pile {
         shapes.map(|shape| size(shape, self.screen.dpi)).collect()
     }
 
-    fn room(&self) -> (i32, i32) {
-        let dpi = self.screen.dpi;
-        (scaled(pile::GAP, dpi), scaled(pile::PEEK, dpi))
+    fn steps(&self) -> Steps {
+        Steps::at(self.screen.dpi)
     }
 
-    /// Where each of them belongs, and whether it is to be seen there.
-    fn poses(&self, here: &[(HWND, (i32, i32))]) -> Vec<(Pose, bool)> {
+    /// Where each of them belongs, whether it is to be seen there, and how many lie on it.
+    fn poses(&self, here: &[(HWND, (i32, i32))]) -> Vec<(Pose, bool, usize)> {
         let (small, folded, covered) = (1.0, 0.0, 0.0);
         if let Some(tab) = self.tab {
             let there = Tab {
@@ -412,13 +415,13 @@ impl Pile {
                 folded: 1.0,
                 covered,
             };
-            return (0..here.len()).map(|n| (pose, n == 0)).collect();
+            return (0..here.len()).map(|n| (pose, n == 0, n)).collect();
         }
-        let (sizes, area, room) = (self.sizes(here), &self.screen.area, self.room());
+        let (sizes, area, steps) = (self.sizes(here), &self.screen.area, self.steps());
         let cards = if self.open {
-            pile::open(&self.place, &sizes, area, room, self.from)
+            pile::open(&self.place, &sizes, area, steps, self.from)
         } else {
-            pile::closed(&self.place, &sizes, area, room.1)
+            pile::closed(&self.place, &sizes, area, steps)
         };
         let pose = |card: pile::Card| Pose {
             at: card.at,
@@ -427,7 +430,7 @@ impl Pile {
             covered: if card.below > 0 { 1.0 } else { covered },
         };
         let all = cards.into_iter();
-        all.map(|card| (pose(card), card.below <= pile::SEEN))
+        all.map(|card| (pose(card), card.seen, card.below))
             .collect()
     }
 
@@ -469,13 +472,17 @@ impl Pile {
 fn arrange(takes: Duration) {
     let here = on_pile();
     let (poses, held, order) = PILE.with_borrow_mut(|pile| {
-        let order: Vec<HWND> = here.iter().map(|(hwnd, _)| *hwnd).collect();
+        let poses = pile.poses(&here);
+        // Whoever waits for room lies behind those that have some.
+        let mut order: Vec<_> = here.iter().zip(&poses).collect();
+        order.sort_by_key(|(_, (.., below))| *below);
+        let order: Vec<HWND> = order.into_iter().map(|((hwnd, _), _)| *hwnd).collect();
         let new = pile.order != order;
         pile.order.clone_from(&order);
-        (pile.poses(&here), pile.held(), new.then_some(order))
+        (poses, pile.held(), new.then_some(order))
     });
     let moves = moves_allowed();
-    for ((hwnd, _), (pose, seen)) in here.iter().zip(poses) {
+    for ((hwnd, _), (pose, seen, _)) in here.iter().zip(poses) {
         with(*hwnd, |w| {
             w.seen = seen;
             if w.goal.replace(pose) != Some(pose) {
@@ -658,13 +665,16 @@ fn make(source: HWND, from: Option<&RECT>, to: String, tools: &Tools) -> Result<
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
         set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+        let icon = icon_of(source);
         Ok(Widget {
             hwnd,
             buttons,
             source,
             picture,
+            shows: None,
             shape,
-            icon: icon_of(source),
+            icon,
+            tint: look::tint_of(icon),
             title: title(source),
             to,
             reachable: true,
@@ -811,21 +821,13 @@ fn way_around(screen: &Screen) -> Way {
 }
 
 impl Pile {
-    /// All of them become one icon, at the edge where they lie or the nearer one. `first`
-    /// is where the first one of them is.
-    fn fold(&mut self, first: &RECT) {
+    /// All of them become one icon, at the edge where they lie or the nearer one. They are
+    /// so `wide`.
+    fn fold(&mut self, wide: i32) {
         let way = way_around(&self.screen);
-        let half = way.size / 2;
         // Its lower end is where theirs was, or its upper one.
-        let corner = POINT {
-            x: middle(first).x,
-            y: if self.place.bottom {
-                first.bottom - half
-            } else {
-                first.top + half
-            },
-        };
-        let to = way.at_edge(self.edge(), corner);
+        let at = self.place.area((wide, way.size), &self.screen.area);
+        let to = way.at_edge(self.edge(), middle(&at));
         self.close();
         self.hot = false;
         self.tab = Some(Tab {
@@ -870,7 +872,7 @@ fn fold() {
     let Some(Some(first)) = first else {
         return;
     };
-    PILE.with_borrow_mut(|pile| pile.fold(&first.at));
+    PILE.with_borrow_mut(|pile| pile.fold(width(&first.at)));
     for hwnd in everyone() {
         with(hwnd, |w| (w.hot, w.on, w.warm) = (false, None, 0.0));
     }
@@ -1032,7 +1034,15 @@ fn render(hwnd: HWND) {
         let out = if w.now.folded > 0.0 { 0.0 } else { w.warm };
         let looks = (w.buttons, (held.or(w.on), held), out);
         let seen = w.seen || !w.rests();
-        (w.now, looks, w.picture, w.shape, seen)
+        // One that lies on the pile has the same picture all the time, whatever size it has
+        // on the way to its place there.
+        let lies = w.life == Life::Here && w.now.small >= 1.0 && w.now.folded <= 0.0;
+        let room = w.goal.filter(|_| lies).map_or(w.now.at, |goal| goal.at);
+        let clear = match (1.0 - w.now.folded) * (1.0 - w.now.covered) {
+            clear if lies && clear > 0.0 => 1.0,
+            clear => clear,
+        };
+        (w.now, looks, (w.picture, room, clear), w.shape, seen)
     });
     let Some((now, (buttons, (hot, held), out), picture, shape, seen)) = known else {
         return;
@@ -1048,21 +1058,26 @@ fn render(hwnd: HWND) {
     let (dpi, at) = (dpi(hwnd), now.at);
     let above = picture_area(&at, now.small, dpi);
     let shape = (shape.0.max(1) as u32, shape.1.max(1) as u32);
-    let clear = (1.0 - now.folded) * (1.0 - now.covered);
+    let (picture, room, clear) = picture;
+    let room = fitted(shape, &picture_area(&room, now.small, dpi));
+    let shows = (room, ((255.0 - DIMMED * out) * clear) as u8);
+    let changes = with(hwnd, |w| w.shows.replace(shows) != Some(shows)) == Some(true);
     // SAFETY: windows and a picture of this thread, and live values.
     unsafe {
         let flags = SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER;
         let (wide, high) = (width(&at), height(&at));
         let _ = SetWindowPos(hwnd, None, at.left, at.top, wide, high, flags);
-        let about = DWM_THUMBNAIL_PROPERTIES {
-            dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: fitted(shape, &above),
-            opacity: ((255.0 - DIMMED * out) * clear) as u8,
-            // Behind an icon, or below another one, Windows has nothing to draw.
-            fVisible: BOOL::from(clear > 0.0),
-            ..Default::default()
-        };
-        let _ = DwmUpdateThumbnailProperties(picture, &about);
+        if changes {
+            let about = DWM_THUMBNAIL_PROPERTIES {
+                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
+                rcDestination: shows.0,
+                opacity: shows.1,
+                // Behind an icon, or below another one, Windows has nothing to draw.
+                fVisible: BOOL::from(shows.1 > 0),
+                ..Default::default()
+            };
+            let _ = DwmUpdateThumbnailProperties(picture, &about);
+        }
         repaint(hwnd);
         let _ = UpdateWindow(hwnd);
         for (window, button) in buttons.into_iter().zip(BUTTONS) {
@@ -1086,11 +1101,12 @@ fn row(small: f32, dpi: u32) -> i32 {
 
 /// The part of a widget with the picture, seen from its corner.
 fn picture_area(at: &RECT, small: f32, dpi: u32) -> RECT {
+    let top = row(small, dpi);
     RECT {
         left: 0,
-        top: 0,
+        top,
         right: width(at),
-        bottom: (height(at) - row(small, dpi)).max(1),
+        bottom: height(at).max(top + 1),
     }
 }
 
@@ -1110,7 +1126,7 @@ fn whereabouts() -> String {
 fn paint(hwnd: HWND) {
     // Painting asks the window for this and that, so nothing stays borrowed.
     let here = on_pile();
-    let first = here.first().is_some_and(|(first, _)| *first == hwnd);
+    let below = here.iter().position(|(here, _)| *here == hwnd);
     let (tab, open) = PILE.with_borrow(|pile| {
         let tab = pile.tab.map(|tab| {
             let place = tab.to;
@@ -1118,7 +1134,13 @@ fn paint(hwnd: HWND) {
         });
         (tab, pile.open)
     });
-    let more = if first && !open { here.len() - 1 } else { 0 };
+    // How many of them are not to be seen at all: the icon stands for them, or the last
+    // one that looks out.
+    let more = match below {
+        Some(0) if tab.is_some() => here.len() - 1,
+        Some(pile::STRIPS) if tab.is_none() && !open => here.len() - 1 - pile::STRIPS,
+        _ => 0,
+    };
     let known = with(hwnd, |w| {
         let (text, tone) = match w.on {
             _ if tab.is_some() && more > 0 => (format!("{} windows", more + 1), Tone::Plain),
@@ -1129,9 +1151,9 @@ fn paint(hwnd: HWND) {
             None if w.warm > 0.0 => (format!("On {}", w.to), Tone::Quiet),
             None => (w.title.clone(), Tone::Plain),
         };
-        (w.now, w.warm, w.icon, text, tone, w.reachable)
+        (w.now, w.warm, (w.icon, w.tint), text, tone, w.reachable)
     });
-    let Some((now, warm, icon, text, tone, reachable)) = known else {
+    let Some((now, warm, (icon, tint), text, tone, reachable)) = known else {
         return;
     };
     let line = if reachable {
@@ -1149,6 +1171,7 @@ fn paint(hwnd: HWND) {
     let (side, grows_right, beyond) = tab.unwrap_or((Side::Bottom, true, 0));
     let about = Row {
         icon,
+        tint,
         text: &text,
         tone,
         line: &line,
@@ -1195,14 +1218,8 @@ pub fn look_at_mouse() {
         if pile.press.is_some() || pile.tab.is_some() {
             return false;
         }
-        let cards: Vec<pile::Card> = goals
-            .iter()
-            .map(|goal| pile::Card {
-                at: goal.at,
-                below: 0,
-            })
-            .collect();
-        let whole = pile::whole(&cards, scaled(AROUND, pile.screen.dpi));
+        let all = goals.iter().map(|goal| goal.at);
+        let whole = pile::whole(all, scaled(AROUND, pile.screen.dpi));
         let hot = at.is_some_and(|at| look::is_on(&whole, at));
         if hot != pile.hot {
             (pile.hot, pile.since) = (hot, Instant::now());
@@ -1238,9 +1255,9 @@ fn turned(by: i32) {
         let notches = pile.turned / NOTCH;
         pile.turned -= notches * NOTCH;
         // Up is to what lies further up.
-        let on = if pile.place.bottom { notches } else { -notches };
-        let last = pile::last_begin(&pile.sizes(&here), &pile.screen.area, pile.room());
-        let from = pile.from.saturating_add_signed(on as isize).min(last);
+        let last = pile::last_begin(&pile.sizes(&here), &pile.screen.area, pile.steps());
+        let from = pile.from.saturating_add_signed(notches as isize);
+        let from = from.min(last);
         std::mem::replace(&mut pile.from, from) != from
     });
     if turns {
@@ -1301,14 +1318,17 @@ fn drag(card: HWND, at: POINT, grab: (i32, i32)) {
     };
     let screen = screen_under(at);
     let size = size(shape, screen.dpi);
+    // The others look out above the one in the hand, and stay on the screen too.
+    let above = pile::strips(on_pile().len(), Steps::at(screen.dpi));
+    let whole = (size.0, size.1 + above);
     // On another screen it may be smaller than where it was taken.
     let wanted = POINT {
         x: at.x - grab.0.min(size.0),
-        y: at.y - grab.1.min(size.1),
+        y: at.y - grab.1.min(size.1) - above,
     };
-    let kept = places::keep_in(wanted, size, &screen.area);
+    let kept = places::keep_in(wanted, whole, &screen.area);
     let near = scaled(places::NEAR, screen.dpi);
-    let now = area(places::stick(kept, size, &screen.area, near), size);
+    let now = area(places::stick(kept, whole, &screen.area, near), whole);
     PILE.with_borrow_mut(|pile| {
         pile.screen = screen;
         pile.place = Place::of(&now, &screen.area);

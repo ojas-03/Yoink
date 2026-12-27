@@ -1,21 +1,43 @@
-//! Where the widgets lie: on one pile, like papers. Under the mouse it spreads out, and if
-//! there is no room for all of them the wheel goes through them. Only arithmetic.
+//! Where the widgets lie: on one pile, like folders. Of each one behind the first the name
+//! looks out above it. Under the mouse the pile spreads out, and if there is no room for all
+//! of them the wheel goes through them. Only arithmetic.
 
 use windows::Win32::Foundation::{POINT, RECT};
 use yoink_platform::WidgetPlace;
 
-use super::super::places::{height, width};
+use super::super::places::{height, scaled, width};
 use super::places::{area, keep_in};
 
-/// At 96 dpi: how far those behind the first one look out, each a little more, and the
-/// room between two that are spread out.
-pub const PEEK: i32 = 5;
-pub const GAP: i32 = 6;
-/// So many look out. The others lie exactly behind the last of them.
-pub const SEEN: usize = 2;
+/// How far apart they lie, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Steps {
+    /// On the pile, so much of each one behind the first is to be seen: the row with the
+    /// name.
+    pub strip: i32,
+    /// The room between two that are spread out.
+    pub gap: i32,
+    /// So far those look out that wait at the ends then, as there is no room for them.
+    pub peek: i32,
+}
 
-/// Where the first one of the pile lies: how far it is from the nearer side of the screen
-/// and from its nearer end. So it stays in its corner whatever size it has.
+impl Steps {
+    /// At this scaling.
+    pub fn at(dpi: u32) -> Self {
+        Self {
+            strip: scaled(23, dpi),
+            gap: scaled(6, dpi),
+            peek: scaled(5, dpi),
+        }
+    }
+}
+
+/// So many look out behind the first one, and behind one at the end. The others lie exactly
+/// behind the last of those.
+pub const STRIPS: usize = 3;
+const WAITING: usize = 2;
+
+/// Where the pile lies: how far it is from the nearer side of the screen and from its
+/// nearer end. So it stays in its corner whatever size it has.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Place {
     pub right: bool,
@@ -115,84 +137,100 @@ impl Place {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Card {
     pub at: RECT,
-    /// How many lie on it, up to [`SEEN`] and one more: that one is not to be seen.
+    /// How many lie on it.
     pub below: usize,
+    /// Anything of it is to be seen.
+    pub seen: bool,
 }
 
-fn moved(at: &RECT, x: i32, y: i32) -> RECT {
-    RECT {
-        left: at.left + x,
-        top: at.top + y,
-        right: at.right + x,
-        bottom: at.bottom + y,
-    }
-}
-
-/// The one that lies `below` so many others on a pile whose first one is there. It looks
-/// out towards the middle of the screen, so never beyond an edge.
-fn behind(first: &RECT, below: usize, (x, y): (i32, i32)) -> Card {
-    let by = below.min(SEEN) as i32;
+/// The one that lies `below` so many others, the first of which is there. Up to `most` of
+/// them look out, each by `step` more.
+fn behind(first: &RECT, below: usize, step: i32, most: usize) -> Card {
+    let by = step * below.min(most) as i32;
     Card {
-        at: moved(first, x * by, y * by),
-        below: below.min(SEEN + 1),
+        at: RECT {
+            top: first.top + by,
+            bottom: first.bottom + by,
+            ..*first
+        },
+        below,
+        seen: below <= most,
     }
 }
 
-/// All of them on the pile, the first one on top. Those behind are as large as it.
-pub fn closed(place: &Place, sizes: &[(i32, i32)], screen: &RECT, peek: i32) -> Vec<Card> {
-    let Some(first) = sizes.first().map(|size| place.area(*size, screen)) else {
+/// How high all is that looks out behind the first of so many.
+pub fn strips(count: usize, steps: Steps) -> i32 {
+    count.saturating_sub(1).min(STRIPS) as i32 * steps.strip
+}
+
+/// All of them on the pile, the first one on top and lowest. Those behind are as large as
+/// it.
+pub fn closed(place: &Place, sizes: &[(i32, i32)], screen: &RECT, steps: Steps) -> Vec<Card> {
+    let Some((wide, high)) = sizes.first() else {
         return Vec::new();
     };
-    let x = if place.right { -peek } else { peek };
-    let y = if place.bottom { -peek } else { peek };
+    let above = strips(sizes.len(), steps);
+    let whole = place.area((*wide, high + above), screen);
+    let first = RECT {
+        top: whole.top + above,
+        ..whole
+    };
     let all = 0..sizes.len();
-    all.map(|below| behind(&first, below, (x, y))).collect()
+    all.map(|below| behind(&first, below, -steps.strip, STRIPS))
+        .collect()
 }
 
-/// All of them side by side, from the place of the pile to the middle of the screen, the
-/// first one nearest to that place. If they are too many, `from` is the one that begins:
-/// those before it lie behind it, and those after the last one that has room behind that.
+/// All of them one above the other. The first one is the lowest, and stays where it is on the
+/// pile if there is room for the others above it. If they are too many for the screen, `from`
+/// is the one that begins: those before it lie behind it, and those after the last one that
+/// has room behind that.
 pub fn open(
     place: &Place,
     sizes: &[(i32, i32)],
     screen: &RECT,
-    (gap, peek): (i32, i32),
+    steps: Steps,
     from: usize,
 ) -> Vec<Card> {
-    let from = from.min(last_begin(sizes, screen, (gap, peek)));
+    let on_pile = closed(place, sizes, screen, steps);
+    let Some(first) = on_pile.first().map(|card| card.at) else {
+        return on_pile;
+    };
+    let Steps { gap, peek, .. } = steps;
+    let from = from.min(last_begin(sizes, screen, steps));
     let room = height(screen);
     let all = long(sizes, gap);
     // Those that lie behind the first and the last one need a little room too.
-    let before = from.min(SEEN) as i32 * peek;
-    let until = (from..=sizes.len())
-        .rev()
-        .find(|until| {
-            let after = (sizes.len() - until).min(SEEN) as i32 * peek;
-            before + long(&sizes[from..*until], gap) + after <= room
-        })
-        .unwrap_or(from)
-        .max(from + 1);
-    let Some(shown) = sizes.get(from..until) else {
-        return Vec::new();
+    let before = from.min(WAITING) as i32 * peek;
+    let has_room = |until: &usize| {
+        let after = (sizes.len() - until).min(WAITING) as i32 * peek;
+        before + long(&sizes[from..*until], gap) + after <= room
     };
-    // How far the first one is from its end of the screen.
-    let away = if all <= room {
-        place.y.min(room - all)
+    let until = (from + 1..=sizes.len()).rev().find(has_room);
+    let until = until.unwrap_or(from + 1);
+    let mut low = if all <= room {
+        first.bottom.max(screen.top + all)
     } else {
-        before
+        screen.bottom - before
     };
-    let mut cards = Vec::new();
-    let mut next = away;
-    for size in shown {
-        let spot = Place { y: next, ..*place };
-        let at = spot.area(*size, screen);
-        cards.push(Card { at, below: 0 });
-        next += size.1 + gap;
-    }
-    let inwards = if place.bottom { -peek } else { peek };
-    let (first, last) = (cards[0].at, cards[cards.len() - 1].at);
-    let earlier = (1..=from).rev().map(|n| behind(&first, n, (0, -inwards)));
-    let later = (1..=sizes.len() - until).map(|n| behind(&last, n, (0, inwards)));
+    let one = |(_, high): &(i32, i32)| {
+        let at = RECT {
+            top: low - high,
+            bottom: low,
+            ..first
+        };
+        low -= high + gap;
+        Card {
+            at,
+            below: 0,
+            seen: true,
+        }
+    };
+    let cards: Vec<Card> = sizes[from..until].iter().map(one).collect();
+    let (lowest, highest) = (cards[0].at, cards[cards.len() - 1].at);
+    let earlier = (1..=from).rev();
+    let earlier = earlier.map(|n| behind(&lowest, n, peek, WAITING));
+    let later = 1..=sizes.len() - until;
+    let later = later.map(|n| behind(&highest, n, -peek, WAITING));
     earlier.chain(cards).chain(later).collect()
 }
 
@@ -203,20 +241,20 @@ fn long(sizes: &[(i32, i32)], gap: i32) -> i32 {
 }
 
 /// The last one that can begin: from there on all of them have room.
-pub fn last_begin(sizes: &[(i32, i32)], screen: &RECT, (gap, peek): (i32, i32)) -> usize {
+pub fn last_begin(sizes: &[(i32, i32)], screen: &RECT, steps: Steps) -> usize {
     let fits = |from: &usize| {
-        let before = (*from).min(SEEN) as i32 * peek;
-        before + long(&sizes[*from..], gap) <= height(screen)
+        let before = (*from).min(WAITING) as i32 * steps.peek;
+        before + long(&sizes[*from..], steps.gap) <= height(screen)
     };
     (0..sizes.len())
         .find(fits)
         .unwrap_or(sizes.len().max(1) - 1)
 }
 
-/// All that belongs to the pile as it lies there, with the room in between, and `around` it.
-pub fn whole(cards: &[Card], around: i32) -> RECT {
-    let all = cards.iter().map(|card| card.at);
-    let all = all.reduce(|a, b| RECT {
+/// All that belongs to the pile when they lie there, with the room in between, and `around`
+/// it.
+pub fn whole(all: impl IntoIterator<Item = RECT>, around: i32) -> RECT {
+    let all = all.into_iter().reduce(|a, b| RECT {
         left: a.left.min(b.left),
         top: a.top.min(b.top),
         right: a.right.max(b.right),
@@ -242,7 +280,20 @@ mod tests {
         bottom: 1_040,
     };
     const SIZES: [(i32, i32); 4] = [(118, 100), (118, 73), (118, 132), (118, 90)];
-    const ROOM: (i32, i32) = (GAP, PEEK);
+    const STEPS: Steps = Steps {
+        strip: 23,
+        gap: 6,
+        peek: 5,
+    };
+    /// More than look out.
+    const MANY: [(i32, i32); 6] = [
+        (118, 100),
+        (118, 73),
+        (118, 132),
+        (118, 90),
+        (118, 80),
+        (118, 120),
+    ];
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT {
@@ -251,6 +302,10 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    fn all_of(cards: &[Card], around: i32) -> RECT {
+        whole(cards.iter().map(|card| card.at), around)
     }
 
     /// Whether they lie on each other.
@@ -291,43 +346,53 @@ mod tests {
         }
     }
 
-    /// The first one is seen whole, and two more look out behind it, towards the middle of
-    /// the screen. A fourth one is not to be seen.
+    /// The first one is seen whole, and of three more the name looks out above it, whichever
+    /// end of the screen the pile lies at. The others are not to be seen.
     #[test]
-    fn on_the_pile_a_few_look_out() {
-        for place in [
-            Place::default(),
-            Place::of(&rect(100, 0, 218, 100), &SCREEN),
-            Place::of(&rect(900, 0, 1_018, 100), &SCREEN),
+    fn on_the_pile_the_names_look_out() {
+        for at in [
+            rect(1_902, 940, 2_020, 1_040),
+            rect(100, 0, 218, 100),
+            rect(900, 0, 1_018, 100),
+            rect(700, 380, 818, 480),
         ] {
-            let cards = closed(&place, &SIZES, &SCREEN, PEEK);
-            assert_eq!(cards[0].at, place.area(SIZES[0], &SCREEN));
-            let below: Vec<usize> = cards.iter().map(|card| card.below).collect();
-            assert_eq!(below, [0, 1, 2, 3]);
-            assert_eq!(cards[3].at, cards[2].at);
-            assert!(on_screen(&cards, &SCREEN));
-            for (n, card) in cards[..3].iter().enumerate() {
-                let by = n as i32 * PEEK;
-                let x = if place.right { -by } else { by };
-                let y = if place.bottom { -by } else { by };
-                assert_eq!(card.at, moved(&cards[0].at, x, y));
+            let place = Place::of(&at, &SCREEN);
+            for count in 1..=MANY.len() {
+                let cards = closed(&place, &MANY[..count], &SCREEN, STEPS);
+                assert_eq!(cards.len(), count);
+                assert!(on_screen(&cards, &SCREEN), "{cards:?}");
+                let first = cards[0].at;
+                assert_eq!((width(&first), height(&first)), MANY[0]);
+                for (n, card) in cards.iter().enumerate() {
+                    let up = n.min(STRIPS) as i32 * STEPS.strip;
+                    let (top, bottom) = (first.top - up, first.bottom - up);
+                    assert_eq!(card.at, rect(first.left, top, first.right, bottom));
+                    assert_eq!((card.below, card.seen), (n, n <= STRIPS));
+                }
+                // All of it together lies in the corner.
+                let whole = all_of(&cards, 0);
+                assert_eq!(whole, place.area((118, height(&whole)), &SCREEN));
+                assert_eq!(height(&whole), MANY[0].1 + strips(count, STEPS));
             }
         }
-        assert!(closed(&Place::default(), &[], &SCREEN, PEEK).is_empty());
+        assert!(closed(&Place::default(), &[], &SCREEN, STEPS).is_empty());
+        assert_eq!([0, 1, 2, 9].map(|n| strips(n, STEPS)), [0, 0, 23, 69]);
+        assert_eq!(Steps::at(96), STEPS);
     }
 
     /// Spread out none lies on another one, all are on the screen, and the first one stays
-    /// where it is if there is room.
+    /// where it is if there is room for the others above it.
     #[test]
     fn spread_out_all_are_seen() {
         for at in [
             rect(1_902, 940, 2_020, 1_040),
             rect(100, 0, 218, 100),
             rect(1_902, 500, 2_020, 600),
-            rect(700, 380, 818, 480),
+            rect(700, 420, 818, 520),
         ] {
             let place = Place::of(&at, &SCREEN);
-            let cards = open(&place, &SIZES, &SCREEN, ROOM, 0);
+            let on_pile = closed(&place, &SIZES, &SCREEN, STEPS);
+            let cards = open(&place, &SIZES, &SCREEN, STEPS, 0);
             assert!(on_screen(&cards, &SCREEN), "{cards:?}");
             assert!(cards.iter().all(|card| card.below == 0));
             for (n, card) in cards.iter().enumerate() {
@@ -336,24 +401,25 @@ mod tests {
                 let others = cards.iter().skip(n + 1);
                 assert!(others.clone().all(|other| !meets(&card.at, &other.at)));
             }
-            assert_eq!(cards[0].at, at);
-            // The next ones go towards the middle.
-            assert_eq!(cards[1].at.top < at.top, place.bottom);
+            // In the order in which they lie on the pile.
+            assert!(cards.is_sorted_by(|a, b| a.at.top > b.at.top));
+            assert_eq!(cards[0] == on_pile[0], at.top > 0);
         }
     }
 
-    /// Near the middle there may not be room for all of them on that side.
+    /// Further up there may not be room for all of them above the first one.
     #[test]
-    fn it_moves_up_if_it_has_to() {
+    fn it_moves_down_if_it_has_to() {
         let small = RECT {
             bottom: 460,
             ..SCREEN
         };
         let place = Place::of(&rect(100, 240, 218, 340), &small);
         assert!(place.bottom);
-        let cards = open(&place, &SIZES, &small, ROOM, 0);
+        let cards = open(&place, &SIZES, &small, STEPS, 0);
         assert!(on_screen(&cards, &small), "{cards:?}");
         assert!(cards.iter().all(|card| card.below == 0));
+        assert_eq!(cards[3].at.top, small.top);
     }
 
     /// If there is no room for all, the wheel goes through them one by one. Those that
@@ -364,14 +430,14 @@ mod tests {
             bottom: 300,
             ..SCREEN
         };
-        let last = last_begin(&SIZES, &small, ROOM);
+        let last = last_begin(&SIZES, &small, STEPS);
         assert_eq!(last, 2);
-        assert_eq!(last_begin(&SIZES, &SCREEN, ROOM), 0);
-        assert_eq!(last_begin(&[], &SCREEN, ROOM), 0);
+        assert_eq!(last_begin(&SIZES, &SCREEN, STEPS), 0);
+        assert_eq!(last_begin(&[], &SCREEN, STEPS), 0);
         for place in [Place::default(), Place::of(&rect(100, 0, 218, 100), &small)] {
             let mut seen = [false; 4];
             for from in 0..=last + 1 {
-                let cards = open(&place, &SIZES, &small, ROOM, from);
+                let cards = open(&place, &SIZES, &small, STEPS, from);
                 assert_eq!(cards.len(), 4);
                 assert!(on_screen(&cards, &small), "{from}: {cards:?}");
                 assert_eq!(cards[from.min(last)].below, 0);
@@ -394,17 +460,17 @@ mod tests {
             bottom: 60,
             ..SCREEN
         };
-        let cards = open(&Place::default(), &SIZES, &tiny, ROOM, 1);
+        let cards = open(&Place::default(), &SIZES, &tiny, STEPS, 1);
         assert_eq!(cards.len(), 4);
         assert_eq!(cards.iter().filter(|card| card.below == 0).count(), 1);
-        assert!(open(&Place::default(), &[], &SCREEN, ROOM, 0).is_empty());
+        assert!(open(&Place::default(), &[], &SCREEN, STEPS, 0).is_empty());
     }
 
     #[test]
     fn the_room_between_them_belongs_to_it() {
-        let cards = open(&Place::default(), &SIZES[..2], &SCREEN, ROOM, 0);
-        let all = whole(&cards, 8);
+        let cards = open(&Place::default(), &SIZES[..2], &SCREEN, STEPS, 0);
+        let all = all_of(&cards, 8);
         assert_eq!(all, rect(1_894, 853, 2_028, 1_048));
-        assert_eq!(whole(&[], 8), RECT::default());
+        assert_eq!(all_of(&[], 8), RECT::default());
     }
 }

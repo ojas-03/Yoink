@@ -21,10 +21,10 @@ use windows::Win32::Graphics::Gdi::{
     RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetPropW, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow,
-    IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, RemovePropW,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetLayeredWindowAttributes,
+    GetPropW, GetWindow, GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST,
+    IsHungAppWindow, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
+    RemovePropW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
     SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
     WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
@@ -252,6 +252,13 @@ fn let_in(hwnd: HWND) {
 pub fn wheel_gets_there(hwnd: HWND) -> bool {
     let last = lock(&LET_IN);
     last.is_none_or(|(last, at)| last != hwnd.0 as isize || at.elapsed() >= SHOWN_AFTER)
+}
+
+/// Whether it is out of sight, and nobody uses it with the mouse or the keyboard.
+pub fn rests(hwnd: HWND) -> bool {
+    let closed = attributes(hwnd).is_some_and(|(_, alpha, _)| alpha == GONE);
+    // SAFETY: a plain query.
+    mark(hwnd).is_some() && closed && unsafe { GetForegroundWindow() } != hwnd
 }
 
 /// Changes only whether the mouse gets there, as far as that depends on the
