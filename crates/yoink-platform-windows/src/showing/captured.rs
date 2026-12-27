@@ -35,6 +35,7 @@ use yoink_media::Picture;
 use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 
 use super::card::Card;
+use super::family::Source;
 use super::film::Films;
 use super::stage::CARD_TIMEOUT;
 use super::{frame, is_minimized, is_open, title};
@@ -94,11 +95,12 @@ pub struct Captured {
 }
 
 impl Captured {
-    pub fn new(hwnd: HWND) -> std::result::Result<Self, WindowGone> {
+    /// With a graphics card that is at hand already it begins faster.
+    pub fn new(hwnd: HWND, card: Option<Card>) -> std::result::Result<Self, WindowGone> {
         if !is_open(hwnd) {
             return Err(WindowGone::Closed);
         }
-        Self::begin(hwnd).map_err(|error| {
+        Self::begin(hwnd, card).map_err(|error| {
             tracing::info!(%error, "Windows does not capture this window");
             WindowGone::Refused
         })
@@ -110,11 +112,11 @@ impl Captured {
         self.shared.latest().over = true;
     }
 
-    fn begin(hwnd: HWND) -> Result<Self> {
+    fn begin(hwnd: HWND, card: Option<Card>) -> Result<Self> {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         // SAFETY: a window that may be gone by now only gives an error.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }?;
-        let card = Card::new()?;
+        let card = card.map_or_else(Card::new, Ok)?;
         // SAFETY: a live device.
         let device = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&card.dxgi()?) }?;
         let device: IDirect3DDevice = device.cast()?;
@@ -122,8 +124,7 @@ impl Captured {
         let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&device, FORMAT, BUFFERS, room)?;
         let session = pool.CreateCaptureSession(&item)?;
         session.SetIsCursorCaptureEnabled(false)?;
-        // Older versions of Windows have neither of the two.
-        let _ = session.SetIncludeSecondaryWindows(true);
+        // Older versions of Windows do not have that.
         if may_go_without_border() {
             let _ = session.SetIsBorderRequired(false);
         }
@@ -301,13 +302,14 @@ impl Captured {
     fn wait<T>(
         &mut self,
         film: bool,
+        patience: Duration,
         mut take: impl FnMut(&mut Self, &Latest) -> Result<T>,
     ) -> std::result::Result<Next<T>, WindowGone> {
-        let (end, hwnd) = (Instant::now() + PATIENCE, HWND(self.hwnd as _));
+        let (end, hwnd) = (Instant::now() + patience, HWND(self.hwnd as _));
         if self.shared.latest().over || !self.card.is_alive() {
             // Windows says what it looks like now when a capture begins, but
             // not when the one that is there gets more room.
-            match Self::new(hwnd) {
+            match Self::new(hwnd, None) {
                 Ok(new) => *self = new,
                 Err(WindowGone::Closed) => return Err(WindowGone::Closed),
                 Err(refused) => {
@@ -378,15 +380,33 @@ impl Captured {
     }
 }
 
-impl WindowView for Captured {
-    fn next(&mut self, picture: &mut Picture) -> std::result::Result<Look, WindowGone> {
+impl Source for Captured {
+    fn next_within(
+        &mut self,
+        picture: &mut Picture,
+        patience: Duration,
+    ) -> std::result::Result<Look, WindowGone> {
         self.films.rest();
-        let next = self.wait(false, |view, latest| view.read(latest, picture))?;
+        let next = self.wait(false, patience, |view, latest| view.read(latest, picture))?;
         Ok(match next {
             Next::New(()) => Look::New,
             Next::Same => Look::Same,
             Next::Minimized => Look::Minimized,
         })
+    }
+
+    fn again(&mut self) {
+        self.seen = 0;
+    }
+
+    fn card(&self) -> Option<Card> {
+        Some(self.card.clone())
+    }
+}
+
+impl WindowView for Captured {
+    fn next(&mut self, picture: &mut Picture) -> std::result::Result<Look, WindowGone> {
+        self.next_within(picture, PATIENCE)
     }
 
     fn can_film(&mut self) -> bool {
@@ -397,7 +417,7 @@ impl WindowView for Captured {
     fn next_as_film(&mut self, anew: bool) -> std::result::Result<FilmLook, WindowGone> {
         // It looks at the picture while nobody else draws, and works on it when
         // others may again.
-        let next = self.wait(true, |view, latest| {
+        let next = self.wait(true, PATIENCE, |view, latest| {
             let (size, texture) = latest.texture.as_ref().ok_or_else(Error::empty)?;
             let size = (size.Width as u32, size.Height as u32);
             Ok(view.films.see(size, |maker| {

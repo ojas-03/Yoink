@@ -1,19 +1,19 @@
 //! [`WindowCatalog`] for Windows.
 
-use windows::Win32::Foundation::{HWND, LPARAM, TRUE};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindowVisible, WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
+    WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
 };
-use windows::core::BOOL;
 use yoink_layout::PxPoint;
 use yoink_platform::{
     CursorShape, Hitch, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowView,
 };
 
+use super::family::all_windows;
 use super::{is_minimized, reach, sight, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
@@ -31,14 +31,7 @@ pub struct WinWindowCatalog;
 
 impl WindowCatalog for WinWindowCatalog {
     fn list(&self) -> Vec<WindowInfo> {
-        let mut all: Vec<HWND> = Vec::new();
-        // SAFETY: `collect` only uses the pointer as the list it is, and only
-        // until this returns.
-        let done = unsafe { EnumWindows(Some(collect), LPARAM(&raw mut all as isize)) };
-        if let Err(error) = done {
-            tracing::warn!(%error, "the open windows cannot be listed");
-        }
-        all.into_iter().filter_map(about).collect()
+        all_windows().into_iter().filter_map(about).collect()
     }
 
     fn info(&self, id: WindowId) -> Option<WindowInfo> {
@@ -77,13 +70,6 @@ impl WindowCatalog for WinWindowCatalog {
     fn cursor(&self) -> Option<CursorShape> {
         reach::cursor()
     }
-}
-
-/// Adds a window to the list, from the front to the back.
-unsafe extern "system" fn collect(hwnd: HWND, all: LPARAM) -> BOOL {
-    // SAFETY: the list that `list` passes along, which waits for us.
-    unsafe { (*(all.0 as *mut Vec<HWND>)).push(hwnd) };
-    TRUE
 }
 
 /// What decides whether a window can be shown.

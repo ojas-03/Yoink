@@ -1,9 +1,6 @@
 //! What whoever only sees the picture of a window misses: a dialog beside it, or
 //! that nothing is drawn any more.
 
-use std::sync::OnceLock;
-
-use windows::Foundation::Metadata::ApiInformation;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
@@ -12,10 +9,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowLongPtrW, IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY,
     WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
-use windows::core::{BOOL, h};
+use windows::core::BOOL;
 use yoink_platform::Hitch;
 
-use super::asked::is_asked;
 use super::{frame, is_minimized};
 
 /// Browsers, and the many programs that are one inside: they stop drawing when
@@ -30,21 +26,9 @@ pub fn hitch(hwnd: HWND) -> Option<Hitch> {
         Some(GetLastActivePopup(hwnd)).filter(|dialog| waits && *dialog != hwnd)
     };
     if let Some(dialog) = dialog.and_then(frame) {
-        let whole = holds_dialogs() && !is_asked(hwnd) && lies_in(&dialog, &seen);
-        return (!whole).then_some(Hitch::Dialog);
+        return (!lies_in(&dialog, &seen)).then_some(Hitch::Dialog);
     }
     (is_browser(&class(hwnd)) && is_covered(hwnd, seen)).then_some(Hitch::Covered)
-}
-
-/// Whether Windows takes the dialogs of a window into its picture. Older versions
-/// do not.
-fn holds_dialogs() -> bool {
-    static ANSWER: OnceLock<bool> = OnceLock::new();
-    *ANSWER.get_or_init(|| {
-        let session = h!("Windows.Graphics.Capture.GraphicsCaptureSession");
-        let property = h!("IncludeSecondaryWindows");
-        ApiInformation::IsPropertyPresent(session, property).unwrap_or(false)
-    })
 }
 
 fn lies_in(inner: &RECT, outer: &RECT) -> bool {

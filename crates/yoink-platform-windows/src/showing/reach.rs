@@ -1,9 +1,8 @@
 //! Input for a window of this PC that is used from another one: whether it
 //! would get there, and how the window comes to the front.
 //!
-//! A program's menus, lists and dialogs are windows of their own. They belong
-//! to the window when it owns them, or when the same thread of the program made
-//! them.
+//! A program's menus, lists and dialogs are windows of their own. What is done
+//! in them counts as done in the window they belong to.
 
 use std::sync::{OnceLock, mpsc};
 
@@ -14,18 +13,19 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, CURSOR_SHOWING, CURSORINFO, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor,
-    GetCursorInfo, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HCURSOR, HWND_NOTOPMOST, HWND_TOPMOST, IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND,
-    IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE,
-    IDC_WAIT, IsIconic, IsZoomed, LoadCursorW, SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindowAsync,
-    WINDOW_EX_STYLE, WS_EX_TOPMOST, WindowFromPoint,
+    BringWindowToTop, CURSOR_SHOWING, CURSORINFO, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorInfo,
+    GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, HCURSOR, HWND_NOTOPMOST, HWND_TOPMOST,
+    IDC_APPSTARTING, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_HELP, IDC_IBEAM, IDC_NO, IDC_SIZEALL,
+    IDC_SIZENESW, IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IDC_WAIT, IsIconic, IsZoomed, LoadCursorW,
+    SW_RESTORE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, ShowWindowAsync, WINDOW_EX_STYLE, WS_EX_TOPMOST,
+    WindowFromPoint,
 };
 use windows::core::PCWSTR;
 use yoink_layout::PxPoint;
 use yoink_platform::{CursorShape, WindowFrame};
 
+use super::family::{belongs, maker};
 use super::{frame, is_minimized};
 
 const SHAPES: [(PCWSTR, CursorShape); 13] = [
@@ -69,21 +69,11 @@ pub fn cursor() -> Option<CursorShape> {
     Some(same.unwrap_or_default())
 }
 
-/// The thread that made a window.
-fn maker(hwnd: HWND) -> u32 {
-    // SAFETY: a plain query; 0 for a window that is gone.
-    unsafe { GetWindowThreadProcessId(hwnd, None) }
-}
-
-/// Whether `other` is `hwnd` or a menu, a list or a dialog of it.
-fn belongs(other: HWND, hwnd: HWND) -> bool {
-    // SAFETY: plain queries.
-    let (root, owner) = unsafe {
-        let root = GetAncestor(other, GA_ROOT);
-        (root, GetAncestor(other, GA_ROOTOWNER))
-    };
-    let same = maker(root) == maker(hwnd) && maker(hwnd) != 0;
-    !root.is_invalid() && (root == hwnd || owner == hwnd || same)
+/// Whether `other` is `hwnd`, a part of it, or a menu, a list or a dialog of it.
+fn is_of(other: HWND, hwnd: HWND) -> bool {
+    // SAFETY: a plain query.
+    let root = unsafe { GetAncestor(other, GA_ROOT) };
+    !root.is_invalid() && (root == hwnd || belongs(root, hwnd))
 }
 
 pub fn frame_of(hwnd: HWND) -> Option<WindowFrame> {
@@ -102,7 +92,7 @@ pub fn mouse_reaches(hwnd: HWND, at: PxPoint) -> bool {
     let point = POINT { x: at.x, y: at.y };
     // SAFETY: a plain query. The mouse does not get to a part of the window that
     // lies beyond the screens.
-    is_on_screen(point) && belongs(unsafe { WindowFromPoint(point) }, hwnd)
+    is_on_screen(point) && is_of(unsafe { WindowFromPoint(point) }, hwnd)
 }
 
 fn is_on_screen(at: POINT) -> bool {
@@ -112,7 +102,7 @@ fn is_on_screen(at: POINT) -> bool {
 
 pub fn keys_reach(hwnd: HWND) -> bool {
     // SAFETY: a plain query.
-    belongs(unsafe { GetForegroundWindow() }, hwnd)
+    is_of(unsafe { GetForegroundWindow() }, hwnd)
 }
 
 /// A window as an integer, as `HWND` is not `Send`, and where it is clicked.
