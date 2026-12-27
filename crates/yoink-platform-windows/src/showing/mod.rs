@@ -25,7 +25,9 @@ mod widget;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
-use windows::Win32::UI::WindowsAndMessaging::{InternalGetWindowText, IsIconic, IsWindow};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClassNameW, InternalGetWindowText, IsIconic, IsWindow,
+};
 use yoink_platform::{WindowGone, WindowView};
 
 use card::Card;
@@ -62,6 +64,16 @@ fn title(hwnd: HWND) -> String {
     // SAFETY: a live buffer that knows its length.
     let len = unsafe { InternalGetWindowText(hwnd, &mut text) };
     String::from_utf16_lossy(&text[..len.max(0) as usize])
+}
+
+/// Whether it is a window that shows one of another PC.
+pub fn is_pane(hwnd: HWND) -> bool {
+    let mut name = [0u16; 32];
+    // SAFETY: a live buffer that knows its length, and a constant text.
+    unsafe {
+        let len = GetClassNameW(hwnd, &mut name).max(0) as usize;
+        name[..len] == *pane::PANE.as_wide()
+    }
 }
 
 fn is_open(hwnd: HWND) -> bool {

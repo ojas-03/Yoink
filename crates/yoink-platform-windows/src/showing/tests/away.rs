@@ -17,12 +17,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use yoink_layout::Side;
 use yoink_platform::{
-    AwayEvent, AwayWindows as _, InputEvent, InputInjector as _, MouseButton, Return, Used,
-    WindowCatalog as _,
+    AwayEvent, AwayWindows as _, ForegroundState as _, InputEvent, InputInjector as _, MouseButton,
+    Return, Used, WindowCatalog as _, WindowStage as _,
 };
 
 use super::*;
-use crate::input::WinInputInjector;
+use crate::input::{WinForegroundState, WinInputInjector};
 use crate::showing::family::all_windows;
 use crate::showing::unseen::is_unseen;
 use crate::showing::veil::give_back_when_alone;
@@ -708,4 +708,30 @@ fn a_busy_program_hears_of_the_release() {
         soon("released", || RELEASES.load(Ordering::SeqCst) == before + 1);
         soon("closed", || !windows.mouse_reaches(id(&window), MIDDLE));
     }
+}
+
+/// Yoink's own windows are for the user of this PC alone. One of another PC that is shown
+/// here is not one of them.
+#[test]
+#[ignore = "opens windows"]
+fn only_yoinks_own_windows_are_yoink() {
+    let (window, foreground) = (window(), WinForegroundState::new());
+    window.show(50);
+    assert!(foreground.yoink_has_mouse(MIDDLE));
+    let beside = PxPoint {
+        x: MIDDLE.x + 600,
+        y: MIDDLE.y + 300,
+    };
+    assert!(!foreground.yoink_has_mouse(beside));
+    drop(window);
+    let seen = Seen::new("Not Yoink");
+    let picture = fields(800, 500, 0);
+    seen.shown.paint(&picture, &all_of(&picture));
+    let at = area_of(seen.wait());
+    let middle = PxPoint {
+        x: (at.left + at.right) / 2,
+        y: (at.top + at.bottom) / 2,
+    };
+    soon("its picture", || seen.stage.under(middle).is_some());
+    assert!(!foreground.yoink_has_mouse(middle));
 }

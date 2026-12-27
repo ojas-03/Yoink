@@ -18,6 +18,8 @@ pub enum CursorLoad {
     NotShared,
     /// The button was released before the drag could go on.
     TooEarly,
+    /// Whoever comes from another PC has pressed something in Yoink itself.
+    NotYours,
 }
 
 impl fmt::Display for CursorLoad {
@@ -29,6 +31,7 @@ impl fmt::Display for CursorLoad {
             Self::NotFiles => f.write_str("Only files can be taken along"),
             Self::NotShared => f.write_str("Files are not shared with this PC"),
             Self::TooEarly => f.write_str("Let go too early, nothing was dropped"),
+            Self::NotYours => f.write_str("Only this PC's own mouse can use Yoink"),
         }
     }
 }

@@ -628,7 +628,12 @@ impl YoinkView {
     /// close: the quit flow quits the app (alpha ask — closing the
     /// window must not park Yoink in the tray).
     fn on_close_requested(&mut self, cx: &mut Context<Self>) -> bool {
-        self.begin_quit(cx);
+        // The taskbar can close it too, and that is there for visitors.
+        if self.core.snapshot().visitor_has_mouse {
+            tracing::info!("a visitor cannot close Yoink");
+        } else {
+            self.begin_quit(cx);
+        }
         false
     }
 

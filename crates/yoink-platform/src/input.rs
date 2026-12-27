@@ -860,6 +860,13 @@ pub trait ForegroundState: Send + Sync {
     /// Whether an exclusive-fullscreen or attention-grabbing app is in
     /// the foreground.
     fn exclusive_fullscreen(&self) -> bool;
+
+    /// Whether the mouse gets to Yoink itself at this place: to its window, a menu
+    /// or a widget. Windows of other PCs that are shown here are not Yoink.
+    fn yoink_has_mouse(&self, at: PxPoint) -> bool;
+
+    /// The same for the keyboard.
+    fn yoink_has_keys(&self) -> bool;
 }
 
 /// The platform input stack wired into `EngineConfig::input` (phase-3

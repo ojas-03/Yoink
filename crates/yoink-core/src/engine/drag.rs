@@ -1151,7 +1151,7 @@ impl Engine {
     }
 
     /// Tells `person` for a moment why their cursor here carries nothing.
-    fn hint(&mut self, person: Option<DeviceId>, why: CursorLoad) {
+    pub(super) fn hint(&mut self, person: Option<DeviceId>, why: CursorLoad) {
         let until = self.clock.now_ms() + HINT_MS;
         self.drag.hint = Some((person, why, until));
         self.show_tags();

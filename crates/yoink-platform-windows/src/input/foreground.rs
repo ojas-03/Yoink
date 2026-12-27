@@ -1,10 +1,19 @@
 //! Exclusive-fullscreen detection for the edge trigger (phase-3 §1.10).
 
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Shell::{
     QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
     SHQueryUserNotificationState,
 };
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetForegroundWindow, GetWindowThreadProcessId, WindowFromPoint,
+};
+use yoink_layout::PxPoint;
 use yoink_platform::ForegroundState;
+
+use crate::drag::is_drag_window;
+use crate::showing::is_pane;
 
 /// [`ForegroundState`] over `SHQueryUserNotificationState`: a Direct3D
 /// exclusive-fullscreen app or any fullscreen/presentation-mode app
@@ -27,6 +36,29 @@ impl ForegroundState for WinForegroundState {
         // nothing is swallowed until the target grants.
         unsafe { SHQueryUserNotificationState() }.is_ok_and(suppresses)
     }
+
+    fn yoink_has_mouse(&self, PxPoint { x, y }: PxPoint) -> bool {
+        // SAFETY: a plain query.
+        is_yoink(unsafe { WindowFromPoint(POINT { x, y }) })
+    }
+
+    fn yoink_has_keys(&self) -> bool {
+        // SAFETY: a plain query.
+        is_yoink(unsafe { GetForegroundWindow() })
+    }
+}
+
+/// Whether a window, or the one that it is a part of, is Yoink's own.
+fn is_yoink(hwnd: HWND) -> bool {
+    let mut process = 0;
+    // SAFETY: plain queries, also about no window; a live variable.
+    let whole = unsafe {
+        let whole = GetAncestor(hwnd, GA_ROOT);
+        GetWindowThreadProcessId(whole, Some(&mut process));
+        whole
+    };
+    // SAFETY: a plain query.
+    process == unsafe { GetCurrentProcessId() } && !is_pane(whole) && !is_drag_window(whole)
 }
 
 /// Whether a notification state means an app owns the screen.

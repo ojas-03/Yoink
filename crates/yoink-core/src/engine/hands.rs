@@ -43,9 +43,9 @@ const BUSY_MS: u64 = 1_000;
 /// A key that no program knows.
 const NO_KEY: u16 = 0xE8;
 /// Alt, on its own and as the left or the right one.
-const ALT: [u16; 3] = [0x12, 0xA4, 0xA5];
+pub(super) const ALT: [u16; 3] = [0x12, 0xA4, 0xA5];
 /// Those that change what other keys do: Shift, Ctrl, Alt, and the Windows key.
-const CHANGERS: [u16; 11] = [
+pub(super) const CHANGERS: [u16; 11] = [
     0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
 ];
 
