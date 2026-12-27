@@ -513,6 +513,36 @@ fn a_widget_is_dragged_and_sticks_to_an_edge() {
     assert_eq!((at.left, at.top), (610, 340));
 }
 
+/// There and back as fast as it can be told, in the middle of any flight. In the
+/// end it is as it was told last.
+#[test]
+#[ignore = "opens windows"]
+fn a_change_of_mind_does_no_harm() {
+    let window = window();
+    window.show(50);
+    let was = style(&window);
+    let mut away = new();
+    for round in 0..60u64 {
+        away.leave(id(&window), "DELTAX", Side::Right);
+        std::thread::sleep(Duration::from_millis(round * 37 % 330));
+        away.set_used(id(&window), round % 3 == 0);
+        let how = [Return::InFront, Return::OnTop, Return::Behind][round as usize % 3];
+        away.come_back(id(&window), how);
+        std::thread::sleep(Duration::from_millis(round * 53 % 310));
+    }
+    soon("back", || {
+        widgets().is_empty() && !is_unseen(window.hwnd()) && on_screen(500, 350) == 0x32_3232
+    });
+    assert_eq!(style(&window), was);
+    away.leave(id(&window), "DELTAX", Side::Right);
+    away.come_back(id(&window), Return::OnTop);
+    away.leave(id(&window), "DELTAX", Side::Right);
+    wait_arrived(1);
+    soon("away", || {
+        is_unseen(window.hwnd()) && on_screen(500, 350) != 0x32_3232
+    });
+}
+
 /// Each window has its own. When Yoink ends, all are back at once.
 #[test]
 #[ignore = "opens windows"]
