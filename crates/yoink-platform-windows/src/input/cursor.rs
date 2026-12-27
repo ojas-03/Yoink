@@ -48,6 +48,8 @@ use windows::core::{PCWSTR, w};
 use yoink_layout::PxPoint;
 use yoink_platform::{CursorPresenter, InputError};
 
+use super::inject;
+use super::picture::StandIn;
 use super::state::{self, STATE, SharedState, WATCHDOG_MS};
 use super::watchdog::swallow_permitted;
 
@@ -94,6 +96,9 @@ trait ShimOs {
     fn spawn(&mut self) -> Result<Self::Shim, InputError>;
     /// Moves the hardware cursor.
     fn set_cursor(&mut self, at: PxPoint) -> Result<(), InputError>;
+    /// The same while the hooks keep what the own hand does. What lies there hears of
+    /// it.
+    fn move_cursor(&mut self, at: PxPoint) -> Result<(), InputError>;
     /// Tells the hook whether the hidden cursor is parked.
     fn set_parked(&mut self, parked: bool);
     /// Where the hardware cursor is, if Windows tells.
@@ -104,6 +109,13 @@ trait ShimOs {
     fn wake(shim: &Self::Shim);
     /// Makes Windows re-evaluate the cursor shape now. Best effort.
     fn refresh_shape(&mut self);
+    /// What keeps a lent cursor out of sight, with a picture of it.
+    type StandIn;
+    fn stand_in(&mut self) -> Result<Self::StandIn, InputError>;
+    /// Whether the cursor is out of sight already.
+    fn lend(stand_in: &Self::StandIn, at: Option<PxPoint>) -> bool;
+    /// It is seen again; in a moment, when it is under a new shim.
+    fn back(stand_in: &Self::StandIn, under_shim: bool);
 }
 
 /// The presenter's lifecycle: `hidden` exactly while a shim lives.
@@ -111,11 +123,17 @@ trait ShimOs {
 struct ShimLifecycle<O: ShimOs> {
     os: O,
     shim: Option<O::Shim>,
+    /// There from the first time on that the cursor is lent.
+    stand_in: Option<O::StandIn>,
 }
 
 impl<O: ShimOs> ShimLifecycle<O> {
     fn new(os: O) -> Self {
-        Self { os, shim: None }
+        Self {
+            os,
+            shim: None,
+            stand_in: None,
+        }
     }
 
     fn hidden(&self) -> bool {
@@ -136,6 +154,9 @@ impl<O: ShimOs> ShimLifecycle<O> {
     /// cursor.
     fn show_at(&mut self, at: PxPoint) -> Result<(), InputError> {
         self.shim = None;
+        if let Some(stand_in) = &self.stand_in {
+            O::back(stand_in, false);
+        }
         self.os.set_parked(false);
         self.os.set_cursor(at)?;
         // The shape is only re-evaluated on the next mouse event, so a
@@ -164,6 +185,32 @@ impl<O: ShimOs> ShimLifecycle<O> {
         O::wake(shim);
         Ok(())
     }
+
+    /// Out of sight everywhere, with a picture at `at`. The shim must not lie over the
+    /// window that the cursor works in, and goes as soon as it is not needed.
+    fn lend(&mut self, at: Option<PxPoint>) -> Result<bool, InputError> {
+        if self.stand_in.is_none() {
+            self.stand_in = Some(self.os.stand_in()?);
+        }
+        let hidden = self.stand_in.as_ref().is_some_and(|it| O::lend(it, at));
+        if hidden && self.shim.take().is_some() {
+            self.os.set_parked(false);
+        }
+        Ok(hidden)
+    }
+
+    /// The other way round. A cursor that its user has on another PC is under the shim
+    /// before it would be seen.
+    fn take_back(&mut self, at: Option<PxPoint>) -> Result<(), InputError> {
+        let there = match at {
+            Some(at) => self.os.move_cursor(at),
+            None => self.hide().and_then(|()| self.park()),
+        };
+        if let Some(stand_in) = &self.stand_in {
+            O::back(stand_in, at.is_none());
+        }
+        there
+    }
 }
 
 /// The real OS calls.
@@ -183,6 +230,13 @@ impl ShimOs for Win32 {
         // SAFETY: plain setter; coordinates are physical pixels under
         // per-monitor-V2 DPI awareness.
         unsafe { SetCursorPos(at.x, at.y) }.map_err(|e| InputError::Os(e.code().0 as u32))
+    }
+
+    fn move_cursor(&mut self, at: PxPoint) -> Result<(), InputError> {
+        if let Some(from) = self.cursor() {
+            STATE.note_jump(from, at, state::now_ms());
+        }
+        inject::move_cursor(at)
     }
 
     fn set_parked(&mut self, parked: bool) {
@@ -223,6 +277,20 @@ impl ShimOs for Win32 {
 
     fn wake(shim: &ShimThread) {
         shim.wake();
+    }
+
+    type StandIn = StandIn;
+
+    fn stand_in(&mut self) -> Result<StandIn, InputError> {
+        StandIn::spawn().map_err(InputError::Os)
+    }
+
+    fn lend(stand_in: &StandIn, at: Option<PxPoint>) -> bool {
+        stand_in.lend(at)
+    }
+
+    fn back(stand_in: &StandIn, under_shim: bool) {
+        stand_in.back(under_shim);
     }
 }
 
@@ -283,6 +351,20 @@ impl CursorPresenter for WinCursorPresenter {
 
     fn park(&mut self) -> Result<(), InputError> {
         self.0.park()
+    }
+
+    fn lend(&mut self, at: Option<PxPoint>) -> Result<bool, InputError> {
+        self.0.lend(at)
+    }
+
+    fn move_picture(&mut self, at: PxPoint) {
+        if let Some(stand_in) = &self.0.stand_in {
+            stand_in.move_to(at);
+        }
+    }
+
+    fn take_back(&mut self, at: Option<PxPoint>) -> Result<(), InputError> {
+        self.0.take_back(at)
     }
 }
 
@@ -567,6 +649,9 @@ mod tests {
         ParkPoint,
         Wake,
         Refresh,
+        /// To the stand-in: hide it, with a picture here, or show it again.
+        Lend(Option<PxPoint>),
+        Back(bool),
     }
 
     const PARK: PxPoint = PxPoint { x: 960, y: 520 };
@@ -579,6 +664,8 @@ mod tests {
         fail_set: Rc<RefCell<bool>>,
         parked: Rc<RefCell<bool>>,
         cursor: Rc<RefCell<PxPoint>>,
+        /// The stand-in has it out of sight.
+        hidden: Rc<RefCell<bool>>,
     }
 
     impl FakeOs {
@@ -658,6 +745,10 @@ mod tests {
             Ok(())
         }
 
+        fn move_cursor(&mut self, at: PxPoint) -> Result<(), InputError> {
+            self.set_cursor(at)
+        }
+
         fn set_parked(&mut self, parked: bool) {
             *self.parked.borrow_mut() = parked;
         }
@@ -678,6 +769,68 @@ mod tests {
         fn refresh_shape(&mut self) {
             self.log.borrow_mut().push(Call::Refresh);
         }
+
+        type StandIn = Self;
+
+        fn stand_in(&mut self) -> Result<Self, InputError> {
+            Ok(self.clone())
+        }
+
+        fn lend(stand_in: &Self, at: Option<PxPoint>) -> bool {
+            stand_in.log.borrow_mut().push(Call::Lend(at));
+            *stand_in.hidden.borrow()
+        }
+
+        fn back(stand_in: &Self, under_shim: bool) {
+            stand_in.log.borrow_mut().push(Call::Back(under_shim));
+        }
+    }
+
+    /// The shim goes when the cursor is out of sight without it, and is there again
+    /// before the cursor would be seen.
+    #[test]
+    fn a_hidden_cursor_is_never_seen_when_it_is_lent() {
+        let os = FakeOs::default();
+        let mut p = ShimLifecycle::new(os.clone());
+        p.hide().unwrap();
+        p.park().unwrap();
+        os.take();
+        assert!(!p.lend(None).unwrap());
+        assert_eq!(os.take(), [Call::Lend(None)]);
+        assert!(p.hidden() && *os.parked.borrow());
+        *os.hidden.borrow_mut() = true;
+        assert!(p.lend(None).unwrap());
+        assert_eq!(os.take(), [Call::Lend(None), Call::Destroy]);
+        assert!(!*os.parked.borrow());
+        *os.cursor.borrow_mut() = PxPoint { x: 5, y: 5 };
+        p.take_back(None).unwrap();
+        let shim = [Call::Spawn, Call::ParkPoint, Call::SetCursor(PARK)];
+        let back = [Call::Wake, Call::Back(true)];
+        assert_eq!(os.take(), [&shim[..], &back].concat());
+        assert!(*os.parked.borrow());
+    }
+
+    /// The one that its user has here is back at its place before it is seen again.
+    #[test]
+    fn a_lent_cursor_comes_back_to_its_place() {
+        let os = FakeOs::default();
+        let mut p = ShimLifecycle::new(os.clone());
+        let mine = PxPoint { x: 700, y: 400 };
+        *os.hidden.borrow_mut() = true;
+        assert!(p.lend(Some(mine)).unwrap());
+        p.take_back(Some(mine)).unwrap();
+        let wanted = [
+            Call::Lend(Some(mine)),
+            Call::SetCursor(mine),
+            Call::Back(false),
+        ];
+        assert_eq!(os.take(), wanted);
+        // The secure desktop: it cannot be moved, but nobody loses it.
+        p.lend(Some(mine)).unwrap();
+        os.take();
+        *os.fail_set.borrow_mut() = true;
+        p.take_back(Some(mine)).unwrap_err();
+        assert!(os.take().contains(&Call::Back(false)));
     }
 
     #[test]

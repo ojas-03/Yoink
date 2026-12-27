@@ -456,7 +456,8 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // Follows the key it belongs to: kept from this PC's apps exactly
     // when that one is, and reported to nobody.
     if state::is_made_up(k.scanCode) {
-        if gate_swallow(&STATE, state::now_ms()) {
+        let now = state::now_ms();
+        if STATE.keeps(false, now) || gate_swallow(&STATE, now) {
             return LRESULT(1);
         }
         // SAFETY: forwarding unchanged.
@@ -500,24 +501,36 @@ fn kbd_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         STATE.latch_hotkey(0);
     }
 
-    // Keys are non-droppable; overflow fails open.
-    state::queue_event(
-        &EVENT_RING,
-        &STATE,
-        CaptureEvent::Input(InputEvent::Key {
+    let now = state::now_ms();
+    let kept = report(
+        InputEvent::Key {
             scan_code: k.scanCode as u16,
             vk,
             extended: k.flags.contains(LLKHF_EXTENDED),
             down,
-        }),
+        },
+        false,
+        now,
     );
-    let now = state::now_ms();
     let escape = vk == VK_ESCAPE.0 && STATE.keeps_escape(down, now);
-    if escape || gate_swallow(&STATE, now) {
+    if kept || escape || gate_swallow(&STATE, now) {
         return LRESULT(1);
     }
     // SAFETY: forwarding unchanged.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+/// Tells the engine what this PC's own user did, and whether no program may get it, as
+/// the mouse is lent. A finger touches the very place it means, so that needs no mouse.
+/// Keys, buttons and the wheel are non-droppable; overflow fails open.
+fn report(event: InputEvent, by_touch: bool, now: u64) -> bool {
+    let kept = !by_touch && STATE.keeps(true, now);
+    let event = if kept {
+        CaptureEvent::Kept(event)
+    } else {
+        CaptureEvent::Input(event)
+    };
+    state::queue_event(&EVENT_RING, &STATE, event) && kept
 }
 
 fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -545,32 +558,42 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     // XBUTTON id on WM_XBUTTON*; the low word is always 0.
     let hi_word = ((m.mouseData >> 16) as u16) as i16 as i32;
     let xbtn = (m.mouseData >> 16) & 0xFFFF;
-    match msg {
+    let (now, by_touch) = (state::now_ms(), state::is_touch(extra));
+    let kept = match msg {
         WM_MOUSEMOVE => {
             let at = PxPoint {
                 x: m.pt.x,
                 y: m.pt.y,
             };
-            if STATE.predates_jump(at, state::now_ms()) {
+            if STATE.predates_jump(at, now) {
                 return LRESULT(1);
             }
             let seq = STATE.next_hook_move();
-            if STATE.parked() && STATE.swallowing() {
+            let lent = !by_touch && STATE.keeps(false, now);
+            if lent || STATE.parked() && STATE.swallowing() {
                 let mut cursor = POINT::default();
                 // SAFETY: `cursor` is a live, writable POINT.
                 let known = unsafe { GetCursorPos(&mut cursor) }.is_ok();
                 let (dx, dy) = (at.x - cursor.x, at.y - cursor.y);
                 if known && (dx != 0 || dy != 0) {
-                    HOOK_DELTA_RING.push_overwrite(HookMove { seq, dx, dy });
+                    if lent {
+                        let event = CaptureEvent::Kept(InputEvent::MouseDelta { dx, dy });
+                        MOTION_RING.push_overwrite(Queued { after: seq, event });
+                    } else {
+                        HOOK_DELTA_RING.push_overwrite(HookMove { seq, dx, dy });
+                    }
                 }
             }
-            MOTION_RING.push_overwrite(Queued {
-                after: seq,
-                event: CaptureEvent::Input(InputEvent::MouseMove {
-                    x: m.pt.x,
-                    y: m.pt.y,
-                }),
-            });
+            if !lent {
+                MOTION_RING.push_overwrite(Queued {
+                    after: seq,
+                    event: CaptureEvent::Input(InputEvent::MouseMove {
+                        x: m.pt.x,
+                        y: m.pt.y,
+                    }),
+                });
+            }
+            lent
         }
         WM_LBUTTONDOWN | WM_LBUTTONUP | WM_RBUTTONDOWN | WM_RBUTTONUP | WM_MBUTTONDOWN
         | WM_MBUTTONUP | WM_XBUTTONDOWN | WM_XBUTTONUP => {
@@ -592,37 +615,21 @@ fn mouse_inner(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
                     }
                 },
             };
-            state::queue_event(
-                &EVENT_RING,
-                &STATE,
-                CaptureEvent::Input(InputEvent::MouseButton {
-                    button,
-                    down,
-                    x: m.pt.x,
-                    y: m.pt.y,
-                }),
-            );
+            let (x, y) = (m.pt.x, m.pt.y);
+            report(
+                InputEvent::MouseButton { button, down, x, y },
+                by_touch,
+                now,
+            )
         }
-        WM_MOUSEWHEEL => {
-            state::queue_event(
-                &EVENT_RING,
-                &STATE,
-                CaptureEvent::Input(InputEvent::Wheel { dx: 0, dy: hi_word }),
-            );
-        }
-        WM_MOUSEHWHEEL => {
-            state::queue_event(
-                &EVENT_RING,
-                &STATE,
-                CaptureEvent::Input(InputEvent::Wheel { dx: hi_word, dy: 0 }),
-            );
-        }
+        WM_MOUSEWHEEL => report(InputEvent::Wheel { dx: 0, dy: hi_word }, by_touch, now),
+        WM_MOUSEHWHEEL => report(InputEvent::Wheel { dx: hi_word, dy: 0 }, by_touch, now),
         _ => {
             // SAFETY: forwarding a message we do not model.
             return unsafe { CallNextHookEx(None, code, wparam, lparam) };
         }
-    }
-    if gate_swallow(&STATE, state::now_ms()) {
+    };
+    if kept || gate_swallow(&STATE, now) {
         return LRESULT(1);
     }
     // SAFETY: forwarding unchanged.

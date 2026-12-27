@@ -50,6 +50,7 @@ mod inject;
 mod journal;
 mod order;
 mod overlay;
+mod picture;
 mod probe;
 mod raw;
 mod ringbuf;

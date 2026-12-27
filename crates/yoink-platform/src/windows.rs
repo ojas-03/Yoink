@@ -112,6 +112,18 @@ pub enum WindowGone {
     Refused,
 }
 
+/// What somebody on another PC does with a window that is there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Used {
+    /// Nothing.
+    #[default]
+    No,
+    /// It has the keyboard. The mouse goes through it, as if it were not there.
+    Keys,
+    /// The mouse gets to it too.
+    All,
+}
+
 /// How a window that was on another PC comes back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Return {
@@ -154,9 +166,9 @@ pub trait AwayWindows: Send {
     /// Whether the PC that it is on can be reached.
     fn set_reachable(&mut self, id: WindowId, reachable: bool);
 
-    /// While it is `used` over there, the mouse gets to it, though it stays out
-    /// of sight. Afterwards the keyboard goes back to where it was.
-    fn set_used(&mut self, id: WindowId, used: bool);
+    /// Whoever uses it over there needs this of it, though it stays out of sight.
+    /// When that is nothing any more, the keyboard goes back to where it was.
+    fn set_used(&mut self, id: WindowId, how: Used);
 
     /// It is here again, as it was before.
     fn come_back(&mut self, id: WindowId, how: Return);

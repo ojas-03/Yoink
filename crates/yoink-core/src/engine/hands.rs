@@ -1,11 +1,10 @@
 //! Using a window of this PC from the one that shows it (phase 6).
 //!
 //! What is done over there is done here again, with the one mouse and the one
-//! keyboard that Windows has. So it follows the rules for visiting cursors (ADR
-//! 0011): this PC's own user comes first, then visitors, then whoever uses a
-//! window from afar. And all of it goes into that window. If something else
-//! lies there, a click or a key brings the window to the front first; if that
-//! does not work, nothing is clicked at all.
+//! keyboard that Windows has. They are lent for that ([`super::loan`]): this PC's own
+//! user comes first, then visitors, then whoever uses a window from afar. And all of
+//! it goes into that window. If something else lies there, a click or a key brings
+//! the window to the front first; if that does not work, nothing is clicked at all.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -13,26 +12,30 @@ use std::time::Duration;
 
 use yoink_layout::PxPoint;
 use yoink_platform::{
-    CursorShape, Hitch, InputError, InputEvent, MouseButton, WindowCatalog, WindowFrame, WindowId,
+    CursorShape, Hitch, InputError, InputEvent, MouseButton, Used, WindowCatalog, WindowFrame,
+    WindowId,
 };
 use yoink_proto::{DeviceId, WindowAccess, WindowInput, WindowMessage, WindowUser};
 
 use super::Engine;
+use super::loan::Loan;
 use super::net::NetEvent;
 use super::windows::{WindowsEvent, wire_shape};
 use crate::control::{ControlPhase, HANDOFF_IDLE_MS, button_from_code};
 
-/// This PC's own user is done with the mouse after so long without a move. Less
-/// than for a visiting cursor: whoever sends a window from here goes on over
-/// there at once. While typing it is as long as there, or the next word would
-/// go to the wrong window.
+/// This PC's own user is somebody who is here for so long after he did something:
+/// then what comes to the front was his doing.
 const MOUSE_IDLE_MS: u64 = 1_000;
+/// When something has waited for him this long, that is said.
+const WAITS_MS: u64 = 2_000;
 /// Who holds something down has to say so again and again, or it is let go.
 const LEASE_MS: u64 = 2_000;
 /// A window needs a moment to come to the front. How often that is looked at,
 /// and when it is given up.
 const TRY_AGAIN: Duration = Duration::from_millis(10);
 const TRIES: u32 = 50;
+/// The same for the mouse, which a window gets a moment after it is lent.
+const TRIES_FOR_MOUSE: u32 = 8;
 /// How often the look of the cursor is compared, for how long after something
 /// was done. Later the control tick does it, four times a second.
 const LOOK_AGAIN: Duration = Duration::from_millis(40);
@@ -41,6 +44,10 @@ const BUSY_MS: u64 = 1_000;
 const NO_KEY: u16 = 0xE8;
 /// Alt, on its own and as the left or the right one.
 const ALT: [u16; 3] = [0x12, 0xA4, 0xA5];
+/// Those that change what other keys do: Shift, Ctrl, Alt, and the Windows key.
+const CHANGERS: [u16; 11] = [
+    0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
+];
 
 /// More than this does not wait until a window has come to the front.
 const MOST_WAITING: usize = 500;
@@ -61,6 +68,11 @@ pub(super) struct Hands {
     pub(super) locked: bool,
     /// Until when this PC's own user counts as busy here.
     pub(super) own_until_ms: u64,
+    /// When he last moved his mouse here, and when he typed.
+    pub(super) moved_ms: Option<u64>,
+    pub(super) typed_ms: Option<u64>,
+    /// The mouse and the keyboard are lent.
+    pub(super) loan: Option<Loan>,
     /// A look at it all is on its way.
     waking: bool,
 }
@@ -81,6 +93,12 @@ struct Using {
     acted_ms: u64,
     /// Something of it has happened here already.
     acted: bool,
+    /// It has the keyboard, and for that this PC's own user is a guest.
+    acting: bool,
+    /// The mouse has not been there since it was lent.
+    fresh: bool,
+    /// Since when something waits for this PC's own user.
+    blocked_ms: Option<u64>,
     /// What waits until the window can be reached, and how often it was not.
     waiting: VecDeque<InputEvent>,
     tries: u32,
@@ -89,11 +107,12 @@ struct Using {
     /// What is held down.
     buttons: Vec<MouseButton>,
     keys: Vec<(u16, u16, bool)>,
+    /// What had to be let go of for this PC's own user, though it is still held over
+    /// there. It is down again as soon as something else is done.
+    interrupted: Vec<(u16, u16, bool)>,
     /// Where the window was when the first button went down. It may move with
     /// the mouse from then on.
     frame: Option<WindowFrame>,
-    /// The hidden cursor of this PC came out for it.
-    cursor_out: bool,
     shape: CursorShape,
 }
 
@@ -105,6 +124,22 @@ enum Next {
     Skip,
     /// The window has to come to the front first.
     Wait,
+    /// The mouse gets there in a moment.
+    Soon,
+}
+
+impl Hands {
+    /// Whether this window has the mouse or the keyboard.
+    pub(super) fn acts_in(&self, window: WindowId) -> bool {
+        let using = self.using.as_ref();
+        using.is_some_and(|using| using.acting && using.window == window)
+    }
+
+    /// Whether whoever uses a window holds a button there.
+    pub(super) fn holds_button(&self) -> bool {
+        let using = self.using.as_ref();
+        using.is_some_and(|using| !using.buttons.is_empty())
+    }
 }
 
 impl Using {
@@ -118,13 +153,16 @@ impl Using {
             heard_ms: now,
             acted_ms: now,
             acted: false,
+            acting: false,
+            fresh: false,
+            blocked_ms: None,
             waiting: VecDeque::new(),
             tries: 0,
             at: PxPoint::default(),
             buttons: Vec::new(),
             keys: Vec::new(),
+            interrupted: Vec::new(),
             frame: None,
-            cursor_out: false,
             shape: CursorShape::default(),
         }
     }
@@ -136,6 +174,32 @@ impl Using {
     /// Of several moves in a row only the last one matters.
     fn wait_with(&mut self, event: InputEvent) {
         let is_move = |e: &InputEvent| matches!(e, InputEvent::MouseMove { .. });
+        if let InputEvent::Key {
+            scan_code,
+            vk,
+            extended,
+            down: false,
+        } = event
+        {
+            // Then it is up already.
+            let key = (scan_code, vk, extended);
+            let known = self.interrupted.len();
+            self.interrupted.retain(|held| *held != key);
+            if self.interrupted.len() < known {
+                return;
+            }
+        }
+        if !is_move(&event) {
+            let down = true;
+            let keys = self.interrupted.drain(..);
+            let again = keys.map(|(scan_code, vk, extended)| InputEvent::Key {
+                scan_code,
+                vk,
+                extended,
+                down,
+            });
+            self.waiting.extend(again);
+        }
         if is_move(&event) && self.waiting.back().is_some_and(is_move) {
             self.waiting.pop_back();
         }
@@ -163,10 +227,11 @@ impl Using {
         match event {
             InputEvent::MouseMove { x, y } => {
                 self.at = PxPoint { x, y };
-                let place = self.place(windows);
-                place.map_or(Next::Skip, |PxPoint { x, y }| {
-                    Next::Do(vec![InputEvent::MouseMove { x, y }])
-                })
+                match self.place(windows) {
+                    Some(PxPoint { x, y }) => Next::Do(vec![InputEvent::MouseMove { x, y }]),
+                    None if self.fresh => Next::Soon,
+                    None => Next::Skip,
+                }
             }
             InputEvent::MouseButton { button, down, x, y } => {
                 self.at = PxPoint { x, y };
@@ -267,7 +332,7 @@ impl Engine {
         if input == WindowInput::Release {
             return self.let_go_of(number);
         }
-        if self.window_access(number, peer) != WindowAccess::Free {
+        if self.may_use(number, peer) != WindowAccess::Free {
             return;
         }
         if input == WindowInput::Restore
@@ -280,7 +345,7 @@ impl Engine {
         };
         let same = |u: &Using| u.number == number && u.by == by;
         if !self.hands.using.as_ref().is_some_and(same) {
-            self.let_go(true);
+            self.let_go();
             let mut using = Using::new(number, window, by, now);
             using.focused = focused;
             if by == WindowUser::Mine {
@@ -293,8 +358,6 @@ impl Engine {
                 self.tell_window(number, msg);
             }
             self.hands.using = Some(using);
-            self.set_used_there(window, true);
-            self.clipboard_follow();
         }
         if let Some(using) = &mut self.hands.using {
             using.wait_with(event);
@@ -305,7 +368,7 @@ impl Engine {
     /// Whose hands use a window of this PC from afar, if any do: those of a
     /// visitor, or with `None` its own user's.
     pub(super) fn hands_here(&self) -> Option<Option<DeviceId>> {
-        let using = self.hands.using.as_ref()?;
+        let using = self.hands.using.as_ref().filter(|using| using.acting)?;
         Some(using.visit.map(|(peer, _)| peer))
     }
 
@@ -324,8 +387,20 @@ impl Engine {
         !self.hands.locked && !self.windows_shown_there().is_empty()
     }
 
-    /// Whether whoever has window `number` may use it now.
+    /// Whether whoever has window `number` can use it now.
     fn window_access(&self, number: u64, peer: DeviceId) -> WindowAccess {
+        let now = self.clock.now_ms();
+        let using = self.hands.using.as_ref().filter(|u| u.number == number);
+        let waits = using.and_then(|using| using.blocked_ms);
+        let long = waits.is_some_and(|since| now.saturating_sub(since) >= WAITS_MS);
+        match self.may_use(number, peer) {
+            WindowAccess::Free if long => WindowAccess::InUse,
+            access => access,
+        }
+    }
+
+    /// The same, however busy this PC's own user is: for him things only wait.
+    fn may_use(&self, number: u64, peer: DeviceId) -> WindowAccess {
         let perms = self.settings.per_device.get(&peer.to_hex());
         let allowed = perms.is_none_or(|perms| perms.allow_control);
         if !self.settings.allow_control || !allowed || self.settings.sharing_paused {
@@ -336,12 +411,10 @@ impl Engine {
         }
         let now = self.clock.now_ms();
         let recent = |at: u64| now.saturating_sub(at) < HANDOFF_IDLE_MS;
-        let away = matches!(self.control_phase(), ControlPhase::Remote { .. });
-        let own = !away && now < self.hands.own_until_ms;
         let visitor = self.control.as_ref().and_then(|c| c.last_visit_ms());
         let other = self.hands.using.as_ref();
         let other = other.is_some_and(|u| u.number != number && u.acted && recent(u.acted_ms));
-        if own || visitor.is_some_and(recent) || other {
+        if visitor.is_some_and(recent) || other {
             WindowAccess::InUse
         } else {
             WindowAccess::Free
@@ -349,22 +422,57 @@ impl Engine {
     }
 
     /// Does what waits, as far as the window can be reached.
-    fn act_in_window(&mut self) {
+    pub(super) fn act_in_window(&mut self) {
         let Some(windows) = self.catalog() else {
             return;
         };
-        while let Some(using) = &mut self.hands.using {
+        let now = self.clock.now_ms();
+        while let Some(using) = &self.hands.using {
             let Some(event) = using.waiting.front().copied() else {
                 break;
             };
+            let window = using.window;
+            if self.own_comes_first(&event, !using.buttons.is_empty()) {
+                if let Some(using) = &mut self.hands.using {
+                    match event {
+                        // Something comes after it, and happens there.
+                        InputEvent::MouseMove { x, y } if using.waiting.len() > 1 => {
+                            using.at = PxPoint { x, y };
+                            using.waiting.pop_front();
+                            continue;
+                        }
+                        InputEvent::MouseMove { .. } => {}
+                        _ => {
+                            using.blocked_ms.get_or_insert(now);
+                        }
+                    }
+                }
+                self.wake(TRY_AGAIN);
+                break;
+            }
+            let new = !self.is_mouse_lent();
+            let ready = self.lend_mouse(window);
+            self.start_acting(new);
+            if !ready {
+                return self.wake(TRY_AGAIN);
+            }
+            let Some(using) = &mut self.hands.using else {
+                break;
+            };
+            using.blocked_ms = None;
             match using.next(event, &*windows) {
                 Next::Do(events) => {
                     using.waiting.pop_front();
-                    using.tries = 0;
+                    (using.tries, using.fresh) = (0, false);
                     self.do_in_window(events);
                 }
-                Next::Skip => {
+                Next::Soon if using.tries < TRIES_FOR_MOUSE => {
+                    using.tries += 1;
+                    return self.wake(TRY_AGAIN);
+                }
+                Next::Skip | Next::Soon => {
                     using.waiting.pop_front();
+                    (using.tries, using.fresh) = (0, false);
                 }
                 Next::Wait if using.tries < TRIES => {
                     using.tries += 1;
@@ -373,8 +481,6 @@ impl Engine {
                         // Keys get there wherever the window is.
                         let click = spot.filter(|_| !matches!(event, InputEvent::Key { .. }));
                         windows.bring_to_front(using.window, click);
-                        // What hides the cursor may be what lies there.
-                        self.cursor_out(spot);
                     }
                     return self.wake(TRY_AGAIN);
                 }
@@ -387,25 +493,24 @@ impl Engine {
                 }
             }
         }
-        let now = self.clock.now_ms();
+        // In the gaps between what our own user does.
+        if self.is_mouse_lent() && self.is_own_mouse_busy() && !self.hands.holds_button() {
+            self.mouse_home();
+        }
         let busy = |u: &Using| now.saturating_sub(u.acted_ms) < BUSY_MS;
         if self.hands.using.as_ref().is_some_and(busy) {
             self.wake(LOOK_AGAIN);
         }
     }
 
-    /// If the cursor of this PC is hidden, it comes out here.
-    fn cursor_out(&mut self, spot: Option<PxPoint>) {
-        let hidden = self.is_cursor_hidden();
-        if let (Some(using), Some(input), Some(spot)) =
-            (&mut self.hands.using, &mut self.input, spot)
-            && hidden
-            && !using.cursor_out
-        {
-            using.cursor_out = true;
-            if let Err(error) = input.cursor.show_at(spot) {
-                tracing::warn!(%error, "the cursor could not be shown");
-            }
+    /// The window gets the mouse, which is `new` there, and the keyboard.
+    fn start_acting(&mut self, new: bool) {
+        let Some(using) = &mut self.hands.using else {
+            return;
+        };
+        using.fresh |= new;
+        if !std::mem::replace(&mut using.acting, true) {
+            self.clipboard_follow();
         }
     }
 
@@ -420,13 +525,6 @@ impl Engine {
         if events.iter().any(presses) {
             self.clipboard_actor(true);
         }
-        let spot = events.iter().find_map(|event| match *event {
-            InputEvent::MouseMove { x, y } | InputEvent::MouseButton { x, y, .. } => {
-                Some(PxPoint { x, y })
-            }
-            _ => None,
-        });
-        self.cursor_out(spot);
         let (Some(using), Some(input)) = (&mut self.hands.using, &mut self.input) else {
             return;
         };
@@ -441,12 +539,12 @@ impl Engine {
         }
         if blocked {
             // The lock screen, or Windows asks for an administrator.
-            self.let_go(false);
+            self.let_go();
         }
     }
 
     /// The cursor of this PC is on another one, and nobody visits this one.
-    fn is_cursor_hidden(&self) -> bool {
+    pub(super) fn is_cursor_hidden(&self) -> bool {
         let visited = self
             .control
             .as_ref()
@@ -464,7 +562,7 @@ impl Engine {
             .as_ref()
             .is_some_and(|u| u.number == number)
         {
-            self.let_go(true);
+            self.let_go();
         }
     }
 
@@ -494,30 +592,33 @@ impl Engine {
         self.tell_window(number, WindowMessage::Pulled);
     }
 
-    /// Nobody uses a window from afar any more. Nothing stays down (I3), and
-    /// the cursor goes back to where it was, unless its user has it `back`
-    /// already.
-    pub(super) fn let_go(&mut self, back: bool) {
-        let Some(using) = self.hands.using.take() else {
-            return;
-        };
-        if using.visit.is_some() {
+    /// Nobody uses a window from afar any more, and the mouse and the keyboard are
+    /// this PC's own user's again.
+    pub(super) fn let_go(&mut self) {
+        self.stop_acting();
+        if let Some(using) = self.hands.using.take()
+            && using.visit.is_some()
+        {
             self.tell_window(using.number, WindowMessage::Visit { number: None });
+            self.clipboard_follow();
         }
-        self.give_back(&using, back);
-        self.set_used_there(using.window, false);
-        // Its own user finds his own clipboard again.
-        self.clipboard_follow();
+        self.mouse_home();
     }
 
-    fn give_back(&mut self, using: &Using, back: bool) {
-        let hidden = self.is_cursor_hidden();
-        let local = matches!(self.control_phase(), ControlPhase::Local);
-        let Some(input) = &mut self.input else {
+    /// Whoever uses a window has let go of everything there: nothing stays down (I3),
+    /// and the keyboard goes back. What he does next gets it all again.
+    pub(super) fn stop_acting(&mut self) {
+        let Some(using) = self.hands.using.as_mut().filter(|using| using.acting) else {
             return;
         };
-        if using.holds() {
-            if using.keys.iter().any(|(_, vk, _)| ALT.contains(vk)) {
+        (using.acting, using.frame) = (false, None);
+        using.buttons.clear();
+        let keys = std::mem::take(&mut using.keys);
+        let changers = keys.iter().filter(|(_, vk, _)| CHANGERS.contains(vk));
+        using.interrupted.extend(changers);
+        let window = using.window;
+        if let Some(input) = &mut self.input {
+            if keys.iter().any(|(_, vk, _)| ALT.contains(vk)) {
                 // Alt on its own would open the menu of the window.
                 for down in [true, false] {
                     let _ = input.injector.inject(&InputEvent::Key {
@@ -528,19 +629,17 @@ impl Engine {
                     });
                 }
             }
-            input.injector.release_all();
-        }
-        if using.cursor_out && hidden {
-            if let Err(error) = input.cursor.hide().and_then(|()| input.cursor.park()) {
-                tracing::warn!(%error, "the cursor could not be hidden");
+            let held = input.injector.held();
+            if !held.keys.is_empty() || !held.buttons.is_empty() {
+                input.injector.release_all();
             }
-        } else if back && local && using.acted {
-            let PxPoint { x, y } = self.cursor_pos;
-            let _ = input.injector.inject(&InputEvent::MouseMove { x, y });
         }
+        self.set_used_there(window, Used::No);
+        // Its own user finds his own clipboard again.
+        self.clipboard_follow();
     }
 
-    /// This PC's own user did something here: he comes first, at once.
+    /// This PC's own user did something here.
     pub(super) fn own_input_here(&mut self, typing: bool) {
         if matches!(self.control_phase(), ControlPhase::Remote { .. }) {
             return;
@@ -552,18 +651,19 @@ impl Engine {
         };
         let until = self.clock.now_ms() + pause;
         self.hands.own_until_ms = self.hands.own_until_ms.max(until);
-        self.let_go(false);
     }
 
     /// This PC's own user has sent a window away. He goes on over there, and the
     /// keys he pressed for that were no typing.
     pub(super) fn hands_over(&mut self) {
         self.hands.own_until_ms = self.clock.now_ms() + MOUSE_IDLE_MS;
+        (self.hands.moved_ms, self.hands.typed_ms) = (None, None);
     }
 
     /// Looks at it all again after `pause`.
-    fn wake(&mut self, pause: Duration) {
-        if self.hands.using.is_none() || std::mem::replace(&mut self.hands.waking, true) {
+    pub(super) fn wake(&mut self, pause: Duration) {
+        let nobody = self.hands.using.is_none() && self.hands.loan.is_none();
+        if nobody || std::mem::replace(&mut self.hands.waking, true) {
             return;
         }
         let net = self.net_tx.clone();
@@ -578,6 +678,7 @@ impl Engine {
     pub(super) fn look_at_hands(&mut self) {
         self.hands.waking = false;
         self.look_at_cursor();
+        self.redo_kept();
         self.act_in_window();
     }
 
@@ -601,20 +702,22 @@ impl Engine {
         let now = self.clock.now_ms();
         if let Some(using) = &self.hands.using {
             let silent = using.holds() && now.saturating_sub(using.heard_ms) > LEASE_MS;
-            let rests = now.saturating_sub(using.acted_ms) >= HANDOFF_IDLE_MS;
+            let rests =
+                using.waiting.is_empty() && now.saturating_sub(using.acted_ms) >= HANDOFF_IDLE_MS;
             let idle = rests && !using.focused && !using.holds();
             if silent {
                 tracing::warn!("the PC that uses a window is silent; nothing stays down");
             }
             let number = using.number;
             let peer = self.shown_window(number).map(|(peer, _)| peer);
-            let access = peer.map(|peer| self.window_access(number, peer));
+            let access = peer.map(|peer| self.may_use(number, peer));
             // Switched off meanwhile, or a visitor has the mouse now.
             let lost = access != Some(WindowAccess::Free);
             if silent || idle || lost {
-                self.let_go(access != Some(WindowAccess::InUse));
+                self.let_go();
             }
         }
+        self.redo_kept();
         self.look_at_cursor();
         self.hands.covered = self.hands.covered.filter(|(_, until)| now < *until);
         let windows = self.catalog();

@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use tokio::sync::mpsc;
 use yoink_layout::Side;
-use yoink_platform::{AwayEvent, Return, WindowId};
+use yoink_platform::{AwayEvent, Return, Used, WindowId};
 use yoink_proto::DeviceId;
 
 use super::Engine;
@@ -78,12 +78,13 @@ impl Engine {
         self.absences.gone.iter().any(|(gone, ..)| *gone == window)
     }
 
-    /// The mouse gets to a window that is away, for as long as it is used there.
-    pub(super) fn set_used_there(&mut self, window: WindowId, used: bool) {
+    /// The keyboard and the mouse get to a window that is away as far as whoever uses
+    /// it there needs them.
+    pub(super) fn set_used_there(&mut self, window: WindowId, how: Used) {
         let gone = self.is_away(window);
         let away = self.input.as_mut().and_then(|input| input.away.as_mut());
         if let Some(away) = away.filter(|_| gone) {
-            away.set_used(window, used);
+            away.set_used(window, how);
         }
     }
 
@@ -97,7 +98,7 @@ impl Engine {
             AwayEvent::Wanted(window) => self.take_back(window),
             AwayEvent::InFront(window) if somebody => self.take_back(window),
             // Its program did that by itself. Nobody can see what he types there.
-            AwayEvent::InFront(window) => self.set_used_there(window, false),
+            AwayEvent::InFront(window) => self.set_used_there(window, Used::No),
             AwayEvent::Left(window) => self.on_window_left(window),
             AwayEvent::InHand(window) => self.on_home_in_hand(window),
             AwayEvent::Moved(window) => self.moved_by_its_bar(window),

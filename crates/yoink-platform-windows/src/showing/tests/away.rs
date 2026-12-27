@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetLayeredWindowAttributes, SystemParametersInfoW, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
 };
 use yoink_layout::Side;
-use yoink_platform::{AwayEvent, AwayWindows as _, Return};
+use yoink_platform::{AwayEvent, AwayWindows as _, Return, Used};
 
 use super::*;
 use crate::showing::family::all_windows;
@@ -203,10 +203,10 @@ fn a_window_leaves_and_comes_back() {
             wait_shades(&mut *view, &mut picture, [(200, 150)], [shade]);
         }
 
-        away.set_used(id(&window), true);
+        away.set_used(id(&window), Used::All);
         soon("usable", || windows.mouse_reaches(id(&window), at));
         assert!(alike(&screen(AT), &before), "it can be seen");
-        away.set_used(id(&window), false);
+        away.set_used(id(&window), Used::No);
         soon("no longer", || !windows.mouse_reaches(id(&window), at));
 
         let start = Instant::now();
@@ -241,9 +241,9 @@ fn the_mouse_goes_through_modern_windows() {
     wait_arrived(1);
     for _ in 0..3 {
         soon("not for the mouse", || !reached());
-        away.set_used(id(&window), true);
+        away.set_used(id(&window), Used::All);
         soon("usable", reached);
-        away.set_used(id(&window), false);
+        away.set_used(id(&window), Used::No);
     }
     away.come_back(id(&window), Return::OnTop);
     soon("back", || widgets().is_empty());
@@ -289,8 +289,8 @@ fn what_it_opens_is_never_seen() {
         (looks, seen)
     });
     let (mut view, mut picture) = (view(window.hwnd()).unwrap(), blank());
-    for used in [false, true, false] {
-        println!("used: {used}, {:?}", begun.elapsed());
+    for used in [Used::No, Used::All, Used::Keys] {
+        println!("used: {used:?}, {:?}", begun.elapsed());
         away.set_used(id(&window), used);
         for _ in 0..3 {
             window.open_menu(400, 300);
@@ -344,7 +344,7 @@ fn the_keyboard_goes_to_the_next_window() {
     assert!(events.try_recv().is_err());
 
     // While it is used it has the keyboard, and then no longer.
-    away.set_used(id(&window), true);
+    away.set_used(id(&window), Used::All);
     windows.bring_to_front(id(&window), None);
     soon("used", || windows.keys_reach(id(&window)));
     // Also when it is back and leaves once more meanwhile.
@@ -353,7 +353,7 @@ fn the_keyboard_goes_to_the_next_window() {
     soon("away again", || {
         is_unseen(window.hwnd()) && windows.keys_reach(id(&window))
     });
-    away.set_used(id(&window), false);
+    away.set_used(id(&window), Used::No);
     soon("as before", || windows.keys_reach(id(&next)));
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
@@ -528,7 +528,8 @@ fn a_change_of_mind_does_no_harm() {
     for round in 0..60u64 {
         away.leave(id(&window), "DELTAX", Side::Right);
         std::thread::sleep(Duration::from_millis(round * 37 % 330));
-        away.set_used(id(&window), round % 3 == 0);
+        let used = [Used::All, Used::Keys, Used::No][round as usize / 2 % 3];
+        away.set_used(id(&window), used);
         let how = [Return::InFront, Return::OnTop, Return::Behind][round as usize % 3];
         away.come_back(id(&window), how);
         std::thread::sleep(Duration::from_millis(round * 53 % 310));

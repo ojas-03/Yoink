@@ -1,7 +1,7 @@
 //! Windows that leave the screen of their PC while another one shows them.
 
 use yoink_layout::Side;
-use yoink_platform::{CaptureEvent, Return, ShownInput, WindowId};
+use yoink_platform::{CaptureEvent, InputEvent, Return, ShownInput, WindowId};
 use yoink_testkit::windows::Gone;
 
 use super::files::pass_time;
@@ -162,19 +162,28 @@ fn it_waits_for_a_broken_connection() {
 #[test]
 fn the_mouse_gets_to_it_only_while_it_is_used() {
     let (a, b, window, id) = in_use(false);
-    let used = || wait_left(&a, window).used;
-    assert!(!used());
+    // The keyboard, and the mouse.
+    let used = || {
+        let gone = wait_left(&a, window);
+        (gone.used, gone.mouse)
+    };
+    let wait = |wanted| wait_for(|| (used() == wanted).then_some(()));
+    assert_eq!(used(), (false, false));
     let click = [button(true, 10, 10), button(false, 10, 10)];
     act(&b, id, click);
     wait_done(&a, &click);
-    assert!(used());
+    assert_eq!(used(), (true, true));
     b.input().stage.input(id, ShownInput::Release);
-    wait_for(|| (!used()).then_some(()));
+    wait((false, false));
     act(&b, id, click);
-    wait_for(|| used().then_some(()));
-    // This PC's own user comes back: what lies behind it is his.
-    own_move(&a);
-    wait_for(|| (!used()).then_some(()));
+    wait((true, true));
+    // This PC's own user moves his mouse: what lies behind it is his. The other one
+    // can go on writing until he clicks there.
+    let capture = &a.input().capture;
+    capture.own(InputEvent::MouseDelta { dx: 5, dy: 0 });
+    wait((true, false));
+    capture.own(button(true, 900, 500));
+    wait((false, false));
 }
 
 /// Whoever clicks its name in the taskbar wants to have it.

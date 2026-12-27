@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, PostThreadMessageW, QS_ALLINPUT, WM_NULL,
 };
 use yoink_layout::Side;
-use yoink_platform::{AwayEvent, AwayWindows, Return, WindowId};
+use yoink_platform::{AwayEvent, AwayWindows, Return, Used, WindowId};
 
 use super::hold;
 use super::veil::Veil;
@@ -173,8 +173,8 @@ impl AwayWindows for WinAwayWindows {
         self.line.tell(Order::Reachable(id.0 as isize, reachable));
     }
 
-    fn set_used(&mut self, id: WindowId, used: bool) {
-        self.veil.set_used(HWND(id.0 as _), used);
+    fn set_used(&mut self, id: WindowId, how: Used) {
+        self.veil.set_used(HWND(id.0 as _), how);
     }
 
     fn come_back(&mut self, id: WindowId, how: Return) {
