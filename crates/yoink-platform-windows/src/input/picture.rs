@@ -7,9 +7,9 @@
 //! When the engine hangs, this thread sees to it (I1).
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -77,15 +77,17 @@ fn unpack(at: u64) -> Option<PxPoint> {
     (at != NOWHERE).then_some(PxPoint { x, y })
 }
 
-/// While the cursor is lent: where its own user has it.
-static LENT: AtomicBool = AtomicBool::new(false);
-static OWN: AtomicU64 = AtomicU64::new(NOWHERE);
+/// The picture, if there is one.
+static PICTURE: Mutex<Weak<Shared>> = Mutex::new(Weak::new());
 
 /// Where this PC's own user has his cursor, though Windows may have it somewhere else, at
 /// work for somebody from afar. `None` when he has it on another PC.
 pub fn own_cursor() -> Option<POINT> {
-    if LENT.load(Ordering::SeqCst) {
-        return unpack(OWN.load(Ordering::SeqCst)).map(|PxPoint { x, y }| POINT { x, y });
+    let picture = PICTURE.lock().unwrap_or_else(PoisonError::into_inner);
+    let picture = picture.upgrade().filter(|shared| is_lent(shared));
+    if let Some(shared) = picture {
+        let at = unpack(shared.at.load(Ordering::SeqCst));
+        return at.map(|PxPoint { x, y }| POINT { x, y });
     }
     let mut at = POINT::default();
     // SAFETY: a live variable.
@@ -109,6 +111,7 @@ impl StandIn {
             lent: AtomicBool::new(false),
             hidden: AtomicBool::new(false),
         });
+        *PICTURE.lock().unwrap_or_else(PoisonError::into_inner) = Arc::downgrade(&shared);
         let theirs = Arc::clone(&shared);
         let (tx, rx) = mpsc::channel();
         let handle = thread::Builder::new()
@@ -133,8 +136,6 @@ impl StandIn {
     /// of sight already.
     pub fn lend(&self, at: Option<PxPoint>) -> bool {
         if !self.shared.lent.swap(true, Ordering::SeqCst) {
-            OWN.store(pack(at), Ordering::SeqCst);
-            LENT.store(true, Ordering::SeqCst);
             self.shared.at.store(pack(at), Ordering::SeqCst);
             self.post(WM_LEND);
         }
@@ -142,7 +143,6 @@ impl StandIn {
     }
 
     pub fn move_to(&self, at: PxPoint) {
-        OWN.store(pack(Some(at)), Ordering::SeqCst);
         self.shared.at.store(pack(Some(at)), Ordering::SeqCst);
         self.post(WM_MOVED);
     }
@@ -153,7 +153,6 @@ impl StandIn {
         if !self.shared.lent.swap(false, Ordering::SeqCst) {
             return;
         }
-        LENT.store(false, Ordering::SeqCst);
         let (hwnd, wait) = (HWND(self.hwnd as _), WPARAM(under_shim.into()));
         // SAFETY: a message without pointers, to a window that may be gone. A thread that
         // hangs is not waited for.
