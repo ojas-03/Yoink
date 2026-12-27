@@ -449,7 +449,7 @@ impl Engine {
     /// Ends all of them, and waits a moment until the other PCs know. Once
     /// Yoink is gone, they could only wait for it to come back.
     pub(super) async fn end_windows(&mut self) {
-        self.let_go(true);
+        self.let_go();
         let mut tasks = Vec::new();
         for window in std::mem::take(&mut self.windows.all) {
             let why = window.why();

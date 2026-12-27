@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
     ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_NULL, WPF_RESTORETOMAXIMIZED,
 };
-use yoink_platform::{AwayEvent, MouseButton, Return, WindowId};
+use yoink_platform::{AwayEvent, MouseButton, Return, Used, WindowId};
 
 use super::catalog::can_go_on;
 use super::family::{all_windows, belongs, family, may_belong, owner};
@@ -73,8 +73,7 @@ type Told = Box<dyn FnOnce(bool) + Send>;
 enum Order {
     Hide(isize, Told),
     /// With the window that had the keyboard before.
-    Used(isize, isize),
-    Unused(isize),
+    Used(isize, Used, isize),
     /// It goes to where it belongs, still out of sight.
     GoHome(isize, Told),
     GiveBack(isize, Return, Told),
@@ -141,17 +140,14 @@ impl Veil {
         self.tell(Order::Hide(hwnd.0 as isize, told));
     }
 
-    /// The mouse and the keyboard get to a window from now on, or no longer.
-    pub fn set_used(&self, hwnd: HWND, used: bool) {
+    /// From now on the mouse and the keyboard get to a window as far as whoever uses
+    /// it needs them.
+    pub fn set_used(&self, hwnd: HWND, how: Used) {
         // SAFETY: a plain query.
         let front = unsafe { GetForegroundWindow() };
         // At once: a click may be on its way.
-        unseen::set_opacity(hwnd, if used { USABLE } else { GONE });
-        self.tell(if used {
-            Order::Used(hwnd.0 as isize, front.0 as isize)
-        } else {
-            Order::Unused(hwnd.0 as isize)
-        });
+        unseen::set_opacity(hwnd, opacity(how));
+        self.tell(Order::Used(hwnd.0 as isize, how, front.0 as isize));
     }
 
     /// Moves a window to where it was before it left, and says when that is done.
@@ -226,8 +222,8 @@ struct Member {
 /// A window that is on another PC.
 struct Away {
     hwnd: HWND,
-    /// It is being used over there.
-    used: bool,
+    /// What is needed of it over there.
+    used: Used,
     /// Who had the keyboard before that.
     before: Option<HWND>,
     /// Menus, lists and dialogs that it has opened.
@@ -254,9 +250,14 @@ struct Away {
     _hooks: [Hook; 2],
 }
 
+/// The mouse goes through a window with none at all.
+fn opacity(how: Used) -> u8 {
+    if how == Used::All { USABLE } else { GONE }
+}
+
 impl Away {
     fn opacity(&self) -> u8 {
-        if self.used { USABLE } else { GONE }
+        opacity(self.used)
     }
 
     /// Takes what it has opened out of sight too, or may have.
@@ -281,7 +282,7 @@ impl Away {
     /// Whether it has come to the front, though it is not used from afar.
     fn has_come(&mut self) -> bool {
         let settled = |came: &mut Instant| came.elapsed() >= SETTLED;
-        self.came.take_if(settled).is_some() && !self.used && self.has_focus()
+        self.came.take_if(settled).is_some() && self.used == Used::No && self.has_focus()
     }
 
     /// Nobody can see what is typed there, so the keyboard goes back to where it
@@ -486,7 +487,7 @@ struct Keeper {
     /// Those that are let go of have to lie on the screen with all of them.
     arrived: Vec<Arrived>,
     /// It is used already, and only leaves now.
-    early: Option<isize>,
+    early: Option<(isize, Used)>,
     /// While any window is away: which one comes to the front.
     front: Option<Hook>,
     let_go: Arc<AtomicIsize>,
@@ -576,21 +577,18 @@ impl Keeper {
     fn follow(&mut self, order: Order) {
         match order {
             Order::Hide(hwnd, told) => told(self.hide(HWND(hwnd as _))),
-            Order::Used(hwnd, before) => {
-                self.early = Some(hwnd);
+            Order::Used(hwnd, how, before) => {
+                self.early = (how != Used::No).then_some((hwnd, how));
                 if let Some(away) = self.find(hwnd) {
-                    away.used = true;
-                    let before = Some(HWND(before as _)).filter(|b| owner(*b) != away.hwnd);
-                    away.before = before.or(away.before);
+                    let is_new = std::mem::replace(&mut away.used, how) == Used::No;
+                    if is_new {
+                        let before = Some(HWND(before as _)).filter(|b| owner(*b) != away.hwnd);
+                        away.before = before.or(away.before);
+                    }
                     away.look_after();
-                }
-            }
-            Order::Unused(hwnd) => {
-                self.early = None;
-                if let Some(away) = self.find(hwnd) {
-                    away.used = false;
-                    away.look_after();
-                    away.pass_focus_on();
+                    if how == Used::No {
+                        away.pass_focus_on();
+                    }
                 }
             }
             Order::GoHome(hwnd, told) => {
@@ -635,8 +633,9 @@ impl Keeper {
         let known = unsafe { GetWindowRect(hwnd, &mut whole) }.is_ok();
         let size = (whole.right - whole.left, whole.bottom - whole.top);
         let pulled = (known && hold::is_in_loop(hwnd)).then_some(size);
-        let used = self.early == Some(hwnd.0 as isize);
-        if self.guard.is_none() || !hide(hwnd, if used { USABLE } else { GONE }, true) {
+        let early = self.early.filter(|(early, _)| *early == hwnd.0 as isize);
+        let used = early.map_or(Used::No, |(_, how)| how);
+        if self.guard.is_none() || !hide(hwnd, opacity(used), true) {
             return false;
         }
         let mut process = 0;
@@ -669,7 +668,7 @@ impl Keeper {
             ],
         };
         away.look_after();
-        if !used {
+        if used == Used::No {
             away.pass_focus_on();
         }
         self.away.push(away);
@@ -686,8 +685,8 @@ impl Keeper {
             return;
         }
         if event == EVENT_SYSTEM_MOVESIZESTART {
-            let used = self.away.iter().any(|a| a.hwnd == hwnd && a.used);
-            if used && !hold::sizes() {
+            let used = |a: &Away| a.hwnd == hwnd && a.used == Used::All;
+            if self.away.iter().any(used) && !hold::sizes() {
                 let id = WindowId(hwnd.0 as u64);
                 let _ = self.events.try_send(AwayEvent::Moved(id));
             }

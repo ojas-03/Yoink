@@ -683,6 +683,28 @@ async fn control_writer(
     conn.close(ERR_NORMAL, b"bye");
 }
 
+/// One more event for the batch. Movements that were kept add up, but no further than
+/// to what was done at that place.
+fn add_to_batch(batch: &mut Vec<CaptureEvent>, event: CaptureEvent) {
+    use InputEvent::{MouseDelta, MouseMove};
+    if let CaptureEvent::Kept(MouseDelta { dx, dy }) = event {
+        let is_motion = |event: &&mut CaptureEvent| {
+            matches!(
+                event,
+                CaptureEvent::Input(MouseMove { .. } | MouseDelta { .. })
+                    | CaptureEvent::Kept(MouseDelta { .. })
+            )
+        };
+        for before in batch.iter_mut().rev().take_while(is_motion) {
+            if let CaptureEvent::Kept(MouseDelta { dx: x, dy: y }) = before {
+                (*x, *y) = (x.saturating_add(dx), y.saturating_add(dy));
+                return;
+            }
+        }
+    }
+    batch.push(event);
+}
+
 /// Pumps the input thread's [`CaptureEvent`]s into
 /// [`NetEvent::LocalInput`] (phase-3 §1.4), the way [`watch_displays`]
 /// pumps display enumerations. Keys, buttons and control events are
@@ -698,7 +720,7 @@ pub(super) async fn forward_capture(
     while let Ok(first) = events.recv().await {
         let mut batch = vec![first];
         while let Ok(event) = events.try_recv() {
-            batch.push(event);
+            add_to_batch(&mut batch, event);
         }
         // The batch's newest MouseMove and the summed deltas at the last
         // delta's position; other events pass through untouched.

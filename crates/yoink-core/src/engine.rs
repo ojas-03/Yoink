@@ -18,6 +18,7 @@ mod edges;
 mod files;
 mod hands;
 mod input;
+mod loan;
 mod mesh;
 mod net;
 mod rooms;
@@ -4718,6 +4719,7 @@ mod tests {
     mod drag;
     mod files;
     mod pull;
+    mod two_hands;
     mod windows;
 
     /// How many shares went `direction` on `device`.

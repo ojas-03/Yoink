@@ -168,6 +168,10 @@ pub enum CaptureMode {
 pub enum CaptureEvent {
     /// A captured input event.
     Input(InputEvent),
+    /// The same, but no program has got it, as the mouse is lent
+    /// ([`InputCapture::lend`]). A movement comes as a
+    /// [`InputEvent::MouseDelta`], and where a button was pressed says nothing.
+    Kept(InputEvent),
     /// The panic hotkey matched (I2). The hook already restored local
     /// input; this tells the engine to tear the session down.
     PanicHotkey,
@@ -572,6 +576,16 @@ pub trait InputCapture: Send + Sync {
     /// While `on`, Escape is reported but reaches no program: it ends what
     /// the cursor carries here.
     fn keep_escape(&self, _on: bool) {}
+
+    /// Somebody else gets the mouse and the keyboard of this PC (ADR 0024). What
+    /// its own user does meanwhile reaches no program: it comes as
+    /// [`CaptureEvent::Kept`], and whoever lends them does it again.
+    fn lend(&self);
+
+    /// Ends that, if no more was kept than these events, which have been `done`
+    /// again. Movements do not count. `false`: something is still on its way, and
+    /// has to be done again before anything reaches a program by itself.
+    fn end_lending(&self, done: u64) -> bool;
 }
 
 /// The cloneable engine-liveness handle [`InputCapture::start`] returns
@@ -607,6 +621,10 @@ pub trait InputInjector: Send {
     /// hand.
     fn press_for_hand(&mut self, button: MouseButton) -> Result<(), InputError>;
 
+    /// Does again what this PC's own user has done while the mouse was lent. It
+    /// does not count as held here: his hand sees to the release.
+    fn redo(&mut self, event: &InputEvent) -> Result<(), InputError>;
+
     /// Another part of Yoink has pressed this button. It is held like any
     /// other from now on, for [`InputInjector::release_all`] too.
     fn adopt(&mut self, button: MouseButton);
@@ -627,6 +645,19 @@ pub trait CursorPresenter: Send {
     /// Parks the cursor out of the way while it stays hidden (the
     /// auxiliary of §1.6).
     fn park(&mut self) -> Result<(), InputError>;
+
+    /// The cursor is about to work in a window that somebody uses from afar (ADR
+    /// 0024). It is not seen there. A picture of it stays at `at`, where its own
+    /// user has it; `None` if he has it on another PC. Returns whether it is out of
+    /// sight already; otherwise it is in a moment, and this can be asked again.
+    fn lend(&mut self, at: Option<PxPoint>) -> Result<bool, InputError>;
+
+    /// Its own user has moved it: the picture goes there.
+    fn move_picture(&mut self, at: PxPoint);
+
+    /// The cursor is at `at` again, and no picture any more; with `None` it is
+    /// hidden and parked, as its user has it on another PC.
+    fn take_back(&mut self, at: Option<PxPoint>) -> Result<(), InputError>;
 }
 
 /// A session-change or power notification (phase-3 §1.14): every one

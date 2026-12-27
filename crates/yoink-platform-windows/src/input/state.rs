@@ -45,6 +45,16 @@ pub const PROBE_MAGIC: usize = 0x594E_4B32; // "YNK2"
 /// the mouse hook lives would silently kill the panic hotkey (I2).
 pub const PROBE_KEY_MAGIC: usize = 0x594E_4B33; // "YNK3"
 
+/// What Windows writes into the upper three bytes of `dwExtraInfo` when it turns a
+/// finger or a pen into a mouse.
+const TOUCH: usize = 0xFF51_5700;
+
+/// Whether a mouse event comes from a finger or a pen. Those tell a place, and not how
+/// far a hand has moved.
+pub const fn is_touch(extra_info: usize) -> bool {
+    extra_info & 0xFFFF_FF00 == TOUCH
+}
+
 /// Fail-open bound (I1): swallowing stops when the heartbeat is this
 /// stale.
 pub const WATCHDOG_MS: u64 = 2_000;
@@ -181,7 +191,13 @@ pub struct SharedState {
     escape: AtomicBool,
     /// It went down while it was.
     escape_down: AtomicBool,
+    /// While the mouse is lent (ADR 0024): [`LENT`], and how many events were kept
+    /// from all programs since then. Otherwise 0.
+    lent: AtomicU64,
 }
+
+/// See [`SharedState::lent`].
+const LENT: u64 = 1 << 63;
 
 impl SharedState {
     /// A state block with all hotkeys at their defaults.
@@ -206,7 +222,51 @@ impl SharedState {
             hook_moves: AtomicU32::new(0),
             escape: AtomicBool::new(false),
             escape_down: AtomicBool::new(false),
+            lent: AtomicU64::new(0),
         }
+    }
+
+    /// See `InputCapture::lend`.
+    pub fn lend(&self) {
+        let (none, seq) = (0, Ordering::SeqCst);
+        let _ = self.lent.compare_exchange(none, LENT, seq, seq);
+    }
+
+    /// See `InputCapture::end_lending`. The hook decides alone whether an event is
+    /// kept, so the count and the end of it are one step: nothing overtakes
+    /// anything.
+    pub fn end_lending(&self, done: u64) -> bool {
+        let seq = Ordering::SeqCst;
+        let ended = self.lent.compare_exchange(LENT | done, 0, seq, seq);
+        matches!(ended, Ok(_) | Err(0))
+    }
+
+    /// Whether the mouse is lent.
+    pub fn is_lent(&self) -> bool {
+        self.lent.load(Ordering::SeqCst) != 0
+    }
+
+    /// Whether this event of this PC's own user is kept from all programs, as the
+    /// mouse is lent. It `counts` unless it may get lost, like a movement. Nothing is
+    /// kept while the engine hangs (I1).
+    pub fn keeps(&self, counts: bool, now_ms: u64) -> bool {
+        if !self.is_lent() {
+            return false;
+        }
+        if !swallow_permitted(self.heartbeat_ms(), now_ms, WATCHDOG_MS) {
+            self.fail_open();
+            return false;
+        }
+        let seq = Ordering::SeqCst;
+        let mut lent = self.lent.load(seq);
+        while lent != 0 {
+            let more = lent + u64::from(counts);
+            match self.lent.compare_exchange_weak(lent, more, seq, seq) {
+                Ok(_) => return true,
+                Err(now) => lent = now,
+            }
+        }
+        false
     }
 
     /// Whether Escape reaches no program from now on.
@@ -303,6 +363,7 @@ impl SharedState {
     /// trip.
     pub fn clear_swallow(&self) {
         self.swallow.store(false, Ordering::SeqCst);
+        self.lent.store(0, Ordering::SeqCst);
     }
 
     /// Fail open (I1/I4): stop swallowing and flag the watchdog so the
@@ -311,6 +372,7 @@ impl SharedState {
     /// queued — a session must never silently lose a key or button.
     pub fn fail_open(&self) {
         self.swallow.store(false, Ordering::SeqCst);
+        self.lent.store(0, Ordering::SeqCst);
         self.watchdog_tripped.store(true, Ordering::SeqCst);
     }
 
@@ -422,6 +484,7 @@ impl SharedState {
     /// with a fresh beat before hooks come up.
     pub fn reset(&self) {
         self.swallow.store(false, Ordering::SeqCst);
+        self.lent.store(0, Ordering::SeqCst);
         self.watchdog_tripped.store(false, Ordering::SeqCst);
         self.probe_mouse_seen.store(false, Ordering::SeqCst);
         self.probe_key_seen.store(false, Ordering::SeqCst);
@@ -503,6 +566,47 @@ mod tests {
         // they get their own handling.
         assert!(!is_self_injection(false, PROBE_MAGIC));
         assert!(!is_self_injection(false, PROBE_KEY_MAGIC));
+    }
+
+    /// Nothing overtakes what was kept: lending ends only if no more was kept than has
+    /// been done again.
+    #[test]
+    fn lending_ends_when_all_is_done_again() {
+        let state = SharedState::new();
+        state.beat(10_000);
+        assert!(!state.keeps(true, 10_000) && state.end_lending(0));
+        state.lend();
+        assert!(state.keeps(true, 10_100));
+        assert!(state.keeps(false, 10_100), "a movement, which may get lost");
+        assert!(!state.end_lending(0) && state.is_lent());
+        // Lent already, so it does not begin anew.
+        state.lend();
+        assert!(state.keeps(true, 10_200) && !state.end_lending(1));
+        assert!(state.end_lending(2));
+        assert!(!state.is_lent() && !state.keeps(true, 10_200));
+    }
+
+    /// I1 and I2: neither an engine that hangs nor the panic hotkey waits for anything.
+    #[test]
+    fn nothing_is_kept_without_the_engine() {
+        let state = SharedState::new();
+        state.beat(10_000);
+        state.lend();
+        assert!(state.keeps(true, 10_000 + WATCHDOG_MS - 1));
+        assert!(!state.keeps(true, 10_000 + WATCHDOG_MS));
+        assert!(state.watchdog_tripped() && !state.is_lent());
+        assert!(state.end_lending(7), "there is nothing to end");
+
+        state.lend();
+        state.clear_swallow();
+        assert!(!state.is_lent());
+    }
+
+    /// The last byte says which finger, and whether it is a pen.
+    #[test]
+    fn a_finger_is_no_mouse() {
+        assert!(is_touch(0xFF51_5700) && is_touch(0xFF51_5780) && is_touch(0xFF51_5783));
+        assert!(!is_touch(0) && !is_touch(INJECT_MAGIC) && !is_touch(0xFF51_5800));
     }
 
     /// Scan codes as Windows 11 reports them with an AltGr layout.

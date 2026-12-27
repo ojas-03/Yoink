@@ -10,7 +10,7 @@ use yoink_layout::{PxPoint, Side};
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
     AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, InHand, Look, PATIENCE, Return,
-    ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, WindowCatalog,
+    ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, Used, WindowCatalog,
     WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
 };
 
@@ -120,6 +120,11 @@ impl FakeWindows {
     /// Something is not in their pictures from now on.
     pub fn set_hitch(&self, hitch: Option<Hitch>) {
         self.change(|desk| desk.hitch = hitch);
+    }
+
+    /// The window that has the keyboard.
+    pub fn front(&self) -> Option<WindowId> {
+        lock(&self.0.0).front
     }
 
     /// How often a window was brought to the front.
@@ -636,8 +641,10 @@ pub struct Gone {
     pub side: Side,
     /// Whether its widget says that the PC can be reached.
     pub reachable: bool,
-    /// The mouse gets to it.
+    /// It is used over there.
     pub used: bool,
+    /// The mouse gets to it.
+    pub mouse: bool,
 }
 
 #[derive(Debug, Default)]
@@ -647,6 +654,9 @@ struct Trips {
     let_go: Vec<WindowId>,
     /// It takes a while until one is out of sight, or in a hand.
     slow: bool,
+    /// Those of this PC. One of its other programs gets the keyboard as soon as a
+    /// window is not used any more.
+    windows: Option<FakeWindows>,
 }
 
 /// The windows of a made-up PC that are on another one. `Arc`-shared, so a clone
@@ -692,6 +702,12 @@ impl FakeAway {
         lock(&self.trips).slow = true;
     }
 
+    /// From now on one of the other programs gets the keyboard as soon as a window
+    /// is not used any more. Until then that never happens by itself.
+    pub fn give_keyboard_back(&self, windows: &FakeWindows) {
+        lock(&self.trips).windows = Some(windows.clone());
+    }
+
     /// Something happens with one of them.
     pub fn tell(&self, event: AwayEvent) {
         let _ = self.tx.try_send(event);
@@ -722,6 +738,7 @@ impl AwayWindows for FakeAway {
             side,
             reachable: true,
             used: false,
+            mouse: false,
         });
         if !trips.slow {
             self.tell(AwayEvent::Left(id));
@@ -732,8 +749,15 @@ impl AwayWindows for FakeAway {
         lock(&self.trips).set(id, |gone| gone.reachable = reachable);
     }
 
-    fn set_used(&mut self, id: WindowId, used: bool) {
-        lock(&self.trips).set(id, |gone| gone.used = used);
+    fn set_used(&mut self, id: WindowId, how: Used) {
+        let mut trips = lock(&self.trips);
+        let used = how != Used::No;
+        trips.set(id, |gone| {
+            (gone.used, gone.mouse) = (used, how == Used::All)
+        });
+        if let Some(windows) = trips.windows.as_ref().filter(|_| !used) {
+            windows.cover(false);
+        }
     }
 
     fn come_back(&mut self, id: WindowId, how: Return) {

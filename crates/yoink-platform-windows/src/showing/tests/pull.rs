@@ -6,7 +6,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ShowWindowAsync, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 use yoink_layout::Side;
-use yoink_platform::{AwayEvent, AwayWindows as _, Return};
+use yoink_platform::{AwayEvent, AwayWindows as _, Return, Used};
 
 use super::away::{area_of, id, new, wait_arrived, widgets, work_area};
 use super::*;
@@ -428,7 +428,7 @@ fn its_own_bar_is_told() {
     let events = away.events();
     away.leave(id(&window), "OTHER", Side::Right);
     wait_arrived(1);
-    away.set_used(id(&window), true);
+    away.set_used(id(&window), Used::All);
     reach::raise(hwnd);
     let (x, y) = bar_of(hwnd);
     point(x, y);
@@ -450,7 +450,7 @@ fn its_own_bar_is_told() {
     hold::stop_moving(0);
     soon("as before", || area_of(hwnd) == before);
     drop(button);
-    away.set_used(id(&window), false);
+    away.set_used(id(&window), Used::No);
     away.come_back(id(&window), Return::InFront);
     soon("here", || !is_unseen(hwnd));
 }

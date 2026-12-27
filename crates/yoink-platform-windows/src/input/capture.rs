@@ -65,6 +65,14 @@ impl InputCapture for WinInputCapture {
         STATE.keep_escape(on);
     }
 
+    fn lend(&self) {
+        STATE.lend();
+    }
+
+    fn end_lending(&self, done: u64) -> bool {
+        STATE.end_lending(done)
+    }
+
     fn start(&mut self, sink: CaptureSink) -> Result<Arc<dyn InputHeartbeat>, InputError> {
         self.stop();
         STATE.reset();

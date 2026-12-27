@@ -7,9 +7,10 @@ use std::mem::size_of;
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    BLENDFUNCTION, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
-    DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetTextExtentPoint32W, HDC,
-    HGDIOBJ, OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    BLENDFUNCTION, BitBlt, CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW,
+    DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC,
+    GetTextExtentPoint32W, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SRCCOPY, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{ULW_ALPHA, UpdateLayeredWindow};
 use windows::core::w;
@@ -192,6 +193,53 @@ fn with_bitmap<R>(w: i32, h: i32, f: impl FnOnce(HDC, &mut [u32]) -> R) -> Optio
         let _ = DeleteDC(dc);
         out
     }
+}
+
+/// What `paint` draws, as a picture with transparency: drawn on black and on white it
+/// gives away how much it covers. What turns the colours below around, as the cursor for
+/// text does, looks as it would at this `corner` of the screen now.
+pub fn draw(w: i32, h: i32, corner: POINT, paint: impl Fn(HDC)) -> Option<Canvas> {
+    if !(1..=MAX_SIDE).contains(&w) || !(1..=MAX_SIDE).contains(&h) {
+        return None;
+    }
+    let on = |ground: u32| {
+        with_bitmap(w, h, |dc, px| {
+            px.fill(ground);
+            paint(dc);
+            // SAFETY: makes GDI finish before the pixels are read.
+            let _ = unsafe { GdiFlush() };
+            px.to_vec()
+        })
+    };
+    let (black, white) = (on(0)?, on(0x00FF_FFFF)?);
+    let below = of_screen(corner, w, h)?;
+    let mut picture = Canvas::new(w, h);
+    let all = black.iter().zip(&white).zip(&below);
+    for (out, ((black, white), below)) in picture.px.iter_mut().zip(all) {
+        let part = |colour: &u32, shift: u32| (colour >> shift & 0xFF) as i32;
+        let through = [0, 8, 16].map(|shift| part(white, shift) - part(black, shift));
+        *out = match through.into_iter().max().unwrap_or(0) {
+            shines @ 0..=255 => (255 - shines as u32) << 24 | black & 0x00FF_FFFF,
+            _ => 0xFF << 24 | !below & 0x00FF_FFFF,
+        };
+    }
+    Some(picture)
+}
+
+/// What programs show in this part of the screen, without the cursor.
+pub fn of_screen(corner: POINT, w: i32, h: i32) -> Option<Vec<u32>> {
+    with_bitmap(w, h, |dc, px| {
+        // SAFETY: the screen's own context, given back at once. The flush makes GDI
+        // finish before the pixels are read.
+        unsafe {
+            let screen = GetDC(None);
+            let (x, y) = (corner.x, corner.y);
+            let _ = BitBlt(dc, 0, 0, w, h, Some(screen), x, y, SRCCOPY);
+            let _ = GdiFlush();
+            ReleaseDC(None, screen);
+        }
+        px.to_vec()
+    })
 }
 
 /// `text` in Segoe UI Semibold, `px` pixels high.

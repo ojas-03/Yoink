@@ -46,11 +46,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::BOOL;
 
-use yoink_layout::PxRect;
+use yoink_layout::{PxPoint, PxRect};
 use yoink_platform::{HeldKey, HeldState, InputError, InputEvent, InputInjector, MouseButton};
 
 use super::journal::{BUTTON_KEYS, HeldKeyJournal};
 use super::state::INJECT_MAGIC;
+use super::state::{self, STATE};
 
 /// Virtual-key codes sent through the `wVk` path even when the event
 /// carries a scan code: `KEYEVENTF_SCANCODE` cannot express them. `0x13`
@@ -420,6 +421,12 @@ fn send_all(outs: &[Out]) -> Result<(), InputError> {
     send_result(sent, outs.len(), code)
 }
 
+/// Moves the cursor as a mouse would, and not with `SetCursorPos`: the hook hears of that
+/// as of a movement of the own hand.
+pub(super) fn move_cursor(at: PxPoint) -> Result<(), InputError> {
+    send_all(&[move_out(at.x, at.y, &[], sm_virtual_desktop())])
+}
+
 /// Presses or releases the left button wherever the cursor is.
 pub(crate) fn left_button(down: bool) -> Result<(), InputError> {
     send_all(&[button_out(MouseButton::Left, down)])
@@ -691,6 +698,12 @@ impl WinInputInjector {
             _ => None,
         };
         let before = target.map(|_| (self.cursor_pos)());
+        if let (Some((x, y)), Some((bx, by))) = (target, before)
+            && STATE.is_lent()
+        {
+            // The own hand may move the mouse in this very moment.
+            STATE.note_jump(PxPoint { x: bx, y: by }, PxPoint { x, y }, state::now_ms());
+        }
         // A send or verdict failure keeps any frozen run going: the
         // next misses then trip `Blocked` sooner — fail toward the
         // fault path on purpose.
@@ -826,6 +839,10 @@ impl InputInjector for WinInputInjector {
             keys: self.held_keys.clone(),
             buttons: self.held_buttons.clone(),
         }
+    }
+
+    fn redo(&mut self, event: &InputEvent) -> Result<(), InputError> {
+        send_all(&plan_event(event, &self.monitors, self.desktop))
     }
 
     fn press_for_hand(&mut self, button: MouseButton) -> Result<(), InputError> {

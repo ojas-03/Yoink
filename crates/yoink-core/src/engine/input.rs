@@ -290,53 +290,24 @@ impl Engine {
     pub(super) fn on_capture_event(&mut self, event: CaptureEvent) {
         match event {
             CaptureEvent::Input(input) => {
-                self.own_input_here(matches!(input, InputEvent::Key { down: true, .. }));
-                match input {
-                    InputEvent::MouseMove { x, y } => {
-                        // Clamp into the local monitor union: some
-                        // pipelines report a pixel past the edge line
-                        // and the edge trigger's tolerance is narrow —
-                        // an off-union position would silently miss.
-                        let point = PxPoint { x, y };
-                        self.cursor_pos = self
-                            .identity
-                            .as_ref()
-                            .and_then(|id| {
-                                self.layout.displays().get(&layout_device(id.device_id()))
-                            })
-                            .and_then(|monitors| clamp_to_union(monitors, point))
-                            .unwrap_or(point);
-                        self.edge_watch.moved(false);
-                        self.own_cursor_moved();
-                    }
-                    InputEvent::MouseDelta { .. } => self.edge_watch.moved(true),
-                    InputEvent::MouseButton { button, down, .. } => {
-                        self.edge.on_button(button, down);
-                        self.on_own_button(button, down);
-                    }
-                    InputEvent::Key { vk, down, .. } if self.escape_ends_load(vk, down) => return,
-                    _ => {}
-                }
-                if presses(&input) && !matches!(self.control_phase(), ControlPhase::Remote { .. }) {
-                    self.clipboard_actor(false);
-                }
-                let now = self.clock.now_ms();
-                self.drive_control_ctx(|machine, ctx| machine.on_local_input(input, now, ctx));
-                // After the machine: a `Remote` delta has moved `vpos`.
-                if let InputEvent::MouseDelta { dx, dy } = input {
-                    self.on_edge_push(PxVector { dx, dy });
+                self.on_own_input(input);
+                if matches!(input, InputEvent::MouseMove { .. }) {
+                    self.own_mouse_moved();
                 }
             }
+            CaptureEvent::Kept(input) => self.on_kept(input),
             CaptureEvent::PanicHotkey => {
                 // I2: the hook already restored `Observe` without
                 // waiting for this; the machine ends every leg.
                 self.drop_loads();
                 self.own_input_here(true);
+                self.let_go();
                 self.drive_control(ControlMachine::on_panic);
             }
             CaptureEvent::WatchdogTripped => {
                 // I1: the hook dropped `Swallow` after 2 s without a
                 // beat; the sessions it guarded end fail-open.
+                self.let_go();
                 self.drive_control(ControlMachine::on_session_event);
             }
             CaptureEvent::HookReinstalled => {}
@@ -349,12 +320,55 @@ impl Engine {
         }
     }
 
+    /// This PC's own user did something, whoever has done it for the programs.
+    pub(super) fn on_own_input(&mut self, input: InputEvent) {
+        self.own_input_here(matches!(input, InputEvent::Key { down: true, .. }));
+        self.note_own_input(&input);
+        match input {
+            InputEvent::MouseMove { x, y } => {
+                self.cursor_pos = self.on_our_screens(PxPoint { x, y });
+                self.edge_watch.moved(false);
+                self.own_cursor_moved();
+            }
+            InputEvent::MouseDelta { .. } => self.edge_watch.moved(true),
+            InputEvent::MouseButton { button, down, .. } => {
+                self.edge.on_button(button, down);
+                self.on_own_button(button, down);
+            }
+            InputEvent::Key { vk, down, .. } if self.escape_ends_load(vk, down) => return,
+            _ => {}
+        }
+        if presses(&input) && !matches!(self.control_phase(), ControlPhase::Remote { .. }) {
+            self.clipboard_actor(false);
+        }
+        let now = self.clock.now_ms();
+        self.drive_control_ctx(|machine, ctx| machine.on_local_input(input, now, ctx));
+        // After the machine: a `Remote` delta has moved `vpos`.
+        if let InputEvent::MouseDelta { dx, dy } = input {
+            self.on_edge_push(PxVector { dx, dy });
+        }
+    }
+
+    /// The place on our monitors that is nearest to this one. Some pipelines report
+    /// a pixel past the edge line, and the edge trigger's tolerance is narrow: an
+    /// off-union position would silently miss.
+    fn on_our_screens(&self, point: PxPoint) -> PxPoint {
+        let own = self.identity.as_ref().map(|identity| identity.device_id());
+        let monitors = own.and_then(|id| self.layout.displays().get(&layout_device(id)));
+        let nearest = monitors.and_then(|monitors| clamp_to_union(monitors, point));
+        nearest.unwrap_or(point)
+    }
+
     /// Runs a raw delta through the §1.10 edge trigger and starts any
     /// crossing it fires. Raw deltas are the only motion that still
     /// arrives while the cursor is pinned at a screen edge (§1.4); the
     /// pointer is the hook's last cursor position while `Local` and the
     /// machine's `vpos` while `Remote`.
     fn on_edge_push(&mut self, delta: PxVector) {
+        if self.is_mouse_lent() && self.is_own_hand_here() {
+            // Somebody holds something with it.
+            return;
+        }
         let (Some(machine), Some(identity)) = (&self.control, &self.identity) else {
             return;
         };
@@ -418,7 +432,7 @@ impl Engine {
             SessionEvent::Unlocked => self.hands.locked = false,
             _ => {}
         }
-        self.let_go(false);
+        self.let_go();
         self.drive_control(ControlMachine::on_session_event);
         if let Some(input) = &self.input {
             input.capture.forget_held();
@@ -537,6 +551,7 @@ impl Engine {
                     if let Some(input) = &self.input {
                         input.capture.set_mode(mode);
                     }
+                    self.end_loan();
                 }
                 // Parked away from edges and hot corners while hidden:
                 // the machine tracks `vpos`, not the hardware cursor. The
@@ -552,17 +567,15 @@ impl Engine {
                     }
                 }
                 ControlAction::ShowCursorAt(at) => {
+                    // The machine can fold buffered pushes past the
+                    // union; a restore must land on a real monitor.
+                    let at = self.on_our_screens(at);
+                    if self.is_mouse_lent() {
+                        self.cursor_pos = at;
+                        self.stop_acting();
+                        self.mouse_home();
+                    }
                     if let Some(input) = &mut self.input {
-                        // The machine can fold buffered pushes past the
-                        // union; a restore must land on a real monitor.
-                        let at = self
-                            .identity
-                            .as_ref()
-                            .and_then(|id| {
-                                self.layout.displays().get(&layout_device(id.device_id()))
-                            })
-                            .and_then(|monitors| clamp_to_union(monitors, at))
-                            .unwrap_or(at);
                         match input.cursor.show_at(at) {
                             // The cursor is at `at` now: the `InjectLocal`
                             // that follows must release buttons there, not
@@ -670,6 +683,7 @@ impl Engine {
                 }
                 ControlAction::SendMotion(at) => self.send_motion(at),
                 ControlAction::Inject(event) => {
+                    self.visitor_comes_first();
                     let Some(event) = self.visitor_event(event) else {
                         continue;
                     };

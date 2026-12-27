@@ -12,8 +12,10 @@ use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     GuestSprite, HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent,
     InputHeartbeat, InputInjector, MapPlacement, MouseButton, RoomMap, SessionEvent, SessionEvents,
-    StayOn, TopologyOverlay,
+    StayOn, TopologyOverlay, WindowId,
 };
+
+use crate::windows::FakeWindows;
 
 /// Locks `mutex`, recovering it if a holder panicked: the scripted
 /// state stays consistent after any single update.
@@ -48,6 +50,10 @@ struct CaptureState {
     forgets: u32,
     /// The last `keep_escape` call.
     escape: bool,
+    /// The mouse is lent, and so many events were kept since then.
+    lent: Option<u64>,
+    /// As many in all.
+    kept: u64,
     /// Makes `start` fail with this error instead of recording.
     start_error: Option<InputError>,
 }
@@ -63,6 +69,8 @@ impl Default for CaptureState {
             stops: 0,
             forgets: 0,
             escape: false,
+            lent: None,
+            kept: 0,
             start_error: None,
         }
     }
@@ -110,6 +118,33 @@ impl FakeInputCapture {
         if let Some(sink) = &lock(&self.state).sink {
             let _ = sink.try_send(event);
         }
+    }
+
+    /// What this PC's own user does. While the mouse is lent, no program gets it.
+    pub fn own(&self, event: InputEvent) {
+        let mut state = lock(&self.state);
+        let moves = matches!(event, InputEvent::MouseDelta { .. });
+        let event = match &mut state.lent {
+            Some(kept) => {
+                *kept += u64::from(!moves);
+                state.kept += u64::from(!moves);
+                CaptureEvent::Kept(event)
+            }
+            None => CaptureEvent::Input(event),
+        };
+        if let Some(sink) = &state.sink {
+            let _ = sink.try_send(event);
+        }
+    }
+
+    /// How many events but movements no program has got, ever.
+    pub fn kept(&self) -> u64 {
+        lock(&self.state).kept
+    }
+
+    /// Whether the mouse is lent.
+    pub fn is_lent(&self) -> bool {
+        lock(&self.state).lent.is_some()
     }
 
     /// Every mode set so far, in order.
@@ -208,6 +243,7 @@ impl InputCapture for FakeInputCapture {
         let mut state = lock(&self.state);
         state.stops += 1;
         state.sink = None;
+        state.lent = None;
     }
 
     fn forget_held(&self) {
@@ -216,6 +252,17 @@ impl InputCapture for FakeInputCapture {
 
     fn keep_escape(&self, on: bool) {
         lock(&self.state).escape = on;
+    }
+
+    fn lend(&self) {
+        lock(&self.state).lent.get_or_insert(0);
+    }
+
+    fn end_lending(&self, done: u64) -> bool {
+        let lent = &mut lock(&self.state).lent;
+        let all = lent.is_none_or(|kept| kept == done);
+        lent.take_if(|_| all);
+        all
     }
 }
 
@@ -253,6 +300,17 @@ struct InjectorState {
     held: HeldState,
     /// Where each held button went down; the replayed up carries it.
     button_pos: BTreeMap<MouseButton, PxPoint>,
+    /// The windows of this PC, and which one had the keyboard at each event.
+    windows: Option<FakeWindows>,
+    went_to: Vec<Option<WindowId>>,
+}
+
+impl InjectorState {
+    fn put(&mut self, event: InputEvent) {
+        self.injected.push(event);
+        self.went_to
+            .push(self.windows.as_ref().and_then(FakeWindows::front));
+    }
 }
 
 /// A fake [`InputInjector`]: records injected events and tracks held
@@ -277,6 +335,19 @@ impl FakeInputInjector {
         lock(&self.state).injected.clone()
     }
 
+    /// The same with the window that had the keyboard then, from
+    /// [`Self::watch`] on.
+    pub fn went_to(&self) -> Vec<(InputEvent, Option<WindowId>)> {
+        let state = lock(&self.state);
+        let to = state.went_to.iter().copied();
+        state.injected.iter().copied().zip(to).collect()
+    }
+
+    /// Looks from now on which of these windows has the keyboard.
+    pub fn watch(&self, windows: &FakeWindows) {
+        lock(&self.state).windows = Some(windows.clone());
+    }
+
     /// `release_all` calls so far.
     pub fn releases(&self) -> u32 {
         lock(&self.state).releases
@@ -295,7 +366,7 @@ impl InputInjector for FakeInputInjector {
         if let Some(error) = state.error {
             return Err(error);
         }
-        state.injected.push(*event);
+        state.put(*event);
         match *event {
             InputEvent::Key {
                 scan_code,
@@ -336,7 +407,7 @@ impl InputInjector for FakeInputInjector {
         // I3: replays an up for everything still held — keys, and each
         // button at the position it went down. Must not fail.
         for key in std::mem::take(&mut state.held.keys) {
-            state.injected.push(InputEvent::Key {
+            state.put(InputEvent::Key {
                 scan_code: key.scan_code,
                 vk: key.vk,
                 extended: key.extended,
@@ -344,7 +415,7 @@ impl InputInjector for FakeInputInjector {
             });
         }
         for (button, pos) in std::mem::take(&mut state.button_pos) {
-            state.injected.push(InputEvent::MouseButton {
+            state.put(InputEvent::MouseButton {
                 button,
                 down: false,
                 x: pos.x,
@@ -363,8 +434,15 @@ impl InputInjector for FakeInputInjector {
         let PxPoint { x, y } = PxPoint::default();
         let down = true;
         let press = InputEvent::MouseButton { button, down, x, y };
-        lock(&self.state).injected.push(press);
+        lock(&self.state).put(press);
         Ok(())
+    }
+
+    /// Recorded, and never as held.
+    fn redo(&mut self, event: &InputEvent) -> Result<(), InputError> {
+        let mut state = lock(&self.state);
+        state.put(*event);
+        state.error.map_or(Ok(()), Err)
     }
 
     fn adopt(&mut self, button: MouseButton) {
@@ -383,6 +461,12 @@ pub enum CursorCall {
     ShownAt(PxPoint),
     /// `park()`.
     Parked,
+    /// `lend(place)`, once for each time it is lent.
+    Lent(Option<PxPoint>),
+    /// `move_picture(point)`.
+    Picture(PxPoint),
+    /// `take_back(place)`.
+    Back(Option<PxPoint>),
 }
 
 /// The scripted state of a [`FakeCursorPresenter`].
@@ -390,6 +474,9 @@ pub enum CursorCall {
 struct CursorState {
     /// Every call, in order.
     calls: Vec<CursorCall>,
+    lent: bool,
+    /// It takes a while until it is out of sight.
+    slow: bool,
     /// What a scripted call fails with until cleared.
     error: Option<InputError>,
 }
@@ -413,6 +500,12 @@ impl FakeCursorPresenter {
     /// Every call, in order.
     pub fn calls(&self) -> Vec<CursorCall> {
         lock(&self.state).calls.clone()
+    }
+
+    /// From now on it takes a while until a cursor that is lent is out of sight,
+    /// or no longer.
+    pub fn set_slow(&self, slow: bool) {
+        lock(&self.state).slow = slow;
     }
 
     /// Makes every call fail with `error` until cleared — window
@@ -448,6 +541,28 @@ impl CursorPresenter for FakeCursorPresenter {
         }
         state.calls.push(CursorCall::Parked);
         Ok(())
+    }
+
+    fn lend(&mut self, at: Option<PxPoint>) -> Result<bool, InputError> {
+        let mut state = lock(&self.state);
+        if let Some(error) = state.error {
+            return Err(error);
+        }
+        if !std::mem::replace(&mut state.lent, true) {
+            state.calls.push(CursorCall::Lent(at));
+        }
+        Ok(!state.slow)
+    }
+
+    fn move_picture(&mut self, at: PxPoint) {
+        lock(&self.state).calls.push(CursorCall::Picture(at));
+    }
+
+    fn take_back(&mut self, at: Option<PxPoint>) -> Result<(), InputError> {
+        let mut state = lock(&self.state);
+        state.lent = false;
+        state.calls.push(CursorCall::Back(at));
+        state.error.map_or(Ok(()), Err)
     }
 }
 

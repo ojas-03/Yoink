@@ -433,7 +433,7 @@ fn key(down: bool) -> InputEvent {
 }
 
 /// The same place, seen from the screen the window is on.
-fn there(event: InputEvent) -> InputEvent {
+pub(super) fn there(event: InputEvent) -> InputEvent {
     let corner = FakeWindows::AT;
     match event {
         InputEvent::MouseMove { x, y } => at(x + corner.x, y + corner.y),
@@ -602,10 +602,7 @@ fn nothing_stays_down() {
                 "forbidden" => a.send(Command::SetAllowControl(false)),
                 // Not while his hand is on the other PC.
                 "own user" if visits => continue,
-                "own user" => {
-                    let moves = CaptureEvent::Input(at(900, 500));
-                    a.input().capture.push_event(moves);
-                }
+                "own user" => a.input().capture.own(button(true, 900, 500)),
                 "hangs" => {
                     let_it_settle();
                     assert_eq!(held(&a), 2, "it said that they are still down");
@@ -627,46 +624,6 @@ fn nothing_stays_down() {
             }
         }
     }
-}
-
-/// Two hands on one PC: its own user comes first, and the other one is told.
-#[test]
-fn the_own_user_comes_first() {
-    let (a, b, _, id) = in_use(false);
-    let access = || b.input().stage.open_ones()[0].access;
-    let moves = || {
-        a.input()
-            .capture
-            .push_event(CaptureEvent::Input(at(900, 500)))
-    };
-    moves();
-    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
-    act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
-    let_it_settle();
-    assert_eq!(done(&a), []);
-    // A second without any move and he has gone, but three after a key: he may
-    // only be thinking about the next word.
-    a.clock.advance(Duration::from_millis(1_100));
-    wait_for(|| (access() == ShownAccess::Free).then_some(()));
-    a.input().capture.push_event(CaptureEvent::Input(key(true)));
-    a.input()
-        .capture
-        .push_event(CaptureEvent::Input(key(false)));
-    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
-    a.clock.advance(Duration::from_millis(1_100));
-    moves();
-    let_it_settle();
-    a.clock.advance(Duration::from_millis(1_100));
-    let_it_settle();
-    assert_eq!(access(), ShownAccess::InUse);
-    a.clock.advance(Duration::from_millis(1_000));
-    wait_for(|| (access() == ShownAccess::Free).then_some(()));
-    act(&b, id, [button(true, 20, 20), button(false, 20, 20)]);
-    wait_done(&a, &[button(true, 20, 20), button(false, 20, 20)]);
-    // His cursor goes back to where he had left it.
-    b.input().stage.input(id, ShownInput::Release);
-    let last = || a.input().injector.injected().last().copied();
-    wait_for(|| (last() == Some(at(900, 500))).then_some(()));
 }
 
 /// The switch for the mouse and keyboard counts here too.
@@ -692,30 +649,6 @@ fn without_permission_it_is_only_watched() {
     wait_for(|| (access() == ShownAccess::Free).then_some(()));
     act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
     wait_done(&a, &[button(true, 10, 10), button(false, 10, 10)]);
-}
-
-/// With one mouse for both PCs the cursor of the PC with the window is hidden.
-/// While the window is used it is there, and afterwards hidden again.
-#[test]
-fn the_hidden_cursor_comes_out_for_it() {
-    let (a, b, _, id) = in_use(true);
-    let calls = || a.input().cursor.calls();
-    wait_for(|| calls().contains(&CursorCall::Hidden).then_some(()));
-    let before = calls().len();
-    act(&b, id, [button(true, 10, 10), button(false, 10, 10)]);
-    wait_done(&a, &[button(true, 10, 10), button(false, 10, 10)]);
-    let PxPoint { x, y } = FakeWindows::AT;
-    let shown = CursorCall::ShownAt(PxPoint {
-        x: x + 10,
-        y: y + 10,
-    });
-    assert_eq!(calls()[before..], [shown]);
-    b.input().stage.input(id, ShownInput::Release);
-    wait_for(|| {
-        (calls()[before..] == [shown, CursorCall::Hidden, CursorCall::Parked]).then_some(())
-    });
-    // His hand is still on the other PC.
-    assert_eq!(a.snap().control, ControlState::Controlling(b.id()));
 }
 
 /// The cursor over there looks as it does over the original.
@@ -754,19 +687,15 @@ fn click(x: i32, y: i32) -> [InputEvent; 2] {
     [button(true, x, y), button(false, x, y)]
 }
 
-/// The own user of `a` copies something. As he presses keys for that, nobody
-/// else can be in the middle of something there.
-fn own_copy(a: &Device, b: &Device, text: &[u8]) {
-    let access = || b.input().stage.open_ones()[0].access;
-    a.input().capture.push_event(CaptureEvent::Input(key(true)));
-    a.input()
-        .capture
-        .push_event(CaptureEvent::Input(key(false)));
-    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
+/// The own user of `a` copies something, with the keys that he presses for that.
+fn own_copy(a: &Device, text: &[u8]) {
+    for down in [true, false] {
+        a.input().capture.own(key(down));
+    }
+    let_it_settle();
     copies(a, ClipboardFormat::Text, text);
     let_it_settle();
     a.clock.advance(Duration::from_millis(3_100));
-    wait_for(|| (access() == ShownAccess::Free).then_some(()));
 }
 
 fn pasted(device: &Device) -> Option<Vec<u8>> {
@@ -797,7 +726,7 @@ fn what_is_copied_in_it_comes_along() {
 fn each_user_keeps_his_own_clipboard() {
     let (a, b, _, id) = in_use(false);
     let text = ClipboardFormat::Text;
-    own_copy(&a, &b, b"mine");
+    own_copy(&a, b"mine");
     copies(&b, text, b"theirs");
     focus(&b, id);
     act(&b, id, click(10, 10));
@@ -824,13 +753,13 @@ fn each_user_keeps_his_own_clipboard() {
     b.input().stage.input(id, ShownInput::Release);
     wait_paste(&a, text, b"mine");
     assert_eq!(pasted(&b).as_deref(), Some(&b"from the window"[..]));
-    // And once more, until this PC's user takes the mouse himself.
+    // And once more, until this PC's user clicks somewhere himself.
     focus(&b, id);
     act(&b, id, click(20, 20));
     wait_paste(&a, text, b"from the window");
-    a.input()
-        .capture
-        .push_event(CaptureEvent::Input(at(900, 500)));
+    a.input().away.give_keyboard_back(&a.input().windows);
+    a.input().capture.own(button(true, 900, 500));
+    a.input().capture.own(button(false, 900, 500));
     wait_paste(&a, text, b"mine");
     // What is copied over there from now on does not come here.
     copies(&b, text, b"something else");
@@ -863,13 +792,8 @@ fn it_goes_on_after_a_pause() {
 #[test]
 fn the_wheel_needs_no_focus() {
     let (a, b, _, id) = in_use(false);
-    a.input()
-        .capture
-        .push_event(CaptureEvent::Input(at(900, 500)));
-    let access = || b.input().stage.open_ones()[0].access;
-    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
-    a.clock.advance(Duration::from_millis(1_100));
-    wait_for(|| (access() == ShownAccess::Free).then_some(()));
+    a.input().capture.own(at(900, 500));
+    let_it_settle();
     let wheel = InputEvent::Wheel { dx: 0, dy: 120 };
     act(&b, id, [at(40, 50), wheel]);
     wait_done(&a, &[wheel]);
@@ -878,8 +802,8 @@ fn the_wheel_needs_no_focus() {
         injected()[injected().len() - 2..],
         [there(at(40, 50)), wheel]
     );
-    a.clock.advance(Duration::from_millis(3_100));
-    wait_for(|| (injected().last() == Some(&at(900, 500))).then_some(()));
+    let back = CursorCall::Back(Some(PxPoint { x: 900, y: 500 }));
+    wait_for(|| (a.input().cursor.calls().last() == Some(&back)).then_some(()));
 }
 
 /// With three PCs: a visitor who uses a window of a third PC has no part in the
@@ -890,7 +814,7 @@ fn a_visitor_in_it_leaves_the_clipboards_alone() {
     let window = open(&a, 1, "Letter");
     show(&a, window, &b);
     let id = wait_shown(&b, &look(0)).id;
-    own_copy(&a, &b, b"mine");
+    own_copy(&a, b"mine");
     copies(&b, ClipboardFormat::Text, b"theirs");
     start_session(&c, &b);
     // He has to be the one who uses that PC, not only be there.
@@ -1223,22 +1147,22 @@ fn after_the_hotkey_the_other_pc_goes_on_at_once() {
     let (a, b) = input_room();
     let window = open(&a, 1, "Letter");
     a.input().windows.bring_to_front(window, None);
-    let press = |down| a.input().capture.push_event(CaptureEvent::Input(key(down)));
+    let press = |down| a.input().capture.own(key(down));
     press(true);
     hotkey(&a);
     press(false);
     let id = wait_shown(&b, &look(0)).id;
-    let access = || b.input().stage.open_ones()[0].access;
-    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
-    a.clock.advance(Duration::from_millis(1_100));
-    wait_for(|| (access() == ShownAccess::Free).then_some(()));
     act(&b, id, click(20, 20));
     wait_done(&a, &click(20, 20));
+    b.input().stage.input(id, ShownInput::Release);
+    a.input().windows.cover(false);
+    wait_for(|| (!a.input().capture.is_lent()).then_some(()));
     // Somebody who types is not to be disturbed so soon.
     press(true);
     press(false);
-    wait_for(|| (access() == ShownAccess::InUse).then_some(()));
-    a.clock.advance(Duration::from_millis(1_100));
+    act(&b, id, click(30, 30));
     let_it_settle();
-    assert_eq!(access(), ShownAccess::InUse);
+    assert_eq!(done(&a).len(), 2);
+    a.clock.advance(Duration::from_millis(500));
+    wait_done(&a, &[click(20, 20), click(30, 30)].concat());
 }
