@@ -39,7 +39,7 @@
 
 mod awake;
 mod blend;
-mod canvas;
+pub(crate) mod canvas;
 mod capture;
 mod cursor;
 mod devices;

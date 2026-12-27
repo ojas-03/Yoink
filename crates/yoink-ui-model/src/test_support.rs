@@ -56,6 +56,7 @@ pub(crate) fn snapshot() -> Snapshot {
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,
+            windows_leave: true,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
             clipboard_sharing: true,

@@ -135,7 +135,11 @@ impl YoinkView {
                     .on_cancel(stay!())
                     .into_any_element()
             }
-            ActiveModal::PickWindow { name, choices, .. } => {
+            ActiveModal::PickWindow {
+                name,
+                note,
+                choices,
+            } => {
                 let mut list = div()
                     .id("window-choices")
                     .flex()
@@ -164,7 +168,7 @@ impl YoinkView {
                     format!("Show a window on {name}"),
                     &self.modal_focus,
                 )
-                .child(muted("It stays open here, and can be used on both PCs."))
+                .child(muted(note))
                 .child(list)
                 .button(
                     Button::new("pick-window-cancel", "Cancel")

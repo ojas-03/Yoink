@@ -28,7 +28,19 @@ use yoink_platform_windows::{DpapiSecretStore, acquire_single_instance};
 /// well under a second unless another app blocks the clipboard.
 const ENGINE_STOP_LIMIT: Duration = Duration::from_secs(4);
 
+/// With this option it does nothing but wait until the Yoink that has started it
+/// is gone, and then give back the windows that one had taken off the screen. So
+/// none is lost when Yoink crashes or is killed (I10).
+const GIVE_BACK: &str = "--give-back";
+
 fn main() -> anyhow::Result<()> {
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == GIVE_BACK)
+    {
+        yoink_platform_windows::give_back_when_alone();
+        return Ok(());
+    }
     let launch = profile::Launch::from_env()?;
     let Some(instance) = acquire_single_instance(&launch.instance_name)? else {
         // A running instance owns the name and was signaled to focus.

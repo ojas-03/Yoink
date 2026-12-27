@@ -402,6 +402,10 @@ impl Source for Captured {
     fn card(&self) -> Option<Card> {
         Some(self.card.clone())
     }
+
+    fn has_border(&self) -> bool {
+        !may_go_without_border()
+    }
 }
 
 impl WindowView for Captured {
@@ -454,7 +458,7 @@ impl Drop for Captured {
 
 /// Whether Windows lets us leave out the border it draws around what is being
 /// captured. Asked once.
-fn may_go_without_border() -> bool {
+pub fn may_go_without_border() -> bool {
     static ANSWER: OnceLock<bool> = OnceLock::new();
     *ANSWER.get_or_init(|| {
         let (tx, rx) = mpsc::channel();

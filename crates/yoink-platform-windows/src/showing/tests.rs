@@ -2,6 +2,8 @@
 //! needs the normal desktop; the other way works on every one.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+mod away;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -24,10 +26,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_MAXIMIZE, SW_MINIMIZE,
     SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SendMessageW,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_TOPALIGN,
-    TrackPopupMenu, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SIZING, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    TrackPopupMenu, WINDOW_EX_STYLE, WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DESTROY, WM_KEYDOWN, WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_SIZING, WM_SYSKEYDOWN, WM_XBUTTONDOWN, WM_XBUTTONUP,
     WMSZ_BOTTOMRIGHT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_VISIBLE,
 };
 use windows::core::{HSTRING, w};
 use yoink_layout::PxPoint;
@@ -51,6 +54,8 @@ use super::{frame, view};
 
 /// Opens a menu at this place of the screen.
 const OPEN_MENU: u32 = WM_APP + 1;
+/// Opens a white dialog at this place and of this size, both in one number.
+const OPEN_DIALOG: u32 = WM_APP + 2;
 
 /// A window of one colour, on a thread of its own. It never takes the focus.
 struct Painted {
@@ -89,6 +94,17 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 let _ = DestroyMenu(menu);
                 LRESULT(0)
             }
+            OPEN_DIALOG => {
+                let two = |n: usize| ((n & 0xFFFF) as i32, (n >> 16) as i32);
+                let ((x, y), (wide, high)) = (two(w.0), two(l.0 as usize));
+                let (kind, look) = (w!("EDIT"), WS_POPUP | WS_VISIBLE);
+                let quiet = WS_EX_NOACTIVATE;
+                let owner = Some(hwnd);
+                let dialog = CreateWindowExW(
+                    quiet, kind, None, look, x, y, wide, high, owner, None, None, None,
+                );
+                LRESULT(dialog.unwrap().0 as isize)
+            }
             WM_CLOSE => {
                 let _ = DestroyWindow(hwnd);
                 LRESULT(0)
@@ -108,7 +124,17 @@ impl Painted {
     }
 
     /// An `old` one knows nothing of scaling: Windows makes it larger.
-    fn open((x, y): (i32, i32), (width, height): (i32, i32), old: bool) -> Self {
+    fn open(at: (i32, i32), size: (i32, i32), old: bool) -> Self {
+        Self::make(at, size, old, WINDOW_EX_STYLE(0))
+    }
+
+    /// With this style, besides that of all of them.
+    fn make(
+        (x, y): (i32, i32),
+        (width, height): (i32, i32),
+        old: bool,
+        more: WINDOW_EX_STYLE,
+    ) -> Self {
         let color = Arc::new(AtomicU32::new(0));
         let (theirs, (tx, rx)) = (Arc::clone(&color), mpsc::channel());
         std::thread::spawn(move || {
@@ -123,7 +149,7 @@ impl Painted {
                     ..Default::default()
                 };
                 RegisterClassW(&class);
-                let style = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+                let style = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | more;
                 let (name, title) = (class.lpszClassName, w!("Painted"));
                 let hwnd = CreateWindowExW(
                     style, name, title, WS_POPUP, x, y, width, height, None, None, None, None,
@@ -174,6 +200,16 @@ impl Painted {
                 _ => assert!(start.elapsed() < Duration::from_secs(2), "no menu"),
             }
         }
+    }
+
+    /// Opens a white dialog of it, made by the same thread. It goes with it.
+    fn open_dialog(&self, x: i32, y: i32, width: i32, height: i32) -> HWND {
+        let (w, l) = (
+            WPARAM((x | y << 16) as usize),
+            LPARAM((width | height << 16) as isize),
+        );
+        // SAFETY: a message of ours without pointers.
+        HWND(unsafe { SendMessageW(self.hwnd(), OPEN_DIALOG, Some(w), Some(l)) }.0 as _)
     }
 
     fn close_menu(&self) {

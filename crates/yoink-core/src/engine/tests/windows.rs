@@ -16,7 +16,7 @@ use crate::contract::{ShareDirection, SharedWindow, SharedWindowState, WindowTro
 use crate::persistence::DevicePermissions;
 
 /// A picture that looks different for every `n`, and mostly like the others.
-fn look(n: u32) -> Picture {
+pub(super) fn look(n: u32) -> Picture {
     sized(300, 200, n)
 }
 
@@ -38,29 +38,29 @@ fn sized(width: u32, height: u32, n: u32) -> Picture {
     picture
 }
 
-fn open(device: &Device, id: u64, title: &str) -> WindowId {
+pub(super) fn open(device: &Device, id: u64, title: &str) -> WindowId {
     device.input().windows.open(id, title, look(0))
 }
 
-fn show(from: &Device, window: WindowId, to: &Device) {
+pub(super) fn show(from: &Device, window: WindowId, to: &Device) {
     let on = to.id();
     from.send(Command::ShowWindow { window, on });
 }
 
 /// Waits until `device` shows exactly this in one of its windows.
 #[track_caller]
-fn wait_shown(device: &Device, picture: &Picture) -> Shown {
+pub(super) fn wait_shown(device: &Device, picture: &Picture) -> Shown {
     let open = || device.input().stage.open_ones().into_iter();
     wait_for(|| open().find(|shown| shown.picture.as_ref() == Some(picture)))
 }
 
 #[track_caller]
-fn wait_gone(device: &Device) {
+pub(super) fn wait_gone(device: &Device) {
     wait_for(|| device.input().stage.open_ones().is_empty().then_some(()));
     device.wait(|s| s.windows.is_empty());
 }
 
-fn only(device: &Device) -> SharedWindow {
+pub(super) fn only(device: &Device) -> SharedWindow {
     let mut all = device.snap().windows.clone();
     assert_eq!(all.len(), 1);
     all.remove(0)
@@ -171,7 +171,7 @@ fn either_side_can_end_it() {
     }
 }
 
-fn allow_windows(this: &Device, other: &Device, allow_windows: bool) {
+pub(super) fn allow_windows(this: &Device, other: &Device, allow_windows: bool) {
     this.send(Command::UpdateDevicePermissions {
         device: other.id(),
         perms: DevicePermissions {
@@ -186,7 +186,7 @@ fn allow_windows(this: &Device, other: &Device, allow_windows: bool) {
 }
 
 /// Why windows are not shown, as `device`'s user was told.
-fn troubles(device: &Device) -> Vec<WindowTrouble> {
+pub(super) fn troubles(device: &Device) -> Vec<WindowTrouble> {
     let snap = device.snap();
     let all = snap.notices.iter().filter_map(|notice| match notice {
         Notice::WindowNotShown { why, .. } => Some(*why),
@@ -407,17 +407,17 @@ fn an_old_yoink_is_not_asked() {
 }
 
 /// The user at `device` does this in the window `id`.
-fn act(device: &Device, id: ShownId, events: impl IntoIterator<Item = InputEvent>) {
+pub(super) fn act(device: &Device, id: ShownId, events: impl IntoIterator<Item = InputEvent>) {
     for event in events {
         device.input().stage.input(id, ShownInput::Event(event));
     }
 }
 
-fn at(x: i32, y: i32) -> InputEvent {
+pub(super) fn at(x: i32, y: i32) -> InputEvent {
     InputEvent::MouseMove { x, y }
 }
 
-fn button(down: bool, x: i32, y: i32) -> InputEvent {
+pub(super) fn button(down: bool, x: i32, y: i32) -> InputEvent {
     let button = MouseButton::Left;
     InputEvent::MouseButton { button, down, x, y }
 }
@@ -456,7 +456,7 @@ fn done(device: &Device) -> Vec<InputEvent> {
 
 /// Waits until exactly this was done on `device`.
 #[track_caller]
-fn wait_done(device: &Device, events: &[InputEvent]) {
+pub(super) fn wait_done(device: &Device, events: &[InputEvent]) {
     let events: Vec<_> = events.iter().copied().map(there).collect();
     for _ in 0..200 {
         if done(device) == events {
@@ -474,7 +474,7 @@ fn held(device: &Device) -> usize {
 
 /// `a` shows a window on `b`. If `visits`, the user of `a` is there with the
 /// cursor, as with one mouse for both PCs.
-fn in_use(visits: bool) -> (Device, Device, WindowId, ShownId) {
+pub(super) fn in_use(visits: bool) -> (Device, Device, WindowId, ShownId) {
     let (a, b) = input_room();
     let window = open(&a, 1, "Letter");
     show(&a, window, &b);

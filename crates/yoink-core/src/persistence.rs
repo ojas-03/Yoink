@@ -101,6 +101,8 @@ pub struct PersistedSettings {
     pub lock_cursor_hotkey: Hotkey,
     /// The send-window hotkey, in the same text form.
     pub send_window_hotkey: Hotkey,
+    /// Whether a window that another PC shows leaves the screen of this one.
+    pub windows_leave: bool,
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B): top centre, or left middle.
     pub minimap_placement: MapPlacement,
@@ -124,6 +126,7 @@ impl Default for PersistedSettings {
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,
+            windows_leave: true,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
             clipboard_sharing: true,

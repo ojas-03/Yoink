@@ -60,7 +60,7 @@ pub(super) struct Hands {
     /// The screen of this PC is locked: nothing gets to a window.
     pub(super) locked: bool,
     /// Until when this PC's own user counts as busy here.
-    own_until_ms: u64,
+    pub(super) own_until_ms: u64,
     /// A look at it all is on its way.
     waking: bool,
 }
@@ -293,6 +293,7 @@ impl Engine {
                 self.tell_window(number, msg);
             }
             self.hands.using = Some(using);
+            self.set_used_there(window, true);
             self.clipboard_follow();
         }
         if let Some(using) = &mut self.hands.using {
@@ -478,6 +479,7 @@ impl Engine {
             self.tell_window(using.number, WindowMessage::Visit { number: None });
         }
         self.give_back(&using, back);
+        self.set_used_there(using.window, false);
         // Its own user finds his own clipboard again.
         self.clipboard_follow();
     }

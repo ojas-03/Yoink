@@ -1,8 +1,8 @@
 //! Windows of this PC on others, and of others here (phase 6).
 //!
 //! A PC only ever gets a window that the user has sent there: it cannot ask for
-//! one, nor for what windows there are (I7). The window itself stays where it
-//! is, as it is.
+//! one, nor for what windows there are (I7). The window itself stays open on its
+//! PC, though it leaves the screen there (see `away`).
 
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -13,8 +13,8 @@ use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
 use yoink_net::{PeerConnection, WindowReceiver, WindowSender};
 use yoink_platform::{
-    CursorShape, InputEvent, ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow,
-    WindowId,
+    AwayEvent, CursorShape, InputEvent, Return, ShownAccess, ShownEvent, ShownId, ShownInput,
+    ShownState, ShownWindow, WindowId,
 };
 use yoink_proto::{
     Capabilities, CursorShape as WireShape, DeviceId, InputMessage, WindowAccess, WindowEnd,
@@ -210,6 +210,8 @@ pub(super) enum WindowsEvent {
     },
     /// The user did something with a window that shows one of another PC.
     Shown(ShownEvent),
+    /// Something happened with a window that is away.
+    Away(AwayEvent),
     /// Time to look at the window that is used from another PC.
     LookAgain,
 }
@@ -236,6 +238,7 @@ impl Engine {
             WindowsEvent::Shown(ShownEvent::Input(ShownId(number), input)) => {
                 return self.pass_on(number, input);
             }
+            WindowsEvent::Away(event) => self.on_away(event),
             WindowsEvent::LookAgain => return self.look_at_hands(),
         }
         self.publish_windows();
@@ -265,6 +268,16 @@ impl Engine {
                 self.windows.sent_back.push_front((peer, window.id));
             }
         }
+    }
+
+    /// The user of this PC does not want to show it any more, or to see it. If it
+    /// is one of his own, he goes on with it.
+    pub(super) fn end_window_here(&mut self, number: u64) {
+        let mut all = self.windows.all.iter();
+        if let Some(Side::Ours(id)) = all.find(|w| w.number == number).map(|w| &w.side) {
+            self.returns_as(*id, Return::InFront);
+        }
+        self.end_window(number);
     }
 
     /// Lets `work` have a channel, and reports what comes of it.
@@ -368,6 +381,10 @@ impl Engine {
             }
             return;
         }
+        if let (Side::Ours(id), ChannelEnd::Said(WindowEnd::SentBack)) = (&window.side, &end) {
+            let id = *id;
+            self.returns_as(id, Return::OnTop);
+        }
         self.windows.all.remove(at);
         let trouble = match end {
             ChannelEnd::Said(WindowEnd::Refused) | ChannelEnd::Broken => WindowTrouble::Refused,
@@ -409,6 +426,7 @@ impl Engine {
     }
 
     fn publish_windows(&mut self) {
+        self.follow_absences();
         let now: Vec<SharedWindow> = self.windows.all.iter().map(Shared::about).collect();
         if self.view.windows != now {
             self.view.windows = now;
@@ -428,6 +446,7 @@ impl Engine {
                 tasks.push(task);
             }
         }
+        self.follow_absences();
         let end = Instant::now() + LAST_WORD;
         for task in tasks {
             let _ = timeout_at(end, task).await;
@@ -701,6 +720,32 @@ impl Engine {
         };
         let all = self.windows.all.iter().filter(taken);
         all.map(|w| (w.number, w.peer)).collect()
+    }
+
+    /// The windows of this PC that others show, on which of them, and whether that
+    /// one can be reached. One that several show is only there once.
+    pub(super) fn windows_there(&self) -> Vec<(WindowId, DeviceId, bool)> {
+        let mut there: Vec<(WindowId, DeviceId, bool)> = Vec::new();
+        for window in &self.windows.all {
+            let reachable = window.state != SharedWindowState::Away;
+            match window.side {
+                Side::Ours(id) if window.state != SharedWindowState::Connecting => {
+                    match there.iter_mut().find(|(known, ..)| *known == id) {
+                        Some(known) => known.2 |= reachable,
+                        None => there.push((id, window.peer, reachable)),
+                    }
+                }
+                _ => {}
+            }
+        }
+        there
+    }
+
+    /// The numbers under which a window of this PC is shown.
+    pub(super) fn numbers_of(&self, id: WindowId) -> Vec<u64> {
+        let same = |w: &&Shared| matches!(w.side, Side::Ours(own) if own == id);
+        let all = self.windows.all.iter().filter(same);
+        all.map(|w| w.number).collect()
     }
 
     /// Says something to the PC that shows window `number`.

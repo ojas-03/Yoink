@@ -621,6 +621,8 @@ pub struct FakeInput {
     pub windows: crate::FakeWindows,
     /// Where windows of other PCs are shown (phase 6).
     pub stage: crate::FakeStage,
+    /// The windows of this PC that have left it (phase 7).
+    pub away: crate::FakeAway,
 }
 
 impl FakeInput {
@@ -643,6 +645,7 @@ impl FakeInput {
             drags: Some(Box::new(self.drags)),
             windows: Some(std::sync::Arc::new(self.windows)),
             stage: Some(Box::new(self.stage)),
+            away: Some(Box::new(self.away)),
         }
     }
 }

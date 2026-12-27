@@ -16,6 +16,9 @@ mod surface;
 #[cfg(test)]
 mod tests;
 mod touch;
+mod unseen;
+mod veil;
+mod widget;
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -27,6 +30,8 @@ use family::{Source, Whole};
 
 pub use catalog::WinWindowCatalog;
 pub use stage::WinWindowStage;
+pub use veil::give_back_when_alone;
+pub use widget::WinAwayWindows;
 
 /// Longer titles are cut.
 const TITLE_MAX: usize = 512;
@@ -38,6 +43,9 @@ fn view(hwnd: HWND) -> Result<Box<dyn WindowView>, WindowGone> {
 
 /// Begins to take pictures of a single window, the best way that works for it.
 fn source(hwnd: HWND, card: Option<Card>) -> Result<Box<dyn Source>, WindowGone> {
+    if unseen::is_unseen(hwnd) && !captured::may_go_without_border() {
+        return Ok(Box::new(asked::Asked::new(hwnd)?));
+    }
     match captured::Captured::new(hwnd, card) {
         Ok(source) => Ok(Box::new(source)),
         Err(WindowGone::Closed) => Err(WindowGone::Closed),

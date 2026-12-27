@@ -23,7 +23,7 @@ pub use input::{
 };
 pub use secret_store::MemSecretStore;
 pub use sim_net::{SimNetwork, SimPacket};
-pub use windows::{FakeStage, FakeWindows};
+pub use windows::{FakeAway, FakeStage, FakeWindows};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-testkit";

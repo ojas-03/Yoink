@@ -85,7 +85,7 @@ impl HotkeyField {
         match self {
             Self::Panic => "Take back control",
             Self::LockCursor => "Keep the cursor on this PC",
-            Self::SendWindow => "Show the window on the other PC",
+            Self::SendWindow => "Send the window to the other PC",
         }
     }
 
@@ -97,7 +97,7 @@ impl HotkeyField {
                 "Press it to stop the cursor crossing to other PCs; press it again to unlock."
             }
             Self::SendWindow => {
-                "Press it to show the window in front on the other PC; press it again to take it back."
+                "Press it to send the window in front to the other PC; press it there to send it back."
             }
         }
     }
@@ -200,6 +200,8 @@ pub struct SettingsViewModel {
     /// The "share my clipboard" toggle's state — on by default; a
     /// PC that switches it off neither offers nor applies.
     pub clipboard_sharing_on: bool,
+    /// Whether windows that another PC shows leave the screen here.
+    pub windows_leave: bool,
     /// Paired devices, in snapshot order.
     pub trusted_devices: Vec<TrustedDeviceRow>,
 }
@@ -266,6 +268,7 @@ impl SettingsViewModel {
             lock_cursor_hotkey: s.settings.lock_cursor_hotkey.to_string(),
             remote_session: s.remote_session,
             clipboard_sharing_on: s.settings.clipboard_sharing,
+            windows_leave: s.settings.windows_leave,
             trusted_devices,
         }
     }
@@ -411,7 +414,7 @@ mod tests {
             [
                 "Take back control",
                 "Keep the cursor on this PC",
-                "Show the window on the other PC"
+                "Send the window to the other PC"
             ]
         );
         assert!(HotkeyField::ALL.iter().all(|f| f.hint().ends_with('.')));

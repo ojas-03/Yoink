@@ -105,27 +105,47 @@ pub fn keys_reach(hwnd: HWND) -> bool {
     is_of(unsafe { GetForegroundWindow() }, hwnd)
 }
 
-/// A window as an integer, as `HWND` is not `Send`, and where it is clicked.
-type Raise = (isize, Option<PxPoint>);
+/// Windows as integers, as `HWND` is not `Send`.
+enum Job {
+    /// To the front, and onto the screen if it is clicked beyond it.
+    Raise(isize, Option<PxPoint>),
+    /// Only the keyboard goes there.
+    Focus(isize),
+}
 
-/// On a thread of its own: some of it waits for the program, and that may hang.
 pub fn bring_to_front(hwnd: HWND, click: Option<PxPoint>) {
-    static RAISER: OnceLock<Option<mpsc::Sender<Raise>>> = OnceLock::new();
+    later(Job::Raise(hwnd.0 as isize, click));
+}
+
+/// The keyboard goes to this window, wherever it lies.
+pub fn focus(hwnd: HWND) {
+    later(Job::Focus(hwnd.0 as isize));
+}
+
+/// On a thread of its own, one after the other: some of it waits for the program,
+/// and that may hang.
+fn later(job: Job) {
+    static RAISER: OnceLock<Option<mpsc::Sender<Job>>> = OnceLock::new();
     let raiser = RAISER.get_or_init(|| {
         let (tx, rx) = mpsc::channel();
         let thread = std::thread::Builder::new().name("yoink-raiser".into());
         let work = move || {
-            for (hwnd, click) in rx {
-                raise(HWND(hwnd as _));
-                if let Some(PxPoint { x, y }) = click {
-                    come_in(HWND(hwnd as _), POINT { x, y });
+            for job in rx {
+                match job {
+                    Job::Raise(hwnd, click) => {
+                        raise(HWND(hwnd as _));
+                        if let Some(PxPoint { x, y }) = click {
+                            come_in(HWND(hwnd as _), POINT { x, y });
+                        }
+                    }
+                    Job::Focus(hwnd) => activate(HWND(hwnd as _)),
                 }
             }
         };
         thread.spawn(work).ok().map(|_| tx)
     });
     if let Some(raiser) = raiser {
-        let _ = raiser.send((hwnd.0 as isize, click));
+        let _ = raiser.send(job);
     }
 }
 
@@ -165,7 +185,6 @@ fn shift((a, b): (i32, i32), (from, to): (i32, i32), at: i32) -> i32 {
 
 fn raise(hwnd: HWND) {
     // SAFETY: plain window calls; for a window that is gone they do nothing.
-    // The two threads share their input only until the end of this.
     unsafe {
         if IsIconic(hwnd).as_bool() {
             let _ = ShowWindowAsync(hwnd, SW_RESTORE);
@@ -177,6 +196,15 @@ fn raise(hwnd: HWND) {
         for level in [Some(HWND_TOPMOST), after].into_iter().flatten() {
             let _ = SetWindowPos(hwnd, Some(level), 0, 0, 0, 0, flags);
         }
+    }
+    activate(hwnd);
+}
+
+/// Gives a window the keyboard.
+fn activate(hwnd: HWND) {
+    // SAFETY: as above. The two threads share their input only until the end of
+    // this.
+    unsafe {
         if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
             return;
         }
