@@ -17,15 +17,18 @@
 //! `Grab` and `Carry` ride the input channel, so no release of the button
 //! can overtake them.
 
+mod pull;
+
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use yoink_layout::PxPoint;
 use yoink_layout::crossing::Crossing;
 use yoink_platform::{
-    ClipboardFiles, CursorLoad, DragEvent, GuestSprite, InputEvent, MouseButton, guest_color,
+    ClipboardFiles, CursorLoad, DragEvent, GuestSprite, InputDevices, InputEvent, MouseButton,
+    guest_color,
 };
-use yoink_proto::{Capabilities, Carried, DeviceId, InputMessage, Manifest};
+use yoink_proto::{BUTTON_LEFT, Capabilities, Carried, DeviceId, InputMessage, Manifest};
 
 use super::Engine;
 use super::clipboard::Clip;
@@ -150,6 +153,8 @@ pub(super) struct DragShare {
     guests: Vec<GuestSprite>,
     /// All tags as last drawn.
     tags: Vec<GuestSprite>,
+    /// Windows, which go the same way.
+    pull: pull::PullShare,
 }
 
 impl DragShare {
@@ -197,6 +202,9 @@ impl Engine {
             self.pick_up_again();
             return true;
         }
+        if self.pulls() {
+            return true;
+        }
         let here = self.pointer_on();
         // It was pressed on another PC, so nothing is dragged with it here.
         let pressed = self.drag.pressed.last();
@@ -227,11 +235,14 @@ impl Engine {
         let Some(drags) = input.and_then(|input| input.drags.as_ref()) else {
             return true;
         };
-        if !drags.dragging() || !self.take_here(self.cursor_pos, Taker::Own) {
-            self.stay();
+        if drags.dragging() && self.take_here(self.cursor_pos, Taker::Own) {
+            self.drag.leaving = Some((*crossing, until));
             return false;
         }
-        self.drag.leaving = Some((*crossing, until));
+        if let Some(at_once) = self.pulls_out(crossing, until) {
+            return at_once;
+        }
+        self.stay();
         false
     }
 
@@ -255,12 +266,9 @@ impl Engine {
     /// Ends what is being dragged here at `at`, for `taker` to take along.
     /// `false` when it cannot be ended without some program getting it.
     fn take_here(&mut self, at: PxPoint, taker: Taker) -> bool {
+        let buttons = self.held_by(taker);
         let Some(input) = &mut self.input else {
             return false;
-        };
-        let buttons: Vec<MouseButton> = match taker {
-            Taker::Own => self.drag.pressed.iter().map(|(held, _)| *held).collect(),
-            Taker::Visitor(..) => input.injector.held().buttons.into_iter().collect(),
         };
         let ready = input.drags.as_ref().is_some_and(|drags| drags.take(at));
         if !ready || buttons.is_empty() {
@@ -272,6 +280,34 @@ impl Engine {
         let _ = input
             .injector
             .inject(&InputEvent::MouseMove { x: at.x, y: beside });
+        self.release_all_of(taker, at, buttons);
+        self.drag.taking = Some(taker);
+        true
+    }
+
+    /// The buttons that `taker` holds here.
+    fn held_by(&self, taker: Taker) -> Vec<MouseButton> {
+        let injected = |input: &InputDevices| input.injector.held().buttons.into_iter().collect();
+        match taker {
+            Taker::Own => self.drag.pressed.iter().map(|(held, _)| *held).collect(),
+            Taker::Visitor(..) => self.input.as_ref().map(injected).unwrap_or_default(),
+        }
+    }
+
+    /// Releases all that `taker` holds here, though his hand still does.
+    fn release_here(&mut self, taker: Taker) {
+        let at = match taker {
+            Taker::Own => None,
+            Taker::Visitor(peer, _) => self.control.as_ref().and_then(|c| c.in_leg_pos(peer)),
+        };
+        let buttons = self.held_by(taker);
+        self.release_all_of(taker, at.unwrap_or(self.cursor_pos), buttons);
+    }
+
+    fn release_all_of(&mut self, taker: Taker, at: PxPoint, buttons: Vec<MouseButton>) {
+        let Some(input) = &mut self.input else {
+            return;
+        };
         for button in buttons {
             let _ = input.injector.inject(&InputEvent::MouseButton {
                 button,
@@ -285,8 +321,6 @@ impl Engine {
                 control.released_here(button);
             }
         }
-        self.drag.taking = Some(taker);
-        true
     }
 
     /// What was dragged here has been taken: these files, or something else.
@@ -344,6 +378,10 @@ fn unknown_files(copy: u64) -> Carried {
     }
 }
 
+fn is_window(what: Carried) -> bool {
+    matches!(what, Carried::Window { .. } | Carried::Home { .. })
+}
+
 /// What a cursor that carries `clip` says of it; `None` while it is not known.
 fn about(clip: &Clip) -> Option<Carried> {
     let list = clip.files.as_ref()?.list()?;
@@ -366,6 +404,7 @@ impl Engine {
             self.leave_now();
         }
         self.hand_over();
+        self.pull_tick(now);
         self.receive_guest();
         self.drop_drag_offers(now);
         self.show_tags();
@@ -445,6 +484,9 @@ impl Engine {
             self.drag.pressed.extend(on.map(|on| (button, on)));
             return;
         }
+        if button == MouseButton::Left {
+            self.own_pull_ends();
+        }
         let load = self.drag.load.take_if(|load| load.button == button);
         let files = |load: &Load| matches!(load.what, Carried::Files { .. });
         if load.is_none_or(|load| load.place != Place::Here || !files(&load)) {
@@ -478,6 +520,11 @@ impl Engine {
         if !down {
             return std::mem::take(&mut self.drag.escape);
         }
+        if self.escape_ends_pull() {
+            tracing::info!("Escape: the cursor pulls no window any more");
+            self.drag.escape = true;
+            return true;
+        }
         let Some(load) = self.drag.load.take() else {
             return self.drag.escape;
         };
@@ -503,6 +550,7 @@ impl Engine {
         self.drag.leaving = None;
         self.drag.taking = None;
         self.drag.pressed.clear();
+        self.drop_pulls();
     }
 }
 
@@ -624,7 +672,16 @@ impl Engine {
             }
             // Let go before the drag has begun here, there is nothing to
             // drop. The files stay where they are.
-            InputMessage::Button { down: false, .. } if !opened => {
+            InputMessage::Button {
+                button,
+                down: false,
+                x,
+                y,
+                ..
+            } if !opened => {
+                if button == BUTTON_LEFT {
+                    self.visitor_pull_ends(peer, PxPoint { x, y });
+                }
                 let begun = |going: &Going| going.person == Some(peer) && going.begun.is_some();
                 if !self.drag.going.as_ref().is_some_and(begun) && self.forget_guest(peer) {
                     self.hint(Some(peer), CursorLoad::TooEarly);
@@ -646,7 +703,9 @@ impl Engine {
         }
         let drags = self.input.as_ref().and_then(|input| input.drags.as_ref());
         let dragging = drags.is_some_and(|drags| drags.dragging());
-        if dragging && self.take_here(at, Taker::Visitor(peer, session)) {
+        let taker = Taker::Visitor(peer, session);
+        // It is told of a window once that is out of sight.
+        if dragging && self.take_here(at, taker) || self.takes_window(peer, taker) {
             return;
         }
         let what = Carried::Nothing;
@@ -667,6 +726,11 @@ impl Engine {
                 self.stay();
             }
             return;
+        }
+        if is_window(what) {
+            self.on_window_taken(peer, what);
+            self.leave_now();
+            return self.drag_tick();
         }
         let allowed = self.shares_files_with(peer);
         if let Some((button, _)) = self.drag.pressed.last().copied() {
@@ -697,6 +761,9 @@ impl Engine {
             return;
         }
         self.forget_guest(peer);
+        if is_window(what) {
+            return self.on_window_brought(peer, what);
+        }
         let shared = self.shares_files_with(peer);
         let (copy, load) = match (what, counted(what)) {
             (Carried::Files { copy, .. }, Some(load)) if shared => (copy, load),
@@ -797,6 +864,7 @@ impl Engine {
         if going.is_some_and(|going| going.person.is_some()) {
             self.end_drag_here();
         }
+        self.visitors_put_down();
     }
 
     /// The list of a peer's dragged files came, or not.
@@ -980,6 +1048,9 @@ fn why_not(what: Carried) -> Option<CursorLoad> {
     match what {
         Carried::Other => Some(CursorLoad::NotFiles),
         Carried::Refused => Some(CursorLoad::NotShared),
-        Carried::Nothing | Carried::Files { .. } => None,
+        Carried::Nothing
+        | Carried::Files { .. }
+        | Carried::Window { .. }
+        | Carried::Home { .. } => None,
     }
 }

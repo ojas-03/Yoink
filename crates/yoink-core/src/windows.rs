@@ -53,6 +53,8 @@ pub enum News {
     Cursor(CursorShape),
     /// On the other side: whether it can be used.
     Access(WindowAccess),
+    /// On the other side: it was taken by its own title bar.
+    Pulled,
 }
 
 /// Why its channel is over.
@@ -522,6 +524,7 @@ pub async fn take_in(
                         WindowMessage::Visit { number } => News::Visit(number),
                         WindowMessage::Cursor { shape } => News::Cursor(shape),
                         WindowMessage::Access { access } => News::Access(access),
+                        WindowMessage::Pulled => News::Pulled,
                         WindowMessage::End { why } => return ChannelEnd::Said(why),
                         _ => return ChannelEnd::Broken,
                     };

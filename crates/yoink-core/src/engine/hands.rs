@@ -468,6 +468,32 @@ impl Engine {
         }
     }
 
+    /// Whoever uses this window from afar has taken it by its own title bar. Nobody
+    /// sees where it is here, so what moves is the window that shows it over there.
+    pub(super) fn moved_by_its_bar(&mut self, window: WindowId) {
+        let held = |u: &&Using| u.window == window && u.buttons.contains(&MouseButton::Left);
+        let number = self.hands.using.as_ref().filter(held).map(|u| u.number);
+        let peer = number.and_then(|number| self.shown_window(number));
+        let (Some(number), Some((peer, _))) = (number, peer) else {
+            return;
+        };
+        if !self.can_pull(peer) {
+            return;
+        }
+        if let Some(windows) = self.catalog() {
+            windows.stop_moving();
+        }
+        if let (Some(using), Some(input)) = (&mut self.hands.using, &mut self.input) {
+            using.buttons.retain(|button| *button != MouseButton::Left);
+            let corner = using.frame.map(|frame| frame.corner).unwrap_or_default();
+            let (x, y) = (corner.x + using.at.x, corner.y + using.at.y);
+            let (button, down) = (MouseButton::Left, false);
+            let event = InputEvent::MouseButton { button, down, x, y };
+            let _ = input.injector.inject(&event);
+        }
+        self.tell_window(number, WindowMessage::Pulled);
+    }
+
     /// Nobody uses a window from afar any more. Nothing stays down (I3), and
     /// the cursor goes back to where it was, unless its user has it `back`
     /// already.

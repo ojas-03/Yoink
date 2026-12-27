@@ -39,13 +39,13 @@ fn guard() {
     }
 }
 
-fn new() -> WinAwayWindows {
+pub fn new() -> WinAwayWindows {
     // SAFETY: as in `each`.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     WinAwayWindows::new(guarded()).unwrap()
 }
 
-fn id(window: &Painted) -> WindowId {
+pub fn id(window: &Painted) -> WindowId {
     WindowId(window.hwnd as u64)
 }
 
@@ -65,11 +65,11 @@ fn of_kind(name: &str, seen: bool) -> Vec<HWND> {
     all
 }
 
-fn widgets() -> Vec<HWND> {
+pub fn widgets() -> Vec<HWND> {
     of_kind("Yoink.Widget", true)
 }
 
-fn area_of(hwnd: HWND) -> RECT {
+pub fn area_of(hwnd: HWND) -> RECT {
     let mut area = RECT::default();
     // SAFETY: a live variable.
     unsafe { GetWindowRect(hwnd, &mut area) }.unwrap();
@@ -77,7 +77,7 @@ fn area_of(hwnd: HWND) -> RECT {
 }
 
 /// The part of the first screen that windows may fill.
-fn work_area() -> RECT {
+pub fn work_area() -> RECT {
     let mut area = RECT::default();
     let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
     // SAFETY: a live variable of the type that is asked for.
@@ -164,7 +164,7 @@ fn window() -> Painted {
 
 /// Waits until a window is out of sight and its widget has arrived.
 #[track_caller]
-fn wait_arrived(count: usize) -> HWND {
+pub fn wait_arrived(count: usize) -> HWND {
     soon("a widget", || widgets().len() == count);
     let all = || -> Vec<RECT> { widgets().into_iter().map(area_of).collect() };
     soon("arrived", || {
@@ -340,6 +340,7 @@ fn the_keyboard_goes_to_the_next_window() {
     let events = away.events();
     away.leave(id(&window), "DELTAX", Side::Left);
     soon("the next one", || windows.keys_reach(id(&next)));
+    assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
     assert!(events.try_recv().is_err());
 
     // While it is used it has the keyboard, and then no longer.
@@ -355,6 +356,7 @@ fn the_keyboard_goes_to_the_next_window() {
     away.set_used(id(&window), false);
     soon("as before", || windows.keys_reach(id(&next)));
     std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
     assert!(events.try_recv().is_err());
 
     windows.bring_to_front(id(&window), None);
@@ -452,6 +454,7 @@ fn the_expand_icon_brings_it_back() {
     // Taken at the icon and dragged away.
     click(button, on_icon, middle);
     std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
     assert!(events.try_recv().is_err());
     let moved = area_of(widget);
     let on_icon = POINT {
@@ -511,6 +514,36 @@ fn a_widget_is_dragged_and_sticks_to_an_edge() {
     std::thread::sleep(Duration::from_millis(400));
     let at = area_of(widget);
     assert_eq!((at.left, at.top), (610, 340));
+}
+
+/// There and back as fast as it can be told, in the middle of any flight. In the
+/// end it is as it was told last.
+#[test]
+#[ignore = "opens windows"]
+fn a_change_of_mind_does_no_harm() {
+    let window = window();
+    window.show(50);
+    let was = style(&window);
+    let mut away = new();
+    for round in 0..60u64 {
+        away.leave(id(&window), "DELTAX", Side::Right);
+        std::thread::sleep(Duration::from_millis(round * 37 % 330));
+        away.set_used(id(&window), round % 3 == 0);
+        let how = [Return::InFront, Return::OnTop, Return::Behind][round as usize % 3];
+        away.come_back(id(&window), how);
+        std::thread::sleep(Duration::from_millis(round * 53 % 310));
+    }
+    soon("back", || {
+        widgets().is_empty() && !is_unseen(window.hwnd()) && on_screen(500, 350) == 0x32_3232
+    });
+    assert_eq!(style(&window), was);
+    away.leave(id(&window), "DELTAX", Side::Right);
+    away.come_back(id(&window), Return::OnTop);
+    away.leave(id(&window), "DELTAX", Side::Right);
+    wait_arrived(1);
+    soon("away", || {
+        is_unseen(window.hwnd()) && on_screen(500, 350) != 0x32_3232
+    });
 }
 
 /// Each window has its own. When Yoink ends, all are back at once.

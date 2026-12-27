@@ -3,6 +3,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 mod away;
+mod pull;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
@@ -1171,7 +1172,13 @@ fn what_is_done_over_the_picture_is_told() {
 
     // Alt+F4 is for this window.
     send(WM_SYSKEYDOWN, 0x73, 0x3E << 16 | 1 << 29 | 1);
-    assert_eq!(events.recv_blocking(), Ok(ShownEvent::Closed(ShownId(7))));
+    // If it really had the keyboard, it lets go of that first.
+    let gone = ShownEvent::Input(ShownId(7), ShownInput::Release);
+    let mut last = events.recv_blocking();
+    if last == Ok(gone) {
+        last = events.recv_blocking();
+    }
+    assert_eq!(last, Ok(ShownEvent::Closed(ShownId(7))));
 }
 
 /// Nothing may stay down over there when the window loses the focus, or when a

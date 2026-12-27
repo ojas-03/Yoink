@@ -553,7 +553,7 @@ impl Engine {
                     }
                 }
                 if devices.stage.is_some() {
-                    caps |= Capabilities::WINDOWS.0;
+                    caps |= Capabilities::WINDOWS.0 | Capabilities::PULL.0;
                 }
                 Capabilities(caps)
             }
@@ -4717,6 +4717,7 @@ mod tests {
     mod away;
     mod drag;
     mod files;
+    mod pull;
     mod windows;
 
     /// How many shares went `direction` on `device`.

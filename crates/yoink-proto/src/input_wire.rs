@@ -122,6 +122,43 @@ pub enum Carried {
         /// Their size together.
         bytes: u64,
     },
+    /// A window of the PC that says so (minor 9). It is shown where the cursor
+    /// goes, and lies in its hand there.
+    Window {
+        /// Its name between the two PCs, as in `WindowMessage::Show`.
+        id: u64,
+        /// How large it is, in pixels.
+        width: u16,
+        /// The same for its height.
+        height: u16,
+        /// Where along its upper edge it is held, in thousandths of its width.
+        grip: u16,
+    },
+    /// A window of the PC that hears this, which was shown elsewhere. It comes
+    /// home in the hand of the cursor (minor 9).
+    Home {
+        /// Its name between the two PCs.
+        id: u64,
+        /// Where along its upper edge it is held.
+        grip: u16,
+    },
+}
+
+/// The largest `grip`: at the right end.
+pub const MAX_GRIP: u16 = 1_000;
+
+impl Carried {
+    fn check_limits(self) -> Result<(), CodecError> {
+        match self {
+            Self::Window { grip, .. } | Self::Home { grip, .. } if grip > MAX_GRIP => {
+                Err(CodecError::Invalid("a window held beside itself"))
+            }
+            Self::Window { width: 0, .. } | Self::Window { height: 0, .. } => {
+                Err(CodecError::Invalid("a window without a size"))
+            }
+            _ => Ok(()),
+        }
+    }
 }
 
 /// Messages on the input channel's ordered stream, `yoink/1` only.
@@ -294,6 +331,7 @@ impl InputMessage {
                     Ok(())
                 }
             }
+            Self::Carry { what, .. } => what.check_limits(),
             Self::HelloReject { .. }
             | Self::Enter { .. }
             | Self::EnterAnswer { .. }
@@ -304,7 +342,6 @@ impl InputMessage {
             | Self::Fault { .. }
             | Self::Floor { .. }
             | Self::Grab { .. }
-            | Self::Carry { .. }
             | Self::SendWindow { .. } => Ok(()),
         }
     }
@@ -695,6 +732,19 @@ mod tests {
                 session: 3,
                 what: Carried::Nothing,
             },
+            InputMessage::Carry {
+                session: 3,
+                what: Carried::Window {
+                    id: u64::MAX,
+                    width: u16::MAX,
+                    height: 1,
+                    grip: MAX_GRIP,
+                },
+            },
+            InputMessage::Carry {
+                session: 3,
+                what: Carried::Home { id: 7, grip: 0 },
+            },
             InputMessage::Pong {
                 session: 2,
                 seq: 7,
@@ -752,6 +802,31 @@ mod tests {
             decode_input_frame(&framed).unwrap().0,
             InputMessage::Hello(hello("evil"))
         );
+    }
+
+    /// Whatever a peer says, a window is held somewhere on its upper edge.
+    #[test]
+    fn a_window_is_held_by_itself() {
+        let window = |width, height, grip| Carried::Window {
+            id: 1,
+            width,
+            height,
+            grip,
+        };
+        let home = |grip| Carried::Home { id: 1, grip };
+        for (what, fine) in [
+            (window(1, 1, 0), true),
+            (window(0, 1, 0), false),
+            (window(1, 0, 0), false),
+            (window(1, 1, MAX_GRIP + 1), false),
+            (home(MAX_GRIP), true),
+            (home(MAX_GRIP + 1), false),
+        ] {
+            let msg = InputMessage::Carry { session: 1, what };
+            assert_eq!(encode_input(&msg).is_ok(), fine, "{what:?}");
+            let payload = postcard::to_allocvec(&msg).unwrap();
+            assert_eq!(decode_input_payload(&payload).is_ok(), fine, "{what:?}");
+        }
     }
 
     #[test]

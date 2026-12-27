@@ -10,29 +10,32 @@ use std::ffi::OsString;
 use std::os::windows::process::CommandExt as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, mpsc};
+use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentThreadId, INFINITE};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND, GA_PARENT,
-    GetAncestor, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowPlacement,
-    GetWindowThreadProcessId, HWND_TOP, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostThreadMessageW,
-    QS_ALLINPUT, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
-    WINEVENT_OUTOFCONTEXT, WM_NULL, WPF_RESTORETOMAXIMIZED,
+    DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
+    EVENT_SYSTEM_MOVESIZESTART, GA_PARENT, GetAncestor, GetDesktopWindow, GetForegroundWindow,
+    GetShellWindow, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HWND_TOP,
+    IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
+    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
+    ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_NULL, WPF_RESTORETOMAXIMIZED,
 };
-use yoink_platform::{AwayEvent, Return, WindowId};
+use yoink_platform::{AwayEvent, MouseButton, Return, WindowId};
 
 use super::catalog::can_go_on;
 use super::family::{all_windows, belongs, family, may_belong, owner};
+use super::home::{self, Place};
 use super::stage::lock;
 use super::unseen::{self, GONE, USABLE, give_back, hide};
-use super::{is_minimized, is_open, reach};
+use super::{hold, is_minimized, is_open, reach};
+use crate::input::is_down;
 
 /// How often it is looked whether all is still out of sight: always, and while
 /// something is open.
@@ -45,6 +48,19 @@ const YOUNG: Duration = Duration::from_millis(600);
 /// How long a new one stays out of sight that may belong to another window of the
 /// same program.
 const DOUBT: Duration = Duration::from_millis(30);
+/// The same while a window is still being pulled over the edge, or lies in a hand.
+const LOOK_AT_HAND: Duration = Duration::from_millis(8);
+/// How long that may take, and how long one that has come in a hand until Windows
+/// moves it.
+const PULLED_FOR: Duration = Duration::from_secs(1);
+/// How long Windows may take to put a window back that is not moved after all.
+const STILL_FOR: Duration = Duration::from_millis(80);
+/// How long a window that comes into a hand follows the cursor at most, and how
+/// often.
+const TRY_FOR: Duration = Duration::from_secs(1);
+const FOLLOW: Duration = Duration::from_millis(1);
+/// How long a press may take to arrive.
+pub const ARRIVES_WITHIN: Duration = Duration::from_millis(12);
 /// How long Windows may take to give another window the keyboard.
 const SETTLED: Duration = Duration::from_millis(30);
 /// How long the thread may take to begin and to end.
@@ -59,6 +75,8 @@ enum Order {
     /// With the window that had the keyboard before.
     Used(isize, isize),
     Unused(isize),
+    /// It goes to where it belongs, still out of sight.
+    GoHome(isize, Told),
     GiveBack(isize, Return, Told),
     End,
 }
@@ -68,6 +86,8 @@ enum Order {
 #[derive(Debug)]
 pub struct Veil {
     orders: mpsc::Sender<Order>,
+    /// The window that nobody holds any more, though it is on its way into a hand.
+    let_go: Arc<AtomicIsize>,
     id: u32,
     ended: Mutex<mpsc::Receiver<()>>,
     thread: Option<JoinHandle<()>>,
@@ -80,6 +100,8 @@ impl Veil {
         let (orders, todo) = mpsc::channel();
         let (ready, begun) = mpsc::channel();
         let (end, ended) = mpsc::channel();
+        let let_go = Arc::new(AtomicIsize::new(0));
+        let theirs = Arc::clone(&let_go);
         let work = move || {
             let mut msg = MSG::default();
             // SAFETY: a live variable. This makes the queue of the thread, so that
@@ -94,13 +116,14 @@ impl Veil {
             if left > 0 {
                 tracing::warn!(left, "windows were still out of sight and are back");
             }
-            Keeper::new(guard, events).run(&todo);
+            Keeper::new(guard, theirs, events).run(&todo);
             let _ = end.send(());
         };
         let thread = std::thread::Builder::new().name("yoink-veil".into());
         let thread = thread.spawn(work).ok()?;
         Some(Self {
             orders,
+            let_go,
             id: begun.recv_timeout(THREAD_TIMEOUT).ok()?,
             ended: Mutex::new(ended),
             thread: Some(thread),
@@ -129,6 +152,16 @@ impl Veil {
         } else {
             Order::Unused(hwnd.0 as isize)
         });
+    }
+
+    /// Moves a window to where it was before it left, and says when that is done.
+    pub fn go_home(&self, hwnd: HWND, told: Told) {
+        self.tell(Order::GoHome(hwnd.0 as isize, told));
+    }
+
+    /// A window that comes back in a hand is not held any more.
+    pub fn let_go(&self, hwnd: HWND) {
+        self.let_go.store(hwnd.0 as isize, Ordering::SeqCst);
     }
 
     /// Gives a window back as it was, and says when that is done.
@@ -208,8 +241,17 @@ struct Away {
     came: Option<Instant>,
     /// It was minimised when it left.
     was_minimized: bool,
-    /// Hears what its program opens, for as long as it is away.
-    _hook: Hook,
+    left: Instant,
+    /// Since when nobody moves it any more.
+    still: Option<Instant>,
+    /// Where it belongs, once that is known: one that was pulled over the edge is
+    /// only there when it is not moved any more.
+    home: Option<Place>,
+    /// How large that one was in the hand.
+    pulled: Option<(i32, i32)>,
+    /// Hears what its program opens and whether it is moved, for as long as it is
+    /// away.
+    _hooks: [Hook; 2],
 }
 
 impl Away {
@@ -258,8 +300,33 @@ impl Away {
         self.young.is_some_and(|young| young.elapsed() < YOUNG)
     }
 
+    /// Once nobody moves it any more, it is where it belongs.
+    fn look_for_home(&mut self) {
+        if self.home.is_some() || is_minimized(self.hwnd) {
+            return;
+        }
+        if self.pulled.is_some() {
+            if hold::is_in_loop(self.hwnd) && self.left.elapsed() < PULLED_FOR {
+                return;
+            }
+            // One that has filled the screen does so again a moment later.
+            if self.still.get_or_insert_with(Instant::now).elapsed() < STILL_FOR {
+                return;
+            }
+        }
+        let Some(size) = self.pulled else {
+            self.home = Place::of(self.hwnd);
+            return;
+        };
+        self.home = Place::of_pulled(self.hwnd, size);
+        if let Some(home) = &self.home {
+            home.resize(self.hwnd, size);
+        }
+    }
+
     /// Whether all of it is still out of sight, and if not, it is again.
     fn look_after(&mut self) {
+        self.look_for_home();
         // Mostly only what has just come matters.
         if !self.is_young() || self.looked.elapsed() > LOOK_OFTEN / 2 {
             self.look_at_all();
@@ -313,6 +380,8 @@ impl Away {
     fn pause(&self) -> Duration {
         if self.is_young() {
             LOOK_NOW
+        } else if self.home.is_none() {
+            LOOK_AT_HAND
         } else if self.came.is_some() {
             SETTLED / 2
         } else if self.members.iter().any(|m| is_visible(m.hwnd)) {
@@ -402,24 +471,40 @@ unsafe extern "system" fn heard(
     }));
 }
 
+/// A window that has come back in a hand.
+struct Arrived {
+    hwnd: HWND,
+    /// Where the hand has hold of it, from its upper left corner.
+    held: (i32, i32),
+}
+
 /// The work of the thread.
 struct Keeper {
     program: Vec<OsString>,
     guard: Option<Guard>,
     away: Vec<Away>,
+    /// Those that are let go of have to lie on the screen with all of them.
+    arrived: Vec<Arrived>,
     /// It is used already, and only leaves now.
     early: Option<isize>,
     /// While any window is away: which one comes to the front.
     front: Option<Hook>,
+    let_go: Arc<AtomicIsize>,
     events: async_channel::Sender<AwayEvent>,
 }
 
 impl Keeper {
-    fn new(program: Vec<OsString>, events: async_channel::Sender<AwayEvent>) -> Self {
+    fn new(
+        program: Vec<OsString>,
+        let_go: Arc<AtomicIsize>,
+        events: async_channel::Sender<AwayEvent>,
+    ) -> Self {
         Self {
             program,
+            let_go,
             guard: None,
             away: Vec::new(),
+            arrived: Vec::new(),
             early: None,
             front: None,
             events,
@@ -448,12 +533,23 @@ impl Keeper {
                     let _ = self.events.try_send(AwayEvent::InFront(id));
                 }
             }
+            self.arrived.retain(|one| {
+                let (moves, down) = (hold::has_press(one.hwnd), is_down(MouseButton::Left));
+                if !moves && down {
+                    // Now and then the press gets lost on its way.
+                    hold::follow(one.hwnd, one.held);
+                } else if !moves {
+                    hold::bring_in(one.hwnd);
+                }
+                moves || down
+            });
         }
     }
 
     /// Until something has come, or it is time for the next look.
     fn wait(&self) {
-        let pause = self.away.iter().map(Away::pause).min();
+        let arrived = self.arrived.iter().map(|_| LOOK_AT_HAND);
+        let pause = self.away.iter().map(Away::pause).chain(arrived).min();
         if pause == Some(LOOK_NOW) {
             // More exact than what comes below.
             std::thread::sleep(LOOK_NOW);
@@ -497,10 +593,21 @@ impl Keeper {
                     away.pass_focus_on();
                 }
             }
+            Order::GoHome(hwnd, told) => {
+                if let Some(home) = self.find(hwnd).and_then(|away| away.home) {
+                    home.restore(HWND(hwnd as _));
+                }
+                told(true);
+            }
             Order::GiveBack(hwnd, how, told) => {
                 let at = self.away.iter().position(|a| a.hwnd.0 as isize == hwnd);
-                if let Some(at) = at {
-                    bring_back(&self.away.swap_remove(at), how);
+                let away = at.map(|at| self.away.swap_remove(at));
+                match (away, how) {
+                    (away, Return::InHand(grip)) => {
+                        self.bring_into_hand(HWND(hwnd as _), away.as_ref(), grip);
+                    }
+                    (Some(away), how) => bring_back(&away, how),
+                    (None, _) => {}
                 }
                 if self.away.is_empty() {
                     (self.front, self.guard) = (None, None);
@@ -518,7 +625,16 @@ impl Keeper {
         if self.guard.is_none() {
             self.guard = Guard::start(&self.program);
         }
+        self.arrived.retain(|one| one.hwnd != hwnd);
+        // Whatever was said about its last way home.
+        let (this, seq) = (hwnd.0 as isize, Ordering::SeqCst);
+        let _ = self.let_go.compare_exchange(this, 0, seq, seq);
         let was_minimized = is_minimized(hwnd);
+        let mut whole = RECT::default();
+        // SAFETY: a live variable.
+        let known = unsafe { GetWindowRect(hwnd, &mut whole) }.is_ok();
+        let size = (whole.right - whole.left, whole.bottom - whole.top);
+        let pulled = (known && hold::is_in_loop(hwnd)).then_some(size);
         let used = self.early == Some(hwnd.0 as isize);
         if self.guard.is_none() || !hide(hwnd, if used { USABLE } else { GONE }, true) {
             return false;
@@ -539,7 +655,18 @@ impl Keeper {
             looked: Instant::now(),
             came: None,
             was_minimized,
-            _hook: Hook::new(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, process),
+            left: Instant::now(),
+            still: None,
+            home: None,
+            pulled,
+            _hooks: [
+                Hook::new(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, process),
+                Hook::new(
+                    EVENT_SYSTEM_MOVESIZESTART,
+                    EVENT_SYSTEM_MOVESIZESTART,
+                    process,
+                ),
+            ],
         };
         away.look_after();
         if !used {
@@ -558,6 +685,14 @@ impl Keeper {
             }
             return;
         }
+        if event == EVENT_SYSTEM_MOVESIZESTART {
+            let used = self.away.iter().any(|a| a.hwnd == hwnd && a.used);
+            if used && !hold::sizes() {
+                let id = WindowId(hwnd.0 as u64);
+                let _ = self.events.try_send(AwayEvent::Moved(id));
+            }
+            return;
+        }
         // SAFETY: plain queries. What is part of another window comes with that.
         let on_its_own = unsafe { GetAncestor(hwnd, GA_PARENT) == GetDesktopWindow() };
         if event != EVENT_OBJECT_CREATE && event != EVENT_OBJECT_SHOW || !on_its_own {
@@ -571,9 +706,56 @@ impl Keeper {
     }
 }
 
+impl Keeper {
+    /// Lets a window come up under the cursor, held by its title bar, and follow it
+    /// until the button is pressed there: from then on Windows moves it.
+    fn bring_into_hand(&mut self, hwnd: HWND, away: Option<&Away>, grip: u16) {
+        // As when a window is pulled off the whole screen.
+        home::unzoom(hwnd);
+        let bar = hold::title_bar(hwnd, grip);
+        let (x, y) = bar.unwrap_or((40, 14));
+        let follow = || hold::follow(hwnd, (x, y));
+        follow();
+        give_back(hwnd);
+        for member in away.iter().flat_map(|away| &away.members) {
+            give_back(member.hwnd);
+        }
+        reach::raise(hwnd);
+        if bar.is_none() {
+            tracing::info!("a window that has come home has nothing to hold it by");
+            return hold::bring_in(hwnd);
+        }
+        follow();
+        let id = WindowId(hwnd.0 as u64);
+        let _ = self.events.try_send(AwayEvent::InHand(id));
+        let since = Instant::now();
+        while !is_down(MouseButton::Left) {
+            let let_go = self.let_go.swap(0, Ordering::SeqCst) == hwnd.0 as isize;
+            if let_go || since.elapsed() > TRY_FOR {
+                return hold::bring_in(hwnd);
+            }
+            follow();
+            std::thread::sleep(FOLLOW);
+        }
+        // From the press on Windows moves it, from where it was then.
+        let since = Instant::now();
+        while !hold::has_press(hwnd) && since.elapsed() < ARRIVES_WITHIN {
+            std::thread::sleep(FOLLOW);
+        }
+        if !hold::has_press(hwnd) {
+            tracing::info!("the press for a window that comes home got lost");
+        }
+        let held = (x, y);
+        self.arrived.push(Arrived { hwnd, held });
+    }
+}
+
 /// Gives a window back as it was, with all it has opened.
 fn bring_back(away: &Away, how: Return) {
     let hwnd = away.hwnd;
+    if let Some(home) = away.home {
+        home.restore(hwnd);
+    }
     // SAFETY: plain window calls.
     unsafe {
         if away.was_minimized && how != Return::InFront {

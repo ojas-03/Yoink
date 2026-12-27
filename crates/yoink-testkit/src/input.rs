@@ -358,6 +358,15 @@ impl InputInjector for FakeInputInjector {
         lock(&self.state).held.clone()
     }
 
+    /// Recorded without a place, and never as held.
+    fn press_for_hand(&mut self, button: MouseButton) -> Result<(), InputError> {
+        let PxPoint { x, y } = PxPoint::default();
+        let down = true;
+        let press = InputEvent::MouseButton { button, down, x, y };
+        lock(&self.state).injected.push(press);
+        Ok(())
+    }
+
     fn adopt(&mut self, button: MouseButton) {
         let mut state = lock(&self.state);
         state.held.buttons.insert(button);

@@ -303,7 +303,7 @@ fn buttons_are_swapped() -> bool {
 }
 
 /// Whether Windows says that this button is down.
-fn is_down(button: MouseButton) -> bool {
+pub(crate) fn is_down(button: MouseButton) -> bool {
     let button = on_the_mouse(button, buttons_are_swapped());
     let key = BUTTON_KEYS.iter().find(|(b, _)| *b == button);
     // SAFETY: a plain getter.
@@ -826,6 +826,12 @@ impl InputInjector for WinInputInjector {
             keys: self.held_keys.clone(),
             buttons: self.held_buttons.clone(),
         }
+    }
+
+    fn press_for_hand(&mut self, button: MouseButton) -> Result<(), InputError> {
+        // Without a place, as the hand goes on moving: Windows may mix up what comes
+        // at the same moment, and a place would then count as a movement.
+        send_all(&[button_out(button, true)])
     }
 
     fn adopt(&mut self, button: MouseButton) {

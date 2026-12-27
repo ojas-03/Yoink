@@ -61,6 +61,22 @@ pub trait WindowCatalog: Send + Sync {
     /// How the cursor looks now, wherever it is. `None` while a program hides
     /// it, as many do while the user types.
     fn cursor(&self) -> Option<CursorShape>;
+
+    /// The one that is being moved with the mouse right now, by its title bar.
+    fn moved(&self) -> Option<InHand<WindowId>>;
+
+    /// Ends that: the window is back where it was before. The button is still
+    /// down, but no longer for this.
+    fn stop_moving(&self);
+}
+
+/// A window that is held with the mouse at its upper edge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InHand<T> {
+    /// Which.
+    pub window: T,
+    /// Where along that edge, in thousandths of its width.
+    pub grip: u16,
 }
 
 /// Why the picture of a window is not all there is.
@@ -106,6 +122,9 @@ pub enum Return {
     OnTop,
     /// Behind the one that is in use here.
     Behind,
+    /// In the hand of whoever moves the cursor here, held at this
+    /// [`grip`](InHand::grip). [`AwayEvent::InHand`] follows.
+    InHand(u16),
 }
 
 /// What happens here with a window that is on another PC.
@@ -116,6 +135,13 @@ pub enum AwayEvent {
     /// It has come to the front here. The user may have chosen it in the taskbar,
     /// or its program did that by itself.
     InFront(WindowId),
+    /// It is out of sight now, or it cannot be and stays.
+    Left(WindowId),
+    /// It is back and follows the cursor. Once the left button is pressed, Windows
+    /// itself moves it with the mouse.
+    InHand(WindowId),
+    /// Whoever uses it from afar has begun to move it by its title bar.
+    Moved(WindowId),
 }
 
 /// Windows of this PC that are on another one. They leave the screen here but go
@@ -134,6 +160,13 @@ pub trait AwayWindows: Send {
 
     /// It is here again, as it was before.
     fn come_back(&mut self, id: WindowId, how: Return);
+
+    /// Whether the cursor is on the title bar of one that has come back in a hand
+    /// right now, so that nothing else would be pressed.
+    fn is_at_hand(&self, id: WindowId) -> bool;
+
+    /// The hand has let go of it before that: it stays where it is.
+    fn let_go(&mut self, id: WindowId);
 
     /// What happens with them. Every call returns the same queue.
     fn events(&self) -> async_channel::Receiver<AwayEvent>;
@@ -273,6 +306,9 @@ pub enum ShownEvent {
     Closed(ShownId),
     /// The user does something in it.
     Input(ShownId, ShownInput),
+    /// It follows the cursor. Once the left button is pressed, Windows itself moves
+    /// it with the mouse.
+    InHand(ShownId),
 }
 
 /// Where windows of other PCs are shown.
@@ -283,6 +319,13 @@ pub trait WindowStage: Send {
 
     /// The one that is in front, if it is one of these.
     fn in_front(&self) -> Option<ShownId>;
+
+    /// The one that is being moved with the mouse right now.
+    fn moved(&self) -> Option<InHand<ShownId>>;
+
+    /// Whether the cursor is on the bar of this one right now, so that nothing else
+    /// would be pressed.
+    fn is_at_hand(&self, id: ShownId) -> bool;
 
     /// What users do with these windows. Every call returns the same queue.
     fn events(&self) -> async_channel::Receiver<ShownEvent>;
@@ -312,6 +355,23 @@ pub trait ShownWindow: Send + Sync {
 
     /// How the cursor is to look over the picture.
     fn set_cursor(&self, shape: CursorShape);
+
+    /// Puts it into the hand of whoever moves the cursor here, held at this `grip`
+    /// (see [`InHand`]), also if there is no picture yet: those will be as large as
+    /// `size`. [`ShownEvent::InHand`] follows. Once it is let go of, all of it comes
+    /// onto the screen.
+    fn take_in_hand(&self, size: (u32, u32), grip: u16);
+
+    /// It was let go of at this place before it was in the hand: it lies there.
+    fn put_down(&self, size: (u32, u32), grip: u16, at: PxPoint);
+
+    /// The user holds it at a place that moves windows, though this is only a
+    /// picture of one here. From now on it moves with the mouse.
+    fn move_along(&self);
+
+    /// It is on its way to another PC in somebody's hand, and no longer to be seen
+    /// here. The button is still down, but no longer for this.
+    fn leave_hand(&self);
 
     /// Closes it. Whatever comes after that does nothing.
     fn close(&self);

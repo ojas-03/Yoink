@@ -38,9 +38,9 @@ impl ProtocolVersion {
     /// The first protocol version, now 1.6: minor 1 adds layout sync
     /// (phase 2), minor 2 host migration, minor 3 input sharing
     /// (phase 3), minor 4 floor control (phase 3b, ADR 0011), minor 5
-    /// clipboard sharing (phase 4), minor 6 files (phase 5); minor
-    /// differences stay compatible.
-    pub const V1: Self = Self { major: 1, minor: 8 };
+    /// clipboard sharing (phase 4), minor 6 files (phase 5), minor 9 windows
+    /// that a cursor pulls along (phase 7); minor differences stay compatible.
+    pub const V1: Self = Self { major: 1, minor: 9 };
 }
 
 /// A bit set of optional protocol features a device supports (spec 3.6).
@@ -82,6 +82,11 @@ impl Capabilities {
     /// The device shows windows of others (minor 8, phase 6): the channel of
     /// a window may be opened to it, and only then.
     pub const WINDOWS: Capabilities = Capabilities(0b1000_0000);
+
+    /// The device takes windows that a cursor pulls along (minor 9, phase 7):
+    /// `Carried::Window` and `Home`, and `WindowMessage::Pulled` may be sent to
+    /// it, and only then.
+    pub const PULL: Capabilities = Capabilities(0b1_0000_0000);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -466,11 +471,12 @@ mod tests {
         use crate::{Hello, WireDeviceInfo};
 
         // Clipboard sharing (phase 4) made minor 5, files (phase 5) minor 6.
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 8 });
+        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 9 });
         assert_eq!(Capabilities::CLIPBOARD, Capabilities(0b1_0000));
         assert_eq!(Capabilities::FILES, Capabilities(0b10_0000));
         assert_eq!(Capabilities::DRAG, Capabilities(0b100_0000));
         assert_eq!(Capabilities::WINDOWS, Capabilities(0b1000_0000));
+        assert_eq!(Capabilities::PULL, Capabilities(0b1_0000_0000));
         // The next free flags after LAYOUT, MIGRATION and INPUT.
         assert_eq!(Capabilities::INPUT, Capabilities(0b100));
         assert_eq!(Capabilities::FLOOR, Capabilities(0b1000));

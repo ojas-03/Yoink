@@ -26,22 +26,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
     HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    IsIconic, IsWindowArranged, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG,
-    NCCALCSIZE_PARAMS, PostQuitMessage, RegisterClassW, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE,
-    SW_MINIMIZE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+    IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
+    RegisterClassW, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_MINIMIZE, SW_SHOWNA,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFOCUS, WM_SIZE,
     WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
     WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 use yoink_platform::{ShownAccess, ShownEvent, ShownInput, ShownState};
 
+use super::hold::is_free;
+use super::inhand::{self, Hand};
 use super::look::{self, Button, Face};
 use super::places::{self, Bar};
-use super::stage::{Life, Said, Shared, WM_END, WM_NEWS, WM_OPEN, lock};
+use super::stage::{Life, Said, Shared, WM_END, WM_HOLD, WM_NEWS, WM_OPEN, lock};
 use super::touch::{self, Touch};
 
 const CONTROL: PCWSTR = w!("Yoink.Stage");
@@ -175,7 +177,7 @@ unsafe extern "system" fn content(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 
 /// What a window knows about itself.
 pub struct Pane {
-    shared: Arc<Shared>,
+    pub shared: Arc<Shared>,
     content: HWND,
     /// What it says at the moment.
     pub said: Said,
@@ -192,6 +194,10 @@ pub struct Pane {
     zoom: f64,
     /// Where he wants the window, while a picture is too large for that.
     corner: Option<(i32, i32)>,
+    /// Somebody has it in his hand, or will in a moment.
+    pub hand: Option<Hand>,
+    /// It is as large as for a picture of this size, though there is none yet.
+    expects: Option<(u32, u32)>,
 }
 
 impl Pane {
@@ -215,6 +221,8 @@ fn open(shared: &Arc<Shared>) {
         held: None,
         zoom: 1.0,
         corner: None,
+        hand: None,
+        expects: None,
     });
     pane.said.size = None;
     let pointer = Box::into_raw(pane);
@@ -283,6 +291,7 @@ fn open(shared: &Arc<Shared>) {
     // Whoever changes something from now on tells the window.
     shared.set_life(Life::Open(hwnd.0 as isize, part.0 as isize));
     news(hwnd);
+    inhand::on_holds(hwnd);
 }
 
 /// Does `f` with what the window knows about itself. It must not send messages
@@ -293,26 +302,26 @@ pub fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Pane) -> R) -> Option<R> {
     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Pane).as_mut() }.map(f)
 }
 
-fn dpi(hwnd: HWND) -> u32 {
+pub fn dpi(hwnd: HWND) -> u32 {
     // SAFETY: a plain query.
     unsafe { GetDpiForWindow(hwnd) }.max(96)
 }
 
-fn inside(hwnd: HWND) -> RECT {
+pub fn inside(hwnd: HWND) -> RECT {
     let mut area = RECT::default();
     // SAFETY: a live variable.
     let _ = unsafe { GetClientRect(hwnd, &mut area) };
     area
 }
 
-fn outside(hwnd: HWND) -> RECT {
+pub fn outside(hwnd: HWND) -> RECT {
     let mut area = RECT::default();
     // SAFETY: a live variable.
     let _ = unsafe { GetWindowRect(hwnd, &mut area) };
     area
 }
 
-fn bar(hwnd: HWND) -> Bar {
+pub fn bar(hwnd: HWND) -> Bar {
     let dpi = dpi(hwnd);
     Bar::new(places::width(&inside(hwnd)), look::label_width(dpi), dpi)
 }
@@ -322,15 +331,6 @@ fn below_bar(hwnd: HWND) -> RECT {
     RECT {
         top: bar(hwnd).all.bottom,
         ..inside(hwnd)
-    }
-}
-
-/// Whether it has a size of its own: it neither fills the screen nor was put to
-/// one of its sides.
-fn is_free(hwnd: HWND) -> bool {
-    // SAFETY: plain queries.
-    unsafe {
-        !IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && !IsWindowArranged(hwnd).as_bool()
     }
 }
 
@@ -344,7 +344,7 @@ fn around(hwnd: HWND) -> (i32, i32) {
 }
 
 /// The part of the screen without the taskbar.
-fn work_area(hwnd: HWND, shown: bool) -> RECT {
+pub fn work_area(hwnd: HWND, shown: bool) -> RECT {
     let mut about = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -406,9 +406,45 @@ fn news(hwnd: HWND) {
 
 /// The picture has another size than before, or it is the `first`.
 fn resize(hwnd: HWND, size: (u32, u32), first: bool, shown: bool) {
-    if shown && !is_free(hwnd) {
+    // In the hand it keeps its size: a window that was pulled off the whole screen
+    // may still look large there for a moment.
+    let in_hand = with(hwnd, |pane| pane.hand.is_some()) == Some(true);
+    if in_hand || shown && !is_free(hwnd) {
         return layout(hwnd);
     }
+    // One that came in a hand has its place already.
+    let first = with(hwnd, |pane| pane.expects.take()).flatten().is_none() && first;
+    let (area, whole) = (work_area(hwnd, shown), whole_for(hwnd, size, first, shown));
+    put(hwnd, whole, &area, !first);
+    layout(hwnd);
+}
+
+/// After it was in a hand, the window gets the size that belongs to its picture.
+pub fn fit(hwnd: HWND) {
+    let Some(size) = with(hwnd, |pane| pane.said.size).flatten() else {
+        return;
+    };
+    let (now, wanted) = (outside(hwnd), whole_for(hwnd, size, false, true));
+    if is_free(hwnd) && (places::width(&now), places::height(&now)) != wanted {
+        resize(hwnd, size, false, true);
+    }
+}
+
+/// Before the first picture is there, the window gets the size it will have for one
+/// this large.
+pub fn size_for(hwnd: HWND, size: (u32, u32)) {
+    if with(hwnd, |pane| pane.said.size.is_some()) != Some(false) {
+        return;
+    }
+    let (w, h) = whole_for(hwnd, size, true, false);
+    with(hwnd, |pane| pane.expects = Some(size));
+    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: a window of this thread.
+    let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, flags) };
+}
+
+/// How large the window is for a picture of this size.
+fn whole_for(hwnd: HWND, size: (u32, u32), first: bool, shown: bool) -> (i32, i32) {
     let (area, extra) = (work_area(hwnd, shown), around(hwnd));
     // A new one leaves some of the screen free.
     let share = if shown { 100 } else { 94 };
@@ -423,8 +459,7 @@ fn resize(hwnd: HWND, size: (u32, u32), first: bool, shown: bool) {
         pane.zoom
     });
     let (w, h) = places::shown_size(size, zoom.unwrap_or(1.0), room);
-    put(hwnd, (w + extra.0, h + extra.1), &area, !first);
-    layout(hwnd);
+    (w + extra.0, h + extra.1)
 }
 
 /// Gives the window this size: where it is, or in the middle of `area`.
@@ -448,7 +483,10 @@ fn put(hwnd: HWND, (w, h): (i32, i32), area: &RECT, stays: bool) {
         right: left + w,
         bottom: top + h,
     };
-    places::within(&mut place, area);
+    // The hand that holds it decides where it is.
+    if with(hwnd, |pane| pane.hand.is_none()) == Some(true) {
+        places::within(&mut place, area);
+    }
     let moved = stays && (place.left, place.top) != (left, top);
     with(hwnd, |pane| pane.corner = moved.then_some((left, top)));
     // SAFETY: a window of this thread.
@@ -481,7 +519,7 @@ fn layout(hwnd: HWND) {
 
 /// Lets the user see the window, above all others but without the focus: he
 /// may be typing somewhere else.
-fn show(hwnd: HWND) {
+pub fn show(hwnd: HWND) {
     with(hwnd, |pane| pane.shown = true);
     // SAFETY: a window of this thread.
     unsafe {
@@ -675,6 +713,22 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 Some(result)
             }
             WM_NCHITTEST => part_at(hwnd, l),
+            WM_NCLBUTTONDOWN if w.0 == HTCAPTION as usize => {
+                inhand::pressed(hwnd);
+                // Moves it until the button is released. If that is at once, nothing
+                // else tells that it is over.
+                let out = DefWindowProcW(hwnd, msg, w, l);
+                inhand::let_go(hwnd);
+                Some(out)
+            }
+            WM_HOLD => {
+                inhand::on_holds(hwnd);
+                done
+            }
+            WM_TIMER if w.0 == inhand::BACK => {
+                inhand::back(hwnd);
+                done
+            }
             WM_NCACTIVATE => {
                 with(hwnd, |pane| pane.active = w.0 != 0);
                 repaint(hwnd);

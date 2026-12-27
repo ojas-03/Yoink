@@ -11,14 +11,18 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, WM_APP};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_APP,
+};
+use yoink_layout::PxPoint;
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
-    CursorShape, ShownAccess, ShownEvent, ShownId, ShownState, ShownWindow, WindowStage,
+    CursorShape, InHand, ShownAccess, ShownEvent, ShownId, ShownState, ShownWindow, WindowStage,
 };
 
 use super::film;
+use super::hold;
 use super::pane;
 use super::surface::Surface;
 
@@ -28,6 +32,8 @@ pub(super) const WM_OPEN: u32 = WM_APP + 1;
 pub(super) const WM_END: u32 = WM_APP + 2;
 /// To a window: read again what it is to say.
 pub(super) const WM_NEWS: u32 = WM_APP + 3;
+/// To a window: the mouse is to do something with it.
+pub(super) const WM_HOLD: u32 = WM_APP + 4;
 /// How long the thread may take to begin and to end.
 const THREAD_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a graphics card may take until it works again, and how long it is
@@ -53,6 +59,20 @@ pub(super) struct Said {
     pub closed: bool,
 }
 
+/// What the mouse does with a window, apart from what its user does by himself.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Hold {
+    /// It comes into the hand, held here along its upper edge. As long as there is
+    /// no picture it is as large as one of this size.
+    Take((u32, u32), u16),
+    /// It was let go of before that, at this place.
+    Put((u32, u32), u16, POINT),
+    /// It moves with the mouse, which has hold of it somewhere else.
+    Along,
+    /// It is not here any more.
+    Leave,
+}
+
 /// Where a window is in its life. The numbers are window handles, which are not
 /// `Send`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +93,8 @@ pub(super) struct Shared {
     /// Says that `life` has changed.
     born: Condvar,
     surface: Mutex<Option<Surface>>,
+    /// What the window has not done yet, the first one first.
+    pub holds: Mutex<VecDeque<Hold>>,
     pub events: async_channel::Sender<ShownEvent>,
 }
 
@@ -99,6 +121,14 @@ impl Shared {
         // One that is still opening reads it when it is there.
         if let Life::Open(window, _) = *lock(&self.life) {
             post(window, WM_NEWS);
+        }
+    }
+
+    fn hold(&self, how: Hold) {
+        lock(&self.holds).push_back(how);
+        // As above.
+        if let Life::Open(window, _) = *lock(&self.life) {
+            post(window, WM_HOLD);
         }
     }
 }
@@ -204,6 +234,22 @@ impl ShownWindow for Shown {
         self.0.say(|said| said.cursor = shape);
     }
 
+    fn take_in_hand(&self, size: (u32, u32), grip: u16) {
+        self.0.hold(Hold::Take(size, grip));
+    }
+
+    fn put_down(&self, size: (u32, u32), grip: u16, PxPoint { x, y }: PxPoint) {
+        self.0.hold(Hold::Put(size, grip, POINT { x, y }));
+    }
+
+    fn move_along(&self) {
+        self.0.hold(Hold::Along);
+    }
+
+    fn leave_hand(&self) {
+        self.0.hold(Hold::Leave);
+    }
+
     fn close(&self) {
         self.0.say(|said| said.closed = true);
     }
@@ -250,6 +296,19 @@ impl WinWindowStage {
 }
 
 impl WinWindowStage {
+    /// The window with this name, once it is there.
+    fn handle(&self, id: ShownId) -> Option<HWND> {
+        let opened = lock(&self.opened);
+        let mut opened = opened.iter().filter_map(Weak::upgrade);
+        let life = opened
+            .find(|shared| shared.id == id)
+            .map(|shared| *lock(&shared.life));
+        match life? {
+            Life::Open(window, _) => Some(HWND(window as _)),
+            Life::Opening | Life::Gone => None,
+        }
+    }
+
     pub(super) fn add(&self, id: ShownId, title: &str, from: &str) -> Shown {
         let shared = Arc::new(Shared {
             id,
@@ -265,6 +324,7 @@ impl WinWindowStage {
             life: Mutex::new(Life::Opening),
             born: Condvar::new(),
             surface: Mutex::new(None),
+            holds: Mutex::default(),
             events: self.tx.clone(),
         });
         lock(&self.to_open).push_back(Arc::clone(&shared));
@@ -289,6 +349,22 @@ impl WindowStage for WinWindowStage {
         let mut opened = opened.iter().filter_map(Weak::upgrade);
         let is_front = |shared: &Arc<Shared>| matches!(*lock(&shared.life), Life::Open(window, _) if window == front);
         opened.find(is_front).map(|shared| shared.id)
+    }
+
+    fn moved(&self) -> Option<InHand<ShownId>> {
+        // SAFETY: a plain query.
+        let thread = unsafe { GetWindowThreadProcessId(HWND(self.control as _), None) };
+        let (hwnd, grip) = hold::moved(thread).filter(|_| thread != 0)?;
+        let hwnd = hwnd.0 as isize;
+        let opened = lock(&self.opened);
+        let mut opened = opened.iter().filter_map(Weak::upgrade);
+        let is_it = |shared: &Arc<Shared>| matches!(*lock(&shared.life), Life::Open(window, _) if window == hwnd);
+        let window = opened.find(is_it)?.id;
+        Some(InHand { window, grip })
+    }
+
+    fn is_at_hand(&self, id: ShownId) -> bool {
+        self.handle(id).is_some_and(hold::is_under_cursor)
     }
 
     fn events(&self) -> async_channel::Receiver<ShownEvent> {

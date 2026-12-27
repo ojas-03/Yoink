@@ -29,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use yoink_layout::Side;
 use yoink_platform::{AwayEvent, AwayWindows, Return, WindowId};
 
+use super::hold;
 use super::veil::Veil;
 
 /// How long the thread may take to begin and to end.
@@ -47,6 +48,8 @@ enum Order {
     Reachable(isize, bool),
     /// It comes back.
     ComeBack(isize, Return),
+    /// It is where it was before it left, though nobody sees it yet.
+    AtHome(isize, Return),
     /// It is to be seen again.
     Shown(isize),
     End,
@@ -176,6 +179,14 @@ impl AwayWindows for WinAwayWindows {
 
     fn come_back(&mut self, id: WindowId, how: Return) {
         self.line.tell(Order::ComeBack(id.0 as isize, how));
+    }
+
+    fn is_at_hand(&self, id: WindowId) -> bool {
+        hold::is_under_cursor(HWND(id.0 as _))
+    }
+
+    fn let_go(&mut self, id: WindowId) {
+        self.veil.let_go(HWND(id.0 as _));
     }
 
     fn events(&self) -> async_channel::Receiver<AwayEvent> {

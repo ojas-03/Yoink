@@ -232,6 +232,10 @@ pub enum WindowMessage {
         /// Why.
         why: WindowEnd,
     },
+    /// Whoever uses it over there has taken it by its own title bar (minor 9):
+    /// the window that shows it is to move with the mouse, and not the original,
+    /// which nobody sees.
+    Pulled,
 }
 
 impl WindowMessage {
@@ -266,7 +270,8 @@ impl WindowMessage {
             | Self::Visit { .. }
             | Self::Cursor { .. }
             | Self::Access { .. }
-            | Self::End { .. } => Ok(()),
+            | Self::End { .. }
+            | Self::Pulled => Ok(()),
         }
     }
 
@@ -316,6 +321,7 @@ impl fmt::Debug for WindowMessage {
             Self::Cursor { shape } => f.debug_struct("Cursor").field("shape", shape).finish(),
             Self::Access { access } => f.debug_struct("Access").field("access", access).finish(),
             Self::End { why } => f.debug_struct("End").field("why", why).finish(),
+            Self::Pulled => f.write_str("Pulled"),
         }
     }
 }
@@ -394,6 +400,7 @@ mod tests {
             WindowMessage::End {
                 why: WindowEnd::SentBack,
             },
+            WindowMessage::Pulled,
         ];
         for msg in all {
             assert_eq!(there(&msg), msg);
