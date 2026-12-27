@@ -142,6 +142,20 @@ pub enum Carried {
         /// Where along its upper edge it is held.
         grip: u16,
     },
+    /// A window of a third PC, which shows it from now on where the cursor goes
+    /// (minor 9). Whoever says this has no part in it any more.
+    Handed {
+        /// The PC it is from.
+        owner: DeviceId,
+        /// Its name between that PC and the one that shows it.
+        id: u64,
+        /// How large it is, in pixels.
+        width: u16,
+        /// The same for its height.
+        height: u16,
+        /// Where along its upper edge it is held.
+        grip: u16,
+    },
 }
 
 /// The largest `grip`: at the right end.
@@ -150,12 +164,15 @@ pub const MAX_GRIP: u16 = 1_000;
 impl Carried {
     fn check_limits(self) -> Result<(), CodecError> {
         match self {
-            Self::Window { grip, .. } | Self::Home { grip, .. } if grip > MAX_GRIP => {
+            Self::Window { grip, .. } | Self::Home { grip, .. } | Self::Handed { grip, .. }
+                if grip > MAX_GRIP =>
+            {
                 Err(CodecError::Invalid("a window held beside itself"))
             }
-            Self::Window { width: 0, .. } | Self::Window { height: 0, .. } => {
-                Err(CodecError::Invalid("a window without a size"))
-            }
+            Self::Window { width: 0, .. }
+            | Self::Window { height: 0, .. }
+            | Self::Handed { width: 0, .. }
+            | Self::Handed { height: 0, .. } => Err(CodecError::Invalid("a window without a size")),
             _ => Ok(()),
         }
     }
@@ -306,6 +323,17 @@ pub enum InputMessage {
         /// The session the cursor belongs to.
         session: u32,
     },
+    /// The same as `Grab`, and where the cursor goes from there (minor 9).
+    GrabFor {
+        /// The session the cursor belongs to.
+        session: u32,
+        /// Cursor x at the edge, target-space physical pixels.
+        x: i32,
+        /// Cursor y there.
+        y: i32,
+        /// The PC it goes to.
+        to: DeviceId,
+    },
 }
 
 impl InputMessage {
@@ -342,6 +370,7 @@ impl InputMessage {
             | Self::Fault { .. }
             | Self::Floor { .. }
             | Self::Grab { .. }
+            | Self::GrabFor { .. }
             | Self::SendWindow { .. } => Ok(()),
         }
     }
@@ -465,6 +494,13 @@ impl fmt::Debug for InputMessage {
                 .field("session", session)
                 .field("x", x)
                 .field("y", y)
+                .finish(),
+            Self::GrabFor { session, x, y, to } => f
+                .debug_struct("GrabFor")
+                .field("session", session)
+                .field("x", x)
+                .field("y", y)
+                .field("to", to)
                 .finish(),
             Self::Carry { session, what } => f
                 .debug_struct("Carry")
@@ -745,6 +781,22 @@ mod tests {
                 session: 3,
                 what: Carried::Home { id: 7, grip: 0 },
             },
+            InputMessage::Carry {
+                session: 3,
+                what: Carried::Handed {
+                    owner: DeviceId([7; 32]),
+                    id: 7,
+                    width: 1,
+                    height: 2,
+                    grip: 3,
+                },
+            },
+            InputMessage::GrabFor {
+                session: 3,
+                x: 1920,
+                y: -7,
+                to: DeviceId([8; 32]),
+            },
             InputMessage::Pong {
                 session: 2,
                 seq: 7,
@@ -814,7 +866,18 @@ mod tests {
             grip,
         };
         let home = |grip| Carried::Home { id: 1, grip };
+        let handed = |width, height, grip| Carried::Handed {
+            owner: DeviceId([1; 32]),
+            id: 1,
+            width,
+            height,
+            grip,
+        };
         for (what, fine) in [
+            (handed(1, 1, MAX_GRIP), true),
+            (handed(0, 1, 0), false),
+            (handed(1, 0, 0), false),
+            (handed(1, 1, MAX_GRIP + 1), false),
             (window(1, 1, 0), true),
             (window(0, 1, 0), false),
             (window(1, 0, 0), false),

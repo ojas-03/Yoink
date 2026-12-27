@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::frame::{decode_within, encode_within, split_frame_within};
 use crate::messages::{check_name, sanitize_device};
 use crate::sanitize::sanitize_name;
-use crate::{BUTTON_X2, Carried, CodecError, Hello, ProtocolVersion, WireErrorCode};
+use crate::{BUTTON_X2, Carried, CodecError, DeviceId, Hello, ProtocolVersion, WireErrorCode};
 
 /// The most of a picture in one message.
 pub const PICTURE_PART_BYTES: usize = 256 * 1024;
@@ -253,6 +253,15 @@ pub enum WindowMessage {
         /// What. Never a window.
         what: Carried,
     },
+    /// The PC that shows the window has no part in it any more, as a cursor has pulled
+    /// it on (minor 9). It is to be shown on another one from now on, or comes home.
+    GoOn {
+        /// Where.
+        to: DeviceId,
+        /// Its name between that PC and the one the window is from. New, and nobody
+        /// else can guess it.
+        id: u64,
+    },
 }
 
 impl WindowMessage {
@@ -277,7 +286,7 @@ impl WindowMessage {
                 ..
             } => Err(CodecError::Invalid("key without scan code or vk")),
             Self::Carry {
-                what: Carried::Window { .. } | Carried::Home { .. },
+                what: Carried::Window { .. } | Carried::Home { .. } | Carried::Handed { .. },
             } => Err(CodecError::Invalid("a window in a window")),
             Self::HelloReject { .. }
             | Self::Show { .. }
@@ -292,6 +301,7 @@ impl WindowMessage {
             | Self::Access { .. }
             | Self::End { .. }
             | Self::Pulled
+            | Self::GoOn { .. }
             | Self::Carry { .. } => Ok(()),
         }
     }
@@ -344,6 +354,7 @@ impl fmt::Debug for WindowMessage {
             Self::End { why } => f.debug_struct("End").field("why", why).finish(),
             Self::Pulled => f.write_str("Pulled"),
             Self::Carry { what } => f.debug_struct("Carry").field("what", what).finish(),
+            Self::GoOn { to, .. } => f.debug_struct("GoOn").field("to", to).finish(),
         }
     }
 }
@@ -423,6 +434,10 @@ mod tests {
                 why: WindowEnd::SentBack,
             },
             WindowMessage::Pulled,
+            WindowMessage::GoOn {
+                to: DeviceId([3; 32]),
+                id: u64::MAX,
+            },
             WindowMessage::Input {
                 by: WindowUser::Mine,
                 focused: false,

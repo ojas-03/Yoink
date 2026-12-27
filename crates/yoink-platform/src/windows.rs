@@ -368,6 +368,9 @@ pub trait ShownWindow: Send + Sync {
     /// after a film.
     fn play(&self, part: &FilmPart) -> bool;
 
+    /// How large the pictures are; `None` before the first one.
+    fn size(&self) -> Option<(u32, u32)>;
+
     /// The window calls itself something else now.
     fn set_title(&self, title: &str);
 

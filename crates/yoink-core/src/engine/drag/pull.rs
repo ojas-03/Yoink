@@ -42,9 +42,31 @@ enum Pulled {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Picture {
     from: DeviceId,
-    /// Its name between the two PCs.
+    /// Its name between that PC and the one that shows it.
     id: u64,
     size: (u32, u32),
+    /// The PC that shows it from now on, if it was handed on by the one that did. The
+    /// cursor may still be on its way there.
+    to: Option<DeviceId>,
+}
+
+impl Picture {
+    /// What is said of one that a third PC shows from now on.
+    fn as_handed(self, grip: u16) -> Carried {
+        let (width, height) = wire_size(self.size);
+        Carried::Handed {
+            owner: self.from,
+            id: self.id,
+            width,
+            height,
+            grip,
+        }
+    }
+}
+
+fn wire_size((width, height): (u32, u32)) -> (u16, u16) {
+    let pixels = |side: u32| side.clamp(1, u16::MAX.into()) as u16;
+    (pixels(width), pixels(height))
 }
 
 struct Load {
@@ -60,8 +82,9 @@ struct Leaving {
     window: WindowId,
     size: (u32, u32),
     grip: u16,
-    /// For whose cursor it goes.
+    /// For whose cursor it goes, and where to.
     taker: Taker,
+    to: DeviceId,
     thrown: bool,
 }
 
@@ -121,13 +144,15 @@ impl Engine {
     pub(super) fn takes_window(&mut self, to: DeviceId, taker: Taker) -> bool {
         let stage = self.input.as_ref().and_then(|input| input.stage.as_ref());
         if let Some(InHand { window, grip }) = stage.and_then(|stage| stage.moved()) {
-            return self.goes_home(window, grip, to, taker);
+            return self.goes_home(window, grip, to, taker)
+                || self.goes_on(window, grip, to, taker);
         }
         let moved = self.catalog().and_then(|windows| windows.moved());
         let Some(InHand { window, grip }) = moved.filter(|_| !self.drag.pull.refused) else {
             return false;
         };
-        let goes = if self.can_pull(to) {
+        // Two members of a room need not be connected yet.
+        let goes = if self.can_pull(to) || !self.sessions.contains_key(&to) {
             self.start_showing(window, to, true)
         } else {
             Err(WindowTrouble::OldVersion)
@@ -144,6 +169,7 @@ impl Engine {
             size,
             grip,
             taker,
+            to,
             thrown: false,
         });
         self.publish_windows();
@@ -155,9 +181,11 @@ impl Engine {
         true
     }
 
-    /// The window that shows one of `to` here is pulled there.
+    /// The window that shows one of `to` here is pulled there. Or it is taken along by the
+    /// user of its own PC, wherever he goes: there it is known what to do with it.
     fn goes_home(&mut self, shown: ShownId, grip: u16, to: DeviceId, taker: Taker) -> bool {
-        let Some((from, id)) = self.shown_from(shown).filter(|(from, _)| *from == to) else {
+        let his = |from| from == to || matches!(taker, Taker::Visitor(peer, _) if peer == from);
+        let Some((from, id)) = self.shown_from(shown).filter(|(from, _)| his(*from)) else {
             return false;
         };
         if !self.can_pull(from) {
@@ -170,9 +198,9 @@ impl Engine {
         self.release_here(taker);
         match taker {
             Taker::Own => {
-                let size = (0, 0);
+                let (size, to) = ((0, 0), None);
                 self.drag.pull.load = Some(Load {
-                    what: Pulled::Theirs(Picture { from, id, size }),
+                    what: Pulled::Theirs(Picture { from, id, size, to }),
                     grip,
                     place: Place::Nowhere,
                     thrown: false,
@@ -188,6 +216,41 @@ impl Engine {
         true
     }
 
+    /// The window that shows one of a third PC here is pulled on to `to`. From now on
+    /// that PC shows it there, and this one has no part in it any more.
+    fn goes_on(&mut self, shown: ShownId, grip: u16, to: DeviceId, taker: Taker) -> bool {
+        let ShownId(number) = shown;
+        let Some((from, old)) = self.shown_from(shown) else {
+            return false;
+        };
+        let Some(window) = self.shown_here(from, old).filter(|_| self.can_pull(from)) else {
+            return false;
+        };
+        tracing::info!(peer = %to.short_hex(), ?taker, "a window of a third PC is pulled on");
+        let (id, size) = (rand::random(), window.size().unwrap_or((1, 1)));
+        window.leave_hand();
+        self.release_here(taker);
+        self.hand_on(number, to, id);
+        let to = Some(to);
+        let picture = Picture { from, id, size, to };
+        match taker {
+            Taker::Own => {
+                self.drag.pull.load = Some(Load {
+                    what: Pulled::Theirs(picture),
+                    grip,
+                    place: Place::Nowhere,
+                    thrown: false,
+                });
+            }
+            Taker::Visitor(peer, session) => {
+                let what = picture.as_handed(grip);
+                self.send_input(peer, InputMessage::Carry { session, what }, true);
+            }
+            Taker::Within(..) | Taker::Window { .. } => {}
+        }
+        true
+    }
+
     /// A window of this PC is out of sight now, or stays in sight: the cursor that
     /// pulls it need not wait any longer.
     pub(in super::super) fn on_window_left(&mut self, window: WindowId) {
@@ -196,11 +259,12 @@ impl Engine {
             return;
         };
         let (grip, taker) = (leaving.grip, leaving.taker);
-        let peer = match taker {
-            Taker::Visitor(peer, _) => Some(peer),
+        let what = match taker {
+            Taker::Visitor(peer, _) => {
+                self.as_carried((window, leaving.size), leaving.to, grip, leaving.to != peer)
+            }
             _ => None,
         };
-        let what = peer.and_then(|peer| self.as_carried((window, leaving.size), peer, grip));
         if let Some(windows) = self.catalog() {
             windows.stop_moving();
         }
@@ -224,18 +288,26 @@ impl Engine {
         }
     }
 
-    /// What `peer` is told of a window of this PC that it is to show.
+    /// What is said of a window of this PC that `peer` is to show, to that PC or to a
+    /// `third` one whose cursor takes it there.
     fn as_carried(
         &self,
         (window, size): (WindowId, (u32, u32)),
         peer: DeviceId,
         grip: u16,
+        third: bool,
     ) -> Option<Carried> {
-        let pixels = |side: u32| side.clamp(1, u16::MAX.into()) as u16;
+        let id = self.name_there(window, peer)?;
+        if third {
+            let from = self.identity.as_ref()?.device_id();
+            let to = Some(peer);
+            return Some(Picture { from, id, size, to }.as_handed(grip));
+        }
+        let (width, height) = wire_size(size);
         Some(Carried::Window {
-            id: self.name_there(window, peer)?,
-            width: pixels(size.0),
-            height: pixels(size.1),
+            id,
+            width,
+            height,
             grip,
         })
     }
@@ -292,8 +364,22 @@ impl Engine {
                 grip,
             } => {
                 let size = (width.into(), height.into());
-                let from = peer;
-                Some((Pulled::Theirs(Picture { from, id, size }), grip))
+                let (from, to) = (peer, None);
+                Some((Pulled::Theirs(Picture { from, id, size, to }), grip))
+            }
+            Carried::Handed {
+                owner,
+                id,
+                width,
+                height,
+                grip,
+            } => {
+                let size = (width.into(), height.into());
+                // It goes to where the cursor does.
+                let leaving = self.drag.leaving.as_ref();
+                let to = leaving.map(|(crossing, _)| proto_device(crossing.to));
+                let (from, to) = (owner, to.or_else(|| self.pointer_on()));
+                Some((Pulled::Theirs(Picture { from, id, size, to }), grip))
             }
             Carried::Home { id, grip } => {
                 let window = self.ours_there(peer, id)?;
@@ -320,6 +406,16 @@ impl Engine {
             return;
         };
         let (what, grip, thrown) = (*what, *grip, *thrown);
+        let to = match what {
+            Pulled::Theirs(picture) => picture.to,
+            Pulled::Mine(..) => None,
+        };
+        if let (Some(to), Place::There(on, _)) = (to, place)
+            && to != on
+        {
+            // Not there yet.
+            return;
+        }
         // Once it is in the hand, it is a window that is moved like any other. But
         // one of this PC is known here, wherever it goes.
         self.drag.pull.load = None;
@@ -330,17 +426,18 @@ impl Engine {
                 self.comes_home(window, None, grip);
             }
             (Pulled::Mine(window, size), Place::There(peer, session)) => {
-                if let Err(why) = self.start_showing(window, peer, true) {
-                    self.raise_trouble(peer, why);
-                    return self.stays_home(window);
-                }
+                // First of all, as only so many can be shown at a time.
                 for (number, on) in self.shown_on(window) {
                     if on != peer {
                         self.end_window(number);
                     }
                 }
+                if let Err(why) = self.start_showing(window, peer, true) {
+                    self.raise_trouble(peer, why);
+                    return self.stays_home(window);
+                }
                 self.publish_windows();
-                let Some(carried) = self.as_carried((window, size), peer, grip) else {
+                let Some(carried) = self.as_carried((window, size), peer, grip, false) else {
                     return;
                 };
                 self.send_input(
@@ -378,7 +475,17 @@ impl Engine {
                     self.let_go_there(peer, session);
                 }
             }
-            // A third PC cannot have it. It was put down on the one in between.
+            (Pulled::Theirs(picture), Place::There(peer, session))
+                if picture.to == Some(peer) && self.can_pull(peer) =>
+            {
+                let what = picture.as_handed(grip);
+                self.send_input(peer, InputMessage::Carry { session, what }, false);
+                self.is_held_on(peer);
+                if thrown {
+                    self.let_go_there(peer, session);
+                }
+            }
+            // It was put down on the PC in between, or comes up there by itself.
             (Pulled::Theirs(_), Place::There(..)) => {}
         }
     }
@@ -447,7 +554,11 @@ impl Engine {
 impl Engine {
     /// The cursor of `peer` has brought a window along.
     pub(super) fn on_window_brought(&mut self, peer: DeviceId, what: Carried) {
-        if !self.may_share_windows_with(peer) {
+        let from = match what {
+            Carried::Handed { owner, .. } => owner,
+            _ => peer,
+        };
+        if !self.may_share_windows_with(from) {
             return;
         }
         // Its first movement may still be on its way.

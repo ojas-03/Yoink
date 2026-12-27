@@ -40,6 +40,8 @@ const RESUME_MS: u64 = 30_000;
 const PATIENT_MS: u64 = 45_000;
 /// Once that PC is back, its window comes back within this time or not at all.
 const BACK_MS: u64 = 5_000;
+/// How long the PC of a window that was pulled on from here may take to end it here.
+const HAND_ON_MS: u64 = 3_000;
 /// Windows that were sent back while their PC was away. It does not know yet.
 const SENT_BACK: usize = 16;
 /// How long the other PCs may take to learn that Yoink quits.
@@ -70,6 +72,9 @@ struct Shared {
     /// It was pulled there with the mouse, so it leaves before the other PC has
     /// taken it.
     pulled: bool,
+    /// It has gone on from here to a third PC. The one it is from ends it here, and if
+    /// it does not do so until then, this PC does.
+    gone_on: Option<u64>,
     side: Side,
     link: Link,
 }
@@ -364,6 +369,11 @@ impl Engine {
                     window.access = access;
                 }
             }
+            News::GoOn { to, id } if window.is_ours() => {
+                let number = window.number;
+                self.on_handed_on(number, to, id);
+            }
+            News::GoOn { .. } => {}
             News::Carry(what) => {
                 let (number, peer) = (window.number, window.peer);
                 if window.is_ours() {
@@ -429,6 +439,12 @@ impl Engine {
             !stays
         });
         for number in over.map(|w| w.number).collect::<Vec<_>>() {
+            self.end_window(number);
+        }
+        let now = self.clock.now_ms();
+        let stuck = |w: &&Shared| w.gone_on.is_some_and(|until| now >= until);
+        let stuck = self.windows.all.iter().find(stuck).map(|w| w.number);
+        if let Some(number) = stuck {
             self.end_window(number);
         }
         self.connect_windows();
@@ -568,6 +584,17 @@ impl Engine {
         peer: DeviceId,
         pulled: bool,
     ) -> Result<(), WindowTrouble> {
+        self.start_showing_as(window, peer, pulled, rand::random())
+    }
+
+    /// The same with this name between the two PCs.
+    fn start_showing_as(
+        &mut self,
+        window: WindowId,
+        peer: DeviceId,
+        pulled: bool,
+        id: u64,
+    ) -> Result<(), WindowTrouble> {
         let ours = || self.windows.all.iter().filter(|w| w.is_ours());
         let same = |w: &Shared| matches!(w.side, Side::Ours(id) if id == window);
         if ours().any(|w| w.peer == peer && same(w)) {
@@ -590,11 +617,12 @@ impl Engine {
         self.windows.all.push(Shared {
             number: self.windows.last,
             peer,
-            id: rand::random(),
+            id,
             title: about.title,
             state: SharedWindowState::Connecting,
             access: WindowAccess::Free,
             pulled,
+            gone_on: None,
             side: Side::Ours(window),
             link: Link::Down {
                 until: self.clock.now_ms() + RESUME_MS,
@@ -605,6 +633,39 @@ impl Engine {
         // Two members of a room need not be connected yet.
         self.ensure_peer_link(peer);
         Ok(())
+    }
+
+    /// A cursor has pulled window `number`, which is shown here, on to another PC. The one
+    /// it is from shows it there under the name `id`, and ends it here.
+    pub(super) fn hand_on(&mut self, number: u64, to: DeviceId, id: u64) {
+        let until = self.clock.now_ms() + HAND_ON_MS;
+        self.tell_window(number, WindowMessage::GoOn { to, id });
+        let window = self.windows.all.iter_mut().find(|w| w.number == number);
+        if let Some(window) = window {
+            window.gone_on = Some(until);
+        }
+        self.publish_windows();
+    }
+
+    /// The PC that shows a window of this one has no part in it any more. If the next
+    /// one may not have it, it comes home.
+    fn on_handed_on(&mut self, number: u64, to: DeviceId, id: u64) {
+        let Some((_, window)) = self.shown_window(number) else {
+            return;
+        };
+        // First of all, as only so many can be shown at a time.
+        self.end_window(number);
+        let mut roster = self.room.iter().flat_map(|room| room.roster());
+        let there = roster.any(|member| member.device_id == to && member.online);
+        let shown = if there {
+            self.start_showing_as(window, to, true, id)
+        } else {
+            Err(WindowTrouble::NotAllowed)
+        };
+        if let Err(why) = shown {
+            self.raise_trouble(to, why);
+            self.returns_as(window, Return::OnTop);
+        }
     }
 
     pub(super) fn raise_trouble(&mut self, peer: impl Into<Option<DeviceId>>, why: WindowTrouble) {
@@ -988,6 +1049,7 @@ impl Engine {
             state: SharedWindowState::Live,
             access: WindowAccess::Free,
             pulled: false,
+            gone_on: None,
             side: Side::Theirs(Here {
                 window,
                 held: HashSet::new(),
