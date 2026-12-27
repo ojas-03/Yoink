@@ -10,6 +10,7 @@ use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON};
 
 use super::super::look::{fill, with_font, write};
 use super::super::places::{height, scaled, width};
+use super::window::Button;
 use crate::input::canvas::Canvas;
 
 const BACK: u32 = 0x1B1E26;
@@ -21,10 +22,14 @@ const ACCENT: u32 = 0x8AB4FF;
 /// At 96 dpi: the icon of the program, the texts, and the icon that brings the
 /// window back with its distance to the corner of the picture.
 const ICON: i32 = 22;
+const ICON_AWAY: i32 = 15;
+/// The icon of the program when there is nothing else.
+const TAB_ICON: i32 = 28;
 const TITLE_PX: i32 = 13;
 const LINE_PX: i32 = 12;
 const BUTTON: i32 = 34;
 const BUTTON_AWAY: i32 = 8;
+const BUTTON_GAP: i32 = 6;
 
 /// What is in the row below the picture.
 #[derive(Debug)]
@@ -36,6 +41,13 @@ pub struct Row<'a> {
     pub line: &'a str,
     /// The line is about what a click does.
     pub inviting: bool,
+    /// Of 1: 1 when it is all that there is, and only its icon is to be seen until the
+    /// mouse is on it.
+    pub folded: f32,
+    /// Its icon is on the right.
+    pub icon_right: bool,
+    /// What is left free on the left and on the right.
+    pub margins: (i32, i32),
 }
 
 fn mix(a: u32, b: u32, way: f32) -> u32 {
@@ -102,8 +114,21 @@ pub fn paint(
 
 fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u32) {
     let s = |size| scaled(size, dpi);
-    let (size, middle) = (s(ICON), height(room) / 2);
-    let place = (s(14), middle - size / 2);
+    let room = RECT {
+        left: room.left + row.margins.0,
+        right: room.right - row.margins.1,
+        ..*room
+    };
+    // In the middle of a tab that is as wide as it is high.
+    let grown = ((TAB_ICON - ICON) as f32 * row.folded).round() as i32;
+    let (size, middle) = (s(ICON + grown), height(&room) / 2);
+    let beside = s(ICON_AWAY) - s(grown) / 2;
+    let left = if row.icon_right {
+        room.right - beside - size
+    } else {
+        room.left + beside
+    };
+    let place = (left, middle - size / 2);
     // SAFETY: a live context and an icon of another window or of Windows; without
     // one nothing is drawn.
     let _ = unsafe {
@@ -111,10 +136,22 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
             dc, place.0, place.1, row.icon, size, size, 0, None, DI_NORMAL,
         )
     };
+    let (icon, end) = (s(47) + s(grown) / 2, s(12));
+    let sides = if row.icon_right {
+        (room.left + end, room.right - icon)
+    } else {
+        (room.left + icon, room.right - end)
+    };
+    if sides.1 - sides.0 < s(8) {
+        return;
+    }
+    // A name that comes out beside an icon does so softly.
+    let out = (sides.1 - sides.0) as f32 / s(120) as f32;
+    let strong = strong * if row.folded > 0.0 { out.min(1.0) } else { 1.0 };
     let line = |top: i32, high: i32| RECT {
-        left: s(47),
+        left: sides.0,
         top,
-        right: room.right - s(12),
+        right: sides.1,
         bottom: top + high,
     };
     let how = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
@@ -140,10 +177,15 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
     });
 }
 
-/// Where the icon that brings the window back is in a widget with this picture.
-pub fn button_area(picture: &RECT, dpi: u32) -> RECT {
+/// Where a button is in a widget with this picture: the one that brings the window back
+/// in the corner, and the other one beside it.
+pub fn button_area(picture: &RECT, button: Button, dpi: u32) -> RECT {
     let (size, away) = (scaled(BUTTON, dpi), scaled(BUTTON_AWAY, dpi));
-    let right = picture.right - away;
+    let beside = match button {
+        Button::Back => 0,
+        Button::Fold => size + scaled(BUTTON_GAP, dpi),
+    };
+    let right = picture.right - away - beside;
     RECT {
         left: right - size,
         top: picture.top + away,
@@ -152,9 +194,10 @@ pub fn button_area(picture: &RECT, dpi: u32) -> RECT {
     }
 }
 
-/// The icon that brings the window back: two arrows that point apart, on a round
-/// ground that is lighter when the mouse is on it.
-pub fn button(dpi: u32, hot: bool, held: bool) -> Canvas {
+/// A button on its round ground, which is lighter when the mouse is on it. The one that
+/// brings the window back has two arrows that point apart; the other one has a line, as
+/// what makes a window small has everywhere.
+pub fn button(button: Button, dpi: u32, (hot, held): (bool, bool)) -> Canvas {
     let size = scaled(BUTTON, dpi);
     let (side, unit) = (size as f32, size as f32 / 34.0);
     let mut canvas = Canvas::new(size, size);
@@ -173,6 +216,13 @@ pub fn button(dpi: u32, hot: bool, held: bool) -> Canvas {
         );
         dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - round
     });
+    if button == Button::Fold {
+        canvas.fill(all, ink, 1.0, 1.0, |x, y| {
+            let (x, y) = (x / unit, y / unit);
+            ((x - x.clamp(10.5, 23.5)).hypot(y - 17.0) - 0.9) * unit
+        });
+        return canvas;
+    }
     // Each arrow is a line and the two of its head. The second is the first one
     // turned by half around the middle.
     let lines = [
@@ -208,7 +258,7 @@ mod tests {
     /// As text: where the icon has its ink.
     #[test]
     fn the_icon_is_two_arrows_that_point_apart() {
-        let canvas = button(96, false, false);
+        let canvas = button(Button::Back, 96, (false, false));
         let ink = |x: i32, y: i32| canvas.at(x, y) & 0xFF > 0xC0;
         assert!(
             ink(24, 9) && ink(21, 12) && ink(24, 13),
@@ -219,7 +269,16 @@ mod tests {
         // Round corners, and a ground that lets a little through.
         assert_eq!(canvas.at(0, 0), 0);
         assert!((0xD0..0xFF).contains(&(canvas.at(17, 4) >> 24)));
-        assert_eq!(button(144, true, false).size(), (51, 51));
+        let large = button(Button::Back, 144, (true, false));
+        assert_eq!(large.size(), (51, 51));
+    }
+
+    #[test]
+    fn the_other_one_is_a_line() {
+        let canvas = button(Button::Fold, 96, (false, false));
+        let ink = |x: i32, y: i32| canvas.at(x, y) & 0xFF > 0x90;
+        assert!(ink(12, 17) && ink(17, 17) && ink(22, 17));
+        assert!(!ink(17, 13) && !ink(17, 21) && !ink(7, 17) && !ink(27, 17));
     }
 
     #[test]
@@ -230,9 +289,11 @@ mod tests {
             right: 236,
             bottom: 148,
         };
-        let area = button_area(&picture, 96);
+        let area = button_area(&picture, Button::Back, 96);
         assert_eq!((area.right, area.top), (228, 8));
         assert!(is_on(&area, POINT { x: 210, y: 20 }));
         assert!(!is_on(&area, POINT { x: 118, y: 74 }));
+        let beside = button_area(&picture, Button::Fold, 96);
+        assert_eq!((beside.right, beside.top), (area.left - 6, 8));
     }
 }

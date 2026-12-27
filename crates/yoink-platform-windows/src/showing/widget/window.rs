@@ -1,6 +1,6 @@
 //! The windows of the widgets, and what the mouse does with them.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::time::{Duration, Instant};
 
@@ -13,7 +13,7 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, HMONITOR, InvalidateRect, MONITOR_DEFAULTTONEAREST,
-    MONITORINFO, MonitorFromPoint, MonitorFromWindow, UpdateWindow,
+    MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint, MonitorFromWindow, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -39,9 +39,21 @@ use yoink_platform::{AwayEvent, Return, WindowId};
 
 use super::super::places::{fitted, height, scaled, width};
 use super::super::{frame, is_minimized, is_open, title};
+use super::edge::{self, Way};
 use super::look::{self, Row};
 use super::places::{self, area};
 use super::{Order, Tools};
+
+/// The layered windows on a widget, as the live picture covers all that is painted in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Button {
+    /// Brings the window back.
+    Back,
+    /// Makes an icon of the widget.
+    Fold,
+}
+
+const BUTTONS: [Button; 2] = [Button::Back, Button::Fold];
 
 pub const WIDGET: PCWSTR = w!("Yoink.Widget");
 pub const BUTTON: PCWSTR = w!("Yoink.Widget.Button");
@@ -73,10 +85,30 @@ enum Life {
 #[derive(Debug, Clone, Copy)]
 struct Press {
     from: POINT,
-    /// From the corner of the widget to the mouse.
+    /// From the corner of the widget, or of the icon, to the mouse.
     grab: (i32, i32),
-    on_button: bool,
+    on: Option<Button>,
     drags: bool,
+}
+
+/// A widget that is only an icon at an edge of the screen.
+#[derive(Debug, Clone, Copy)]
+struct Tab {
+    way: Way,
+    /// Where it is on that, and where it goes.
+    place: f32,
+    to: i32,
+    /// So much of it lies outside the screen.
+    beyond: i32,
+}
+
+impl Tab {
+    /// Where it is when its name has come out this far, of 1.
+    fn area(&self, out: f32, dpi: u32) -> RECT {
+        let (small, wide) = (self.way.size, scaled(places::WIDE, dpi));
+        let wide = small + ((wide - small) as f32 * out).round() as i32;
+        self.way.area(self.place.round() as i32, wide, self.beyond)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -84,14 +116,14 @@ struct Motion {
     from: RECT,
     to: RECT,
     small: (f32, f32),
+    folded: (f32, f32),
     begun: Instant,
 }
 
 struct Widget {
     hwnd: HWND,
-    /// The icon that brings the window back: a window of its own, as the live
-    /// picture covers all that is painted in this one.
-    button: HWND,
+    /// As in [`BUTTONS`].
+    buttons: [HWND; 2],
     source: HWND,
     /// The live picture.
     picture: isize,
@@ -100,17 +132,22 @@ struct Widget {
     icon: HICON,
     title: String,
     to: String,
+    /// Where that PC lies.
+    side: Side,
     reachable: bool,
     at: RECT,
-    /// Its place once it has arrived.
+    /// Its place as a widget, once it has arrived.
     rest: RECT,
-    /// Of 1: 0 when it looks like its window, 1 when it is a widget.
+    tab: Option<Tab>,
+    /// Of 1: 0 when it looks like its window, 1 when it is a widget or an icon.
     small: f32,
+    /// Of 1: 1 when it is an icon.
+    folded: f32,
     motion: Option<Motion>,
-    /// The mouse is over it, and on the icon.
+    /// The mouse is over it, and on one of the buttons.
     hot: bool,
-    on_button: bool,
-    /// Of 1: how far the icon has come out.
+    on: Option<Button>,
+    /// Of 1: how far the buttons have come out, or the name beside an icon.
     warm: f32,
     stepped: Instant,
     press: Option<Press>,
@@ -118,19 +155,25 @@ struct Widget {
     /// How it is about to come back.
     returns: Option<Return>,
     events: async_channel::Sender<AwayEvent>,
+    /// Of its screen, times 96.
+    dpi: u32,
 }
 
 thread_local! {
     /// The widgets of this thread.
     static ALL: RefCell<Vec<Widget>> = const { RefCell::new(Vec::new()) };
+    /// Where the last icon was put, of 1 on its way around the screen.
+    static LAST: Cell<Option<f32>> = const { Cell::new(None) };
 }
 
-/// Does `f` with what is known about a widget, which may also be named by its
-/// icon. No window calls in there.
+/// Does `f` with what is known about a widget, which may also be named by one of its
+/// buttons. No window calls in there.
 fn with<R>(hwnd: HWND, f: impl FnOnce(&mut Widget) -> R) -> Option<R> {
     ALL.with(|all| {
         let mut all = all.try_borrow_mut().ok()?;
-        let known = all.iter_mut().find(|w| w.hwnd == hwnd || w.button == hwnd);
+        let known = all
+            .iter_mut()
+            .find(|w| w.hwnd == hwnd || w.buttons.contains(&hwnd));
         known.map(f)
     })
 }
@@ -285,7 +328,7 @@ fn leave(source: HWND, to: String, side: Side, tools: &Tools) {
                 Life::Coming | Life::Here => true,
                 Life::Going(_) => {
                     // It turns around.
-                    (w.life, w.motion) = (Life::Here, Some(w.way_to(w.rest, 1.0)));
+                    (w.life, w.motion) = (Life::Here, Some(w.way_to(w.rest, 1.0, 0.0)));
                     true
                 }
                 Life::Done => false,
@@ -361,25 +404,19 @@ fn open(
             None,
             None,
         )?;
-        let rest = || {
-            let button = CreateWindowExW(
-                on_top | WS_EX_LAYERED,
-                BUTTON,
-                None,
-                WS_POPUP,
-                0,
-                0,
-                1,
-                1,
-                Some(hwnd),
-                None,
-                None,
-                None,
-            )?;
-            Ok::<_, windows::core::Error>((button, DwmRegisterThumbnail(hwnd, source)?))
+        let button = |name: PCWSTR| {
+            let style = on_top | WS_EX_LAYERED;
+            let owner = Some(hwnd);
+            CreateWindowExW(
+                style, BUTTON, name, WS_POPUP, 0, 0, 1, 1, owner, None, None, None,
+            )
         };
-        let (button, picture) = rest().inspect_err(|_| {
-            // The icon goes with its owner.
+        let rest = || {
+            let buttons = [button(w!("back"))?, button(w!("fold"))?];
+            Ok::<_, windows::core::Error>((buttons, DwmRegisterThumbnail(hwnd, source)?))
+        };
+        let (buttons, picture) = rest().inspect_err(|_| {
+            // The buttons go with their owner.
             let _ = DestroyWindow(hwnd);
         })?;
         let set = |what: DWMWINDOWATTRIBUTE, value: i32| {
@@ -391,31 +428,35 @@ fn open(
         set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
         let dpi = dpi(hwnd);
         let size = size(shape, dpi);
-        let others: Vec<RECT> = ALL.with_borrow(|all| all.iter().map(|w| w.rest).collect());
+        let others = widgets_but(hwnd);
         let beside = (scaled(places::GAP, dpi), &others[..]);
         let rest = area(places::place_new(&start, size, &screen, side, beside), size);
         Ok(Widget {
             hwnd,
-            button,
+            buttons,
             source,
             picture,
             shape,
             icon: icon_of(source),
             title: title(source),
             to,
+            side,
             reachable: true,
             at: if from.is_some() { start } else { rest },
             rest,
+            tab: None,
             small: if from.is_some() { 0.0 } else { 1.0 },
+            folded: 0.0,
             motion: None,
             hot: false,
-            on_button: false,
+            on: None,
             warm: 0.0,
             stepped: Instant::now(),
             press: None,
             life: Life::Coming,
             returns: None,
             events: tools.events.clone(),
+            dpi,
         })
     }
 }
@@ -431,7 +472,7 @@ fn hidden(source: isize, done: bool) {
     }
     with(hwnd, |w| {
         if w.life == Life::Coming {
-            (w.life, w.motion) = (Life::Here, Some(w.way_to(w.rest, 1.0)));
+            (w.life, w.motion) = (Life::Here, Some(w.way_to(w.rest, 1.0, 0.0)));
         }
     });
     if !moves_allowed() {
@@ -454,10 +495,10 @@ fn come_back(source: isize, how: Return, tools: &Tools) {
     // SAFETY: plain window calls.
     let _ = unsafe { ReleaseCapture() };
     let done = with(hwnd, |w| {
-        (w.press, w.hot) = (None, false);
+        (w.press, w.hot, w.tab) = (None, false, None);
         match (w.life, flies) {
             (Life::Here, Some(there)) => {
-                (w.life, w.motion) = (Life::Going(how), Some(w.way_to(there, 0.0)));
+                (w.life, w.motion) = (Life::Going(how), Some(w.way_to(there, 0.0, 0.0)));
                 false
             }
             (Life::Going(_), _) if !in_hand => {
@@ -488,7 +529,7 @@ fn close(hwnd: HWND) {
         Some(all.remove(at))
     });
     if let Some(widget) = gone {
-        // SAFETY: windows of this thread. The icon goes with its owner.
+        // SAFETY: windows of this thread. The buttons go with their owner.
         unsafe {
             let _ = DwmUnregisterThumbnail(widget.picture);
             let _ = DestroyWindow(widget.hwnd);
@@ -500,12 +541,113 @@ pub fn close_all() {
     everyone().into_iter().for_each(close);
 }
 
+/// Where all the others are that are no icons.
+fn widgets_but(hwnd: HWND) -> Vec<RECT> {
+    ALL.with_borrow(|all| {
+        let others = all.iter().filter(|w| w.hwnd != hwnd && w.tab.is_none());
+        others.map(|w| w.rest).collect()
+    })
+}
+
+/// The way for icons around this screen, and which places the others have there.
+fn way_around(hwnd: HWND, screen: RECT, dpi: u32) -> (Way, Vec<i32>) {
+    let way = Way {
+        screen,
+        size: scaled(edge::TAB, dpi),
+        gap: scaled(edge::GAP, dpi),
+    };
+    let others = ALL.with_borrow(|all| {
+        let tabs = all.iter().filter(|w| w.hwnd != hwnd).filter_map(|w| w.tab);
+        let here = tabs.filter(|tab| tab.way.screen == screen);
+        here.map(|tab| tab.to).collect()
+    });
+    (way, others)
+}
+
+/// How much of an icon at this place may lie outside its screen: nothing where the next
+/// screen begins.
+fn beyond(way: &Way, place: i32, dpi: u32) -> i32 {
+    let (side, at) = way.at(place);
+    let (half, far) = (way.size / 2, scaled(edge::BEYOND, dpi));
+    let outside = match side {
+        Side::Left => (at.x - far, at.y + half),
+        Side::Top => (at.x + half, at.y - far),
+        Side::Right | Side::Bottom => (at.x + way.size + far, at.y + half),
+    };
+    let outside = POINT {
+        x: outside.0,
+        y: outside.1,
+    };
+    // SAFETY: a plain query.
+    let next = unsafe { MonitorFromPoint(outside, MONITOR_DEFAULTTONULL) };
+    if next.is_invalid() { far } else { 0 }
+}
+
+/// The widget becomes an icon at the edge: at the right one, or where the last one was
+/// put.
+fn fold(hwnd: HWND) {
+    let (screen, dpi) = (screen_of(hwnd), dpi(hwnd));
+    let (way, others) = way_around(hwnd, screen, dpi);
+    let folded = with(hwnd, |w| {
+        let middle = POINT {
+            x: (w.at.left + w.at.right) / 2,
+            y: (w.at.top + w.at.bottom) / 2,
+        };
+        let last = LAST.get().map(|part| (part * way.end() as f32) as i32);
+        let wanted = last.unwrap_or_else(|| way.at_edge(Side::Right, middle));
+        way.free(wanted, &others)
+    });
+    let Some(to) = folded else {
+        return;
+    };
+    let tab = Tab {
+        way,
+        place: to as f32,
+        to,
+        beyond: beyond(&way, to, dpi),
+    };
+    with(hwnd, |w| {
+        (w.tab, w.hot, w.on, w.warm) = (Some(tab), false, None, 0.0);
+        w.motion = Some(w.way_to(tab.area(0.0, dpi), 1.0, 1.0));
+    });
+    if !moves_allowed() {
+        with(hwnd, Widget::arrive);
+    }
+    render(hwnd, true);
+}
+
+/// The icon becomes a widget again, where that was before if nothing else is there now.
+fn unfold(hwnd: HWND) {
+    let (screen, dpi) = (screen_of(hwnd), dpi(hwnd));
+    let others = widgets_but(hwnd);
+    with(hwnd, |w| {
+        let size = size(w.shape, dpi);
+        let from = places::resized(&w.rest, size, &screen);
+        w.rest = if others.iter().any(|other| places::meets(&from, other)) {
+            let beside = (scaled(places::GAP, dpi), &others[..]);
+            area(
+                places::place_new(&from, size, &screen, w.side, beside),
+                size,
+            )
+        } else {
+            from
+        };
+        (w.tab, w.hot, w.warm) = (None, false, 0.0);
+        w.motion = Some(w.way_to(w.rest, 1.0, 0.0));
+    });
+    if !moves_allowed() {
+        with(hwnd, Widget::arrive);
+    }
+    render(hwnd, true);
+}
+
 impl Widget {
-    fn way_to(&self, to: RECT, small: f32) -> Motion {
+    fn way_to(&self, to: RECT, small: f32, folded: f32) -> Motion {
         Motion {
             from: self.at,
             to,
             small: (self.small, small),
+            folded: (self.folded, folded),
             begun: Instant::now(),
         }
     }
@@ -513,8 +655,13 @@ impl Widget {
     /// At the end of its way, whichever that is.
     fn arrive(&mut self) {
         if let Some(motion) = self.motion.take() {
-            (self.at, self.small) = (motion.to, motion.small.1);
+            (self.at, self.small, self.folded) = (motion.to, motion.small.1, motion.folded.1);
         }
+    }
+
+    /// Whether anything of it is open to the mouse: not on a way.
+    fn rests(&self) -> bool {
+        self.life == Life::Here && self.motion.is_none()
     }
 
     /// Goes on with whatever moves. Whether anything did, and whether it is back
@@ -528,7 +675,8 @@ impl Widget {
             let time = motion.begun.elapsed().as_secs_f32() / FLIGHT.as_secs_f32();
             let way = places::softly(time);
             self.at = places::between(&motion.from, &motion.to, way);
-            self.small = motion.small.0 + (motion.small.1 - motion.small.0) * way;
+            let part = |(from, to): (f32, f32)| from + (to - from) * way;
+            (self.small, self.folded) = (part(motion.small), part(motion.folded));
             moves = true;
             if time >= 1.0 {
                 self.arrive();
@@ -538,7 +686,7 @@ impl Widget {
             }
         }
         let drags = self.press.is_some_and(|press| press.drags);
-        let warm = if self.hot && !drags && self.life == Life::Here {
+        let warm = if self.hot && !drags && self.rests() {
             1.0
         } else {
             0.0
@@ -547,6 +695,13 @@ impl Widget {
             // After a rest the first step is a small one.
             let most = passed.min(0.02) / WARMING.as_secs_f32();
             self.warm += (warm - self.warm).clamp(-most, most);
+            moves = true;
+        }
+        if let Some(tab) = self.tab.as_mut().filter(|_| self.motion.is_none())
+            && (moves || tab.place != tab.to as f32)
+        {
+            tab.place = edge::glide(tab.place, tab.to, passed);
+            self.at = tab.area(places::softly(self.warm), self.dpi);
             moves = true;
         }
         (moves, back)
@@ -579,21 +734,42 @@ pub fn step(tools: &Tools) -> bool {
 /// Follows the names and the shapes of the windows, and the size of the screen.
 pub fn look_again() {
     for hwnd in everyone() {
-        let known = with(hwnd, |w| (w.source, w.at, w.shape));
-        let Some((source, at, old)) = known else {
+        let known = with(hwnd, |w| (w.source, w.at, w.shape, w.tab));
+        let Some((source, at, old, tab)) = known else {
             continue;
         };
         let (dpi, screen, title) = (dpi(hwnd), screen_of(hwnd), title(source));
         let shape = frame(source).filter(|_| is_open(source) && !is_minimized(source));
         let shape = shape.map_or(old, |now| (width(&now), height(&now)));
-        let new = places::resized(&at, size(shape, dpi), &screen);
+        let tab = tab.map(|tab| {
+            let (way, _) = way_around(hwnd, screen, dpi);
+            if way == tab.way {
+                return tab;
+            }
+            let part = tab.to as f32 / tab.way.end().max(1) as f32;
+            let to = (part * way.end() as f32) as i32;
+            let (place, beyond) = (to as f32, beyond(&way, to, dpi));
+            Tab {
+                way,
+                place,
+                to,
+                beyond,
+            }
+        });
+        let new = match tab {
+            Some(tab) => tab.area(0.0, dpi),
+            None => places::resized(&at, size(shape, dpi), &screen),
+        };
         let changed = with(hwnd, |w| {
-            let rests = w.life == Life::Here && w.motion.is_none() && w.press.is_none();
+            let rests = w.rests() && w.press.is_none() && w.warm <= 0.0;
             let changed = rests && (w.at != new || w.shape != shape) || w.title != title;
             if rests {
-                (w.at, w.rest, w.shape) = (new, new, shape);
+                (w.at, w.shape, w.tab) = (new, shape, tab);
+                if tab.is_none() {
+                    w.rest = new;
+                }
             }
-            w.title = title;
+            (w.title, w.dpi) = (title, dpi);
             changed
         });
         if changed == Some(true) {
@@ -610,11 +786,14 @@ fn repaint(hwnd: HWND) {
 /// Brings all of a widget to where it is and how it looks now.
 fn render(hwnd: HWND, first: bool) {
     let known = with(hwnd, |w| {
-        let held = w.press.is_some_and(|press| press.on_button);
-        let look = (w.on_button || held, held);
-        (w.at, w.small, w.warm, (w.button, look), w.picture, w.shape)
+        let held = w.press.and_then(|press| press.on);
+        // Those of an icon have no room.
+        let out = if w.folded > 0.0 { 0.0 } else { w.warm };
+        let hot = held.or(w.on);
+        let looks = (w.buttons, (hot, held), out);
+        (w.at, w.small, w.folded, looks, w.picture, w.shape)
     });
-    let Some((at, small, warm, (button, (hot, held)), picture, shape)) = known else {
+    let Some((at, small, folded, (buttons, (hot, held), out), picture, shape)) = known else {
         return;
     };
     let dpi = dpi(hwnd);
@@ -632,20 +811,24 @@ fn render(hwnd: HWND, first: bool) {
         let about = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
             rcDestination: fitted(shape, &above),
-            opacity: (255.0 - DIMMED * warm) as u8,
-            fVisible: BOOL(1),
+            opacity: ((255.0 - DIMMED * out) * (1.0 - folded)) as u8,
+            // Behind an icon Windows has nothing to draw.
+            fVisible: BOOL::from(folded < 1.0),
             ..Default::default()
         };
         let _ = DwmUpdateThumbnailProperties(picture, &about);
         repaint(hwnd);
         let _ = UpdateWindow(hwnd);
-        if warm > 0.0 {
-            let place = look::button_area(&above, dpi);
+        for (window, button) in buttons.into_iter().zip(BUTTONS) {
+            if out <= 0.0 {
+                let _ = ShowWindow(window, SW_HIDE);
+                continue;
+            }
+            let place = look::button_area(&above, button, dpi);
             let (x, y) = (at.left + place.left, at.top + place.top);
-            look::button(dpi, hot, held).show_faded(button, x, y, (warm * 255.0) as u8);
-            let _ = ShowWindow(button, SW_SHOWNOACTIVATE);
-        } else {
-            let _ = ShowWindow(button, SW_HIDE);
+            let look = (hot == Some(button), held == Some(button));
+            look::button(button, dpi, look).show_faded(window, x, y, (out * 255.0) as u8);
+            let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
         }
     }
 }
@@ -668,21 +851,20 @@ fn picture_area(at: &RECT, small: f32, dpi: u32) -> RECT {
 fn paint(hwnd: HWND) {
     // Painting asks the window for this and that, so nothing stays borrowed.
     let known = with(hwnd, |w| {
-        let line = match (w.on_button, w.reachable) {
-            (true, _) => "Bring it back to this PC".to_owned(),
-            (_, true) => format!("On {}", w.to),
-            (_, false) => format!("{} is out of reach", w.to),
+        let line = match (w.on, w.reachable) {
+            (Some(Button::Back), _) => "Bring it back to this PC".to_owned(),
+            (Some(Button::Fold), _) => "Shrink it to an icon".to_owned(),
+            (None, true) => format!("On {}", w.to),
+            (None, false) => format!("{} is out of reach", w.to),
         };
-        (
-            w.at,
-            (w.small, w.warm),
-            w.icon,
-            w.title.clone(),
-            line,
-            w.on_button,
-        )
+        let tab = w.tab.map(|tab| {
+            let place = tab.to;
+            (tab.way.at(place).0, tab.way.grows_right(place), tab.beyond)
+        });
+        let looks = (w.small, w.warm, w.folded);
+        (w.at, looks, w.icon, w.title.clone(), line, w.on, tab)
     });
-    let Some((at, (small, warm), icon, title, line, inviting)) = known else {
+    let Some((at, (small, warm, folded), icon, title, line, on, tab)) = known else {
         return;
     };
     let dpi = dpi(hwnd);
@@ -692,11 +874,20 @@ fn paint(hwnd: HWND) {
         right: width(&at),
         bottom: height(&at),
     };
+    let (side, grows_right, beyond) = tab.unwrap_or((Side::Bottom, true, 0));
     let about = Row {
         icon,
         title: &title,
         line: &line,
-        inviting,
+        inviting: on.is_some(),
+        folded,
+        icon_right: !grows_right,
+        // What lies outside the screen has nothing in it.
+        margins: match side {
+            Side::Left => (beyond, 0),
+            Side::Right => (0, beyond),
+            Side::Top | Side::Bottom => (0, 0),
+        },
     };
     look::paint(hwnd, &inside, row(small, dpi), (small, warm), &about, dpi);
 }
@@ -714,25 +905,31 @@ fn place_of(hwnd: HWND, l: LPARAM) -> POINT {
 }
 
 /// The mouse has moved over a widget, or anywhere while it is held.
-fn moved(hwnd: HWND, on_button: bool, at: POINT) {
+fn moved(hwnd: HWND, on: Option<Button>, at: POINT) {
     let far = scaled(DRAG, dpi(hwnd));
     let known = with(hwnd, |w| {
         if w.life != Life::Here {
             return None;
         }
         let Some(press) = &mut w.press else {
-            let before = (w.hot, w.on_button);
-            (w.hot, w.on_button) = (true, on_button);
-            return Some((None, before != (true, on_button)));
+            let before = (w.hot, w.on);
+            (w.hot, w.on) = (true, on);
+            return Some((None, before != (true, on)));
         };
         let way = (at.x - press.from.x).abs().max((at.y - press.from.y).abs());
         if way > far && !press.drags {
             press.drags = true;
-            (w.motion, w.on_button) = (None, false);
+            (w.motion, w.on) = (None, None);
         }
         let grab = press.drags.then_some((press.grab, w.shape));
         Some((grab, false))
     });
+    if with(hwnd, |w| w.tab.is_some()) == Some(true) {
+        if let Some((Some((grab, _)), _)) = known.flatten() {
+            return drag_tab(hwnd, at, grab);
+        }
+        return render(hwnd, false);
+    }
     match known.flatten() {
         Some((Some((grab, shape)), _)) => drag(hwnd, at, grab, shape),
         Some((None, true)) => render(hwnd, false),
@@ -761,14 +958,69 @@ fn drag(hwnd: HWND, at: POINT, grab: (i32, i32), shape: (i32, i32)) {
     }
 }
 
-fn pressed(hwnd: HWND, on_button: bool, at: POINT) {
+/// An icon goes along the edges, as near to the mouse as they are.
+fn drag_tab(hwnd: HWND, at: POINT, grab: (i32, i32)) {
+    // SAFETY: a plain query.
+    let screen = work_area(unsafe { MonitorFromPoint(at, MONITOR_DEFAULTTONEAREST) });
+    let dpi = dpi(hwnd);
+    let (way, _) = way_around(hwnd, screen, dpi);
+    let known = with(hwnd, |w| w.tab).flatten();
+    let Some(tab) = known else {
+        return;
+    };
+    let middle = POINT {
+        x: at.x - grab.0 + way.size / 2,
+        y: at.y - grab.1 + way.size / 2,
+    };
+    let (now, place) = if way == tab.way {
+        (tab.to, tab.place)
+    } else {
+        // On another screen.
+        let to = way.nearest(middle, 0);
+        (to, to as f32)
+    };
+    let to = way.nearest(middle, now);
+    let beyond = beyond(&way, to, dpi);
+    with(hwnd, |w| {
+        w.tab = Some(Tab {
+            way,
+            place,
+            to,
+            beyond,
+        });
+        w.dpi = dpi;
+        w.step(Instant::now());
+    });
+    render(hwnd, false);
+}
+
+/// An icon was let go of: it goes to where none of the others is, and the next one goes
+/// there too.
+fn settle(hwnd: HWND) {
+    let known = with(hwnd, |w| w.tab.map(|tab| (tab, w.dpi))).flatten();
+    let Some((mut tab, dpi)) = known else {
+        return;
+    };
+    let (_, others) = way_around(hwnd, tab.way.screen, dpi);
+    tab.to = tab.way.free(tab.to, &others);
+    tab.beyond = beyond(&tab.way, tab.to, dpi);
+    LAST.set(Some(tab.to as f32 / tab.way.end().max(1) as f32));
+    with(hwnd, |w| w.tab = Some(tab));
+}
+
+fn pressed(hwnd: HWND, on: Option<Button>, at: POINT) {
     let taken = with(hwnd, |w| {
-        let here = w.life == Life::Here;
+        let here = w.life == Life::Here && (w.tab.is_none() || w.motion.is_none());
         if here {
+            let corner = w.tab.map(|tab| tab.way.at(tab.place as i32).1);
+            let corner = corner.unwrap_or(POINT {
+                x: w.at.left,
+                y: w.at.top,
+            });
             w.press = Some(Press {
                 from: at,
-                grab: (at.x - w.at.left, at.y - w.at.top),
-                on_button,
+                grab: (at.x - corner.x, at.y - corner.y),
+                on,
                 drags: false,
             });
         }
@@ -786,27 +1038,40 @@ fn released(hwnd: HWND, at: POINT) {
     // SAFETY: a plain window call.
     let _ = unsafe { ReleaseCapture() };
     let dpi = dpi(hwnd);
-    let wanted = with(hwnd, |w| {
-        let button = look::button_area(&picture_area(&w.at, w.small, dpi), dpi);
+    let known = with(hwnd, |w| {
+        let picture = picture_area(&w.at, w.small, dpi);
         let inside = POINT {
             x: at.x - w.at.left,
             y: at.y - w.at.top,
         };
-        let on = look::is_on(&button, inside);
-        let clicked = press.is_some_and(|press| press.on_button && !press.drags);
-        if clicked && on && w.life == Life::Here {
+        // Only what was pressed and is still under the mouse.
+        let clicked = press.filter(|press| !press.drags && w.rests());
+        let button = clicked.and_then(|press| press.on).filter(|button| {
+            let area = look::button_area(&picture, *button, dpi);
+            look::is_on(&area, inside)
+        });
+        if button == Some(Button::Back) {
             let id = WindowId(w.source.0 as u64);
             let _ = w.events.try_send(AwayEvent::Wanted(id));
         }
+        let opens = w.tab.is_some() && clicked.is_some() && look::is_on(&w.at, at);
+        (button, opens, w.tab.is_some())
     });
-    if wanted.is_some() {
-        render(hwnd, false);
-        // The mouse may be somewhere else by now.
-        left(hwnd);
+    let Some((button, opens, is_tab)) = known else {
+        return;
+    };
+    match (button, press) {
+        _ if opens => return unfold(hwnd),
+        (Some(Button::Fold), _) => return fold(hwnd),
+        (_, Some(press)) if is_tab && press.drags => settle(hwnd),
+        _ => {}
     }
+    render(hwnd, false);
+    // The mouse may be somewhere else by now.
+    left(hwnd);
 }
 
-/// The mouse may have left the widget, or only gone from the picture to the icon.
+/// The mouse may have left the widget, or only gone from the picture to a button.
 fn left(hwnd: HWND) {
     let mut at = POINT::default();
     // SAFETY: a live variable.
@@ -814,7 +1079,7 @@ fn left(hwnd: HWND) {
     let gone = with(hwnd, |w| {
         let gone = w.press.is_none() && !(known && look::is_on(&w.at, at));
         if gone {
-            (w.hot, w.on_button) = (false, false);
+            (w.hot, w.on) = (false, None);
         }
         gone
     });
@@ -844,11 +1109,18 @@ fn answer(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
         WM_DPICHANGED | WM_CLOSE => return done,
         _ => {}
     }
-    let (widget, is_button) = with(hwnd, |w| (w.hwnd, w.button == hwnd))?;
+    let (widget, on, is_tab) = with(hwnd, |w| {
+        let on = w.buttons.iter().position(|button| *button == hwnd);
+        (w.hwnd, on.map(|n| BUTTONS[n]), w.tab.is_some())
+    })?;
     match msg {
-        WM_PAINT if !is_button => paint(widget),
+        WM_PAINT if on.is_none() => paint(widget),
         WM_SETCURSOR => {
-            let shape = if is_button { IDC_HAND } else { IDC_ARROW };
+            let shape = if on.is_some() || is_tab {
+                IDC_HAND
+            } else {
+                IDC_ARROW
+            };
             // SAFETY: a cursor of Windows' own.
             unsafe { SetCursor(LoadCursorW(None, shape).ok()) };
             return Some(LRESULT(1));
@@ -860,12 +1132,12 @@ fn answer(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESULT> {
                 hwndTrack: hwnd,
                 dwHoverTime: 0,
             };
-            moved(widget, is_button, place_of(hwnd, l));
+            moved(widget, on, place_of(hwnd, l));
             // SAFETY: a complete order.
             let _ = unsafe { TrackMouseEvent(&mut leaves) };
         }
         WM_MOUSELEAVE => left(widget),
-        WM_LBUTTONDOWN => pressed(widget, is_button, place_of(hwnd, l)),
+        WM_LBUTTONDOWN => pressed(widget, on, place_of(hwnd, l)),
         WM_LBUTTONUP => released(widget, place_of(hwnd, l)),
         WM_CAPTURECHANGED => {
             with(widget, |w| w.press = None);

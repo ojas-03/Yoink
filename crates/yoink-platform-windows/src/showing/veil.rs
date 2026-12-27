@@ -147,6 +147,10 @@ impl Veil {
         let front = unsafe { GetForegroundWindow() };
         // At once: a click may be on its way.
         unseen::set_opacity(hwnd, opacity(how));
+        if how == Used::All {
+            // Widgets are always on top too, and must not catch the mouse there.
+            unseen::raise(hwnd);
+        }
         self.tell(Order::Used(hwnd.0 as isize, how, front.0 as isize));
     }
 

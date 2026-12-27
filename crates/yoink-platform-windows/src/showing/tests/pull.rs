@@ -43,7 +43,7 @@ fn framed(x: i32, y: i32, width: i32, height: i32) -> Painted {
 }
 
 /// The tests after this one do not expect the cursor in their windows.
-struct Hand;
+pub struct Hand;
 
 impl Drop for Hand {
     fn drop(&mut self) {
@@ -51,14 +51,14 @@ impl Drop for Hand {
     }
 }
 
-fn point(x: i32, y: i32) {
+pub fn point(x: i32, y: i32) {
     // SAFETY: a plain call.
     unsafe { SetCursorPos(x, y) }.unwrap();
     std::thread::sleep(Duration::from_millis(15));
 }
 
 /// The hand goes there, in some steps.
-fn go(from: (i32, i32), to: (i32, i32)) {
+pub fn go(from: (i32, i32), to: (i32, i32)) {
     for step in 1..=8 {
         let part = |a: i32, b: i32| a + (b - a) * step / 8;
         point(part(from.0, to.0), part(from.1, to.1));
@@ -66,10 +66,10 @@ fn go(from: (i32, i32), to: (i32, i32)) {
 }
 
 /// The button is released at the end, whatever happens.
-struct Button;
+pub struct Button;
 
 impl Button {
-    fn down() -> Self {
+    pub fn down() -> Self {
         left_button(true).unwrap();
         std::thread::sleep(Duration::from_millis(30));
         Self

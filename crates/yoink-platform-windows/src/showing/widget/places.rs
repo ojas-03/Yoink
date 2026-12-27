@@ -126,7 +126,8 @@ pub fn place_new(
     (0..ROWS).find_map(in_row).unwrap_or(wanted)
 }
 
-fn meets(a: &RECT, b: &RECT) -> bool {
+/// Whether they lie on each other.
+pub fn meets(a: &RECT, b: &RECT) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
