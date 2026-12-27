@@ -300,10 +300,13 @@ pub fn is_on(area: &RECT, at: POINT) -> bool {
 mod tests {
     use super::*;
 
+    /// At this scaling a button has 34 pixels, as many as the places below count.
+    const DPI: u32 = 136;
+
     /// As text: where the icon has its ink.
     #[test]
     fn the_icon_is_two_arrows_that_point_apart() {
-        let canvas = button(Button::Back, 96, (false, false));
+        let canvas = button(Button::Back, DPI, (false, false));
         let ink = |x: i32, y: i32| canvas.at(x, y) & 0xFF > 0xC0;
         assert!(
             ink(24, 9) && ink(21, 12) && ink(24, 13),
@@ -315,12 +318,12 @@ mod tests {
         assert_eq!(canvas.at(0, 0), 0);
         assert!((0xD0..0xFF).contains(&(canvas.at(17, 4) >> 24)));
         let large = button(Button::Back, 144, (true, false));
-        assert_eq!(large.size(), (51, 51));
+        assert_eq!(large.size(), (36, 36));
     }
 
     #[test]
     fn the_other_one_is_a_line() {
-        let canvas = button(Button::Fold, 96, (false, false));
+        let canvas = button(Button::Fold, DPI, (false, false));
         let ink = |x: i32, y: i32| canvas.at(x, y) & 0xFF > 0x90;
         assert!(ink(12, 17) && ink(17, 17) && ink(22, 17));
         assert!(!ink(17, 13) && !ink(17, 21) && !ink(7, 17) && !ink(27, 17));
@@ -331,14 +334,15 @@ mod tests {
         let picture = RECT {
             left: 0,
             top: 0,
-            right: 236,
-            bottom: 148,
+            right: 118,
+            bottom: 74,
         };
         let area = button_area(&picture, Button::Back, 96);
-        assert_eq!((area.right, area.top), (228, 8));
-        assert!(is_on(&area, POINT { x: 210, y: 20 }));
-        assert!(!is_on(&area, POINT { x: 118, y: 74 }));
+        assert_eq!((area.right, area.top), (113, 5));
+        assert!(is_on(&area, POINT { x: 100, y: 16 }));
+        assert!(!is_on(&area, POINT { x: 59, y: 37 }));
         let beside = button_area(&picture, Button::Fold, 96);
-        assert_eq!((beside.right, beside.top), (area.left - 6, 8));
+        assert_eq!((beside.right, beside.top), (area.left - 4, 5));
+        assert!(beside.left > 0, "both have room");
     }
 }

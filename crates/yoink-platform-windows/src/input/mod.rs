@@ -66,4 +66,5 @@ pub use foreground::WinForegroundState;
 pub use inject::WinInputInjector;
 pub(crate) use inject::{has_released, is_down, left_button, move_cursor};
 pub use overlay::WinTopologyOverlay;
+pub(crate) use picture::own_cursor;
 pub use sys_events::WinSessionEvents;

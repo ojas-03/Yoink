@@ -1,11 +1,12 @@
 //! Several widgets on one pile, with the real mouse.
 
 use windows::Win32::Foundation::RECT;
-use yoink_platform::{AwayEvent, AwayWindows as _, Return, WidgetPlace};
+use yoink_platform::{AwayEvent, AwayWindows as _, CursorPresenter as _, Return, WidgetPlace};
 
 use super::away::{area_of, button, id, new, wait_arrived, widgets, work_area};
 use super::pull::{Button, Hand, go, point};
 use super::*;
+use crate::input::WinCursorPresenter;
 use crate::showing::widget::WinAwayWindows;
 
 /// Four windows that have left one after the other.
@@ -112,6 +113,26 @@ fn under_the_mouse_it_spreads_out() {
         let at = widgets().into_iter().map(area_of);
         at.last().is_some_and(|last| meet(&last, &open[0]))
     });
+    assert_eq!(still(3)[0], open[0]);
+}
+
+/// The cursor is at work for somebody from afar, and its own user still has it on the pile:
+/// a picture of it is there. So the pile stays as he sees it.
+#[test]
+#[ignore = "opens windows"]
+fn it_stays_open_while_the_cursor_is_lent() {
+    let _hand = Hand;
+    far_away();
+    let (_windows, _away) = four();
+    let (x, y) = middle(&still(3)[0]);
+    go((900, 900), (x, y));
+    let open = still(4);
+    let mut cursor = WinCursorPresenter::new();
+    cursor.lend(Some(PxPoint { x, y })).unwrap();
+    far_away();
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(still(4), open);
+    cursor.take_back(Some(PxPoint { x: 500, y: 900 })).unwrap();
     assert_eq!(still(3)[0], open[0]);
 }
 

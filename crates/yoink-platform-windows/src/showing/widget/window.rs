@@ -23,16 +23,16 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GCLP_HICON, GetClassLongPtrW, GetCursorPos,
-    HICON, HTCLIENT, HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW, IDC_HAND, IDI_APPLICATION,
-    LoadCursorW, LoadIconW, MA_NOACTIVATE, RegisterClassW, SMTO_ABORTIFHUNG,
-    SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageTimeoutW, SetCursor, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    WM_CAPTURECHANGED, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETICON, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST,
-    WM_PAINT, WM_SETCURSOR, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GCLP_HICON, GetClassLongPtrW, HICON, HTCLIENT,
+    HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW, IDC_HAND, IDI_APPLICATION, LoadCursorW,
+    LoadIconW, MA_NOACTIVATE, RegisterClassW, SMTO_ABORTIFHUNG, SPI_GETCLIENTAREAANIMATION,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
+    SetCursor, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CAPTURECHANGED, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_GETICON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSW,
+    WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WS_THICKFRAME,
 };
 use windows::core::{BOOL, PCWSTR, Result, w};
 use yoink_layout::Side;
@@ -45,6 +45,7 @@ use super::look::{self, Row, Tone};
 use super::pile::{self, Place};
 use super::places::{self, area};
 use super::{LOOK, Order, Tools};
+use crate::input::own_cursor;
 
 /// The layered windows on a widget, as the live picture covers all that is painted in it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,8 +271,8 @@ fn on_pile() -> Vec<(HWND, (i32, i32))> {
 /// Until when nothing has to be looked at. `None` as long as there are no widgets.
 pub fn pause() -> Option<Duration> {
     let busy = PILE.with_borrow(|pile| pile.hot || pile.open);
-    let any = ALL.with_borrow(|all| !all.is_empty());
-    any.then_some(if busy { LOOK_AT_MOUSE } else { LOOK })
+    let (any, hot) = ALL.with_borrow(|all| (!all.is_empty(), all.iter().any(|w| w.hot)));
+    any.then_some(if busy || hot { LOOK_AT_MOUSE } else { LOOK })
 }
 
 pub fn prepare() -> Result<()> {
@@ -1182,13 +1183,14 @@ fn place_of(hwnd: HWND, l: LPARAM) -> POINT {
 /// Looks whether the mouse is on the pile. Once it has been there for a moment, that
 /// spreads out, and once it has been away for a moment, it lies together again.
 pub fn look_at_mouse() {
+    let is_hot = |hwnd: &HWND| with(*hwnd, |w| w.hot) == Some(true);
+    // It may leave one of them without a word: when it was at work somewhere else.
+    everyone().into_iter().filter(is_hot).for_each(left);
     let goals = ALL.with_borrow(|all| {
         let here = all.iter().filter(|w| w.life == Life::Here);
         here.filter_map(|w| w.goal).collect::<Vec<_>>()
     });
-    let mut at = POINT::default();
-    // SAFETY: a live variable.
-    let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+    let at = own_cursor();
     let turns = PILE.with_borrow_mut(|pile| {
         if pile.press.is_some() || pile.tab.is_some() {
             return false;
@@ -1201,7 +1203,7 @@ pub fn look_at_mouse() {
             })
             .collect();
         let whole = pile::whole(&cards, scaled(AROUND, pile.screen.dpi));
-        let hot = known && look::is_on(&whole, at);
+        let hot = at.is_some_and(|at| look::is_on(&whole, at));
         if hot != pile.hot {
             (pile.hot, pile.since) = (hot, Instant::now());
         }
@@ -1425,12 +1427,10 @@ fn released(hwnd: HWND, at: POINT) {
 
 /// The mouse may have left the widget, or only gone from the picture to a button.
 fn left(hwnd: HWND) {
-    let mut at = POINT::default();
-    // SAFETY: a live variable.
-    let known = unsafe { GetCursorPos(&mut at) }.is_ok();
+    let at = own_cursor();
     let held = PILE.with_borrow(|pile| pile.press.is_some());
     let gone = with(hwnd, |w| {
-        let gone = !held && !(known && look::is_on(&w.now.at, at));
+        let gone = !held && !at.is_some_and(|at| look::is_on(&w.now.at, at));
         if gone {
             (w.hot, w.on) = (false, None);
         }
