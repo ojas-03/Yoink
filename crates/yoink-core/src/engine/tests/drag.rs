@@ -10,7 +10,7 @@ use super::*;
 use crate::files::TransferEnd;
 
 /// The left edge of `b`'s screen, the right one of `a`'s.
-const EDGE: i32 = 1920;
+pub(super) const EDGE: i32 = 1920;
 
 fn feel(device: &Device, event: InputEvent) {
     let capture = &device.input().capture;
@@ -23,36 +23,36 @@ fn button(device: &Device, button: MouseButton, down: bool) {
     feel(device, InputEvent::MouseButton { button, down, x, y });
 }
 
-fn press(device: &Device) {
+pub(super) fn press(device: &Device) {
     button(device, MouseButton::Left, true);
 }
 
-fn release(device: &Device) {
+pub(super) fn release(device: &Device) {
     button(device, MouseButton::Left, false);
 }
 
 /// The hand at `device` moves. A pause keeps it apart from the next move.
-fn move_by(device: &Device, dx: i32) {
+pub(super) fn move_by(device: &Device, dx: i32) {
     feel(device, InputEvent::MouseDelta { dx, dy: 0 });
     std::thread::sleep(Duration::from_millis(30));
 }
 
 /// The hand at `a` moves its cursor to the right edge, and pushes on.
-fn push_out(a: &Device) {
+pub(super) fn push_out(a: &Device) {
     let (x, y) = (EDGE - 1, 500);
     feel(a, InputEvent::MouseMove { x, y });
     move_by(a, 60);
 }
 
 /// It crosses from `a` to `b` that way.
-fn cross_to(a: &Device, b: &Device) {
+pub(super) fn cross_to(a: &Device, b: &Device) {
     push_out(a);
     a.wait(|s| s.control == ControlState::Controlling(b.id()));
     b.wait(|s| s.control == ControlState::ControlledBy(a.id()));
 }
 
 /// It comes from `b` back to `a`.
-fn cross_home(a: &Device, b: &Device) {
+pub(super) fn cross_home(a: &Device, b: &Device) {
     move_by(a, 80);
     move_by(a, -400);
     a.wait(|s| s.control == ControlState::Local);
@@ -72,7 +72,7 @@ fn carried(device: &Device) -> yoink_testkit::drags::CarriedHere {
 }
 
 /// The buttons that Yoink has pressed or released on `device`, in order.
-fn buttons(device: &Device) -> Vec<(MouseButton, bool)> {
+pub(super) fn buttons(device: &Device) -> Vec<(MouseButton, bool)> {
     let injected = device.input().injector.injected().into_iter();
     let buttons = injected.filter_map(|event| match event {
         InputEvent::MouseButton { button, down, .. } => Some((button, down)),
@@ -81,8 +81,8 @@ fn buttons(device: &Device) -> Vec<(MouseButton, bool)> {
     buttons.collect()
 }
 
-const DOWN: (MouseButton, bool) = (MouseButton::Left, true);
-const UP: (MouseButton, bool) = (MouseButton::Left, false);
+pub(super) const DOWN: (MouseButton, bool) = (MouseButton::Left, true);
+pub(super) const UP: (MouseButton, bool) = (MouseButton::Left, false);
 
 /// Waits until the drag that went on on `device` has ended without a drop.
 #[track_caller]
@@ -238,7 +238,7 @@ fn over_two_edges() {
     assert_eq!(c.input().drags.cancels(), 0);
 }
 
-fn escape(device: &Device, down: bool) {
+pub(super) fn escape(device: &Device, down: bool) {
     let (scan_code, vk) = (0x01, 0x1B);
     let extended = false;
     feel(

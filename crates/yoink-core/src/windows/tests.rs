@@ -3,6 +3,7 @@
 
 use std::sync::Mutex;
 
+use yoink_layout::PxPoint;
 use yoink_media::FilmPart;
 use yoink_media::Tile;
 use yoink_net::AcceptedChannel;
@@ -31,6 +32,10 @@ impl ShownWindow for Wall {
     }
     fn set_access(&self, _access: ShownAccess) {}
     fn set_cursor(&self, _shape: CursorShape) {}
+    fn take_in_hand(&self, _: (u32, u32), _: u16) {}
+    fn put_down(&self, _: (u32, u32), _: u16, _: PxPoint) {}
+    fn move_along(&self) {}
+    fn leave_hand(&self) {}
     fn close(&self) {}
 }
 

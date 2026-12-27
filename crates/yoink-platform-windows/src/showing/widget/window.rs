@@ -115,6 +115,8 @@ struct Widget {
     stepped: Instant,
     press: Option<Press>,
     life: Life,
+    /// How it is about to come back.
+    returns: Option<Return>,
     events: async_channel::Sender<AwayEvent>,
 }
 
@@ -236,7 +238,22 @@ pub fn follow(order: Order, tools: &Tools) {
                 repaint(hwnd);
             }
         }
-        Order::ComeBack(source, how) => come_back(source, how, tools),
+        Order::ComeBack(source, how @ Return::InHand(_)) => come_back(source, how, tools),
+        Order::ComeBack(source, how) => {
+            if let Some(hwnd) = of(source) {
+                with(hwnd, |w| w.returns = Some(how));
+            }
+            let line = tools.line.clone();
+            let told = move |_| line.tell(Order::AtHome(source, how));
+            tools.veil.go_home(HWND(source as _), Box::new(told));
+        }
+        Order::AtHome(source, how) => {
+            // It may have left again meanwhile.
+            let widget = of(source).map(|hwnd| with(hwnd, |w| w.returns.take()));
+            if widget.is_none_or(|how| how.flatten().is_some()) {
+                come_back(source, how, tools);
+            }
+        }
         Order::Shown(source) => {
             let done = |w: &mut Widget| w.life == Life::Done;
             if let Some(hwnd) = of(source).filter(|hwnd| with(*hwnd, done) == Some(true)) {
@@ -255,9 +272,15 @@ pub fn follow(order: Order, tools: &Tools) {
 /// A widget comes up right on its window and looks the same. The window goes out
 /// of sight below it.
 fn leave(source: HWND, to: String, side: Side, tools: &Tools) {
+    let id = WindowId(source.0 as u64);
+    let left = tools.events.clone();
+    let left = move || {
+        let _ = left.try_send(AwayEvent::Left(id));
+    };
     if let Some(hwnd) = of(source.0 as isize) {
         let turned = with(hwnd, |w| {
             w.to.clone_from(&to);
+            w.returns = None;
             match w.life {
                 Life::Coming | Life::Here => true,
                 Life::Going(_) => {
@@ -269,6 +292,7 @@ fn leave(source: HWND, to: String, side: Side, tools: &Tools) {
             }
         });
         if turned == Some(true) {
+            left();
             return repaint(hwnd);
         }
         close(hwnd);
@@ -279,7 +303,7 @@ fn leave(source: HWND, to: String, side: Side, tools: &Tools) {
         Err(error) => {
             // Without a widget nobody would find the window again.
             tracing::warn!(%error, "no widget, so the window stays");
-            return;
+            return left();
         }
     };
     let hwnd = widget.hwnd;
@@ -295,7 +319,10 @@ fn leave(source: HWND, to: String, side: Side, tools: &Tools) {
         }
     }
     let (line, source) = (tools.line.clone(), source.0 as isize);
-    let told = move |done| line.tell(Order::Hidden(source, done));
+    let told = move |done| {
+        line.tell(Order::Hidden(source, done));
+        left();
+    };
     tools.veil.hide(HWND(source as _), Box::new(told));
 }
 
@@ -387,6 +414,7 @@ fn open(
             stepped: Instant::now(),
             press: None,
             life: Life::Coming,
+            returns: None,
             events: tools.events.clone(),
         })
     }
@@ -420,7 +448,9 @@ fn come_back(source: isize, how: Return, tools: &Tools) {
         return tools.veil.give_back(window, how, Box::new(|_| {}));
     };
     let there = frame(window).filter(|_| is_open(window) && !is_minimized(window));
-    let flies = there.filter(|_| moves_allowed());
+    // The hand is quicker.
+    let in_hand = matches!(how, Return::InHand(_));
+    let flies = there.filter(|_| !in_hand && moves_allowed());
     // SAFETY: plain window calls.
     let _ = unsafe { ReleaseCapture() };
     let done = with(hwnd, |w| {
@@ -430,7 +460,7 @@ fn come_back(source: isize, how: Return, tools: &Tools) {
                 (w.life, w.motion) = (Life::Going(how), Some(w.way_to(there, 0.0)));
                 false
             }
-            (Life::Going(_), _) => {
+            (Life::Going(_), _) if !in_hand => {
                 w.life = Life::Going(how);
                 false
             }

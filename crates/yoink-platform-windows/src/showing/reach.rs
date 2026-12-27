@@ -183,7 +183,8 @@ fn shift((a, b): (i32, i32), (from, to): (i32, i32), at: i32) -> i32 {
     (from - a).max(0) + (to - b).min(0)
 }
 
-fn raise(hwnd: HWND) {
+/// To the front, and the keyboard to it. Waits for the program.
+pub fn raise(hwnd: HWND) {
     // SAFETY: plain window calls; for a window that is gone they do nothing.
     unsafe {
         if IsIconic(hwnd).as_bool() {

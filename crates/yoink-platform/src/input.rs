@@ -602,6 +602,11 @@ pub trait InputInjector: Send {
     /// [`InputInjector::release_all`].
     fn held(&self) -> HeldState;
 
+    /// Presses a button where the cursor is, for a hand on this PC that holds it
+    /// already, though Windows does not know of that. Its release comes from the
+    /// hand.
+    fn press_for_hand(&mut self, button: MouseButton) -> Result<(), InputError>;
+
     /// Another part of Yoink has pressed this button. It is held like any
     /// other from now on, for [`InputInjector::release_all`] too.
     fn adopt(&mut self, button: MouseButton);

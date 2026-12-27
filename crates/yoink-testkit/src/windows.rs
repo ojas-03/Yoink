@@ -9,9 +9,9 @@ use std::time::Instant;
 use yoink_layout::{PxPoint, Side};
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
-    AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, Look, PATIENCE, Return, ShownAccess,
-    ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, WindowCatalog, WindowFrame,
-    WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
+    AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, InHand, Look, PATIENCE, Return,
+    ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, WindowCatalog,
+    WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -43,6 +43,9 @@ struct Desk {
     cursor: Option<CursorShape>,
     /// This PC can make films, whose parts are as large as this.
     films: Option<usize>,
+    moved: Option<InHand<WindowId>>,
+    /// How often that was ended.
+    stopped: u32,
 }
 
 /// The windows of a made-up PC. `Arc`-shared, so a clone kept by the test
@@ -138,6 +141,16 @@ impl FakeWindows {
     pub fn taken(&self) -> u64 {
         lock(&self.0.0).taken
     }
+
+    /// The user takes one by its title bar and moves it.
+    pub fn drag(&self, window: WindowId, grip: u16) {
+        self.change(|desk| desk.moved = Some(InHand { window, grip }));
+    }
+
+    /// How often Yoink has ended that.
+    pub fn stopped(&self) -> u32 {
+        lock(&self.0.0).stopped
+    }
 }
 
 impl WindowCatalog for FakeWindows {
@@ -213,6 +226,17 @@ impl WindowCatalog for FakeWindows {
 
     fn cursor(&self) -> Option<CursorShape> {
         lock(&self.0.0).cursor
+    }
+
+    fn moved(&self) -> Option<InHand<WindowId>> {
+        lock(&self.0.0).moved
+    }
+
+    fn stop_moving(&self) {
+        self.change(|desk| {
+            desk.stopped += u32::from(desk.moved.is_some());
+            desk.moved = None;
+        });
     }
 }
 
@@ -325,6 +349,14 @@ pub struct Shown {
     pub access: ShownAccess,
     /// How the cursor looks over it.
     pub cursor: CursorShape,
+    /// It was put into a hand: how large, and where it is held.
+    pub hand: Option<((u32, u32), u16)>,
+    /// It was let go of before that.
+    pub lies_at: Option<PxPoint>,
+    /// How often it began to move with the mouse because its original did.
+    pub along: u32,
+    /// It has left this PC in a hand.
+    pub left: bool,
 }
 
 #[derive(Debug, Default)]
@@ -338,6 +370,11 @@ struct Shows {
     /// Painting takes until this is over.
     busy: bool,
     refuses: bool,
+    moved: Option<InHand<ShownId>>,
+    /// It takes a while until one is in the hand.
+    slow_hands: bool,
+    /// The cursor is not on its bar.
+    beside: bool,
 }
 
 /// Where windows of other PCs are shown. `Arc`-shared, so a clone kept by the
@@ -398,6 +435,26 @@ impl FakeStage {
     pub fn refuse(&self) {
         lock(&self.shows.0).refuses = true;
     }
+
+    /// The user takes one by its bar and moves it.
+    pub fn drag(&self, window: ShownId, grip: u16) {
+        lock(&self.shows.0).moved = Some(InHand { window, grip });
+    }
+
+    /// From now on it takes until [`Self::hand_over`] that one is in the hand.
+    pub fn be_slow(&self) {
+        lock(&self.shows.0).slow_hands = true;
+    }
+
+    /// From now on the cursor is beside the window that follows it, or on its bar.
+    pub fn set_beside(&self, beside: bool) {
+        lock(&self.shows.0).beside = beside;
+    }
+
+    /// Now it is.
+    pub fn hand_over(&self, id: ShownId) {
+        let _ = self.tx.try_send(ShownEvent::InHand(id));
+    }
 }
 
 impl WindowStage for FakeStage {
@@ -419,9 +476,23 @@ impl WindowStage for FakeStage {
             exact: None,
             access: ShownAccess::Free,
             cursor: CursorShape::Arrow,
+            hand: None,
+            lies_at: None,
+            along: 0,
+            left: false,
         });
-        let shows = Arc::clone(&self.shows);
-        Some(Arc::new(FakeShown { shows, id }))
+        let (shows, tx) = (Arc::clone(&self.shows), self.tx.clone());
+        Some(Arc::new(FakeShown { shows, tx, id }))
+    }
+
+    fn moved(&self) -> Option<InHand<ShownId>> {
+        lock(&self.shows.0).moved
+    }
+
+    fn is_at_hand(&self, id: ShownId) -> bool {
+        let shows = lock(&self.shows.0);
+        let held = |shown: &Shown| shown.id == id && shown.hand.is_some();
+        !shows.beside && shows.open.iter().any(held)
     }
 
     fn in_front(&self) -> Option<ShownId> {
@@ -437,6 +508,7 @@ impl WindowStage for FakeStage {
 
 struct FakeShown {
     shows: Arc<(Mutex<Shows>, Condvar)>,
+    tx: async_channel::Sender<ShownEvent>,
     id: ShownId,
 }
 
@@ -528,6 +600,26 @@ impl ShownWindow for FakeShown {
         self.change(|shown| shown.cursor = shape);
     }
 
+    fn take_in_hand(&self, size: (u32, u32), grip: u16) {
+        self.change(|shown| shown.hand = Some((size, grip)));
+        if !lock(&self.shows.0).slow_hands {
+            let _ = self.tx.try_send(ShownEvent::InHand(self.id));
+        }
+    }
+
+    fn put_down(&self, size: (u32, u32), grip: u16, at: PxPoint) {
+        self.change(|shown| (shown.hand, shown.lies_at) = (Some((size, grip)), Some(at)));
+    }
+
+    fn move_along(&self) {
+        self.change(|shown| shown.along += 1);
+    }
+
+    fn leave_hand(&self) {
+        self.change(|shown| shown.left = true);
+        lock(&self.shows.0).moved = None;
+    }
+
     fn close(&self) {
         lock(&self.shows.0).open.retain(|shown| shown.id != self.id);
     }
@@ -552,6 +644,9 @@ pub struct Gone {
 struct Trips {
     gone: Vec<Gone>,
     returns: Vec<(WindowId, Return)>,
+    let_go: Vec<WindowId>,
+    /// It takes a while until one is out of sight, or in a hand.
+    slow: bool,
 }
 
 /// The windows of a made-up PC that are on another one. `Arc`-shared, so a clone
@@ -587,6 +682,21 @@ impl FakeAway {
         let _ = self.tx.try_send(AwayEvent::Wanted(id));
     }
 
+    /// Those that were let go of before they were in the hand.
+    pub fn were_let_go(&self) -> Vec<WindowId> {
+        lock(&self.trips).let_go.clone()
+    }
+
+    /// From now on it takes until [`Self::tell`] that one has left, or is in a hand.
+    pub fn be_slow(&self) {
+        lock(&self.trips).slow = true;
+    }
+
+    /// Something happens with one of them.
+    pub fn tell(&self, event: AwayEvent) {
+        let _ = self.tx.try_send(event);
+    }
+
     /// One of them comes to the front, whoever wants that.
     pub fn come_to_front(&self, id: WindowId) {
         lock(&self.trips).set(id, |gone| gone.used = true);
@@ -613,6 +723,9 @@ impl AwayWindows for FakeAway {
             reachable: true,
             used: false,
         });
+        if !trips.slow {
+            self.tell(AwayEvent::Left(id));
+        }
     }
 
     fn set_reachable(&mut self, id: WindowId, reachable: bool) {
@@ -627,6 +740,19 @@ impl AwayWindows for FakeAway {
         let mut trips = lock(&self.trips);
         trips.gone.retain(|gone| gone.id != id);
         trips.returns.push((id, how));
+        if matches!(how, Return::InHand(..)) && !trips.slow {
+            self.tell(AwayEvent::InHand(id));
+        }
+    }
+
+    fn is_at_hand(&self, id: WindowId) -> bool {
+        let trips = lock(&self.trips);
+        let last = trips.returns.iter().rev().find(|(back, _)| *back == id);
+        matches!(last, Some((_, Return::InHand(_))))
+    }
+
+    fn let_go(&mut self, id: WindowId) {
+        lock(&self.trips).let_go.push(id);
     }
 
     fn events(&self) -> async_channel::Receiver<AwayEvent> {

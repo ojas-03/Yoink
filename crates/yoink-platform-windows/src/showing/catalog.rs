@@ -11,12 +11,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use yoink_layout::PxPoint;
 use yoink_platform::{
-    CursorShape, Hitch, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowView,
+    CursorShape, Hitch, InHand, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo,
+    WindowView,
 };
 
 use super::family::all_windows;
 use super::unseen::is_unseen;
-use super::{is_minimized, reach, sight, title};
+use super::{hold, is_minimized, reach, sight, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
 const SHELL: [&str; 6] = [
@@ -27,6 +28,9 @@ const SHELL: [&str; 6] = [
     "Windows.UI.Core.CoreWindow",
     "XamlExplorerHostIslandWindow",
 ];
+/// The thread whose window is in front, whichever that is.
+const IN_FRONT: u32 = 0;
+
 /// The Win32 [`WindowCatalog`].
 #[derive(Debug, Default)]
 pub struct WinWindowCatalog;
@@ -71,6 +75,16 @@ impl WindowCatalog for WinWindowCatalog {
 
     fn cursor(&self) -> Option<CursorShape> {
         reach::cursor()
+    }
+
+    fn moved(&self) -> Option<InHand<WindowId>> {
+        let (hwnd, grip) = hold::moved(IN_FRONT)?;
+        let window = about(hwnd)?.id;
+        Some(InHand { window, grip })
+    }
+
+    fn stop_moving(&self) {
+        hold::stop_moving(IN_FRONT);
     }
 }
 

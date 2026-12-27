@@ -39,13 +39,13 @@ fn guard() {
     }
 }
 
-fn new() -> WinAwayWindows {
+pub fn new() -> WinAwayWindows {
     // SAFETY: as in `each`.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     WinAwayWindows::new(guarded()).unwrap()
 }
 
-fn id(window: &Painted) -> WindowId {
+pub fn id(window: &Painted) -> WindowId {
     WindowId(window.hwnd as u64)
 }
 
@@ -65,11 +65,11 @@ fn of_kind(name: &str, seen: bool) -> Vec<HWND> {
     all
 }
 
-fn widgets() -> Vec<HWND> {
+pub fn widgets() -> Vec<HWND> {
     of_kind("Yoink.Widget", true)
 }
 
-fn area_of(hwnd: HWND) -> RECT {
+pub fn area_of(hwnd: HWND) -> RECT {
     let mut area = RECT::default();
     // SAFETY: a live variable.
     unsafe { GetWindowRect(hwnd, &mut area) }.unwrap();
@@ -77,7 +77,7 @@ fn area_of(hwnd: HWND) -> RECT {
 }
 
 /// The part of the first screen that windows may fill.
-fn work_area() -> RECT {
+pub fn work_area() -> RECT {
     let mut area = RECT::default();
     let none = SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0);
     // SAFETY: a live variable of the type that is asked for.
@@ -164,7 +164,7 @@ fn window() -> Painted {
 
 /// Waits until a window is out of sight and its widget has arrived.
 #[track_caller]
-fn wait_arrived(count: usize) -> HWND {
+pub fn wait_arrived(count: usize) -> HWND {
     soon("a widget", || widgets().len() == count);
     let all = || -> Vec<RECT> { widgets().into_iter().map(area_of).collect() };
     soon("arrived", || {
@@ -340,6 +340,7 @@ fn the_keyboard_goes_to_the_next_window() {
     let events = away.events();
     away.leave(id(&window), "DELTAX", Side::Left);
     soon("the next one", || windows.keys_reach(id(&next)));
+    assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
     assert!(events.try_recv().is_err());
 
     // While it is used it has the keyboard, and then no longer.
@@ -355,6 +356,7 @@ fn the_keyboard_goes_to_the_next_window() {
     away.set_used(id(&window), false);
     soon("as before", || windows.keys_reach(id(&next)));
     std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
     assert!(events.try_recv().is_err());
 
     windows.bring_to_front(id(&window), None);
@@ -452,6 +454,7 @@ fn the_expand_icon_brings_it_back() {
     // Taken at the icon and dragged away.
     click(button, on_icon, middle);
     std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
     assert!(events.try_recv().is_err());
     let moved = area_of(widget);
     let on_icon = POINT {

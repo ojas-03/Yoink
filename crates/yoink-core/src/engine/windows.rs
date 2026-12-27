@@ -66,6 +66,9 @@ struct Shared {
     state: SharedWindowState,
     /// For one of this PC: what the other PC was told last.
     access: WindowAccess,
+    /// It was pulled there with the mouse, so it leaves before the other PC has
+    /// taken it.
+    pulled: bool,
     side: Side,
     link: Link,
 }
@@ -214,6 +217,8 @@ pub(super) enum WindowsEvent {
     Away(AwayEvent),
     /// Time to look at the window that is used from another PC.
     LookAgain,
+    /// Time to look at the window that follows a cursor here.
+    PressInHand,
 }
 
 /// On both sides.
@@ -238,14 +243,16 @@ impl Engine {
             WindowsEvent::Shown(ShownEvent::Input(ShownId(number), input)) => {
                 return self.pass_on(number, input);
             }
+            WindowsEvent::Shown(ShownEvent::InHand(id)) => return self.on_shown_in_hand(id),
             WindowsEvent::Away(event) => self.on_away(event),
             WindowsEvent::LookAgain => return self.look_at_hands(),
+            WindowsEvent::PressInHand => return self.press_in_hand(),
         }
         self.publish_windows();
     }
 
     /// Whether the user lets windows go to `peer` and come from it.
-    fn may_share_windows_with(&self, peer: DeviceId) -> bool {
+    pub(super) fn may_share_windows_with(&self, peer: DeviceId) -> bool {
         let allowed = self.settings.per_device.get(&peer.to_hex());
         !self.settings.sharing_paused && allowed.is_none_or(|perms| perms.allow_windows)
     }
@@ -355,6 +362,11 @@ impl Engine {
                     shown.window.set_access(shown_access(access));
                 }
             }
+            News::Pulled => {
+                if let Side::Theirs(shown) = &window.side {
+                    shown.window.move_along();
+                }
+            }
             News::Input { .. } => {}
         }
     }
@@ -425,7 +437,7 @@ impl Engine {
         self.publish_windows();
     }
 
-    fn publish_windows(&mut self) {
+    pub(super) fn publish_windows(&mut self) {
         self.follow_absences();
         let now: Vec<SharedWindow> = self.windows.all.iter().map(Shared::about).collect();
         if self.view.windows != now {
@@ -458,7 +470,7 @@ impl Engine {
 impl Engine {
     /// The user wants to see `window` on `peer`.
     pub(super) fn show_window(&mut self, window: WindowId, peer: DeviceId) {
-        if let Err(why) = self.start_showing(window, peer) {
+        if let Err(why) = self.start_showing(window, peer, false) {
             self.raise_trouble(peer, why);
         }
         self.windows_tick();
@@ -538,7 +550,14 @@ impl Engine {
         likely.or_else(|| there.first().copied())
     }
 
-    fn start_showing(&mut self, window: WindowId, peer: DeviceId) -> Result<(), WindowTrouble> {
+    /// Sees to it that `peer` shows this window. With `pulled` it leaves this PC at
+    /// once.
+    pub(super) fn start_showing(
+        &mut self,
+        window: WindowId,
+        peer: DeviceId,
+        pulled: bool,
+    ) -> Result<(), WindowTrouble> {
         let ours = || self.windows.all.iter().filter(|w| w.is_ours());
         let same = |w: &Shared| matches!(w.side, Side::Ours(id) if id == window);
         if ours().any(|w| w.peer == peer && same(w)) {
@@ -565,6 +584,7 @@ impl Engine {
             title: about.title,
             state: SharedWindowState::Connecting,
             access: WindowAccess::Free,
+            pulled,
             side: Side::Ours(window),
             link: Link::Down {
                 until: self.clock.now_ms() + RESUME_MS,
@@ -577,7 +597,7 @@ impl Engine {
         Ok(())
     }
 
-    fn raise_trouble(&mut self, peer: impl Into<Option<DeviceId>>, why: WindowTrouble) {
+    pub(super) fn raise_trouble(&mut self, peer: impl Into<Option<DeviceId>>, why: WindowTrouble) {
         let peer = peer.into();
         let id = peer.map(|peer| peer.short_hex());
         tracing::info!(peer = id, ?why, "a window is not shown there");
@@ -729,7 +749,9 @@ impl Engine {
         for window in &self.windows.all {
             let reachable = window.state != SharedWindowState::Away;
             match window.side {
-                Side::Ours(id) if window.state != SharedWindowState::Connecting => {
+                Side::Ours(id)
+                    if window.pulled || window.state != SharedWindowState::Connecting =>
+                {
                     match there.iter_mut().find(|(known, ..)| *known == id) {
                         Some(known) => known.2 |= reachable,
                         None => there.push((id, window.peer, reachable)),
@@ -739,6 +761,59 @@ impl Engine {
             }
         }
         there
+    }
+
+    /// The numbers under which a window of this PC is shown, and where.
+    pub(super) fn shown_on(&self, id: WindowId) -> Vec<(u64, DeviceId)> {
+        let same = |w: &&Shared| matches!(w.side, Side::Ours(own) if own == id);
+        let all = self.windows.all.iter().filter(same);
+        all.map(|w| (w.number, w.peer)).collect()
+    }
+
+    /// What this PC and `peer` call a window of this one between them.
+    pub(super) fn name_there(&self, id: WindowId, peer: DeviceId) -> Option<u64> {
+        let same = |w: &&Shared| w.peer == peer && matches!(w.side, Side::Ours(own) if own == id);
+        self.windows.all.iter().find(same).map(|w| w.id)
+    }
+
+    /// The window of this PC that `peer` shows under this name.
+    pub(super) fn ours_there(&self, peer: DeviceId, id: u64) -> Option<WindowId> {
+        let mut all = self
+            .windows
+            .all
+            .iter()
+            .filter(|w| (w.peer, w.id) == (peer, id));
+        all.find_map(|w| match w.side {
+            Side::Ours(window) => Some(window),
+            Side::Theirs(_) => None,
+        })
+    }
+
+    /// The PC that a window here is from, and its name between the two.
+    pub(super) fn shown_from(&self, ShownId(number): ShownId) -> Option<(DeviceId, u64)> {
+        let mut all = self.windows.all.iter().filter(|w| !w.is_ours());
+        let window = all.find(|w| w.number == number)?;
+        Some((window.peer, window.id))
+    }
+
+    /// The number of the window here that shows the one that `peer` calls this.
+    pub(super) fn id_here(&self, peer: DeviceId, id: u64) -> Option<ShownId> {
+        let mut all = self.windows.all.iter().filter(|w| !w.is_ours());
+        let window = all.find(|w| (w.peer, w.id) == (peer, id))?;
+        Some(ShownId(window.number))
+    }
+
+    /// The window here that shows the one that `peer` calls this.
+    pub(super) fn shown_here(&self, peer: DeviceId, id: u64) -> Option<Arc<dyn ShownWindow>> {
+        let mut all = self
+            .windows
+            .all
+            .iter()
+            .filter(|w| (w.peer, w.id) == (peer, id));
+        all.find_map(|w| match &w.side {
+            Side::Theirs(here) => Some(Arc::clone(&here.window)),
+            Side::Ours(_) => None,
+        })
     }
 
     /// The numbers under which a window of this PC is shown.
@@ -791,6 +866,8 @@ impl Engine {
         };
         let window = Arc::clone(&window.window);
         window.set_title(&title);
+        // The cursor that has brought it may be here already.
+        self.fill_hand();
         let link =
             self.channel(move |line| async move { (take_in((tx, rx), window, line).await, None) });
         let shared = &mut self.windows.all[at];
@@ -835,6 +912,7 @@ impl Engine {
             title: title.to_owned(),
             state: SharedWindowState::Live,
             access: WindowAccess::Free,
+            pulled: false,
             side: Side::Theirs(Here {
                 window,
                 held: HashSet::new(),
