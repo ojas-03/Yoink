@@ -130,6 +130,26 @@ fn a_hidden_cursor_stays_hidden() {
     assert!(!is_lent(&a));
 }
 
+/// Our own user has gone along to use his window over there. His hand moves his cursor on
+/// that PC now, and the one here stays at work, also while he holds something.
+#[test]
+fn my_hand_over_there_does_not_disturb_it() {
+    let (a, b, _, id) = in_use(true);
+    let before = calls(&a).len();
+    let moves_on = |n: i32| {
+        // What the hook tells of a hand whose cursor is on another PC.
+        own(&a, [InputEvent::MouseMove { x: 900 + n, y: 500 }, by(3, 0)]);
+        act(&b, id, [at(50 + n, 60)]);
+        let_it_settle();
+    };
+    (0..5).for_each(moves_on);
+    act(&b, id, [button(true, 55, 60)]);
+    (5..10).for_each(moves_on);
+    act(&b, id, [button(false, 60, 60)]);
+    let_it_settle();
+    assert_eq!(calls(&a)[before..], [Lent(None)]);
+}
+
 /// Nothing happens in the window before the cursor is out of sight.
 #[test]
 fn it_is_out_of_sight_first() {
