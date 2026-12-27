@@ -657,7 +657,7 @@ fn the_wheel_gets_to_it_from_the_beginning() {
     let mut away = new();
     away.leave(id(&window), "DELTAX", Side::Right);
     wait_arrived(1);
-    let (mut mouse, windows) = (injector(), WinWindowCatalog::default());
+    let (mut mouse, windows) = (injector(), WinWindowCatalog);
     let PxPoint { x, y } = MIDDLE;
     for round in 0..25 {
         away.set_used(id(&window), Used::No);
@@ -685,7 +685,7 @@ fn a_busy_program_hears_of_the_release() {
     let mut away = new();
     away.leave(id(&window), "DELTAX", Side::Right);
     wait_arrived(1);
-    let (mut mouse, windows) = (injector(), WinWindowCatalog::default());
+    let (mut mouse, windows) = (injector(), WinWindowCatalog);
     let (button, PxPoint { x, y }) = (MouseButton::Left, MIDDLE);
     let press = |down| InputEvent::MouseButton { button, down, x, y };
     for round in 0..30 {
