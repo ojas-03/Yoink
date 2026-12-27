@@ -55,6 +55,8 @@ pub enum News {
     Access(WindowAccess),
     /// On the other side: it was taken by its own title bar.
     Pulled,
+    /// On the other side: its own button was pressed that minimises it.
+    Minimize,
     /// Files that are dragged out of it, or into it.
     Carry(Carried),
     /// On the side of the window: it is to be shown on this PC now, under this name,
@@ -543,6 +545,7 @@ pub async fn take_in(
                         WindowMessage::Cursor { shape } => News::Cursor(shape),
                         WindowMessage::Access { access } => News::Access(access),
                         WindowMessage::Pulled => News::Pulled,
+                        WindowMessage::Minimize => News::Minimize,
                         WindowMessage::Carry { what } => News::Carry(what),
                         WindowMessage::End { why } => return ChannelEnd::Said(why),
                         _ => return ChannelEnd::Broken,

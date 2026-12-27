@@ -40,6 +40,7 @@ impl ShownWindow for Wall {
     fn put_down(&self, _: (u32, u32), _: u16, _: PxPoint) {}
     fn move_along(&self) {}
     fn leave_hand(&self) {}
+    fn minimize(&self) {}
     fn close(&self) {}
 }
 

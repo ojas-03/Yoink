@@ -411,6 +411,39 @@ fn a_program_cannot_show_itself_by_accident() {
     soon("back", || on_screen(500, 350) == 0x32_3232);
 }
 
+/// Whoever uses it from afar has minimised it: that is said, and it goes on drawing. When
+/// its program does so, nobody has to know.
+#[test]
+#[ignore = "opens windows"]
+fn it_says_that_it_was_minimised() {
+    let window = window();
+    window.show(50);
+    let mut away = new();
+    let events = away.events();
+    away.leave(id(&window), "DELTAX");
+    wait_arrived(1);
+    // SAFETY: our own window.
+    let minimize = || unsafe {
+        let _ = ShowWindow(window.hwnd(), SW_MINIMIZE);
+    };
+    // SAFETY: a plain query.
+    let minimized = || unsafe { IsIconic(window.hwnd()) }.as_bool();
+    minimize();
+    soon("and back", || !minimized() && is_unseen(window.hwnd()));
+    std::thread::sleep(Duration::from_millis(100));
+    let said = || std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    let wanted = AwayEvent::Minimized(id(&window));
+    assert!(!said().contains(&wanted));
+    for _ in 0..5 {
+        away.set_used(id(&window), Used::All);
+        std::thread::sleep(Duration::from_millis(50));
+        minimize();
+        soon("said", || said().contains(&wanted));
+        soon("and back", || !minimized() && is_unseen(window.hwnd()));
+        away.set_used(id(&window), Used::No);
+    }
+}
+
 /// One from the taskbar draws as well, and goes back there.
 #[test]
 #[ignore = "opens windows"]

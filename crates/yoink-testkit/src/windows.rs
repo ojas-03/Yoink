@@ -383,6 +383,8 @@ pub struct Shown {
     pub along: u32,
     /// It has left this PC in a hand.
     pub left: bool,
+    /// It is in the taskbar.
+    pub minimized: bool,
 }
 
 #[derive(Debug, Default)]
@@ -522,6 +524,7 @@ impl WindowStage for FakeStage {
             lies_at: None,
             along: 0,
             left: false,
+            minimized: false,
         });
         let (shows, tx) = (Arc::clone(&self.shows), self.tx.clone());
         Some(Arc::new(FakeShown { shows, tx, id }))
@@ -682,6 +685,10 @@ impl ShownWindow for FakeShown {
     fn leave_hand(&self) {
         self.change(|shown| shown.left = true);
         lock(&self.shows.0).moved = None;
+    }
+
+    fn minimize(&self) {
+        self.change(|shown| shown.minimized = true);
     }
 
     fn close(&self) {

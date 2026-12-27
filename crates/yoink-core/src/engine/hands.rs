@@ -722,6 +722,18 @@ impl Engine {
         self.tell_window(number, WindowMessage::Pulled);
     }
 
+    /// Whoever uses this window has pressed its own button for minimising it. Here nobody
+    /// would notice, so its picture is minimised over there.
+    pub(super) fn minimized_from_afar(&self, window: WindowId) {
+        let using = self.hands.using.as_ref().filter(|u| u.window == window);
+        let shown = using.and_then(|using| Some((using.number, self.shown_window(using.number)?)));
+        if let Some((number, (peer, _))) = shown
+            && self.can_pull(peer)
+        {
+            self.tell_window(number, WindowMessage::Minimize);
+        }
+    }
+
     /// Nobody uses a window from afar any more, and the mouse and the keyboard are
     /// this PC's own user's again.
     pub(super) fn let_go(&mut self) {

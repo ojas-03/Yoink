@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG,
-    SendMessageTimeoutW, WM_APP, WindowFromPoint,
+    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SC_MINIMIZE, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_APP, WM_SYSCOMMAND, WindowFromPoint,
 };
 use yoink_layout::PxPoint;
 use yoink_media::{FilmPart, Picture, Tile};
@@ -259,6 +259,14 @@ impl ShownWindow for Shown {
 
     fn leave_hand(&self) {
         self.0.hold(Hold::Leave);
+    }
+
+    fn minimize(&self) {
+        if let Life::Open(whole, _) = *lock(&self.0.life) {
+            let (hwnd, how) = (HWND(whole as _), WPARAM(SC_MINIMIZE as usize));
+            // SAFETY: a message without pointers, to a window that may be gone.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, how, LPARAM(0)) };
+        }
     }
 
     fn close(&self) {

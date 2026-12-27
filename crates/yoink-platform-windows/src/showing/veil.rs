@@ -20,13 +20,13 @@ use windows::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentThreadId, IN
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, EVENT_SYSTEM_FOREGROUND,
-    EVENT_SYSTEM_MOVESIZESTART, GA_PARENT, GetAncestor, GetDesktopWindow, GetForegroundWindow,
-    GetShellWindow, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HWND_TOP,
-    IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
-    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SMTO_ABORTIFHUNG, SW_SHOWMAXIMIZED,
-    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
-    WINEVENT_OUTOFCONTEXT, WM_NULL, WPF_RESTORETOMAXIMIZED,
+    EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MOVESIZESTART, GA_PARENT, GetAncestor,
+    GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowPlacement, GetWindowRect,
+    GetWindowThreadProcessId, HWND_TOP, IsWindowVisible, MSG, MWMO_INPUTAVAILABLE,
+    MsgWaitForMultipleObjectsEx, OBJID_WINDOW, PM_REMOVE, PeekMessageW, PostThreadMessageW,
+    QS_ALLINPUT, SMTO_ABORTIFHUNG, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos,
+    ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_NULL, WPF_RESTORETOMAXIMIZED,
 };
 use yoink_platform::{AwayEvent, MouseButton, Return, Used, WindowId};
 
@@ -254,9 +254,9 @@ struct Away {
     home: Option<Place>,
     /// How large that one was in the hand.
     pulled: Option<(i32, i32)>,
-    /// Hears what its program opens and whether it is moved, for as long as it is
-    /// away.
-    _hooks: [Hook; 2],
+    /// Hears what its program opens, and whether it is moved or minimised, for as long as
+    /// it is away.
+    _hooks: [Hook; 3],
 }
 
 /// If a button was released just now: waits until the program of the window has taken
@@ -693,6 +693,11 @@ impl Keeper {
                     EVENT_SYSTEM_MOVESIZESTART,
                     process,
                 ),
+                Hook::new(
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    EVENT_SYSTEM_MINIMIZESTART,
+                    process,
+                ),
             ],
         };
         away.look_after();
@@ -717,6 +722,16 @@ impl Keeper {
             if self.away.iter().any(used) && !hold::sizes() {
                 let id = WindowId(hwnd.0 as u64);
                 let _ = self.events.try_send(AwayEvent::Moved(id));
+            }
+            return;
+        }
+        if event == EVENT_SYSTEM_MINIMIZESTART {
+            for away in self.away.iter_mut().filter(|a| a.hwnd == hwnd) {
+                if away.used == Used::All {
+                    let id = WindowId(hwnd.0 as u64);
+                    let _ = self.events.try_send(AwayEvent::Minimized(id));
+                }
+                away.look_at_all();
             }
             return;
         }
