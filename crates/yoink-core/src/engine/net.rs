@@ -32,7 +32,7 @@ use yoink_net::pairing::{
 use yoink_platform::clipboard::ClipboardChange;
 use yoink_platform::{
     CaptureEvent, Clock, Displays, DisplaysError, DragEvent, InputEvent, InputHeartbeat,
-    SessionEvent,
+    SessionEvent, StartState,
 };
 use yoink_proto::{
     Capabilities, CertFingerprint, ClipboardMessage, ControlMessage, DeviceId, Hello, InputMessage,
@@ -193,6 +193,13 @@ fn next_channel_id() -> u64 {
 
 /// What a network task reports to the engine.
 pub(super) enum NetEvent {
+    /// Whether Windows starts Yoink, and how the user wants it if he has changed that.
+    Start {
+        /// How it is now.
+        state: StartState,
+        /// How it should be.
+        wanted: Option<bool>,
+    },
     /// The endpoint accepted a connection (either ALPN).
     Incoming(PeerConnection),
     /// The redialer to the host connected.

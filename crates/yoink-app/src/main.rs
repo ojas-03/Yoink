@@ -53,7 +53,7 @@ fn main() -> anyhow::Result<()> {
     }
     let core = yoink_core::CoreHandle::spawn_with(config);
     let engine = core.clone();
-    let result = app::run(core, instance, launch.window_title);
+    let result = app::run(core, instance, launch.window_title, launch.by_windows);
     if !engine.stop(ENGINE_STOP_LIMIT) {
         tracing::warn!("the engine did not stop in time");
     }

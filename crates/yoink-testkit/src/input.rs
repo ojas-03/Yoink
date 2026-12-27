@@ -970,6 +970,8 @@ mod tests {
             enable_mdns: false,
             displays: None,
             rights: Arc::new(yoink_platform::OwnRights),
+            autostart: None,
+            by_windows: false,
             input: Some(fake.bundle()),
         };
         assert!(config.input.is_some());

@@ -9,6 +9,10 @@
 //! settings or paired devices with the installed one. It claims a
 //! single-instance name of its own; the port stays the default one.
 //!
+//! `--with-windows` is what Windows starts it with when its user signs in: without a
+//! window, and nobody else can use this PC until somebody here says so (unless he wants
+//! that). Only the real setup can be started that way.
+//!
 //! Debug builds only: a developer profile for running two instances on one
 //! PC (for example a host and a guest). Set `YOINK_PROFILE=<name>` (letters,
 //! digits, `-` or `_`, at most 32 characters) and the instance:
@@ -30,8 +34,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::anyhow;
-use yoink_core::{AppPaths, EngineConfig, InputDevices, SecretStore};
-use yoink_platform_windows::{WinDisplays, WinUserRights};
+use yoink_core::{AppPaths, Autostart, EngineConfig, InputDevices, SecretStore};
+use yoink_platform_windows::{WinAutostart, WinDisplays, WinUserRights};
 
 /// The environment variable that selects a developer profile.
 #[cfg(any(debug_assertions, test))]
@@ -43,6 +47,9 @@ const MAX_PROFILE_CHARS: usize = 32;
 
 /// The option that names one folder for all of this copy's files.
 const DATA_DIR_OPTION: &str = "--data-dir";
+
+/// The option that Windows starts it with.
+const WITH_WINDOWS: &str = "--with-windows";
 
 /// Suffix of the kernel-object names used for single-instance. The
 /// `Local\` prefix makes the claim per user session (spec 3.1).
@@ -70,6 +77,8 @@ pub struct Launch {
     pub instance_name: String,
     /// The main window's title; also the tray tooltip.
     pub window_title: String,
+    /// Windows has started it.
+    pub by_windows: bool,
     place: Place,
 }
 
@@ -79,6 +88,7 @@ impl Launch {
         Self {
             instance_name: INSTANCE_NAME.to_owned(),
             window_title: WINDOW_TITLE.to_owned(),
+            by_windows: false,
             place: Place::AppData,
         }
     }
@@ -89,6 +99,7 @@ impl Launch {
         Self {
             instance_name: format!("{INSTANCE_NAME}-{name}"),
             window_title: format!("{WINDOW_TITLE} ({name})"),
+            by_windows: false,
             place: Place::Dev(name.to_owned()),
         }
     }
@@ -101,6 +112,7 @@ impl Launch {
         Self {
             instance_name: format!("{INSTANCE_NAME}-{:016x}", hash.finish()),
             window_title: WINDOW_TITLE.to_owned(),
+            by_windows: false,
             place: Place::Folder(folder),
         }
     }
@@ -117,9 +129,17 @@ impl Launch {
             .ok_or_else(|| anyhow!("{DATA_DIR_OPTION} needs the full path of a folder"))
     }
 
-    /// Reads [`DATA_DIR_OPTION`], then [`PROFILE_ENV`] in debug builds;
-    /// otherwise the real setup.
+    /// Reads the options, then [`PROFILE_ENV`] in debug builds; otherwise the real setup.
     pub fn from_env() -> anyhow::Result<Self> {
+        let by_windows = std::env::args_os().any(|arg| arg == WITH_WINDOWS);
+        let launch = Self::from_options()?;
+        Ok(Self {
+            by_windows,
+            ..launch
+        })
+    }
+
+    fn from_options() -> anyhow::Result<Self> {
         if let Some(launch) = Self::from_args(std::env::args_os().skip(1))? {
             return Ok(launch);
         }
@@ -168,8 +188,19 @@ impl Launch {
         }
         config.displays = Some(Arc::new(WinDisplays::new()));
         config.rights = Arc::new(WinUserRights::new());
+        config.by_windows = self.by_windows;
+        config.autostart = self.autostart();
         config.input = input_stack(&config.paths);
         Ok(config)
+    }
+}
+
+impl Launch {
+    /// Lets Windows start the real setup, and no copy on trial.
+    fn autostart(&self) -> Option<Arc<dyn Autostart>> {
+        let exe = std::env::current_exe().ok();
+        let exe = exe.filter(|_| self.place == Place::AppData)?;
+        Some(Arc::new(WinAutostart::new(exe, WITH_WINDOWS)))
     }
 }
 
@@ -273,6 +304,15 @@ mod tests {
         ] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// What Windows starts is the installed Yoink. A copy on trial must not change that.
+    #[test]
+    fn only_the_real_setup_starts_with_windows() {
+        assert!(Launch::production().autostart().is_some());
+        let trial = args(&["--data-dir", r"C:\Trial"]).unwrap().unwrap();
+        assert!(trial.autostart().is_none());
+        assert!(Launch::dev("host").autostart().is_none());
     }
 
     #[test]

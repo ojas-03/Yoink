@@ -31,8 +31,8 @@ pub use files::TransferEnd;
 /// The platform types needed to start the engine, re-exported so the
 /// binary needs no direct `yoink-platform` dependency.
 pub use yoink_platform::{
-    AppPaths, Displays, Hotkey, InputDevices, MapPlacement, SecretStore, WindowCatalog, WindowId,
-    WindowInfo, format_size,
+    AppPaths, Autostart, Displays, Hotkey, InputDevices, MapPlacement, SecretStore, StartState,
+    WindowCatalog, WindowId, WindowInfo, format_size,
 };
 
 pub use control::{

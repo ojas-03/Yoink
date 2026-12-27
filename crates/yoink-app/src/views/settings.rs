@@ -126,6 +126,42 @@ impl YoinkView {
                 "A small widget with a live picture stays here. Drag it where you like; it sticks to the edges of the screen. Point at it and click the icon to bring the window back. When off, a window can be seen on both PCs.",
             ));
 
+        let start = card("When Windows starts")
+            .child(
+                div().flex().child(
+                    Toggle::new(
+                        "start-with-windows",
+                        "Start Yoink with Windows",
+                        vm.starts_with_windows,
+                    )
+                    .disabled(vm.start_blocked.is_some())
+                    .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                        this.core.send(Command::SetStartWithWindows(*on));
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(muted(vm.start_blocked.unwrap_or(
+                "Yoink is there after you sign in, without a window. You find it at its icon in the taskbar corner.",
+            )))
+            .child(
+                div().flex().child(
+                    Toggle::new(
+                        "open-after-start",
+                        "Let other PCs use this one right away",
+                        vm.open_after_start,
+                    )
+                    .disabled(!vm.starts_with_windows)
+                    .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                        this.core.send(Command::SetOpenAfterStart(*on));
+                        cx.notify();
+                    })),
+                ),
+            )
+            .child(muted(
+                "When off, no other cursor gets in after such a start until you turn on \"Let paired devices control this PC\" here.",
+            ));
+
         let mut devices = card("Paired devices");
         if vm.trusted_devices.is_empty() {
             devices = devices.child(muted(
@@ -140,6 +176,7 @@ impl YoinkView {
             .child(div().text_2xl().child("Settings"))
             .child(name)
             .child(sharing)
+            .child(start)
             .child(input)
             .child(clipboard)
             .child(windows)

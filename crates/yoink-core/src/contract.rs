@@ -15,8 +15,8 @@ use yoink_net::discovery::DiscoveredRoom;
 use yoink_net::pairing::PairingCode;
 use yoink_net::trust::TrustedPeer;
 use yoink_platform::{
-    AppPaths, Clock, Displays, Hotkey, InputDevices, MapPlacement, OwnRights, SecretStore,
-    SystemClock, UserRights, WindowId,
+    AppPaths, Autostart, Clock, Displays, Hotkey, InputDevices, MapPlacement, OwnRights,
+    SecretStore, StartState, SystemClock, UserRights, WindowId,
 };
 use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 
@@ -226,8 +226,13 @@ pub struct Settings {
     /// Closing the main window hides Yoink to the tray instead of quitting.
     pub close_to_tray: bool,
     /// The global master switch (I9): peers may control this device's
-    /// input only while it is on. Default on.
+    /// input only while it is on. Default on. Off as well after Windows has started
+    /// Yoink, until somebody here turns it on, unless [`Self::open_after_start`] is on.
     pub allow_control: bool,
+    /// Whether Windows starts Yoink when its user signs in.
+    pub start_with_windows: StartState,
+    /// Others may use this PC right after that. Default off.
+    pub open_after_start: bool,
     /// The key combo that returns control to this device at once (I2).
     /// Default Ctrl+Alt+Shift+H.
     pub panic_hotkey: Hotkey,
@@ -273,6 +278,10 @@ pub struct EngineConfig {
     pub displays: Option<Arc<dyn Displays>>,
     /// The rights for reading files that another program has named.
     pub rights: Arc<dyn UserRights>,
+    /// Lets Windows start Yoink. `None` for a copy that has nothing to do with that.
+    pub autostart: Option<Arc<dyn Autostart>>,
+    /// Windows has started it, so nobody may be here.
+    pub by_windows: bool,
     /// The platform input stack (phase-3 §1.15): capture, injection,
     /// cursor presentation, session events
     /// and foreground state. `None` means no hooks are installed and no
@@ -294,6 +303,8 @@ impl EngineConfig {
             // the binary wires it in.
             displays: None,
             rights: Arc::new(OwnRights),
+            autostart: None,
+            by_windows: false,
             input: None,
         }
     }
@@ -440,6 +451,10 @@ pub enum Command {
     /// every `Enter` — even from peers whose per-device permissions
     /// allow control. Persisted.
     SetAllowControl(bool),
+    /// Whether Windows starts Yoink when its user signs in. Windows keeps that itself.
+    SetStartWithWindows(bool),
+    /// Whether others may use this PC right after that. Persisted.
+    SetOpenAfterStart(bool),
     /// The panic hotkey (I2): the input thread restores local control
     /// the moment the combo is pressed, even if the engine is
     /// deadlocked. Persisted.
@@ -605,6 +620,11 @@ pub enum Notice {
     /// The app keeps running with the values in memory, which are lost on
     /// exit.
     StorageUnavailable,
+    /// Windows has started Yoink, and others cannot use this PC until somebody here
+    /// allows it.
+    OthersKeptOut,
+    /// Windows did not let it be changed whether it starts Yoink.
+    StartNotChanged,
     /// The network port could not be opened (another program may be using
     /// it), so rooms cannot be created or joined until Yoink restarts.
     NetworkUnavailable,
@@ -807,6 +827,8 @@ impl Notice {
             | Self::FirewallBlocked { .. } => None,
             Self::SettingsRecoveredFromCorruption
             | Self::StorageUnavailable
+            | Self::OthersKeptOut
+            | Self::StartNotChanged
             | Self::DuplicateDeviceSession
             | Self::InvalidAddress(_)
             | Self::PairingFailed
@@ -1181,6 +1203,8 @@ impl Snapshot {
                 // Matches `PersistedSettings::default` (spec 3.1).
                 close_to_tray: true,
                 allow_control: true,
+                start_with_windows: StartState::Off,
+                open_after_start: false,
                 panic_hotkey: Hotkey::DEFAULT_PANIC,
                 lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
                 send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,

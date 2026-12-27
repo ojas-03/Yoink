@@ -1065,6 +1065,7 @@ impl Engine {
             NetEvent::Drag(event) => self.on_drag_event(event),
             NetEvent::LocalDisplays(result) => self.on_local_displays(result),
             NetEvent::DiscoveryChanged => self.refresh_discovered(),
+            NetEvent::Start { state, wanted } => self.on_start_state(state, wanted),
             NetEvent::ClipboardChanged(change) => self.on_clipboard_change(change),
             NetEvent::ClipboardRead(done) => self.on_clipboard_read(*done),
             NetEvent::ClipboardWritten(done) => self.on_clipboard_written(*done),

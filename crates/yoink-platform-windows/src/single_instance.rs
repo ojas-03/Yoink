@@ -12,6 +12,7 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
 };
+use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 use windows::core::PCWSTR;
 
 /// `dwMilliseconds` value that waits forever (`INFINITE`, 0xFFFFFFFF).
@@ -135,7 +136,12 @@ pub fn acquire_single_instance(name: &str) -> Result<Option<SingleInstance>, Sin
 /// Pulses the running instance's focus event. Best effort: retries briefly
 /// to cover the race where the first instance owns the mutex but has not
 /// created the event yet, then gives up — the caller exits regardless.
+///
+/// The user has just started this one, so Windows lets it come to the front. It
+/// passes that on to the one that is there.
 fn signal_focus(name: &str) {
+    // SAFETY: a plain call. Without that right nothing changes.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     let event_name = wide(&format!(r"Local\Yoink.{name}.focus"));
     for attempt in 0..10 {
         // SAFETY: `event_name` is a live NUL-terminated UTF-16 string for
