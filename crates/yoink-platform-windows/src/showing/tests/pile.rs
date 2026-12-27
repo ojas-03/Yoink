@@ -1,12 +1,14 @@
 //! Several widgets on one pile, with the real mouse.
 
 use windows::Win32::Foundation::RECT;
-use yoink_platform::{AwayEvent, AwayWindows as _, CursorPresenter as _, Return, WidgetPlace};
+use yoink_platform::{
+    AwayEvent, AwayWindows as _, CursorPresenter as _, InputHeartbeat as _, Return, WidgetPlace,
+};
 
 use super::away::{area_of, button, id, new, wait_arrived, widgets, work_area};
 use super::pull::{Button, Hand, go, point};
 use super::*;
-use crate::input::WinCursorPresenter;
+use crate::input::{WinCursorPresenter, WinInputHeartbeat};
 use crate::showing::widget::WinAwayWindows;
 
 /// Four windows that have left one after the other.
@@ -23,9 +25,16 @@ fn four() -> ([Painted; 4], WinAwayWindows) {
 }
 
 /// Waits until none of them moves any more. The first one on the pile is the first one.
+#[track_caller]
 fn still(count: usize) -> Vec<RECT> {
     let now = || -> Vec<RECT> { widgets().into_iter().map(area_of).collect() };
-    soon("so many", || now().len() == count);
+    for _ in 0..200 {
+        if now().len() == count {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(now().len(), count, "{:?}", now());
     loop {
         let before = now();
         std::thread::sleep(Duration::from_millis(120));
@@ -128,9 +137,14 @@ fn it_stays_open_while_the_cursor_is_lent() {
     go((900, 900), (x, y));
     let open = still(4);
     let mut cursor = WinCursorPresenter::new();
+    let engine = WinInputHeartbeat;
+    engine.beat();
     cursor.lend(Some(PxPoint { x, y })).unwrap();
     far_away();
-    std::thread::sleep(Duration::from_millis(900));
+    for _ in 0..12 {
+        std::thread::sleep(Duration::from_millis(75));
+        engine.beat();
+    }
     assert_eq!(still(4), open);
     cursor.take_back(Some(PxPoint { x: 500, y: 900 })).unwrap();
     assert_eq!(still(3)[0], open[0]);
