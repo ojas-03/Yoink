@@ -40,7 +40,11 @@ pub fn shared_window_rows(s: &Snapshot) -> Vec<SharedWindowRow> {
                     format!("From {peer}")
                 }
             },
-            button: if ours { "Stop showing" } else { "Send back" },
+            button: match (ours, s.settings.windows_leave) {
+                (true, true) => "Bring back",
+                (true, false) => "Stop showing",
+                (false, _) => "Send back",
+            },
         }
     });
     rows.collect()
@@ -87,6 +91,11 @@ impl WindowPicker {
         let member = members.find(|m| m.device_id == self.on && m.can_show_window)?;
         Some(ActiveModal::PickWindow {
             name: member.display_name,
+            note: if s.settings.windows_leave {
+                "It moves there, and a small widget stays here. The icon on that brings it back."
+            } else {
+                "It stays open here, and can be used on both PCs."
+            },
             choices: self.choices(s),
         })
     }
@@ -172,15 +181,19 @@ mod tests {
             (In, Away, "Laptop is out of reach, waiting for it…"),
         ];
         for (n, (direction, state, detail)) in cases.into_iter().enumerate() {
-            let rows = shared_window_rows(&with(vec![shared(n as u64, direction, state)]));
+            let mut s = with(vec![shared(n as u64, direction, state)]);
+            let rows = shared_window_rows(&s);
             assert_eq!((rows[0].id, rows[0].title.as_str()), (n as u64, "Letter"));
             assert_eq!(rows[0].detail, detail);
-            let button = if direction == Out {
-                "Stop showing"
+            // Of a window that is on both screens only the showing ends.
+            s.settings.windows_leave = false;
+            let buttons = [rows[0].button, shared_window_rows(&s)[0].button];
+            let wanted = if direction == Out {
+                ["Bring back", "Stop showing"]
             } else {
-                "Send back"
+                ["Send back"; 2]
             };
-            assert_eq!(rows[0].button, button);
+            assert_eq!(buttons, wanted);
         }
     }
 
@@ -212,7 +225,14 @@ mod tests {
             };
             assert_eq!((window, on), (WindowId(3), members[row].device_id));
             match picker.modal(s) {
-                Some(ActiveModal::PickWindow { name, choices }) => (name, choices),
+                Some(ActiveModal::PickWindow {
+                    name,
+                    note,
+                    choices,
+                }) => {
+                    assert!(note.contains("widget"));
+                    (name, choices)
+                }
                 other => panic!("{other:?}"),
             }
         };

@@ -11,6 +11,7 @@
 //! tasks report back only through one channel of [`net::NetEvent`]s; the
 //! run loop selects over commands, network events and a one-second tick.
 
+mod away;
 mod clipboard;
 mod drag;
 mod edges;
@@ -311,6 +312,8 @@ struct Engine {
     windows: windows::WindowShare,
     /// Windows of this PC that are used from another one (phase 6).
     hands: hands::Hands,
+    /// The windows of this PC that have left its screen.
+    absences: away::Absences,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -586,6 +589,7 @@ impl Engine {
             drag: drag::DragShare::default(),
             windows: windows::WindowShare::default(),
             hands: hands::Hands::default(),
+            absences: away::Absences::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -670,6 +674,10 @@ impl Engine {
             if let Some(stage) = &input.stage {
                 let (events, net) = (stage.events(), engine.net_tx.clone());
                 tokio::spawn(windows::forward_shown(events, net));
+            }
+            if let Some(away) = &input.away {
+                let (events, net) = (away.events(), engine.net_tx.clone());
+                tokio::spawn(away::forward_away(events, net));
             }
         }
         // The clipboard moves onto its own worker thread: no clipboard
@@ -792,6 +800,10 @@ impl Engine {
                 send_window_hotkey: hotkey,
                 ..self.capture_config()
             }),
+            Command::SetWindowsLeave(on) => {
+                self.update_settings(|s| s.windows_leave = on);
+                self.windows_tick();
+            }
             Command::SetMinimapPlacement(placement) => {
                 self.update_settings(|s| s.minimap_placement = placement);
                 // The overlay keeps it for the next show; while the map
@@ -803,7 +815,7 @@ impl Engine {
             Command::CancelTransfer(id) => self.cancel_transfer(id),
             Command::ShowWindow { window, on } => self.show_window(window, on),
             Command::EndWindow(id) => {
-                self.end_window(id);
+                self.end_window_here(id);
                 self.windows_tick();
             }
             Command::DismissTransfer(id) => self.dismiss_transfer(id),
@@ -1072,6 +1084,7 @@ impl Engine {
             panic_hotkey: self.settings.panic_hotkey,
             lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
             send_window_hotkey: self.settings.send_window_hotkey,
+            windows_leave: self.settings.windows_leave,
             minimap_placement: self.settings.minimap_placement,
             per_device,
             clipboard_sharing: self.settings.clipboard_sharing,
@@ -1153,6 +1166,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetClipboardSharing(_) => "SetClipboardSharing",
         Command::CancelTransfer(_) => "CancelTransfer",
         Command::ShowWindow { .. } => "ShowWindow",
+        Command::SetWindowsLeave(_) => "SetWindowsLeave",
         Command::EndWindow(_) => "EndWindow",
         Command::DismissTransfer(_) => "DismissTransfer",
         Command::SetCursorLocked(_) => "SetCursorLocked",
@@ -4700,6 +4714,7 @@ mod tests {
         });
     }
 
+    mod away;
     mod drag;
     mod files;
     mod windows;

@@ -1,16 +1,17 @@
 //! Fakes for windows that are shown on another PC: [`FakeWindows`] has those
-//! of a PC, [`FakeStage`] shows those of others.
+//! of a PC, [`FakeStage`] shows those of others, and [`FakeAway`] keeps count of
+//! those that have left their PC for that.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use yoink_layout::PxPoint;
+use yoink_layout::{PxPoint, Side};
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
-    CursorShape, FilmLook, Hitch, Look, PATIENCE, ShownAccess, ShownEvent, ShownId, ShownInput,
-    ShownState, ShownWindow, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo,
-    WindowStage, WindowView,
+    AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, Look, PATIENCE, Return, ShownAccess,
+    ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, WindowCatalog, WindowFrame,
+    WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -529,5 +530,106 @@ impl ShownWindow for FakeShown {
 
     fn close(&self) {
         lock(&self.shows.0).open.retain(|shown| shown.id != self.id);
+    }
+}
+
+/// A window of a PC that is on another one, and off its own screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Gone {
+    /// Which.
+    pub id: WindowId,
+    /// The PC its widget says it is on.
+    pub to: String,
+    /// Where that PC lies.
+    pub side: Side,
+    /// Whether its widget says that the PC can be reached.
+    pub reachable: bool,
+    /// The mouse gets to it.
+    pub used: bool,
+}
+
+#[derive(Debug, Default)]
+struct Trips {
+    gone: Vec<Gone>,
+    returns: Vec<(WindowId, Return)>,
+}
+
+/// The windows of a made-up PC that are on another one. `Arc`-shared, so a clone
+/// kept by the test looks at the engine's copy.
+#[derive(Debug, Clone)]
+pub struct FakeAway {
+    trips: Arc<Mutex<Trips>>,
+    tx: async_channel::Sender<AwayEvent>,
+    rx: async_channel::Receiver<AwayEvent>,
+}
+
+impl Default for FakeAway {
+    fn default() -> Self {
+        let (tx, rx) = async_channel::unbounded();
+        let trips = Arc::default();
+        Self { trips, tx, rx }
+    }
+}
+
+impl FakeAway {
+    /// Those that are away, the first one first.
+    pub fn gone(&self) -> Vec<Gone> {
+        lock(&self.trips).gone.clone()
+    }
+
+    /// All that have come back, and how.
+    pub fn returns(&self) -> Vec<(WindowId, Return)> {
+        lock(&self.trips).returns.clone()
+    }
+
+    /// The user clicks the icon on the widget of one.
+    pub fn want(&self, id: WindowId) {
+        let _ = self.tx.try_send(AwayEvent::Wanted(id));
+    }
+
+    /// One of them comes to the front, whoever wants that.
+    pub fn come_to_front(&self, id: WindowId) {
+        lock(&self.trips).set(id, |gone| gone.used = true);
+        let _ = self.tx.try_send(AwayEvent::InFront(id));
+    }
+}
+
+impl Trips {
+    fn set(&mut self, id: WindowId, change: impl FnOnce(&mut Gone)) {
+        if let Some(gone) = self.gone.iter_mut().find(|gone| gone.id == id) {
+            change(gone);
+        }
+    }
+}
+
+impl AwayWindows for FakeAway {
+    fn leave(&mut self, id: WindowId, to: &str, side: Side) {
+        let mut trips = lock(&self.trips);
+        trips.gone.retain(|gone| gone.id != id);
+        trips.gone.push(Gone {
+            id,
+            to: to.to_owned(),
+            side,
+            reachable: true,
+            used: false,
+        });
+    }
+
+    fn set_reachable(&mut self, id: WindowId, reachable: bool) {
+        lock(&self.trips).set(id, |gone| gone.reachable = reachable);
+    }
+
+    fn set_used(&mut self, id: WindowId, used: bool) {
+        lock(&self.trips).set(id, |gone| gone.used = used);
+    }
+
+    fn come_back(&mut self, id: WindowId, how: Return) {
+        let mut trips = lock(&self.trips);
+        trips.gone.retain(|gone| gone.id != id);
+        trips.returns.push((id, how));
+    }
+
+    fn events(&self) -> async_channel::Receiver<AwayEvent> {
+        self.rx.clone()
     }
 }

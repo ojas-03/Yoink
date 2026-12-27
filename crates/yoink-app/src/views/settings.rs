@@ -110,6 +110,22 @@ impl YoinkView {
                 "Text, pictures, files and folders you copy come along when your cursor goes to another PC, and back home with it. Large files move when you paste them.",
             ));
 
+        let windows = card("Windows")
+            .child(div().flex().child(
+                Toggle::new(
+                    "windows-leave",
+                    "Move a window to the other PC when I send it there",
+                    vm.windows_leave,
+                )
+                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
+                    this.core.send(Command::SetWindowsLeave(*on));
+                    cx.notify();
+                })),
+            ))
+            .child(muted(
+                "A small widget with a live picture stays here. Drag it where you like; it sticks to the edges of the screen. Point at it and click the icon to bring the window back. When off, a window can be seen on both PCs.",
+            ));
+
         let mut devices = card("Paired devices");
         if vm.trusted_devices.is_empty() {
             devices = devices.child(muted(
@@ -126,6 +142,7 @@ impl YoinkView {
             .child(sharing)
             .child(input)
             .child(clipboard)
+            .child(windows)
             .child(devices)
             .into_any_element()
     }

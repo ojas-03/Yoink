@@ -854,6 +854,9 @@ pub struct InputDevices {
     pub windows: Option<std::sync::Arc<dyn crate::windows::WindowCatalog>>,
     /// Shows windows of other PCs here; `None` takes none.
     pub stage: Option<Box<dyn crate::windows::WindowStage>>,
+    /// Takes windows that are on another PC off the screen; with `None` they
+    /// stay there as well.
+    pub away: Option<Box<dyn crate::windows::AwayWindows>>,
 }
 
 impl fmt::Debug for InputDevices {

@@ -57,7 +57,7 @@ fn color(rgb: u32) -> COLORREF {
 }
 
 /// Text of this height, for as long as `f` runs.
-fn with_font<R>(dc: HDC, px: i32, bold: bool, f: impl FnOnce() -> R) -> R {
+pub fn with_font<R>(dc: HDC, px: i32, bold: bool, f: impl FnOnce() -> R) -> R {
     // SAFETY: the font is taken out of `dc` before it is deleted. Without one,
     // Windows uses its own.
     unsafe {
@@ -113,7 +113,8 @@ pub fn label_width(dpi: u32) -> i32 {
     wide
 }
 
-fn fill(dc: HDC, area: &RECT, rgb: u32) {
+/// Fills an area with a colour.
+pub fn fill(dc: HDC, area: &RECT, rgb: u32) {
     // SAFETY: the brush lives until it has been used.
     unsafe {
         let brush = CreateSolidBrush(color(rgb));
@@ -122,7 +123,8 @@ fn fill(dc: HDC, area: &RECT, rgb: u32) {
     }
 }
 
-fn write(dc: HDC, text: &str, area: RECT, rgb: u32, how: DRAW_TEXT_FORMAT) {
+/// Writes a text into an area.
+pub fn write(dc: HDC, text: &str, area: RECT, rgb: u32, how: DRAW_TEXT_FORMAT) {
     let (mut text, mut area): (Vec<u16>, _) = (text.encode_utf16().collect(), area);
     if text.is_empty() {
         return;

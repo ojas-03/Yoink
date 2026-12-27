@@ -1,10 +1,11 @@
-//! Windows that can be shown on another PC (phase 6).
+//! Windows that can be shown on another PC (phase 6), and leave their own for
+//! that (phase 7).
 
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use yoink_layout::PxPoint;
+use yoink_layout::{PxPoint, Side};
 use yoink_media::{FilmPart, Picture, Tile};
 
 use crate::input::InputEvent;
@@ -93,6 +94,49 @@ pub enum WindowGone {
     /// Windows gives no pictures of it.
     #[error("Windows gives no pictures of it")]
     Refused,
+}
+
+/// How a window that was on another PC comes back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Return {
+    /// The user of this PC goes on with it here: to the front, and the keyboard
+    /// to it.
+    InFront,
+    /// On top of the others, while the keyboard stays where it is.
+    OnTop,
+    /// Behind the one that is in use here.
+    Behind,
+}
+
+/// What happens here with a window that is on another PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AwayEvent {
+    /// The user of this PC wants it back.
+    Wanted(WindowId),
+    /// It has come to the front here. The user may have chosen it in the taskbar,
+    /// or its program did that by itself.
+    InFront(WindowId),
+}
+
+/// Windows of this PC that are on another one. They leave the screen here but go
+/// on drawing, and a small widget with a picture of each stays (phase 7).
+pub trait AwayWindows: Send {
+    /// A window leaves for the PC called `to`, which lies on this `side`. If it
+    /// cannot leave the screen, it stays there as it is.
+    fn leave(&mut self, id: WindowId, to: &str, side: Side);
+
+    /// Whether the PC that it is on can be reached.
+    fn set_reachable(&mut self, id: WindowId, reachable: bool);
+
+    /// While it is `used` over there, the mouse gets to it, though it stays out
+    /// of sight. Afterwards the keyboard goes back to where it was.
+    fn set_used(&mut self, id: WindowId, used: bool);
+
+    /// It is here again, as it was before.
+    fn come_back(&mut self, id: WindowId, how: Return);
+
+    /// What happens with them. Every call returns the same queue.
+    fn events(&self) -> async_channel::Receiver<AwayEvent>;
 }
 
 /// What a window looks like, as a film.

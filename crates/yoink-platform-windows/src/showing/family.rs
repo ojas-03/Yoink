@@ -23,6 +23,7 @@ use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 use super::asked::Asked;
 use super::card::Card;
 use super::stage::lock;
+use super::unseen::is_unseen;
 use super::{frame, is_minimized, source};
 
 /// How often new ones are looked for, and how often once there are some. A look
@@ -51,6 +52,9 @@ pub trait Source: WindowView {
 
     /// The graphics card that it works with.
     fn card(&self) -> Option<Card>;
+
+    /// Windows draws a border around the window, to say that it is being captured.
+    fn has_border(&self) -> bool;
 }
 
 /// What decides whether a window belongs to another one.
@@ -72,10 +76,18 @@ impl Kin {
     fn belongs(self) -> bool {
         self.owned || self.free && self.same_maker && !self.named && self.at_work
     }
+
+    fn may_belong(self) -> bool {
+        Self {
+            at_work: true,
+            ..self
+        }
+        .belongs()
+    }
 }
 
 /// The window that owns this one in the end, or itself.
-fn owner(hwnd: HWND) -> HWND {
+pub fn owner(hwnd: HWND) -> HWND {
     // SAFETY: a plain query.
     unsafe { GetAncestor(hwnd, GA_ROOTOWNER) }
 }
@@ -102,27 +114,31 @@ fn is_at_work(hwnd: HWND) -> bool {
 /// Whether `other` is a menu, a list or a dialog of `hwnd`, whether or not it is
 /// to be seen yet.
 pub fn belongs(other: HWND, hwnd: HWND) -> bool {
+    kinship(other, hwnd).is_some_and(|kin| kin.belongs() || kin.may_belong() && is_at_work(hwnd))
+}
+
+/// The same for one that was only just made. For some it is not known yet: a menu
+/// is there before Windows says which window it is for.
+pub fn may_belong(other: HWND, hwnd: HWND) -> bool {
+    kinship(other, hwnd).is_some_and(Kin::may_belong)
+}
+
+/// All but whether the program is at work in `hwnd`: that is only asked for the
+/// few that it depends on.
+fn kinship(other: HWND, hwnd: HWND) -> Option<Kin> {
     if other == hwnd || other.is_invalid() {
-        return false;
+        return None;
     }
     let root = owner(other);
     // SAFETY: a plain query.
     let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(other, GWL_STYLE) } as u32);
-    let kin = Kin {
+    Some(Kin {
         owned: root == hwnd,
         free: root == other,
         same_maker: maker(other) == maker(hwnd) && maker(hwnd) != 0,
         named: style.contains(WS_CAPTION),
         at_work: false,
-    };
-    // Only asked for the few that it depends on.
-    kin.belongs()
-        || Kin {
-            at_work: true,
-            ..kin
-        }
-        .belongs()
-            && is_at_work(hwnd)
+    })
 }
 
 /// Whether anything of a window is on the screen, or would be if it were not out
@@ -137,7 +153,8 @@ fn is_shown(hwnd: HWND) -> bool {
         let size = size_of_val(&cloaked) as u32;
         let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), size);
         let style = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
-        cloaked == 0 && !(style.contains(WS_EX_LAYERED) && opacity(hwnd) == Some(0))
+        let nothing = style.contains(WS_EX_LAYERED) && opacity(hwnd) == Some(0);
+        cloaked == 0 && (!nothing || is_unseen(hwnd))
     }
 }
 
@@ -304,6 +321,10 @@ impl Whole {
             self.hidden = None;
         } else if self.hidden.get_or_insert_with(Instant::now).elapsed() > HIDDEN {
             return Err(WindowGone::Closed);
+        }
+        if self.source.has_border() && is_unseen(hwnd) {
+            // Of a window that is out of sight that would be all there is to see.
+            self.source = Box::new(Asked::new(hwnd)?);
         }
         let mut before = std::mem::take(&mut self.members);
         let had = !before.is_empty();

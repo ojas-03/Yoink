@@ -331,6 +331,8 @@ pub enum ActiveModal {
     PickWindow {
         /// The name of the other PC.
         name: String,
+        /// What happens with the window here.
+        note: &'static str,
         /// The windows to choose from.
         choices: Vec<WindowChoice>,
     },

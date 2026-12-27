@@ -237,6 +237,9 @@ pub struct Settings {
     /// The key combo that shows the window in front on the other PC, or sends
     /// it back. Default Ctrl+Alt+W.
     pub send_window_hotkey: Hotkey,
+    /// A window that another PC shows leaves the screen of this one, and a small
+    /// widget stays. Default on.
+    pub windows_leave: bool,
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B).
     pub minimap_placement: MapPlacement,
@@ -459,8 +462,8 @@ pub enum Command {
     /// The user has read how the copy with this [`TransferInfo::id`] went.
     /// One that did not go well stays in [`Snapshot::transfers`] until then.
     DismissTransfer(u64),
-    /// Shows a window of this PC on another one of the room. It stays here as
-    /// it is.
+    /// Shows a window of this PC on another one of the room. While that does, it
+    /// is off the screen here if [`Settings::windows_leave`] says so.
     ShowWindow {
         /// Which.
         window: WindowId,
@@ -470,6 +473,9 @@ pub enum Command {
     /// Ends the showing of the window with this [`SharedWindow::id`], on
     /// whichever of the two PCs. The window itself stays open.
     EndWindow(u64),
+    /// Whether windows that another PC shows leave the screen of this one, also
+    /// those that are over there already. Persisted.
+    SetWindowsLeave(bool),
     /// Pins or releases the cursor on this device; edge crossings are
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
@@ -1173,6 +1179,7 @@ impl Snapshot {
                 panic_hotkey: Hotkey::DEFAULT_PANIC,
                 lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
                 send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,
+                windows_leave: true,
                 minimap_placement: MapPlacement::TopCentre,
                 per_device: BTreeMap::new(),
                 clipboard_sharing: true,

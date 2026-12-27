@@ -221,6 +221,10 @@ impl Source for Asked {
     fn card(&self) -> Option<Card> {
         None
     }
+
+    fn has_border(&self) -> bool {
+        false
+    }
 }
 
 impl WindowView for Asked {

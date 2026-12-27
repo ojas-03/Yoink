@@ -3,6 +3,7 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
     GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
@@ -14,6 +15,7 @@ use yoink_platform::{
 };
 
 use super::family::all_windows;
+use super::unseen::is_unseen;
 use super::{is_minimized, reach, sight, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
@@ -94,6 +96,19 @@ impl Traits {
         let hidden = self.cloaked || self.tool || self.dialog || self.private;
         self.visible && self.titled && !(hidden || self.shell || self.ours)
     }
+}
+
+/// Whether the user can go on in this window: it is one of his, and neither
+/// minimised nor waiting for a dialog.
+pub fn can_go_on(hwnd: HWND) -> bool {
+    let about = Traits {
+        ours: false,
+        private: false,
+        ..traits(hwnd)
+    };
+    // SAFETY: a plain query.
+    let enabled = unsafe { IsWindowEnabled(hwnd) }.as_bool();
+    about.can_be_shown() && enabled && !is_minimized(hwnd) && !is_unseen(hwnd)
 }
 
 fn about(hwnd: HWND) -> Option<WindowInfo> {

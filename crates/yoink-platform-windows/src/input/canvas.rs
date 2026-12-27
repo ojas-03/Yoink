@@ -113,13 +113,18 @@ impl Canvas {
 
     /// Makes this the content of the layered window `hwnd`, at `x`, `y`.
     pub fn show(&self, hwnd: HWND, x: i32, y: i32) -> bool {
+        self.show_faded(hwnd, x, y, 255)
+    }
+
+    /// The same, but only this much of it is to be seen.
+    pub fn show_faded(&self, hwnd: HWND, x: i32, y: i32, opacity: u8) -> bool {
         let size = SIZE {
             cx: self.w,
             cy: self.h,
         };
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
-            SourceConstantAlpha: 255,
+            SourceConstantAlpha: opacity,
             AlphaFormat: AC_SRC_ALPHA as u8,
             ..Default::default()
         };

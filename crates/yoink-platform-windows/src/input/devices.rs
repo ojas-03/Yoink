@@ -1,6 +1,7 @@
 //! The production input stack: every Win32 input part the engine needs,
 //! built in one place for the binary (`yoink-core` cannot name them).
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use yoink_platform::{
@@ -27,11 +28,13 @@ impl TopologyOverlay for NoOverlay {
 
 /// Builds the input stack. `data_dir` holds the injector's held-key
 /// journal; building the injector replays one left by a crash (I10).
+/// `guard` is a program with its arguments that calls
+/// [`give_back_when_alone`](crate::give_back_when_alone).
 ///
 /// `Err` when the session-events window cannot start: without lock and
 /// sleep notifications a session could outlive a locked desktop, so the
 /// caller must run with input sharing off rather than without them.
-pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
+pub fn input_devices(data_dir: PathBuf, guard: Vec<OsString>) -> Result<InputDevices, InputError> {
     let session_events = WinSessionEvents::new()?;
     let overlay: Box<dyn TopologyOverlay> = match WinTopologyOverlay::new() {
         Ok(overlay) => Box::new(overlay),
@@ -58,5 +61,6 @@ pub fn input_devices(data_dir: PathBuf) -> Result<InputDevices, InputError> {
         drags,
         windows: Some(std::sync::Arc::new(crate::WinWindowCatalog)),
         stage: crate::WinWindowStage::new().map(|stage| Box::new(stage) as _),
+        away: crate::WinAwayWindows::new(guard).map(|away| Box::new(away) as _),
     })
 }

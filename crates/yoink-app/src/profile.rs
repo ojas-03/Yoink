@@ -176,7 +176,10 @@ impl Launch {
 /// The Win32 input stack, or `None` — input sharing off, everything
 /// else working — when it cannot start safely.
 fn input_stack(paths: &AppPaths) -> Option<InputDevices> {
-    yoink_platform_windows::input_devices(paths.local_data_dir.clone())
+    // Without a guard nothing is taken off the screen.
+    let this = std::env::current_exe().map(PathBuf::into_os_string);
+    let guard = this.map_or_else(|_| Vec::new(), |this| vec![this, crate::GIVE_BACK.into()]);
+    yoink_platform_windows::input_devices(paths.local_data_dir.clone(), guard)
         .inspect_err(|e| {
             tracing::warn!(error = %e, "input sharing is off: session notifications could not start");
         })
