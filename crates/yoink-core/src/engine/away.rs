@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 
 use tokio::sync::mpsc;
-use yoink_layout::Side;
 use yoink_platform::{AwayEvent, Return, Used, WindowId};
 use yoink_proto::DeviceId;
 
@@ -16,7 +15,7 @@ use super::Engine;
 use super::net::NetEvent;
 use super::windows::WindowsEvent;
 use crate::control::HANDOFF_IDLE_MS;
-use crate::layout_wire::proto_device;
+use crate::persistence::SavedPlace;
 
 /// The windows of this PC that are not on its screen.
 #[derive(Default)]
@@ -46,12 +45,8 @@ impl Engine {
         let gone = &self.absences.gone;
         let known = |id, peer| gone.iter().any(|gone| (gone.0, gone.1) == (id, peer));
         let new = there.iter().filter(|(id, peer, _)| !known(*id, *peer));
-        let new: Vec<(WindowId, String, Side)> = new
-            .map(|(id, peer, _)| {
-                let name = self.member_name(*peer).unwrap_or_default();
-                (*id, name, self.side_of(*peer))
-            })
-            .collect();
+        let name = |peer: &DeviceId| self.member_name(*peer).unwrap_or_default();
+        let new: Vec<(WindowId, String)> = new.map(|(id, peer, _)| (*id, name(peer))).collect();
         let Some(away) = self.input.as_mut().and_then(|input| input.away.as_mut()) else {
             return;
         };
@@ -60,8 +55,8 @@ impl Engine {
                 away.come_back(*id, returns.remove(id).unwrap_or(Return::Behind));
             }
         }
-        for (id, name, side) in &new {
-            away.leave(*id, name, *side);
+        for (id, name) in &new {
+            away.leave(*id, name);
         }
         for (id, _, reachable) in &there {
             let before = self.absences.gone.iter().find(|(gone, ..)| gone == id);
@@ -100,6 +95,7 @@ impl Engine {
             // Its program did that by itself. Nobody can see what he types there.
             AwayEvent::InFront(window) => self.set_used_there(window, Used::No),
             AwayEvent::Left(window) => self.on_window_left(window),
+            AwayEvent::Placed(at) => self.update_settings(|s| s.widgets = Some(SavedPlace(at))),
             AwayEvent::InHand(window) => self.on_home_in_hand(window),
             AwayEvent::Moved(window) => self.moved_by_its_bar(window),
         }
@@ -120,21 +116,6 @@ impl Engine {
         let visit = self.control.as_ref().and_then(|c| c.last_visit_ms());
         self.hands.own_until_ms > now
             || visit.is_some_and(|at| now.saturating_sub(at) < HANDOFF_IDLE_MS)
-    }
-
-    /// Where the screen of `peer` lies, seen from this one.
-    fn side_of(&self, peer: DeviceId) -> Side {
-        let own = self.identity.as_ref().map(|identity| identity.device_id());
-        let mut links = self.layout.layout().links.iter();
-        let side = links.find_map(|link| {
-            let [a, b] = [&link.a, &link.b].map(|end| proto_device(end.device));
-            match () {
-                () if Some(a) == own && b == peer => Some(link.a.side),
-                () if Some(b) == own && a == peer => Some(link.b.side),
-                () => None,
-            }
-        });
-        side.unwrap_or(Side::Right)
     }
 }
 

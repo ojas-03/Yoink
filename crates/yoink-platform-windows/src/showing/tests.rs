@@ -4,6 +4,7 @@
 
 mod away;
 mod icon;
+mod pile;
 mod pull;
 
 use std::sync::atomic::{AtomicU32, Ordering};

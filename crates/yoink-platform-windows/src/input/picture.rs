@@ -22,12 +22,12 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Magnification::{MagInitialize, MagShowSystemCursor, MagUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, DrawIconEx, GWLP_USERDATA, GetCursorInfo, GetIconInfo, GetMessageW,
-    GetWindowLongPtrW, HICON, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, KillTimer, MSG, PostMessageW,
-    PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, WM_APP, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    DispatchMessageW, DrawIconEx, GWLP_USERDATA, GetCursorInfo, GetCursorPos, GetIconInfo,
+    GetMessageW, GetWindowLongPtrW, HICON, HTTRANSPARENT, HWND_TOPMOST, ICONINFO, KillTimer, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG, SW_HIDE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_NCHITTEST, WM_TIMER, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -77,6 +77,21 @@ fn unpack(at: u64) -> Option<PxPoint> {
     (at != NOWHERE).then_some(PxPoint { x, y })
 }
 
+/// While the cursor is lent: where its own user has it.
+static LENT: AtomicBool = AtomicBool::new(false);
+static OWN: AtomicU64 = AtomicU64::new(NOWHERE);
+
+/// Where this PC's own user has his cursor, though Windows may have it somewhere else, at
+/// work for somebody from afar. `None` when he has it on another PC.
+pub fn own_cursor() -> Option<POINT> {
+    if LENT.load(Ordering::SeqCst) {
+        return unpack(OWN.load(Ordering::SeqCst)).map(|PxPoint { x, y }| POINT { x, y });
+    }
+    let mut at = POINT::default();
+    // SAFETY: a live variable.
+    unsafe { GetCursorPos(&mut at) }.ok().map(|()| at)
+}
+
 /// The thread with the picture. Dropping it brings the cursor back.
 #[derive(Debug)]
 pub struct StandIn {
@@ -118,6 +133,8 @@ impl StandIn {
     /// of sight already.
     pub fn lend(&self, at: Option<PxPoint>) -> bool {
         if !self.shared.lent.swap(true, Ordering::SeqCst) {
+            OWN.store(pack(at), Ordering::SeqCst);
+            LENT.store(true, Ordering::SeqCst);
             self.shared.at.store(pack(at), Ordering::SeqCst);
             self.post(WM_LEND);
         }
@@ -125,6 +142,7 @@ impl StandIn {
     }
 
     pub fn move_to(&self, at: PxPoint) {
+        OWN.store(pack(Some(at)), Ordering::SeqCst);
         self.shared.at.store(pack(Some(at)), Ordering::SeqCst);
         self.post(WM_MOVED);
     }
@@ -135,6 +153,7 @@ impl StandIn {
         if !self.shared.lent.swap(false, Ordering::SeqCst) {
             return;
         }
+        LENT.store(false, Ordering::SeqCst);
         let (hwnd, wait) = (HWND(self.hwnd as _), WPARAM(under_shim.into()));
         // SAFETY: a message without pointers, to a window that may be gone. A thread that
         // hangs is not waited for.
@@ -386,7 +405,7 @@ mod tests {
     use windows::Win32::UI::HiDpi::{
         DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{GetCursorPos, SetCursorPos};
+    use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
 
     use super::*;
     use crate::input::WinCursorPresenter;

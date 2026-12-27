@@ -2,17 +2,12 @@
 //! arithmetic.
 
 use windows::Win32::Foundation::{POINT, RECT};
-use yoink_layout::Side;
 
 /// At 96 dpi: how wide a widget is, how high the row with the name is, and from
 /// where on an edge of the screen attracts it.
-pub const WIDE: i32 = 236;
-pub const ROW: i32 = 52;
+pub const WIDE: i32 = 118;
+pub const ROW: i32 = 26;
 pub const NEAR: i32 = 28;
-/// Between two widgets.
-pub const GAP: i32 = 10;
-/// So many rows of them, one behind the other.
-const ROWS: i32 = 4;
 
 /// How high the picture of a window with these sides is in a widget. Very wide
 /// or high ones do not fill it.
@@ -58,77 +53,6 @@ pub fn keep_in(at: POINT, (w, h): (i32, i32), screen: &RECT) -> POINT {
         x: at.x.min(screen.right - w).max(screen.left),
         y: at.y.min(screen.bottom - h).max(screen.top),
     }
-}
-
-/// Where a widget is once it has another size or the screen has. One that lies at
-/// an edge stays there.
-pub fn resized(at: &RECT, size: (i32, i32), screen: &RECT) -> RECT {
-    let corner = POINT {
-        x: if at.right == screen.right {
-            screen.right - size.0
-        } else {
-            at.left
-        },
-        y: if at.bottom == screen.bottom {
-            screen.bottom - size.1
-        } else {
-            at.top
-        },
-    };
-    area(keep_in(corner, size, screen), size)
-}
-
-/// Where a new one goes: to this side of the screen, beside what it comes from,
-/// and on none of the others. If there is no room along the side any more, it
-/// goes into the next row.
-pub fn place_new(
-    from: &RECT,
-    size: (i32, i32),
-    screen: &RECT,
-    side: Side,
-    (gap, others): (i32, &[RECT]),
-) -> POINT {
-    let (w, h) = size;
-    let upright = matches!(side, Side::Left | Side::Right);
-    let at = |row: i32, along: i32| {
-        let (x, y) = match side {
-            Side::Left => (screen.left + row * (w + gap), along),
-            Side::Right => (screen.right - w - row * (w + gap), along),
-            Side::Top => (along, screen.top + row * (h + gap)),
-            Side::Bottom => (along, screen.bottom - h - row * (h + gap)),
-        };
-        POINT { x, y }
-    };
-    let middle = if upright {
-        (from.top + from.bottom - h) / 2
-    } else {
-        (from.left + from.right - w) / 2
-    };
-    let wanted = keep_in(at(0, middle), size, screen);
-    let middle = if upright { wanted.y } else { wanted.x };
-    let beside = others.iter().flat_map(|other| {
-        if upright {
-            [other.top - gap - h, other.bottom + gap]
-        } else {
-            [other.left - gap - w, other.right + gap]
-        }
-    });
-    let along: Vec<i32> = std::iter::once(middle).chain(beside).collect();
-    let free = |at: &POINT| {
-        let here = area(*at, size);
-        keep_in(*at, size, screen) == *at && !others.iter().any(|other| meets(&here, other))
-    };
-    let far = |at: &POINT| (at.x - wanted.x).abs() + (at.y - wanted.y).abs();
-    let in_row = |row: i32| {
-        let places = along.iter().map(|along| at(row, *along)).filter(free);
-        places.min_by_key(far)
-    };
-    (0..ROWS).find_map(in_row).unwrap_or(wanted)
-}
-
-/// Whether they lie on each other.
-pub fn meets(a: &RECT, b: &RECT) -> bool {
-    a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 /// On the way from one place to another, of 1.
@@ -202,59 +126,6 @@ mod tests {
         assert_eq!(keep_in(at(-1_400, 100), SIZE, &left), at(-1_280, 200));
         // Larger than the screen: at least its upper left part is there.
         assert_eq!(keep_in(at(50, 50), (3_000, 3_000), &SCREEN), at(0, 0));
-    }
-
-    #[test]
-    fn it_stays_at_its_edge_when_it_grows() {
-        let (large, small) = ((236, 260), (236, 150));
-        let corner = area(at(1_684, 840), SIZE);
-        assert_eq!(
-            resized(&corner, large, &SCREEN),
-            area(at(1_684, 780), large)
-        );
-        assert_eq!(
-            resized(&corner, small, &SCREEN),
-            area(at(1_684, 890), small)
-        );
-        let free = area(at(500, 300), SIZE);
-        assert_eq!(resized(&free, large, &SCREEN), area(at(500, 300), large));
-        // The taskbar comes up below it.
-        let less = RECT {
-            bottom: 1_000,
-            ..SCREEN
-        };
-        assert_eq!(resized(&corner, SIZE, &less), area(at(1_684, 800), SIZE));
-    }
-
-    #[test]
-    fn widgets_do_not_lie_on_each_other() {
-        let window = area(at(400, 300), (800, 600));
-        let mut all: Vec<RECT> = Vec::new();
-        let new = |side, all: &[RECT]| place_new(&window, SIZE, &SCREEN, side, (GAP, all));
-        let first = new(Side::Right, &all);
-        assert_eq!(first, at(1_684, 500), "beside the window");
-        for _ in 0..4 {
-            let next = area(new(Side::Right, &all), SIZE);
-            assert_eq!(next.right, SCREEN.right);
-            assert!(!all.iter().any(|other| meets(&next, other)), "{all:?}");
-            all.push(next);
-        }
-        // There is no room for a fifth one there.
-        assert_eq!(new(Side::Right, &all), at(1_684 - 236 - GAP, 500));
-        let full = [area(at(0, 0), (1_920, 1_040))];
-        assert_eq!(new(Side::Right, &full), first, "nowhere");
-        assert_eq!(new(Side::Left, &all), at(0, 500));
-        let below = area(new(Side::Bottom, &[]), SIZE);
-        assert_eq!((below.left, below.bottom), (682, SCREEN.bottom));
-        assert_eq!(new(Side::Bottom, &[below]).x, 682 - 236 - GAP);
-    }
-
-    /// The widget of a window that lies half beyond the screen is on it.
-    #[test]
-    fn a_new_one_is_on_the_screen() {
-        let window = area(at(-300, -200), (400, 300));
-        let new = place_new(&window, SIZE, &SCREEN, Side::Left, (GAP, &[]));
-        assert_eq!(new, at(0, 0));
     }
 
     #[test]

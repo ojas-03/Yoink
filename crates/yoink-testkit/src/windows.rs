@@ -6,12 +6,12 @@ use std::collections::HashMap;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
-use yoink_layout::{PxPoint, PxRect, Side};
+use yoink_layout::{PxPoint, PxRect};
 use yoink_media::{FilmPart, Picture, Tile};
 use yoink_platform::{
     AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, InHand, Look, PATIENCE, Return,
-    ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, Used, WindowCatalog,
-    WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
+    ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, Used, WidgetPlace,
+    WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -696,8 +696,6 @@ pub struct Gone {
     pub id: WindowId,
     /// The PC its widget says it is on.
     pub to: String,
-    /// Where that PC lies.
-    pub side: Side,
     /// Whether its widget says that the PC can be reached.
     pub reachable: bool,
     /// It is used over there.
@@ -711,6 +709,7 @@ struct Trips {
     gone: Vec<Gone>,
     returns: Vec<(WindowId, Return)>,
     let_go: Vec<WindowId>,
+    placed: Option<WidgetPlace>,
     /// It takes a while until one is out of sight, or in a hand.
     slow: bool,
     /// Those of this PC. One of its other programs gets the keyboard as soon as a
@@ -751,6 +750,11 @@ impl FakeAway {
         let _ = self.tx.try_send(AwayEvent::Wanted(id));
     }
 
+    /// Where the engine wants the widgets.
+    pub fn placed(&self) -> Option<WidgetPlace> {
+        lock(&self.trips).placed
+    }
+
     /// Those that were let go of before they were in the hand.
     pub fn were_let_go(&self) -> Vec<WindowId> {
         lock(&self.trips).let_go.clone()
@@ -788,13 +792,12 @@ impl Trips {
 }
 
 impl AwayWindows for FakeAway {
-    fn leave(&mut self, id: WindowId, to: &str, side: Side) {
+    fn leave(&mut self, id: WindowId, to: &str) {
         let mut trips = lock(&self.trips);
         trips.gone.retain(|gone| gone.id != id);
         trips.gone.push(Gone {
             id,
             to: to.to_owned(),
-            side,
             reachable: true,
             used: false,
             mouse: false,
@@ -802,6 +805,10 @@ impl AwayWindows for FakeAway {
         if !trips.slow {
             self.tell(AwayEvent::Left(id));
         }
+    }
+
+    fn put_widgets(&mut self, at: WidgetPlace) {
+        lock(&self.trips).placed = Some(at);
     }
 
     fn set_reachable(&mut self, id: WindowId, reachable: bool) {

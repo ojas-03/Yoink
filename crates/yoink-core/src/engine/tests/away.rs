@@ -1,7 +1,8 @@
 //! Windows that leave the screen of their PC while another one shows them.
 
-use yoink_layout::Side;
-use yoink_platform::{CaptureEvent, InputEvent, Return, ShownInput, WindowId};
+use yoink_platform::{
+    AwayEvent, CaptureEvent, InputEvent, Return, ShownInput, WidgetPlace, WindowId,
+};
 use yoink_testkit::windows::Gone;
 
 use super::files::pass_time;
@@ -46,7 +47,7 @@ fn own_move(device: &Device) {
     capture.push_event(CaptureEvent::Input(at(900, 500)));
 }
 
-/// It leaves for the side where the other PC is, and says which one that is.
+/// It leaves, and its widget says for which PC.
 #[test]
 fn a_window_leaves_for_the_other_pc() {
     let (a, b, window) = away();
@@ -54,12 +55,7 @@ fn a_window_leaves_for_the_other_pc() {
     let roster = a.snap().roster.clone();
     let name = roster.iter().find(|m| m.device_id == b.id());
     assert_eq!(gone.to, name.unwrap().name);
-    let there = (gone.side, gone.reachable, gone.used);
-    assert_eq!(there, (Side::Right, true, false));
-    // Seen from the other one, this PC is on the left.
-    let back = open(&b, 2, "Notes");
-    show(&b, back, &a);
-    assert_eq!(wait_left(&b, back).side, Side::Left);
+    assert_eq!((gone.reachable, gone.used), (true, false));
     // Nothing else changes: it is shown there as ever.
     a.input().windows.paint(window, look(7));
     wait_shown(&b, &look(7));
@@ -262,4 +258,24 @@ fn on_two_pcs_it_leaves_once() {
     c.wait(|s| s.windows.is_empty());
     wait_gone(&a);
     wait_gone(&b);
+}
+
+/// Where the user has put the widgets, they are also after a restart.
+#[test]
+fn the_widgets_stay_where_they_were_put() {
+    let device = Device::spawn_with_input("widgets", vec![monitor("a1", 0, 0, 1920, 1080)]);
+    let placed = |device: &Device| device.input().away.placed();
+    let let_it = || let_it_settle();
+    let_it();
+    assert_eq!(placed(&device), None);
+    let at = WidgetPlace {
+        right: false,
+        x: 0,
+        bottom: true,
+        y: 240,
+    };
+    device.input().away.tell(AwayEvent::Placed(at));
+    let_it();
+    let device = device.restart();
+    wait_for(|| (placed(&device) == Some(at)).then_some(()));
 }

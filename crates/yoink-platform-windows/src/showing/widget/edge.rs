@@ -6,11 +6,12 @@ use yoink_layout::Side;
 
 use super::super::places::{height, width};
 
-/// At 96 dpi: the sides of an icon.
+/// At 96 dpi: the sides of the icon, and how wide it is with the name beside it.
 pub const TAB: i32 = 52;
+pub const TAB_WIDE: i32 = 236;
 /// How much of it lies beyond the edge, so that only its inner corners are round.
 pub const BEYOND: i32 = 12;
-/// Between two of them, and to the lower edge.
+/// How far it stays from the lower edge.
 pub const GAP: i32 = 10;
 
 /// The way around a screen for icons of one size. A place on it is how far it is from
@@ -83,31 +84,6 @@ impl Way {
             _ => here,
         };
         self.at_edge(side, middle)
-    }
-
-    /// The place nearest to this one that is on none of the `others`. If all of it is
-    /// full, it is this one.
-    pub fn free(&self, wanted: i32, others: &[i32]) -> i32 {
-        let wanted = wanted.clamp(0, self.end());
-        let apart = self.size + self.gap;
-        let is_free = |place: &i32| {
-            let (_, at) = self.at(*place);
-            let clear = |other: &i32| {
-                let (_, other) = self.at(*other);
-                (at.x - other.x).abs().max((at.y - other.y).abs()) >= apart
-            };
-            others.iter().all(clear)
-        };
-        let far = |place: &i32| (place - wanted).abs();
-        let beside = others.iter().flat_map(|other| {
-            // Around a corner it is farther than along an edge.
-            [apart, 2 * apart].map(|by| [other - by, other + by])
-        });
-        let beside = beside
-            .flatten()
-            .filter(|place| (0..=self.end()).contains(place));
-        let all = std::iter::once(wanted).chain(beside).filter(is_free);
-        all.min_by_key(far).unwrap_or(wanted)
     }
 
     /// An icon at this place that is `wide`, and with `beyond` pixels of it outside the
@@ -206,27 +182,6 @@ mod tests {
                     assert_ne!(side, Side::Bottom);
                     assert!(corner.y + 52 + 10 <= 1_040, "{x} {y}");
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn icons_do_not_lie_on_each_other() {
-        let wanted = UP + ACROSS + 300;
-        let mut all = vec![];
-        for _ in 0..12 {
-            all.push(WAY.free(wanted, &all));
-        }
-        assert_eq!(all[..3], [wanted, wanted - 62, wanted + 62]);
-        // Also around a corner.
-        all.push(WAY.free(UP + ACROSS, &all));
-        all.push(WAY.free(UP, &all));
-        all.push(WAY.free(UP - 5, &all));
-        for (n, a) in all.iter().enumerate() {
-            for b in &all[n + 1..] {
-                let ((_, a), (_, b)) = (WAY.at(*a), WAY.at(*b));
-                let apart = (a.x - b.x).abs().max((a.y - b.y).abs());
-                assert!(apart >= 62, "{all:?}");
             }
         }
     }

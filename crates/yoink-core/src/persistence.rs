@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 use yoink_platform::{
-    AppPaths, CaptureConfig, Clock, Hotkey, MapPlacement, PersistenceError, atomic_write,
-    quarantine_corrupt_file, read_bounded,
+    AppPaths, CaptureConfig, Clock, Hotkey, MapPlacement, PersistenceError, WidgetPlace,
+    atomic_write, quarantine_corrupt_file, read_bounded,
 };
 use yoink_proto::{
     CertFingerprint, DeviceId, MAX_SUCCESSION_CANDIDATES, RoomId, WireLayout, check_layout,
@@ -80,6 +80,21 @@ impl Default for DevicePermissions {
     }
 }
 
+/// A [`WidgetPlace`] in the settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(remote = "WidgetPlace")]
+struct WidgetPlaceFields {
+    right: bool,
+    x: i32,
+    bottom: bool,
+    y: i32,
+}
+
+/// The same as a value of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SavedPlace(#[serde(with = "WidgetPlaceFields")] pub WidgetPlace);
+
 /// The contents of `config.toml`, apart from its `schema_version`.
 /// Missing fields take the defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,6 +118,9 @@ pub struct PersistedSettings {
     pub send_window_hotkey: Hotkey,
     /// Whether a window that another PC shows leaves the screen of this one.
     pub windows_leave: bool,
+    /// Where the user has put the widgets of those windows, if he has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub widgets: Option<SavedPlace>,
     /// Where the topology mini-map sits while this device is controlled
     /// (phase-3b §P3b-B): top centre, or left middle.
     pub minimap_placement: MapPlacement,
@@ -127,6 +145,7 @@ impl Default for PersistedSettings {
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,
             windows_leave: true,
+            widgets: None,
             minimap_placement: MapPlacement::TopCentre,
             per_device: BTreeMap::new(),
             clipboard_sharing: true,
