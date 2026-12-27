@@ -13,6 +13,7 @@ use yoink_testkit::{CursorCall, FakeWindows};
 use super::files::pass_time;
 use super::*;
 use crate::contract::{ShareDirection, SharedWindow, SharedWindowState, WindowTrouble};
+use crate::engine::windows::MAX_WINDOWS;
 use crate::persistence::DevicePermissions;
 
 /// A picture that looks different for every `n`, and mostly like the others.
@@ -223,32 +224,35 @@ fn without_permission_nothing_starts() {
     assert_eq!(b.input().stage.open_ones().len(), 0);
 }
 
-/// Four at a time. What cannot be shown says so, and costs nobody anything.
+/// So many at a time. What cannot be shown says so, and costs nobody anything.
 #[test]
 fn what_cannot_be_shown_says_so() {
     let (a, b) = input_room();
-    for id in 1..=5 {
+    for id in 1..=MAX_WINDOWS as u64 + 1 {
         let window = open(&a, id, "Letter");
         show(&a, window, &b);
     }
     wait_trouble(&a, WindowTrouble::TooMany);
     for device in [&a, &b] {
-        device.wait(|s| s.windows.len() == 4);
+        device.wait(|s| s.windows.len() == MAX_WINDOWS);
     }
+    // With all of them there, a cursor still gets in.
+    start_session(&a, &b);
     // One that is gone already.
     a.input().windows.close(WindowId(4));
     for device in [&a, &b] {
-        device.wait(|s| s.windows.len() == 3);
+        device.wait(|s| s.windows.len() == MAX_WINDOWS - 1);
     }
     show(&a, WindowId(4), &b);
     wait_trouble(&a, WindowTrouble::Closed);
     // The other PC cannot open one.
     b.input().stage.refuse();
-    show(&a, WindowId(5), &b);
+    let last = WindowId(MAX_WINDOWS as u64 + 1);
+    show(&a, last, &b);
     wait_trouble(&a, WindowTrouble::Refused);
-    assert_eq!(a.snap().windows.len(), 3);
+    assert_eq!(a.snap().windows.len(), MAX_WINDOWS - 1);
     a.send(Command::SetSharingPaused(true));
-    show(&a, WindowId(5), &b);
+    show(&a, last, &b);
     wait_trouble(&a, WindowTrouble::Paused);
 }
 

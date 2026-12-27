@@ -22,6 +22,7 @@ use yoink_platform::{
 
 use super::*;
 use crate::input::{WinForegroundState, WinInputInjector};
+use crate::showing::asked::Asked;
 use crate::showing::family::all_windows;
 use crate::showing::unseen::is_unseen;
 use crate::showing::veil::give_back_when_alone;
@@ -496,13 +497,15 @@ fn the_expand_icon_brings_it_back() {
     };
     let on_icon = POINT {
         x: at.right - 17,
-        y: at.top + 17,
+        y: at.top + 52,
     };
     click(widget, middle, middle);
     // Taken at the icon and dragged away.
     click(button, on_icon, middle);
     std::thread::sleep(Duration::from_millis(100));
     assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
+    // That only puts it somewhere else.
+    assert!(matches!(events.try_recv(), Ok(AwayEvent::Placed(_))));
     assert!(events.try_recv().is_err());
     let moved = area_of(widget);
     let on_icon = POINT {
@@ -757,4 +760,39 @@ fn only_yoinks_own_windows_are_yoink() {
     };
     soon("its picture", || seen.stage.under(middle).is_some());
     assert!(!foreground.yoink_has_mouse(middle));
+}
+
+/// Without Windows' own capture a window has to be asked how it looks. One that is out of
+/// sight and in which nothing happens is asked less and less often; as soon as something
+/// does, or somebody uses it, as often as any.
+#[test]
+#[ignore = "opens windows"]
+fn a_resting_window_costs_little() {
+    let window = window();
+    window.show(50);
+    let mut away = new();
+    away.leave(id(&window), "DELTAX");
+    wait_arrived(1);
+    let (mut asked, mut picture) = (Asked::new(window.hwnd()).unwrap(), blank());
+    let mut times = |ms: u64| {
+        let (start, before) = (Instant::now(), asked.times);
+        while start.elapsed() < Duration::from_millis(ms) {
+            asked.next(&mut picture).unwrap();
+        }
+        asked.times - before
+    };
+    let first = times(1_000);
+    times(5_000);
+    let later = times(1_000);
+    println!("{first} times in the first second, {later} in the seventh");
+    assert!(first > 12 && later <= 5);
+    window.show(120);
+    times(400);
+    let busy = times(1_000);
+    assert!(busy > 2 * later, "{busy}");
+    times(5_000);
+    away.set_used(id(&window), Used::All);
+    let used = times(1_000);
+    println!("{busy} after a change, {used} in use");
+    assert!(used > 2 * later, "{used}");
 }

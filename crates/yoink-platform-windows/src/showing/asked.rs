@@ -20,10 +20,15 @@ use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 use super::card::Card;
 use super::family::Source;
 use super::film::Films;
-use super::{frame, is_minimized, is_open, title};
+use super::{frame, is_minimized, is_open, title, unseen};
 
 /// The least time between two pictures.
 const PAUSE: Duration = Duration::from_millis(33);
+/// One that is out of sight and that nobody uses is asked less often the longer nothing has
+/// happened in it: after this part of that time, but never later than this. Each picture
+/// takes Windows' own time, and with a dozen of them all else would have to wait for it.
+const PART: u32 = 20;
+const LONGEST: Duration = Duration::from_secs(1);
 /// Asks for what is on the screen, not only for what old programs paint. It
 /// has no name in the Windows headers.
 const PW_RENDERFULLCONTENT: PRINT_WINDOW_FLAGS = PRINT_WINDOW_FLAGS(2);
@@ -139,6 +144,10 @@ pub struct Asked {
     filmed: Option<Picture>,
     films: Films,
     asked: Option<Instant>,
+    /// When it looked different the last time.
+    changed: Instant,
+    #[cfg(test)]
+    pub times: usize,
 }
 
 impl Asked {
@@ -154,6 +163,9 @@ impl Asked {
             filmed: None,
             films: Films::default(),
             asked: None,
+            changed: Instant::now(),
+            #[cfg(test)]
+            times: 0,
         })
     }
 
@@ -228,20 +240,38 @@ fn own_size(hwnd: HWND) -> Option<(u32, u32)> {
 }
 
 impl Asked {
+    /// How long after the last time it is asked again.
+    fn pause(&self) -> Duration {
+        if !unseen::rests(HWND(self.hwnd as _)) {
+            return PAUSE;
+        }
+        (self.changed.elapsed() / PART).clamp(PAUSE, LONGEST)
+    }
+
     /// Asks until it looks different from the last time, as a picture or for a
     /// film: those do not count for each other.
     fn wait(&mut self, film: bool, patience: Duration) -> Result<Look, WindowGone> {
-        let start = Instant::now();
+        let (start, hwnd) = (Instant::now(), HWND(self.hwnd as _));
         while start.elapsed() < patience {
-            let rest = self.asked.and_then(|at| PAUSE.checked_sub(at.elapsed()));
-            std::thread::sleep(rest.unwrap_or_default());
-            self.asked = Some(Instant::now());
-            let hwnd = HWND(self.hwnd as _);
+            let since = self.asked.map(|at| at.elapsed());
+            let rest = since.and_then(|since| self.pause().checked_sub(since));
+            if let Some(rest) = rest {
+                // Somebody may begin to use it meanwhile.
+                std::thread::sleep(rest.min(PAUSE));
+            }
             if !is_open(hwnd) {
                 return Err(WindowGone::Closed);
             }
+            if rest.is_some_and(|rest| rest > PAUSE) {
+                continue;
+            }
+            self.asked = Some(Instant::now());
             if is_minimized(hwnd) {
                 continue;
+            }
+            #[cfg(test)]
+            {
+                self.times += 1;
             }
             let now = self.ask();
             let last = if film {
@@ -251,6 +281,7 @@ impl Asked {
             };
             if now.is_some() && now != *last {
                 *last = now;
+                self.changed = Instant::now();
                 return Ok(Look::New);
             }
         }

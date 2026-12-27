@@ -2,8 +2,9 @@
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_END_ELLIPSIS,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, EndPaint, HDC, PAINTSTRUCT,
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, EndPaint, GdiFlush, HDC, PAINTSTRUCT,
     SRCCOPY, SelectObject, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON};
@@ -18,6 +19,10 @@ const WARM: u32 = 0x252935;
 const TEXT: u32 = 0xFFFFFF;
 const QUIET: u32 = 0x9AA2B4;
 const ACCENT: u32 = 0x8AB4FF;
+/// How much of the colour of its program a row has, and how much lighter it is with the
+/// mouse on it.
+const TINT: f32 = 0.45;
+const WARMER: f32 = 0.08;
 
 /// At 96 dpi, on a widget: the icon of its program and how far that is from the side, the
 /// room between things in the row, and its text.
@@ -50,19 +55,21 @@ pub enum Tone {
 }
 
 impl Tone {
-    fn color(self) -> u32 {
+    /// On this ground, which may have any colour.
+    fn color(self, ground: u32) -> u32 {
         match self {
-            Self::Plain => TEXT,
-            Self::Quiet => QUIET,
-            Self::Inviting => ACCENT,
+            Self::Plain | Self::Inviting => TEXT,
+            Self::Quiet => mix(ground, TEXT, 0.72),
         }
     }
 }
 
-/// What is in the row below the picture.
+/// What is in the row above the picture.
 #[derive(Debug)]
 pub struct Row<'a> {
     pub icon: HICON,
+    /// The row has a touch of this colour.
+    pub tint: Option<u32>,
     /// What the window calls itself, or something about it.
     pub text: &'a str,
     pub tone: Tone,
@@ -87,9 +94,85 @@ fn mix(a: u32, b: u32, way: f32) -> u32 {
     part(16) | part(8) | part(0)
 }
 
-/// Paints all of a widget. The `row` at the bottom is `high` pixels high, and as
-/// strong as it is to be seen, both less on the way. It is `warm` when the mouse
-/// is over it.
+/// The colour that stands out in an icon, as strong as in any other. `None` for one that
+/// has only shades of gray.
+pub fn tint_of(icon: HICON) -> Option<u32> {
+    const SIDE: i32 = 24;
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: SIDE,
+            biHeight: -SIDE,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    // SAFETY: a context and a bitmap of our own, freed at the end. Its pixels, which begin
+    // as black, are read before that. The icon is of another window or of Windows.
+    let pixels = unsafe {
+        let dc = CreateCompatibleDC(None);
+        let mut bits = std::ptr::null_mut();
+        let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+        let pixels = bitmap.ok().map(|bitmap| {
+            let old = SelectObject(dc, bitmap.into());
+            let _ = DrawIconEx(dc, 0, 0, icon, SIDE, SIDE, 0, None, DI_NORMAL);
+            let _ = GdiFlush();
+            let count = (SIDE * SIDE) as usize;
+            let pixels = std::slice::from_raw_parts(bits.cast::<u32>(), count).to_vec();
+            SelectObject(dc, old);
+            let _ = DeleteObject(bitmap.into());
+            pixels
+        });
+        let _ = DeleteDC(dc);
+        pixels?
+    };
+    strongest(&pixels)
+}
+
+/// Of all hues the one that has the most of it, made as bright as any. The more a colour is
+/// away from gray, the more it counts.
+fn strongest(pixels: &[u32]) -> Option<u32> {
+    /// Less than this in all of an icon is a trace of colour, and does not count.
+    const TRACE: f32 = 0.03;
+    const BRIGHT: f32 = 215.0;
+    const HUES: usize = 12;
+    // Of each hue the sum of its colours, and how much there is of it.
+    let mut hues = [([0.0f32; 3], 0.0f32); HUES];
+    for pixel in pixels {
+        let rgb = [16, 8, 0].map(|shift| (pixel >> shift & 0xFF) as f32);
+        let [r, g, b] = rgb;
+        let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+        let far = most - least;
+        if far <= 0.0 {
+            continue;
+        }
+        let around = match most {
+            _ if most == r => ((g - b) / far).rem_euclid(6.0),
+            _ if most == g => (b - r) / far + 2.0,
+            _ => (r - g) / far + 4.0,
+        };
+        let hue = (around * HUES as f32 / 6.0).round() as usize % HUES;
+        let weight = far / 255.0;
+        let (sum, all) = &mut hues[hue];
+        *all += weight;
+        for (sum, part) in sum.iter_mut().zip(rgb) {
+            *sum += part * weight;
+        }
+    }
+    let (sum, weight) = hues.into_iter().max_by(|a, b| a.1.total_cmp(&b.1))?;
+    let most = sum.iter().fold(0.0f32, |a, b| b.max(a));
+    if weight < TRACE * pixels.len() as f32 || most <= 0.0 {
+        return None;
+    }
+    let part = |n: usize| (sum[n] / most * BRIGHT).round() as u32;
+    Some(part(0) << 16 | part(1) << 8 | part(2))
+}
+
+/// Paints all of a widget. The `row` on top is `high` pixels high, and as strong as it is
+/// to be seen, both less on the way. It is `warm` when the mouse is over it.
 pub fn paint(
     hwnd: HWND,
     inside: &RECT,
@@ -99,16 +182,22 @@ pub fn paint(
     dpi: u32,
 ) {
     let back = mix(BACK, WARM, warm);
-    let above = RECT {
-        bottom: inside.bottom - high,
+    let below = RECT {
+        top: inside.top + high,
         ..*inside
     };
+    // An icon at the edge stands for all of them, so it has the colour of none.
+    let tint = TINT * (1.0 - row.folded);
+    let label = row
+        .tint
+        .map_or(mix(BACK, WARM, 1.0), |rgb| mix(BACK, rgb, tint));
+    let label = mix(mix(label, back, row.folded), TEXT, WARMER * warm);
     let mut about = PAINTSTRUCT::default();
     // SAFETY: a context and a bitmap of our own, which are freed at the end. The
     // row is painted there first so that nothing flickers.
     unsafe {
         let to = BeginPaint(hwnd, &mut about);
-        fill(to, &above, back);
+        fill(to, &below, back);
         if high > 0 {
             let dc = CreateCompatibleDC(Some(to));
             let bitmap = CreateCompatibleBitmap(to, width(inside).max(1), high);
@@ -120,19 +209,9 @@ pub fn paint(
                 right: width(inside),
                 bottom: high,
             };
-            fill(dc, &room, back);
-            draw_row(dc, &room, back, strong, row, dpi);
-            let _ = BitBlt(
-                to,
-                0,
-                above.bottom,
-                width(inside),
-                high,
-                Some(dc),
-                0,
-                0,
-                SRCCOPY,
-            );
+            fill(dc, &room, label);
+            draw_row(dc, &room, label, strong, row, dpi);
+            let _ = BitBlt(to, 0, 0, width(inside), high, Some(dc), 0, 0, SRCCOPY);
             SelectObject(dc, old);
             let _ = DeleteObject(bitmap.into());
             let _ = DeleteDC(dc);
@@ -180,12 +259,12 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
         let sides = (room.left + s(ICON_AWAY + ICON + ROOM), end - behind);
         let whole = |sides| line(sides, 0, height(&room));
         with_font(dc, s(TEXT_PX), true, || {
-            let color = mix(back, row.tone.color(), strong);
+            let color = mix(back, row.tone.color(back), strong);
             write(dc, row.text, whole(sides), color, how);
         });
         if let Some(more) = more {
             with_font(dc, s(TEXT_PX), true, || {
-                let color = mix(back, ACCENT, strong);
+                let color = mix(back, TEXT, strong);
                 write(dc, &more, whole((end - behind, end)), color, how | DT_RIGHT);
             });
         }
@@ -213,7 +292,7 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
     let strong = strong * ((sides.1 - sides.0) as f32 / s(120) as f32).min(1.0);
     let half = s(18);
     with_font(dc, s(TITLE_PX), true, || {
-        let color = mix(back, row.tone.color(), strong);
+        let color = mix(back, row.tone.color(back), strong);
         write(dc, row.text, line(sides, middle - half, half), color, how);
     });
     with_font(dc, s(LINE_PX), false, || {
@@ -298,6 +377,8 @@ pub fn is_on(area: &RECT, at: POINT) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     /// At this scaling a button has 34 pixels, as many as the places below count.
@@ -319,6 +400,33 @@ mod tests {
         assert!((0xD0..0xFF).contains(&(canvas.at(17, 4) >> 24)));
         let large = button(Button::Back, 144, (true, false));
         assert_eq!(large.size(), (36, 36));
+    }
+
+    /// A yellow folder is yellow though most of its icon is white, and a gray one has no
+    /// colour, nor one with a single red dot.
+    #[test]
+    fn a_row_has_the_colour_of_the_icon() {
+        let white = 0xFF_FFFF;
+        let folder = [[white; 70].as_slice(), &[0xFF_C83D; 30]].concat();
+        let rgb = strongest(&folder).unwrap();
+        let [r, g, b] = [16, 8, 0].map(|shift| rgb >> shift & 0xFF);
+        assert_eq!(r, 215);
+        assert!((150..190).contains(&g) && b < 70, "{rgb:06X}");
+        // Of several the one with the most of it, and no mixture of them.
+        let many = [
+            [0xE0_3020; 40].as_slice(),
+            &[0x20_A040; 30],
+            &[0xF0_C000; 30],
+        ]
+        .concat();
+        let rgb = strongest(&many).unwrap();
+        assert!(rgb >> 16 == 215 && rgb >> 8 & 0xFF < 60, "{rgb:06X}");
+        // A dark one is as bright.
+        assert_eq!(strongest(&[0x00_2050; 100]).unwrap() & 0xFF, 215);
+        let dot = [[0x80_8080; 99].as_slice(), &[0xFF_0000; 1]].concat();
+        for gray in [&[0x80_8080; 100][..], &[0; 100], &[white; 100], &dot] {
+            assert_eq!(strongest(gray), None);
+        }
     }
 
     #[test]

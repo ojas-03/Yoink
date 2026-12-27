@@ -31,8 +31,9 @@ use crate::control::{ControlPhase, button_code};
 use crate::layout_wire::proto_device;
 use crate::windows::{Camera, ChannelEnd, Line, News, show, take_in, turn_down};
 
-/// As many windows go out at a time, and as many come in.
-const MAX_WINDOWS: usize = 4;
+/// As many windows go out at a time, and as many come in. One in which nothing happens
+/// costs next to nothing.
+pub(super) const MAX_WINDOWS: usize = 12;
 /// How long a window waits for a PC that is out of reach: as long as copies do.
 const RESUME_MS: u64 = 30_000;
 /// The PC that shows it waits longer, because the two may notice the loss at
