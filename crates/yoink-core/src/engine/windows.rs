@@ -452,7 +452,8 @@ impl Engine {
             target, session, ..
         } = self.control_phase()
         else {
-            return self.send_window_in_front(None);
+            self.send_window_in_front(None);
+            return self.hands_over();
         };
         let knows = |caps: Capabilities| caps.contains(Capabilities::WINDOWS);
         if self

@@ -527,6 +527,12 @@ impl Engine {
         self.let_go(false);
     }
 
+    /// This PC's own user has sent a window away. He goes on over there, and the
+    /// keys he pressed for that were no typing.
+    pub(super) fn hands_over(&mut self) {
+        self.hands.own_until_ms = self.clock.now_ms() + MOUSE_IDLE_MS;
+    }
+
     /// Looks at it all again after `pause`.
     fn wake(&mut self, pause: Duration) {
         if self.hands.using.is_none() || std::mem::replace(&mut self.hands.waking, true) {
