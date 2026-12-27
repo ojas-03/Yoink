@@ -15,12 +15,13 @@ use yoink_layout::crossing::Crossing;
 use yoink_layout::{Monitor, PxPoint, PxVector};
 use yoink_net::endpoint::PeerConnection;
 use yoink_platform::{
-    CaptureConfig, CaptureEvent, CaptureMode, HeldState, InputDevices, InputError, InputEvent,
-    RoomMap, SessionEvent,
+    CaptureConfig, CaptureEvent, CaptureMode, CursorLoad, HeldKey, HeldState, InputDevices,
+    InputError, InputEvent, RoomMap, SessionEvent,
 };
 use yoink_proto::{Capabilities, DeviceId, InputMessage, MotionDatagram};
 
 use super::Engine;
+use super::hands::{ALT, CHANGERS};
 use super::net;
 use crate::contract::Notice;
 use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase, ProbeSummary};
@@ -34,6 +35,10 @@ use crate::persistence::{DevicePermissions, PersistedSettings};
 /// `Leave`). Past this they drop — an `Enter` lost means the attempt's
 /// deadline cleans up anyway.
 const INPUT_PENDING_MAX: usize = 8;
+
+/// The two Windows keys, and Tab.
+const WIN: [u16; 2] = [0x5B, 0x5C];
+const TAB: u16 = 0x09;
 
 /// The owned halves of [`ControlInputs`] — `online` and `names` live
 /// inside the room machine and `per_device` is stored hex-keyed, so a
@@ -683,6 +688,9 @@ impl Engine {
                 }
                 ControlAction::SendMotion(at) => self.send_motion(at),
                 ControlAction::Inject(event) => {
+                    if self.is_for_yoink(&event) {
+                        continue;
+                    }
                     self.visitor_comes_first();
                     let Some(event) = self.visitor_event(event) else {
                         continue;
@@ -763,6 +771,51 @@ impl Engine {
         if !quiet || self.control_view() != (self.view.control, self.view.floor) {
             self.dirty = true;
         }
+    }
+
+    /// Nobody but this PC's own user can use Yoink itself here. Whether a visitor is
+    /// about to: then that is not done, and a word beside his cursor says why. What he
+    /// has pressed somewhere else he can let go of anywhere.
+    fn is_for_yoink(&mut self, event: &InputEvent) -> bool {
+        let Some(input) = &self.input else {
+            return false;
+        };
+        let (yoink, held) = (&input.foreground, input.injector.held());
+        let holds = |keys: &[u16]| held.keys.iter().any(|key| keys.contains(&key.vk));
+        let control = self.control.as_ref();
+        let visitor = control.and_then(|control| control.floor_holder());
+        let refused = match *event {
+            InputEvent::MouseButton {
+                down: true, x, y, ..
+            } => yoink.yoink_has_mouse(PxPoint { x, y }),
+            InputEvent::Wheel { .. } => {
+                let at = visitor.and_then(|peer| control?.in_leg_pos(peer));
+                return at.is_some_and(|at| yoink.yoink_has_mouse(at));
+            }
+            // Those that Windows itself listens to are not for Yoink.
+            InputEvent::Key { down: true, vk, .. } => {
+                let for_windows = holds(&WIN) || holds(&ALT) && vk == TAB;
+                !(CHANGERS.contains(&vk) || for_windows) && yoink.yoink_has_keys()
+            }
+            InputEvent::Key {
+                scan_code,
+                vk,
+                extended,
+                ..
+            } => {
+                let key = HeldKey {
+                    scan_code,
+                    vk,
+                    extended,
+                };
+                return !held.keys.contains(&key);
+            }
+            _ => false,
+        };
+        if refused {
+            self.hint(visitor, CursorLoad::NotYours);
+        }
+        refused
     }
 
     /// Shows the room map this moment calls for (see

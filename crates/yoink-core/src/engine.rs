@@ -1092,6 +1092,9 @@ impl Engine {
         };
         // Phase-3 §1.14: capture and injection are unavailable in a
         // remote session, so the flag mirrors the platform probe.
+        let control = self.control.as_ref();
+        self.view.visitor_has_mouse =
+            control.is_some_and(|control| control.floor_holder().is_some());
         self.view.remote_session = self
             .input
             .as_ref()
@@ -4723,6 +4726,7 @@ mod tests {
     mod pull;
     mod two_hands;
     mod windows;
+    mod yoink_itself;
 
     /// How many shares went `direction` on `device`.
     fn shares(device: &Device, direction: crate::contract::ShareDirection) -> usize {

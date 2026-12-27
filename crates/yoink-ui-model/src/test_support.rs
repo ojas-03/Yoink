@@ -44,6 +44,7 @@ pub(crate) fn snapshot() -> Snapshot {
         control: ControlState::Local,
         floor: yoink_core::FloorState::Holder,
         cursor_locked: false,
+        visitor_has_mouse: false,
         remote_session: false,
         activity: Vec::new(),
         transfers: Vec::new(),

@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use yoink_layout::PxPoint;
+use yoink_layout::{PxPoint, PxRect};
 use yoink_platform::{
     CaptureConfig, CaptureEvent, CaptureMode, CaptureSink, CursorPresenter, ForegroundState,
     GuestSprite, HeldKey, HeldState, InputCapture, InputDevices, InputError, InputEvent,
@@ -696,6 +696,8 @@ impl SessionEvents for FakeSessionEvents {
 pub struct FakeForegroundState {
     /// What `exclusive_fullscreen()` reports.
     exclusive: Arc<AtomicBool>,
+    /// Where Yoink's own window is, and whether it is in front.
+    yoink: Arc<Mutex<(Option<PxRect>, bool)>>,
 }
 
 impl FakeForegroundState {
@@ -703,7 +705,13 @@ impl FakeForegroundState {
     pub fn new(exclusive: bool) -> Self {
         Self {
             exclusive: Arc::new(AtomicBool::new(exclusive)),
+            yoink: Arc::default(),
         }
+    }
+
+    /// Yoink's own window lies there now, and is in front or not.
+    pub fn set_yoink(&self, at: Option<PxRect>, in_front: bool) {
+        *lock(&self.yoink) = (at, in_front);
     }
 
     /// Changes what `exclusive_fullscreen()` reports.
@@ -715,6 +723,15 @@ impl FakeForegroundState {
 impl ForegroundState for FakeForegroundState {
     fn exclusive_fullscreen(&self) -> bool {
         self.exclusive.load(Ordering::SeqCst)
+    }
+
+    fn yoink_has_mouse(&self, PxPoint { x, y }: PxPoint) -> bool {
+        let at = lock(&self.yoink).0;
+        at.is_some_and(|at| (at.left..at.right).contains(&x) && (at.top..at.bottom).contains(&y))
+    }
+
+    fn yoink_has_keys(&self) -> bool {
+        lock(&self.yoink).1
     }
 }
 

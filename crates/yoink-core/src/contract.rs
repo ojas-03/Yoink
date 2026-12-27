@@ -923,6 +923,9 @@ pub struct Snapshot {
     /// suppressed until the lock-cursor hotkey or
     /// [`Command::SetCursorLocked`] releases it. A runtime toggle.
     pub cursor_locked: bool,
+    /// Somebody from another PC has the mouse and the keyboard of this one right now.
+    /// Yoink itself is not for them, so nothing that comes meanwhile is his doing.
+    pub visitor_has_mouse: bool,
     /// This session is remote (RDP): input capture and injection are
     /// unavailable (phase-3 §1.14).
     pub remote_session: bool,
@@ -970,6 +973,7 @@ impl fmt::Debug for Snapshot {
             .field("broken_links", &self.broken_links)
             .field("control", &self.control)
             .field("cursor_locked", &self.cursor_locked)
+            .field("visitor_has_mouse", &self.visitor_has_mouse)
             .field("remote_session", &self.remote_session)
             .field("activity", &self.activity)
             .field("transfers", &self.transfers)
@@ -1166,6 +1170,7 @@ impl Snapshot {
             control: ControlState::Local,
             floor: FloorState::Holder,
             cursor_locked: false,
+            visitor_has_mouse: false,
             remote_session: false,
             activity: Vec::new(),
             transfers: Vec::new(),
