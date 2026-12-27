@@ -806,6 +806,20 @@ fn the_wheel_needs_no_focus() {
     wait_for(|| (a.input().cursor.calls().last() == Some(&back)).then_some(()));
 }
 
+/// The wheel gets there a moment later than the mouse. It waits for that, and what comes
+/// after it as well.
+#[test]
+fn the_wheel_waits_until_it_gets_there() {
+    let (a, b, _, id) = in_use(false);
+    a.input().windows.set_wheel_late(4);
+    let wheel = InputEvent::Wheel { dx: 0, dy: 120 };
+    act(&b, id, [at(40, 50), wheel]);
+    act(&b, id, click(40, 50));
+    let [down, up] = click(40, 50);
+    wait_done(&a, &[wheel, down, up]);
+    assert_eq!(a.input().windows.wheel_late(), 0);
+}
+
 /// With three PCs: a visitor who uses a window of a third PC has no part in the
 /// clipboards of the other two.
 #[test]

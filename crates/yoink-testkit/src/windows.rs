@@ -46,6 +46,8 @@ struct Desk {
     moved: Option<InHand<WindowId>>,
     /// How often that was ended.
     stopped: u32,
+    /// How often the wheel will not get there yet.
+    wheel_late: u32,
 }
 
 /// The windows of a made-up PC. `Arc`-shared, so a clone kept by the test
@@ -90,6 +92,16 @@ impl FakeWindows {
                 title.clone_into(&mut window.title);
             }
         });
+    }
+
+    /// The next `times` that it is asked for, the wheel does not get to a window yet.
+    pub fn set_wheel_late(&self, times: u32) {
+        self.change(|desk| desk.wheel_late = times);
+    }
+
+    /// How often that will still be so.
+    pub fn wheel_late(&self) -> u32 {
+        lock(&self.0.0).wheel_late
     }
 
     /// The user minimises it, or brings it back.
@@ -205,6 +217,15 @@ impl WindowCatalog for FakeWindows {
     fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool {
         let PxPoint { x, y } = Self::SCREEN;
         (0..x).contains(&at.x) && (0..y).contains(&at.y) && self.keys_reach(id)
+    }
+
+    fn wheel_reaches(&self, id: WindowId, at: PxPoint) -> bool {
+        let late = self.change(|desk| {
+            let late = desk.wheel_late;
+            desk.wheel_late = late.saturating_sub(1);
+            late > 0
+        });
+        !late && self.mouse_reaches(id, at)
     }
 
     fn keys_reach(&self, id: WindowId) -> bool {

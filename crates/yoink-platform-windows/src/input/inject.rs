@@ -27,6 +27,7 @@ use std::collections::BTreeSet;
 use std::mem::size_of;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Foundation::{GetLastError, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Gdi::{
@@ -301,6 +302,19 @@ fn on_the_mouse(button: MouseButton, swapped: bool) -> MouseButton {
 fn buttons_are_swapped() -> bool {
     // SAFETY: a plain getter.
     unsafe { GetSystemMetrics(SM_SWAPBUTTON) != 0 }
+}
+
+/// When a button was released last, in [`state::now_ms`].
+static RELEASED: AtomicU64 = AtomicU64::new(0);
+
+fn note_release() {
+    RELEASED.store(state::now_ms().max(1), Ordering::SeqCst);
+}
+
+/// Whether Yoink has released a button within the last `ms`.
+pub(crate) fn has_released(ms: u64) -> bool {
+    let last = RELEASED.load(Ordering::SeqCst);
+    last != 0 && state::now_ms().saturating_sub(last) <= ms
 }
 
 /// Whether Windows says that this button is down.
@@ -776,6 +790,7 @@ impl WinInputInjector {
             }
         }
         for button in std::mem::take(&mut self.held_buttons) {
+            note_release();
             let _ = send(&[button_out(button, false)]);
         }
         self.journal.sync(&self.held());
@@ -812,6 +827,7 @@ impl WinInputInjector {
                 let changed = if down {
                     self.held_buttons.insert(button)
                 } else {
+                    note_release();
                     self.held_buttons.remove(&button)
                 };
                 if changed {

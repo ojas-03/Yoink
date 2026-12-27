@@ -23,9 +23,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_MOVESIZESTART, GA_PARENT, GetAncestor, GetDesktopWindow, GetForegroundWindow,
     GetShellWindow, GetWindowPlacement, GetWindowRect, GetWindowThreadProcessId, HWND_TOP,
     IsWindowVisible, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, OBJID_WINDOW,
-    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SW_SHOWMAXIMIZED, SW_SHOWMINNOACTIVE,
-    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
-    ShowWindowAsync, WINDOWPLACEMENT, WINEVENT_OUTOFCONTEXT, WM_NULL, WPF_RESTORETOMAXIMIZED,
+    PM_REMOVE, PeekMessageW, PostThreadMessageW, QS_ALLINPUT, SMTO_ABORTIFHUNG, SW_SHOWMAXIMIZED,
+    SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SendMessageTimeoutW, SetWindowPos, ShowWindowAsync, WINDOWPLACEMENT,
+    WINEVENT_OUTOFCONTEXT, WM_NULL, WPF_RESTORETOMAXIMIZED,
 };
 use yoink_platform::{AwayEvent, MouseButton, Return, Used, WindowId};
 
@@ -35,7 +36,7 @@ use super::home::{self, Place};
 use super::stage::lock;
 use super::unseen::{self, GONE, USABLE, give_back, hide};
 use super::{hold, is_minimized, is_open, reach};
-use crate::input::is_down;
+use crate::input::{has_released, is_down};
 
 /// How often it is looked whether all is still out of sight: always, and while
 /// something is open.
@@ -63,6 +64,10 @@ const FOLLOW: Duration = Duration::from_millis(1);
 pub const ARRIVES_WITHIN: Duration = Duration::from_millis(12);
 /// How long Windows may take to give another window the keyboard.
 const SETTLED: Duration = Duration::from_millis(30);
+/// How long a program may take to hear that a button was released, in milliseconds, and
+/// how much later than anything else.
+const TAKEN_WITHIN: u32 = 100;
+const TAKEN_AFTER: Duration = Duration::from_millis(5);
 /// How long the thread may take to begin and to end.
 const THREAD_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -145,9 +150,9 @@ impl Veil {
     pub fn set_used(&self, hwnd: HWND, how: Used) {
         // SAFETY: a plain query.
         let front = unsafe { GetForegroundWindow() };
-        // At once: a click may be on its way.
-        unseen::set_opacity(hwnd, opacity(how));
         if how == Used::All {
+            // At once: a click may be on its way.
+            unseen::set_opacity(hwnd, opacity(how));
             // Widgets are always on top too, and must not catch the mouse there.
             unseen::raise(hwnd);
         }
@@ -252,6 +257,20 @@ struct Away {
     /// Hears what its program opens and whether it is moved, for as long as it is
     /// away.
     _hooks: [Hook; 2],
+}
+
+/// If a button was released just now: waits until the program of the window has taken
+/// that. Windows only decides then where it goes, and it would miss a window that the
+/// mouse does not get to any more. A program that hangs is not waited for.
+fn wait_for_release(hwnd: HWND) {
+    if !has_released(TAKEN_WITHIN.into()) {
+        return;
+    }
+    let (none, how) = ((WPARAM(0), LPARAM(0)), SMTO_ABORTIFHUNG);
+    // SAFETY: a message without a meaning and without pointers.
+    unsafe { SendMessageTimeoutW(hwnd, WM_NULL, none.0, none.1, how, TAKEN_WITHIN, None) };
+    // It has taken that first, and only then looks at the mouse.
+    std::thread::sleep(TAKEN_AFTER);
 }
 
 /// The mouse goes through a window with none at all.
@@ -582,6 +601,11 @@ impl Keeper {
         match order {
             Order::Hide(hwnd, told) => told(self.hide(HWND(hwnd as _))),
             Order::Used(hwnd, how, before) => {
+                if how != Used::All {
+                    let hwnd = HWND(hwnd as _);
+                    wait_for_release(hwnd);
+                    unseen::set_opacity(hwnd, opacity(how));
+                }
                 self.early = (how != Used::No).then_some((hwnd, how));
                 if let Some(away) = self.find(hwnd) {
                     let is_new = std::mem::replace(&mut away.used, how) == Used::No;

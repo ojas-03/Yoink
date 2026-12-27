@@ -47,6 +47,10 @@ pub trait WindowCatalog: Send + Sync {
     /// Whether the mouse reaches this window at a place on the screen.
     fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool;
 
+    /// The same for the wheel. For that it matters what the screen shows: a window that
+    /// the mouse has only just come to is not there yet.
+    fn wheel_reaches(&self, id: WindowId, at: PxPoint) -> bool;
+
     /// Whether keys go to this window.
     fn keys_reach(&self, id: WindowId) -> bool;
 

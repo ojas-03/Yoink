@@ -16,7 +16,7 @@ use yoink_platform::{
 };
 
 use super::family::all_windows;
-use super::unseen::is_unseen;
+use super::unseen::{self, is_unseen};
 use super::{hold, is_minimized, reach, sight, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
@@ -59,6 +59,10 @@ impl WindowCatalog for WinWindowCatalog {
 
     fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool {
         reach::mouse_reaches(HWND(id.0 as _), at)
+    }
+
+    fn wheel_reaches(&self, id: WindowId, at: PxPoint) -> bool {
+        self.mouse_reaches(id, at) && unseen::wheel_gets_there(HWND(id.0 as _))
     }
 
     fn keys_reach(&self, id: WindowId) -> bool {

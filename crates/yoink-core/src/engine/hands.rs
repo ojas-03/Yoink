@@ -257,10 +257,11 @@ impl Using {
                 };
                 Next::Do(vec![InputEvent::MouseButton { button, down, x, y }])
             }
-            InputEvent::Wheel { .. } => self.place(windows).map_or(Next::Wait, |at| {
-                let PxPoint { x, y } = at;
-                Next::Do(vec![InputEvent::MouseMove { x, y }, event])
-            }),
+            InputEvent::Wheel { .. } => match self.place(windows) {
+                None => Next::Wait,
+                Some(at) if !windows.wheel_reaches(self.window, at) => Next::Soon,
+                Some(PxPoint { x, y }) => Next::Do(vec![InputEvent::MouseMove { x, y }, event]),
+            },
             InputEvent::Key {
                 scan_code,
                 vk,

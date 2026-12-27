@@ -60,6 +60,12 @@ const OPEN_MENU: u32 = WM_APP + 1;
 const OPEN_DIALOG: u32 = WM_APP + 2;
 
 /// A window of one colour, on a thread of its own. It never takes the focus.
+/// How often the wheel was turned over one of them, and the left button released.
+static WHEELS: AtomicU32 = AtomicU32::new(0);
+static RELEASES: AtomicU32 = AtomicU32::new(0);
+/// The program does nothing else for so many milliseconds.
+const BUSY: u32 = WM_APP + 9;
+
 struct Painted {
     hwnd: isize,
     color: Arc<AtomicU32>,
@@ -79,6 +85,18 @@ unsafe extern "system" fn paint(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> L
                 FillRect(dc, &all, brush);
                 let _ = DeleteObject(brush.into());
                 let _ = EndPaint(hwnd, &ps);
+                LRESULT(0)
+            }
+            WM_MOUSEWHEEL => {
+                WHEELS.fetch_add(1, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                RELEASES.fetch_add(1, Ordering::SeqCst);
+                LRESULT(0)
+            }
+            BUSY => {
+                std::thread::sleep(Duration::from_millis(w.0 as u64));
                 LRESULT(0)
             }
             WM_APP => {
