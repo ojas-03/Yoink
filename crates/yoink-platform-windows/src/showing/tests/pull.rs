@@ -247,6 +247,29 @@ fn a_lost_press_does_no_harm() {
     assert_eq!(area_of(hwnd), lies);
 }
 
+/// Thrown: the button is up again as soon as it was pressed. All of it still comes
+/// onto the screen.
+#[test]
+#[ignore = "opens windows"]
+fn a_thrown_picture_lies_on_the_screen() {
+    let _hand = Hand;
+    let seen = Seen::new("Thrown");
+    let events = seen.stage.events();
+    let screen = work_area();
+    let (x, y) = (screen.right - 60, screen.bottom - 200);
+    point(x, y);
+    seen.shown.take_in_hand((800, 500), 250);
+    soon("comes", || {
+        events.try_recv() == Ok(ShownEvent::InHand(ShownId(7)))
+    });
+    let hwnd = seen.wait();
+    soon("at hand", || seen.stage.is_at_hand(ShownId(7)));
+    left_button(true).unwrap();
+    left_button(false).unwrap();
+    wait_inside(hwnd);
+    assert_eq!(seen.stage.moved(), None);
+}
+
 /// Let go of before it is there, it lies where that was.
 #[test]
 #[ignore = "opens windows"]

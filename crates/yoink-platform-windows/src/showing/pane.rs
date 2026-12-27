@@ -30,11 +30,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RegisterClassW, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_MINIMIZE, SW_SHOWNA,
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
-    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCACTIVATE,
-    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
-    WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
-    WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE,
+    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFOCUS, WM_SIZE,
+    WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 use yoink_platform::{ShownAccess, ShownEvent, ShownInput, ShownState};
@@ -715,11 +715,11 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             WM_NCHITTEST => part_at(hwnd, l),
             WM_NCLBUTTONDOWN if w.0 == HTCAPTION as usize => {
                 inhand::pressed(hwnd);
-                None
-            }
-            WM_EXITSIZEMOVE => {
+                // Moves it until the button is released. If that is at once, nothing
+                // else tells that it is over.
+                let out = DefWindowProcW(hwnd, msg, w, l);
                 inhand::let_go(hwnd);
-                None
+                Some(out)
             }
             WM_HOLD => {
                 inhand::on_holds(hwnd);
