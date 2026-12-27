@@ -125,11 +125,15 @@ impl Engine {
             return;
         }
         let (window, done, keeps) = (loan.window, loan.done, loan.keeps);
-        if keeps && self.is_own_hand_here() && self.types_into(window) {
-            if !self.hands.acts_in(window) {
-                self.wake(SOON);
+        if keeps && self.is_own_hand_here() {
+            // The mouse gets there for a moment longer.
+            let clicks = self.clicks_into(window, self.cursor_pos);
+            if clicks || self.types_into(window) {
+                if clicks || !self.hands.acts_in(window) {
+                    self.wake(SOON);
+                }
+                return;
             }
-            return;
         }
         let input = self.input.as_ref().filter(|_| keeps);
         // Otherwise something more is on its way, and it ends after that.

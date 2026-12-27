@@ -13,6 +13,9 @@
 //! mark can give it back: this process, the guard that outlives it, or the next
 //! Yoink (I10).
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
@@ -28,6 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, Result, w};
 
 use super::family::all_windows;
+use super::stage::lock;
 use crate::drag::is_drag_window;
 
 const MARK: PCWSTR = w!("Yoink.Unseen");
@@ -168,6 +172,9 @@ fn hide_from(hwnd: HWND, before: Before, new: bool, opacity: u8, top: bool) -> R
         let wanted = wanted(style, before, opacity);
         if style != wanted {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, wanted.0 as isize);
+            if style.contains(WS_EX_TRANSPARENT) && !wanted.contains(WS_EX_TRANSPARENT) {
+                let_in(hwnd);
+            }
         }
         SetLayeredWindowAttributes(hwnd, before.key, opacity, before.flags | LWA_ALPHA)?;
         if top && !style.contains(WS_EX_TOPMOST) {
@@ -230,10 +237,30 @@ pub fn raise(hwnd: HWND) {
     }
 }
 
+/// The mouse has got to this window since then. As an integer: `HWND` is not `Send`.
+static LET_IN: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+/// Windows shows every change by then, also on a slow screen.
+const SHOWN_AFTER: Duration = Duration::from_millis(50);
+
+fn let_in(hwnd: HWND) {
+    *lock(&LET_IN) = Some((hwnd.0 as isize, Instant::now()));
+}
+
+/// Whether the mouse has got to this window long enough for the wheel. Where that goes
+/// is decided by what the screen shows, and a window that was let in only just now is
+/// not there yet.
+pub fn wheel_gets_there(hwnd: HWND) -> bool {
+    let last = lock(&LET_IN);
+    last.is_none_or(|(last, at)| last != hwnd.0 as isize || at.elapsed() >= SHOWN_AFTER)
+}
+
 /// Changes only whether the mouse gets there, as far as that depends on the
 /// opacity alone. Never waits for the program.
 pub fn set_opacity(hwnd: HWND, opacity: u8) {
     if let Some(before) = mark(hwnd) {
+        if opacity != GONE && attributes(hwnd).is_none_or(|(_, alpha, _)| alpha == GONE) {
+            let_in(hwnd);
+        }
         let flags = before.flags | LWA_ALPHA;
         // SAFETY: a plain window call.
         let _ = unsafe { SetLayeredWindowAttributes(hwnd, before.key, opacity, flags) };

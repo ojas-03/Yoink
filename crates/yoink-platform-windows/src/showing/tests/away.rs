@@ -16,9 +16,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
 };
 use yoink_layout::Side;
-use yoink_platform::{AwayEvent, AwayWindows as _, Return, Used};
+use yoink_platform::{
+    AwayEvent, AwayWindows as _, InputEvent, InputInjector as _, MouseButton, Return, Used,
+    WindowCatalog as _,
+};
 
 use super::*;
+use crate::input::WinInputInjector;
 use crate::showing::family::all_windows;
 use crate::showing::unseen::is_unseen;
 use crate::showing::veil::give_back_when_alone;
@@ -629,4 +633,79 @@ fn a_killed_yoink_leaves_nothing_unseen() {
         !is_unseen(window.hwnd()) && style(&window) == was
     });
     yoink.wait().unwrap();
+}
+
+/// A mouse as the engine has it.
+fn injector() -> WinInputInjector {
+    let dir = std::env::temp_dir().join(format!("yoink-away-{}", std::process::id()));
+    WinInputInjector::new(dir)
+}
+
+/// The middle of [`window`].
+const MIDDLE: PxPoint = PxPoint {
+    x: AT.left + 200,
+    y: AT.top + 150,
+};
+
+/// Whoever begins to use a window with the wheel has it turned, though Windows sends the
+/// wheel to what the screen shows, and there the window is not to be reached at first.
+#[test]
+#[ignore = "opens windows"]
+fn the_wheel_gets_to_it_from_the_beginning() {
+    let window = window();
+    window.show(50);
+    let mut away = new();
+    away.leave(id(&window), "DELTAX", Side::Right);
+    wait_arrived(1);
+    let (mut mouse, windows) = (injector(), WinWindowCatalog::default());
+    let PxPoint { x, y } = MIDDLE;
+    for round in 0..25 {
+        away.set_used(id(&window), Used::No);
+        mouse.inject(&InputEvent::MouseMove { x: 5, y: 5 }).unwrap();
+        std::thread::sleep(Duration::from_millis(50 + round));
+        let before = WHEELS.load(Ordering::SeqCst);
+        away.set_used(id(&window), Used::All);
+        mouse.inject(&InputEvent::MouseMove { x, y }).unwrap();
+        soon("the wheel gets there", || {
+            windows.wheel_reaches(id(&window), MIDDLE)
+        });
+        let wheel = InputEvent::Wheel { dx: 0, dy: -120 };
+        mouse.inject(&wheel).unwrap();
+        soon("turned", || WHEELS.load(Ordering::SeqCst) == before + 1);
+    }
+}
+
+/// Where a release goes is only decided when the program takes it, and until then the
+/// mouse has to get to its window, though somebody else needs that now.
+#[test]
+#[ignore = "opens windows"]
+fn a_busy_program_hears_of_the_release() {
+    let window = window();
+    window.show(50);
+    let mut away = new();
+    away.leave(id(&window), "DELTAX", Side::Right);
+    wait_arrived(1);
+    let (mut mouse, windows) = (injector(), WinWindowCatalog::default());
+    let (button, PxPoint { x, y }) = (MouseButton::Left, MIDDLE);
+    let press = |down| InputEvent::MouseButton { button, down, x, y };
+    for round in 0..30 {
+        away.set_used(id(&window), Used::All);
+        mouse.inject(&InputEvent::MouseMove { x, y }).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        mouse.inject(&press(true)).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        let before = RELEASES.load(Ordering::SeqCst);
+        // SAFETY: a message of ours without pointers.
+        unsafe { PostMessageW(Some(window.hwnd()), BUSY, WPARAM(round * 2), LPARAM(0)) }.unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        if round % 2 == 0 {
+            mouse.inject(&press(false)).unwrap();
+        } else {
+            mouse.release_all();
+        }
+        let how = [Used::No, Used::Keys][round / 2 % 2];
+        away.set_used(id(&window), how);
+        soon("released", || RELEASES.load(Ordering::SeqCst) == before + 1);
+        soon("closed", || !windows.mouse_reaches(id(&window), MIDDLE));
+    }
 }
