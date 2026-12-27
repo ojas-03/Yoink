@@ -229,8 +229,12 @@ impl Engine {
     }
 
     /// This PC's own user has moved his mouse while it was lent. His cursor goes on from
-    /// where it was; but whoever holds something in the window is not disturbed.
+    /// where it was; but whoever holds something in the window is not disturbed. If his
+    /// cursor is on another PC, the one here has nothing to do with that.
     pub(super) fn own_mouse_moved(&mut self) {
+        if !self.is_own_hand_here() {
+            return;
+        }
         let at = self.cursor_pos;
         let busy = self.hands.holds_button();
         let lent = self.hands.loan.as_ref().map(|loan| loan.at_work);
