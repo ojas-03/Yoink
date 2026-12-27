@@ -50,8 +50,8 @@ pub use user_rights::{OwnRights, UserRights};
 pub use virtual_files::{VirtualFile, VirtualFiles, VirtualRead, VirtualReadError};
 pub use windows::{
     AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, InHand, Look, PATIENCE, Return,
-    ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, Used, WindowCatalog,
-    WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
+    ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, Used, WidgetPlace,
+    WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.

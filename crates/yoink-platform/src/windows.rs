@@ -5,7 +5,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use yoink_layout::{PxPoint, Side};
+use yoink_layout::PxPoint;
 use yoink_media::{FilmPart, Picture, Tile};
 
 use crate::input::InputEvent;
@@ -158,14 +158,33 @@ pub enum AwayEvent {
     InHand(WindowId),
     /// Whoever uses it from afar has begun to move it by its title bar.
     Moved(WindowId),
+    /// The user of this PC has put the widgets there.
+    Placed(WidgetPlace),
+}
+
+/// Where the widgets lie: how far the first one is from the nearer side of its screen
+/// and from its nearer end, in pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WidgetPlace {
+    /// The nearer side is the right one.
+    pub right: bool,
+    /// How far it is from that.
+    pub x: i32,
+    /// The nearer end is the lower one.
+    pub bottom: bool,
+    /// How far it is from that.
+    pub y: i32,
 }
 
 /// Windows of this PC that are on another one. They leave the screen here but go
 /// on drawing, and a small widget with a picture of each stays (phase 7).
 pub trait AwayWindows: Send {
-    /// A window leaves for the PC called `to`, which lies on this `side`. If it
-    /// cannot leave the screen, it stays there as it is.
-    fn leave(&mut self, id: WindowId, to: &str, side: Side);
+    /// A window leaves for the PC called `to`. If it cannot leave the screen, it
+    /// stays there as it is.
+    fn leave(&mut self, id: WindowId, to: &str);
+
+    /// Where the widgets go from now on. Until then that is the lower right corner.
+    fn put_widgets(&mut self, at: WidgetPlace);
 
     /// Whether the PC that it is on can be reached.
     fn set_reachable(&mut self, id: WindowId, reachable: bool);

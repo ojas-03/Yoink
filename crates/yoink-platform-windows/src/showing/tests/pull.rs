@@ -5,7 +5,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_STYLE, HWND_NOTOPMOST, IsZoomed, SW_SHOWMAXIMIZED, SWP_FRAMECHANGED, SetCursorPos,
     ShowWindowAsync, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
-use yoink_layout::Side;
 use yoink_platform::{AwayEvent, AwayWindows as _, Return, Used};
 
 use super::away::{area_of, id, new, wait_arrived, widgets, work_area};
@@ -214,7 +213,7 @@ fn a_lost_press_does_no_harm() {
     let window = framed(300, 200, 600, 400);
     let hwnd = window.hwnd();
     let mut away = new();
-    away.leave(id(&window), "OTHER", Side::Right);
+    away.leave(id(&window), "OTHER");
     wait_arrived(1);
     let seen = Seen::new("Lost");
     let screen = work_area();
@@ -302,7 +301,7 @@ fn a_window_comes_home_in_the_hand() {
     let hwnd = window.hwnd();
     let mut away = new();
     let events = away.events();
-    away.leave(id(&window), "OTHER", Side::Right);
+    away.leave(id(&window), "OTHER");
     heard(&events, AwayEvent::Left(id(&window)));
     wait_arrived(1);
     assert!(is_unseen(hwnd));
@@ -333,7 +332,7 @@ fn a_window_that_was_let_go_of_stays() {
     let hwnd = window.hwnd();
     let mut away = new();
     let events = away.events();
-    away.leave(id(&window), "OTHER", Side::Right);
+    away.leave(id(&window), "OTHER");
     wait_arrived(1);
     point(1_000, 600);
     away.come_back(id(&window), Return::InHand(300));
@@ -360,7 +359,7 @@ fn sent_back_it_is_where_it_was() {
     for (x, y) in [(300, 200), (screen.right - 300, screen.bottom - 150)] {
         let window = framed(x, y, 600, 400);
         let (hwnd, before) = (window.hwnd(), area_of(window.hwnd()));
-        away.leave(id(&window), "OTHER", Side::Right);
+        away.leave(id(&window), "OTHER");
         wait_arrived(1);
         let flags = SWP_NOZORDER | SWP_NOACTIVATE;
         // SAFETY: our own window.
@@ -399,7 +398,7 @@ fn it_fills_the_screen_again() {
     go((x, y), (x + 300, y + 200));
     soon("smaller", || !zoomed());
     let pulled = area_of(hwnd);
-    away.leave(id(&window), "OTHER", Side::Right);
+    away.leave(id(&window), "OTHER");
     heard(&events, AwayEvent::Left(id(&window)));
     assert!(is_unseen(hwnd));
     // Windows may have ended the moving already, as the keyboard has gone on.
@@ -426,7 +425,7 @@ fn its_own_bar_is_told() {
     let (hwnd, before) = (window.hwnd(), area_of(window.hwnd()));
     let mut away = new();
     let events = away.events();
-    away.leave(id(&window), "OTHER", Side::Right);
+    away.leave(id(&window), "OTHER");
     wait_arrived(1);
     away.set_used(id(&window), Used::All);
     reach::raise(hwnd);

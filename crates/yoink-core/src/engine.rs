@@ -51,7 +51,8 @@ use crate::contract::{
 use crate::layout::LayoutMachine;
 use crate::layout_wire::layout_device;
 use crate::persistence::{
-    MAX_PER_DEVICE_ENTRIES, PersistedSettings, load_saved_rooms, load_settings, save_settings,
+    MAX_PER_DEVICE_ENTRIES, PersistedSettings, SavedPlace, load_saved_rooms, load_settings,
+    save_settings,
 };
 use crate::room::RoomMachine;
 
@@ -680,6 +681,11 @@ impl Engine {
                 let (events, net) = (away.events(), engine.net_tx.clone());
                 tokio::spawn(away::forward_away(events, net));
             }
+        }
+        let widgets = engine.settings.widgets;
+        let away = engine.input.as_mut().and_then(|input| input.away.as_mut());
+        if let Some((away, SavedPlace(at))) = away.zip(widgets) {
+            away.put_widgets(at);
         }
         // The clipboard moves onto its own worker thread: no clipboard
         // call ever runs on (and stalls) the engine loop.

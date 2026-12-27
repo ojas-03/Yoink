@@ -71,7 +71,7 @@ fn a_click_opens_it_again() {
     let _hand = Hand;
     let window = window();
     let mut away = new();
-    away.leave(id(&window), "OTHER", Side::Left);
+    away.leave(id(&window), "OTHER");
     let widget = wait_arrived(1);
     let before = folded(widget);
     let at = area_of(widget);
@@ -94,15 +94,14 @@ fn a_click_opens_it_again() {
 }
 
 /// It can be drawn along the left, the upper and the right edge, wherever the mouse goes.
-/// It never leaves them, and never comes to the lower one. The next one goes to the
-/// same place, and not on it.
+/// It never leaves them, and never comes to the lower one.
 #[test]
 #[ignore = "opens windows"]
-fn it_is_remembered_where_it_was() {
+fn it_goes_along_the_edges() {
     let _hand = Hand;
-    let windows = [window(), window()];
+    let window = window();
     let mut away = new();
-    away.leave(id(&windows[0]), "OTHER", Side::Right);
+    away.leave(id(&window), "OTHER");
     let widget = wait_arrived(1);
     folded(widget);
     let (work, high) = (work_area(), area_of(widget).bottom - area_of(widget).top);
@@ -128,16 +127,6 @@ fn it_is_remembered_where_it_was() {
     drop(held);
     point(900, 700);
     assert_eq!(edge_of(still(widget)), (Side::Left, 600 - half));
-
-    away.leave(id(&windows[1]), "OTHER", Side::Right);
-    soon("both", || widgets().len() == 2);
-    let second = widgets().into_iter().find(|w| *w != widget).unwrap();
-    still(second);
-    folded(second);
-    let (side, down) = edge_of(area_of(second));
-    assert_eq!(side, Side::Left);
-    let apart = (down - 600 + half).abs();
-    assert!(apart >= high && apart < 2 * high, "{apart}");
 }
 
 /// The window comes back from there as from a widget.
@@ -150,7 +139,7 @@ fn a_window_comes_home_from_an_icon() {
     let before = area_of(window.hwnd());
     let mut away = new();
     for how in [Return::OnTop, Return::InFront] {
-        away.leave(id(&window), "OTHER", Side::Right);
+        away.leave(id(&window), "OTHER");
         folded(wait_arrived(1));
         away.come_back(id(&window), how);
         soon("home", || !is_unseen(window.hwnd()) && widgets().is_empty());
@@ -170,7 +159,7 @@ fn a_widget_is_not_in_the_way() {
     // SAFETY: our own window.
     unsafe { SetWindowPos(window.hwnd(), None, 0, 0, w, h, flags) }.unwrap();
     let mut away = new();
-    away.leave(id(&window), "OTHER", Side::Right);
+    away.leave(id(&window), "OTHER");
     let widget = wait_arrived(1);
     let (x, y) = middle(area_of(widget));
     let reached = || WinWindowCatalog.mouse_reaches(id(&window), PxPoint { x, y });

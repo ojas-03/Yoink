@@ -2,9 +2,9 @@
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_END_ELLIPSIS, DT_SINGLELINE,
-    DT_VCENTER, DeleteDC, DeleteObject, EndPaint, HDC, PAINTSTRUCT, SRCCOPY, SelectObject,
-    SetBkMode, TRANSPARENT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DT_CENTER, DT_END_ELLIPSIS,
+    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC, DeleteObject, EndPaint, HDC, PAINTSTRUCT,
+    SRCCOPY, SelectObject, SetBkMode, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, DrawIconEx, HICON};
 
@@ -19,28 +19,57 @@ const TEXT: u32 = 0xFFFFFF;
 const QUIET: u32 = 0x9AA2B4;
 const ACCENT: u32 = 0x8AB4FF;
 
-/// At 96 dpi: the icon of the program, the texts, and the icon that brings the
-/// window back with its distance to the corner of the picture.
-const ICON: i32 = 22;
-const ICON_AWAY: i32 = 15;
-/// The icon of the program when there is nothing else.
+/// At 96 dpi, on a widget: the icon of its program and how far that is from the side, the
+/// room between things in the row, and its text.
+const ICON: i32 = 16;
+const ICON_AWAY: i32 = 6;
+const ROOM: i32 = 5;
+const TEXT_PX: i32 = 11;
+/// The same on an icon at the edge, where there is room for two lines beside it.
 const TAB_ICON: i32 = 28;
+const TAB_ICON_AWAY: i32 = 12;
+const TAB_TEXT: i32 = 50;
 const TITLE_PX: i32 = 13;
 const LINE_PX: i32 = 12;
-const BUTTON: i32 = 34;
-const BUTTON_AWAY: i32 = 8;
-const BUTTON_GAP: i32 = 6;
+/// The number of those that lie behind it.
+const MORE: i32 = 18;
+const MORE_PX: i32 = 10;
+/// The buttons on the picture, and how far they are from its corner and from each other.
+const BUTTON: i32 = 24;
+const BUTTON_AWAY: i32 = 5;
+const BUTTON_GAP: i32 = 4;
+
+/// What the text in the row is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tone {
+    Plain,
+    /// Something besides.
+    Quiet,
+    /// What a click does.
+    Inviting,
+}
+
+impl Tone {
+    fn color(self) -> u32 {
+        match self {
+            Self::Plain => TEXT,
+            Self::Quiet => QUIET,
+            Self::Inviting => ACCENT,
+        }
+    }
+}
 
 /// What is in the row below the picture.
 #[derive(Debug)]
 pub struct Row<'a> {
     pub icon: HICON,
-    /// What the window calls itself.
-    pub title: &'a str,
-    /// Where it is, or what a click does.
+    /// What the window calls itself, or something about it.
+    pub text: &'a str,
+    pub tone: Tone,
+    /// Where it is, if there is room for a second line.
     pub line: &'a str,
-    /// The line is about what a click does.
-    pub inviting: bool,
+    /// So many more lie behind it.
+    pub more: usize,
     /// Of 1: 1 when it is all that there is, and only its icon is to be seen until the
     /// mouse is on it.
     pub folded: f32,
@@ -119,10 +148,10 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
         right: room.right - row.margins.1,
         ..*room
     };
-    // In the middle of a tab that is as wide as it is high.
-    let grown = ((TAB_ICON - ICON) as f32 * row.folded).round() as i32;
-    let (size, middle) = (s(ICON + grown), height(&room) / 2);
-    let beside = s(ICON_AWAY) - s(grown) / 2;
+    // From a small one before the name to one in the middle of a square.
+    let part = |a: i32, b: i32| a + ((b - a) as f32 * row.folded).round() as i32;
+    let (size, beside) = (s(part(ICON, TAB_ICON)), s(part(ICON_AWAY, TAB_ICON_AWAY)));
+    let middle = height(&room) / 2;
     let left = if row.icon_right {
         room.right - beside - size
     } else {
@@ -136,7 +165,42 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
             dc, place.0, place.1, row.icon, size, size, 0, None, DI_NORMAL,
         )
     };
-    let (icon, end) = (s(47) + s(grown) / 2, s(12));
+    let is_tab = row.folded > 0.5;
+    let line = |(left, right): (i32, i32), top: i32, high: i32| RECT {
+        left,
+        top,
+        right,
+        bottom: top + high,
+    };
+    let how = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    let more = (row.more > 0).then(|| format!("+{}", row.more));
+    if !is_tab {
+        let behind = if more.is_some() { s(MORE) } else { 0 };
+        let end = room.right - s(ICON_AWAY);
+        let sides = (room.left + s(ICON_AWAY + ICON + ROOM), end - behind);
+        let whole = |sides| line(sides, 0, height(&room));
+        with_font(dc, s(TEXT_PX), true, || {
+            let color = mix(back, row.tone.color(), strong);
+            write(dc, row.text, whole(sides), color, how);
+        });
+        if let Some(more) = more {
+            with_font(dc, s(TEXT_PX), true, || {
+                let color = mix(back, ACCENT, strong);
+                write(dc, &more, whole((end - behind, end)), color, how | DT_RIGHT);
+            });
+        }
+        return;
+    }
+    if let Some(more) = more {
+        // At the lower inner corner of the icon.
+        let left = left + size - s(MORE - ROOM);
+        let at = line((left, left + s(MORE)), middle + s(ROOM), s(MORE - ROOM));
+        fill(dc, &at, back);
+        with_font(dc, s(MORE_PX), true, || {
+            write(dc, &more, at, mix(back, ACCENT, strong), how | DT_CENTER);
+        });
+    }
+    let (icon, end) = (s(TAB_TEXT), s(ICON_AWAY * 2));
     let sides = if row.icon_right {
         (room.left + end, room.right - icon)
     } else {
@@ -145,35 +209,16 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
     if sides.1 - sides.0 < s(8) {
         return;
     }
-    // A name that comes out beside an icon does so softly.
-    let out = (sides.1 - sides.0) as f32 / s(120) as f32;
-    let strong = strong * if row.folded > 0.0 { out.min(1.0) } else { 1.0 };
-    let line = |top: i32, high: i32| RECT {
-        left: sides.0,
-        top,
-        right: sides.1,
-        bottom: top + high,
-    };
-    let how = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
+    // A name that comes out beside the icon does so softly.
+    let strong = strong * ((sides.1 - sides.0) as f32 / s(120) as f32).min(1.0);
     let half = s(18);
     with_font(dc, s(TITLE_PX), true, || {
-        write(
-            dc,
-            row.title,
-            line(middle - half, half),
-            mix(back, TEXT, strong),
-            how,
-        );
+        let color = mix(back, row.tone.color(), strong);
+        write(dc, row.text, line(sides, middle - half, half), color, how);
     });
     with_font(dc, s(LINE_PX), false, || {
-        let rgb = if row.inviting { ACCENT } else { QUIET };
-        write(
-            dc,
-            row.line,
-            line(middle, half),
-            mix(back, rgb, strong),
-            how,
-        );
+        let color = mix(back, QUIET, strong);
+        write(dc, row.line, line(sides, middle, half), color, how);
     });
 }
 

@@ -13,6 +13,7 @@
 
 mod edge;
 mod look;
+mod pile;
 mod places;
 mod window;
 
@@ -27,8 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_REMOVE,
     PeekMessageW, PostThreadMessageW, QS_ALLINPUT, WM_NULL,
 };
-use yoink_layout::Side;
-use yoink_platform::{AwayEvent, AwayWindows, Return, Used, WindowId};
+use yoink_platform::{AwayEvent, AwayWindows, Return, Used, WidgetPlace, WindowId};
 
 use super::hold;
 use super::veil::Veil;
@@ -41,10 +41,12 @@ const LOOK: Duration = Duration::from_millis(250);
 /// Windows are integers here, as `HWND` is not `Send`.
 #[derive(Debug)]
 enum Order {
-    /// This window leaves for a PC with this name on this side.
-    Leave(isize, String, Side),
+    /// This window leaves for a PC with this name.
+    Leave(isize, String),
     /// Whether it is out of sight now.
     Hidden(isize, bool),
+    /// The widgets go there.
+    Put(WidgetPlace),
     /// Whether that PC can be reached.
     Reachable(isize, bool),
     /// It comes back.
@@ -143,15 +145,16 @@ fn run(todo: &mpsc::Receiver<Order>, tools: &Tools) {
             window::follow(order, tools);
         }
         let moving = window::step(tools);
+        window::look_at_mouse();
         if !moving && looked.elapsed() >= LOOK {
             window::look_again();
             looked = Instant::now();
         }
-        let pause = match (moving, window::are_any()) {
+        let pause = match window::pause() {
             // Whoever moves has waited for the screen already.
-            (true, _) => 0,
-            (false, true) => LOOK.as_millis() as u32,
-            (false, false) => INFINITE,
+            _ if moving => 0,
+            Some(pause) => pause.as_millis() as u32,
+            None => INFINITE,
         };
         let mut msg = MSG::default();
         // SAFETY: a live variable; the messages of this thread.
@@ -165,9 +168,12 @@ fn run(todo: &mpsc::Receiver<Order>, tools: &Tools) {
 }
 
 impl AwayWindows for WinAwayWindows {
-    fn leave(&mut self, id: WindowId, to: &str, side: Side) {
-        self.line
-            .tell(Order::Leave(id.0 as isize, to.to_owned(), side));
+    fn leave(&mut self, id: WindowId, to: &str) {
+        self.line.tell(Order::Leave(id.0 as isize, to.to_owned()));
+    }
+
+    fn put_widgets(&mut self, at: WidgetPlace) {
+        self.line.tell(Order::Put(at));
     }
 
     fn set_reachable(&mut self, id: WindowId, reachable: bool) {

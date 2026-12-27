@@ -15,7 +15,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetLayeredWindowAttributes, SystemParametersInfoW,
     WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP,
 };
-use yoink_layout::Side;
 use yoink_platform::{
     AwayEvent, AwayWindows as _, ForegroundState as _, InputEvent, InputInjector as _, MouseButton,
     Return, Used, WindowCatalog as _, WindowStage as _,
@@ -206,7 +205,7 @@ fn a_window_leaves_and_comes_back() {
     let mut away = new();
     for round in 0..3u8 {
         let start = Instant::now();
-        away.leave(id(&window), "DELTAX", Side::Right);
+        away.leave(id(&window), "DELTAX");
         soon("out of sight", || is_unseen(window.hwnd()));
         println!("out of sight after {:?}", start.elapsed());
         let widget = wait_arrived(1);
@@ -253,7 +252,7 @@ fn the_mouse_goes_through_modern_windows() {
     let reached = || windows.mouse_reaches(id(&window), at);
     soon("there", reached);
     let mut away = new();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     wait_arrived(1);
     for _ in 0..3 {
         soon("not for the mouse", || !reached());
@@ -284,7 +283,7 @@ fn what_it_opens_is_never_seen() {
     let window = window();
     window.show(0);
     let mut away = new();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     wait_arrived(1);
     soon("nothing left", || alike(&screen(around), &before));
 
@@ -354,7 +353,7 @@ fn the_keyboard_goes_to_the_next_window() {
     soon("in front", || windows.keys_reach(id(&window)));
     let mut away = new();
     let events = away.events();
-    away.leave(id(&window), "DELTAX", Side::Left);
+    away.leave(id(&window), "DELTAX");
     soon("the next one", || windows.keys_reach(id(&next)));
     assert_eq!(events.try_recv(), Ok(AwayEvent::Left(id(&window))));
     assert!(events.try_recv().is_err());
@@ -365,7 +364,7 @@ fn the_keyboard_goes_to_the_next_window() {
     soon("used", || windows.keys_reach(id(&window)));
     // Also when it is back and leaves once more meanwhile.
     away.come_back(id(&window), Return::OnTop);
-    away.leave(id(&window), "DELTAX", Side::Left);
+    away.leave(id(&window), "DELTAX");
     soon("away again", || {
         is_unseen(window.hwnd()) && windows.keys_reach(id(&window))
     });
@@ -391,7 +390,7 @@ fn a_program_cannot_show_itself_by_accident() {
     let window = window();
     window.show(50);
     let mut away = new();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     wait_arrived(1);
     let hidden = |window: &Painted| {
         // SAFETY: a plain query.
@@ -424,7 +423,7 @@ fn a_minimised_window_can_leave() {
     let _ = unsafe { ShowWindow(window.hwnd(), SW_SHOWMINNOACTIVE) };
     soon("minimised", minimized);
     let mut away = new();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     wait_arrived(1);
     let (mut view, mut picture) = (view(window.hwnd()).unwrap(), blank());
     window.show(90);
@@ -442,7 +441,7 @@ fn the_expand_icon_brings_it_back() {
     window.show(50);
     let mut away = new();
     let events = away.events();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     let widget = wait_arrived(1);
     let at = area_of(widget);
     let middle = POINT {
@@ -463,8 +462,8 @@ fn the_expand_icon_brings_it_back() {
         mouse(widget, WM_LBUTTONUP, to.x, to.y);
     };
     let on_icon = POINT {
-        x: at.right - 30,
-        y: at.top + 30,
+        x: at.right - 17,
+        y: at.top + 17,
     };
     click(widget, middle, middle);
     // Taken at the icon and dragged away.
@@ -490,7 +489,7 @@ fn the_expand_icon_brings_it_back() {
 fn a_widget_is_dragged_and_sticks_to_an_edge() {
     let window = window();
     let mut away = new();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     let widget = wait_arrived(1);
     let (work, at) = (work_area(), area_of(widget));
     let (wide, high) = (at.right - at.left, at.bottom - at.top);
@@ -542,7 +541,7 @@ fn a_change_of_mind_does_no_harm() {
     let was = style(&window);
     let mut away = new();
     for round in 0..60u64 {
-        away.leave(id(&window), "DELTAX", Side::Right);
+        away.leave(id(&window), "DELTAX");
         std::thread::sleep(Duration::from_millis(round * 37 % 330));
         let used = [Used::All, Used::Keys, Used::No][round as usize / 2 % 3];
         away.set_used(id(&window), used);
@@ -554,16 +553,16 @@ fn a_change_of_mind_does_no_harm() {
         widgets().is_empty() && !is_unseen(window.hwnd()) && on_screen(500, 350) == 0x32_3232
     });
     assert_eq!(style(&window), was);
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     away.come_back(id(&window), Return::OnTop);
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     wait_arrived(1);
     soon("away", || {
         is_unseen(window.hwnd()) && on_screen(500, 350) != 0x32_3232
     });
 }
 
-/// Each window has its own. When Yoink ends, all are back at once.
+/// When Yoink ends, all are back at once.
 #[test]
 #[ignore = "opens windows"]
 fn all_come_back_when_yoink_ends() {
@@ -571,18 +570,9 @@ fn all_come_back_when_yoink_ends() {
     let mut away = new();
     for (n, window) in all.iter().enumerate() {
         window.show(60 + n as u8);
-        away.leave(id(window), "DELTAX", Side::Right);
+        away.leave(id(window), "DELTAX");
     }
     wait_arrived(3);
-    let places: Vec<RECT> = widgets().into_iter().map(area_of).collect();
-    for (n, a) in places.iter().enumerate() {
-        assert!(a.right <= work_area().right && a.left > AT.right);
-        let apart = |b: &RECT| {
-            let beside = a.right <= b.left || b.right <= a.left;
-            beside || a.bottom <= b.top || b.bottom <= a.top
-        };
-        assert!(places[n + 1..].iter().all(apart), "{places:?}");
-    }
     // One is closed meanwhile.
     all[1].close();
     let start = Instant::now();
@@ -605,7 +595,7 @@ fn leaves_and_is_killed() {
         return;
     };
     let mut away = new();
-    away.leave(WindowId(hwnd), "DELTAX", Side::Right);
+    away.leave(WindowId(hwnd), "DELTAX");
     std::thread::sleep(Duration::from_secs(20));
 }
 
@@ -655,7 +645,7 @@ fn the_wheel_gets_to_it_from_the_beginning() {
     let window = window();
     window.show(50);
     let mut away = new();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     wait_arrived(1);
     let (mut mouse, windows) = (injector(), WinWindowCatalog);
     let PxPoint { x, y } = MIDDLE;
@@ -683,7 +673,7 @@ fn a_busy_program_hears_of_the_release() {
     let window = window();
     window.show(50);
     let mut away = new();
-    away.leave(id(&window), "DELTAX", Side::Right);
+    away.leave(id(&window), "DELTAX");
     wait_arrived(1);
     let (mut mouse, windows) = (injector(), WinWindowCatalog);
     let (button, PxPoint { x, y }) = (MouseButton::Left, MIDDLE);
