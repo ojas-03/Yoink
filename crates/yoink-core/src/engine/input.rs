@@ -808,7 +808,7 @@ impl Engine {
                     vk,
                     extended,
                 };
-                return !held.keys.contains(&key);
+                return !held.keys.contains(&key) && yoink.yoink_has_keys();
             }
             _ => false,
         };
