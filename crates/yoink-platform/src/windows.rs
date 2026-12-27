@@ -259,6 +259,9 @@ pub enum ShownInput {
     Release,
     /// It is minimised over there, and the user wants to have it back.
     Restore,
+    /// The cursor is beside the picture, with a button held that went down in it.
+    /// This is the nearest place in it.
+    Beside(PxPoint),
 }
 
 impl fmt::Debug for ShownInput {
@@ -269,6 +272,7 @@ impl fmt::Debug for ShownInput {
             Self::Focus => f.write_str("Focus"),
             Self::Release => f.write_str("Release"),
             Self::Restore => f.write_str("Restore"),
+            Self::Beside(at) => write!(f, "Beside({at:?})"),
         }
     }
 }
@@ -338,6 +342,14 @@ pub trait WindowStage: Send {
     /// Whether the cursor is on the bar of this one right now, so that nothing else
     /// would be pressed.
     fn is_at_hand(&self, id: ShownId) -> bool;
+
+    /// The one whose picture is to be seen at this place of the screen, and which
+    /// place in the picture that is.
+    fn under(&self, at: PxPoint) -> Option<(ShownId, PxPoint)>;
+
+    /// What is held in one of them goes on beside it, so the mouse is not its own any
+    /// more. When this returns, that is so.
+    fn let_go(&self);
 
     /// What users do with these windows. Every call returns the same queue.
     fn events(&self) -> async_channel::Receiver<ShownEvent>;

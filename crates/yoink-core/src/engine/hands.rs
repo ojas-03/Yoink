@@ -104,6 +104,9 @@ struct Using {
     tries: u32,
     /// Where the mouse is in the picture.
     at: PxPoint,
+    /// It is beside that, and this is the nearest place. What goes up then was not let
+    /// go of in the window.
+    beside: bool,
     /// What is held down.
     buttons: Vec<MouseButton>,
     keys: Vec<(u16, u16, bool)>,
@@ -159,6 +162,7 @@ impl Using {
             waiting: VecDeque::new(),
             tries: 0,
             at: PxPoint::default(),
+            beside: false,
             buttons: Vec::new(),
             keys: Vec::new(),
             interrupted: Vec::new(),
@@ -285,7 +289,7 @@ impl Using {
 /// What was done over there, as it is done here. `None` for what is no event.
 fn event_of(input: WindowInput) -> Option<InputEvent> {
     Some(match input {
-        WindowInput::Move { x, y } => InputEvent::MouseMove {
+        WindowInput::Move { x, y } | WindowInput::Beside { x, y } => InputEvent::MouseMove {
             x: x.into(),
             y: y.into(),
         },
@@ -360,6 +364,13 @@ impl Engine {
             self.hands.using = Some(using);
         }
         if let Some(using) = &mut self.hands.using {
+            match input {
+                WindowInput::Beside { .. } => using.beside = true,
+                WindowInput::Move { .. } | WindowInput::Button { down: true, .. } => {
+                    using.beside = false;
+                }
+                _ => {}
+            }
             using.wait_with(event);
         }
         self.act_in_window();
@@ -412,8 +423,12 @@ impl Engine {
         let now = self.clock.now_ms();
         let recent = |at: u64| now.saturating_sub(at) < HANDOFF_IDLE_MS;
         let visitor = self.control.as_ref().and_then(|c| c.last_visit_ms());
+        // Whoever goes from one window to the next one here is the same.
+        let elsewhere = |number| self.shown_window(number).is_none_or(|(on, _)| on != peer);
         let other = self.hands.using.as_ref();
-        let other = other.is_some_and(|u| u.number != number && u.acted && recent(u.acted_ms));
+        let other = other.is_some_and(|u| {
+            u.number != number && u.acted && recent(u.acted_ms) && elsewhere(u.number)
+        });
         if visitor.is_some_and(recent) || other {
             WindowAccess::InUse
         } else {
@@ -431,7 +446,12 @@ impl Engine {
             let Some(event) = using.waiting.front().copied() else {
                 break;
             };
-            let window = using.window;
+            let (number, window) = (using.number, using.window);
+            let goes_up = matches!(event, InputEvent::MouseButton { down: false, .. });
+            if goes_up && self.brings_into(number) {
+                // That drops something which is not dragged here yet.
+                break;
+            }
             if self.own_comes_first(&event, !using.buttons.is_empty()) {
                 if let Some(using) = &mut self.hands.using {
                     match event {
@@ -456,6 +476,9 @@ impl Engine {
             if !ready {
                 return self.wake(TRY_AGAIN);
             }
+            if goes_up && self.is_beside() {
+                self.spoil_drag();
+            }
             let Some(using) = &mut self.hands.using else {
                 break;
             };
@@ -465,6 +488,9 @@ impl Engine {
                     using.waiting.pop_front();
                     (using.tries, using.fresh) = (0, false);
                     self.do_in_window(events);
+                    if goes_up {
+                        self.dropped_in_window(number);
+                    }
                 }
                 Next::Soon if using.tries < TRIES_FOR_MOUSE => {
                     using.tries += 1;
@@ -493,6 +519,8 @@ impl Engine {
                 }
             }
         }
+        self.drag_in();
+        self.drag_out();
         // In the gaps between what our own user does.
         if self.is_mouse_lent() && self.is_own_mouse_busy() && !self.hands.holds_button() {
             self.mouse_home();
@@ -501,6 +529,106 @@ impl Engine {
         if self.hands.using.as_ref().is_some_and(busy) {
             self.wake(LOOK_AGAIN);
         }
+    }
+
+    /// Whether whoever uses a window has gone beside it, with something in his hand.
+    fn is_beside(&self) -> bool {
+        let using = self.hands.using.as_ref();
+        using.is_some_and(|using| using.beside && !using.buttons.is_empty())
+    }
+
+    /// Where whoever uses a window has the cursor of this PC.
+    pub(super) fn place_in_window(&self) -> Option<PxPoint> {
+        let windows = self.catalog()?;
+        self.hands.using.as_ref()?.spot(&*windows)
+    }
+
+    /// What is dragged in the window goes along with whoever uses it when he is beside
+    /// it. A program may begin with that a moment later.
+    fn drag_out(&mut self) {
+        let using = self.hands.using.as_ref().filter(|u| u.waiting.is_empty());
+        let about = using.map(|using| (using.number, using.by));
+        let Some((number, by)) = about.filter(|_| self.is_beside()) else {
+            return;
+        };
+        if self.drags_in_window(number) || !self.drag_leaves_window(number, by) {
+            return self.wake(LOOK_AGAIN);
+        }
+        self.nothing_dragged_in_window();
+    }
+
+    /// The button is up, whoever let go of it.
+    fn nothing_dragged_in_window(&mut self) {
+        if let Some(using) = &mut self.hands.using {
+            (using.buttons, using.frame) = (Vec::new(), None);
+        }
+    }
+
+    /// The drag that Yoink had begun there is over, so the mouse gets there again.
+    pub(super) fn drag_there_is_over(&mut self) {
+        self.nothing_dragged_in_window();
+        let window = self.hands.using.as_ref().map(|using| using.window);
+        if let Some(window) = window.filter(|_| self.is_mouse_lent()) {
+            self.set_used_there(window, Used::All);
+        }
+    }
+
+    /// What was brought into the window is dragged on there, as soon as the cursor is
+    /// at its place.
+    fn drag_in(&mut self) {
+        let using = self.hands.using.as_ref();
+        let Some((number, window)) = using.map(|using| (using.number, using.window)) else {
+            return;
+        };
+        let Some(clip) = self.to_begin_in(number) else {
+            return;
+        };
+        let (button, down) = (MouseButton::Left, true);
+        let press = InputEvent::MouseButton {
+            button,
+            down,
+            x: 0,
+            y: 0,
+        };
+        if self.own_comes_first(&press, false) {
+            return self.wake(TRY_AGAIN);
+        }
+        let new = !self.is_mouse_lent();
+        let ready = self.lend_mouse(window);
+        self.start_acting(new);
+        let (Some(windows), true) = (self.catalog(), ready) else {
+            return self.wake(TRY_AGAIN);
+        };
+        let using = self.hands.using.as_ref();
+        let Some(PxPoint { x, y }) = using.and_then(|using| using.place(&*windows)) else {
+            let spot = using.and_then(|using| using.spot(&*windows));
+            if self.raises_for_drag() {
+                windows.bring_to_front(window, spot);
+            }
+            return self.wake(TRY_AGAIN);
+        };
+        self.do_in_window(vec![InputEvent::MouseMove { x, y }]);
+        // Yoink presses the button for it now. That is not for the window.
+        self.set_used_there(window, Used::Keys);
+        self.begin_in_window(number, &clip);
+    }
+
+    /// Its drag has begun, and Yoink holds the button down for it.
+    pub(super) fn on_begun_in_window(&mut self, number: u64) {
+        let windows = self.catalog();
+        let using = self.hands.using.as_mut().filter(|u| u.number == number);
+        let (Some(using), Some(windows)) = (using, windows) else {
+            return self.end_drag_in_window();
+        };
+        using.buttons = vec![MouseButton::Left];
+        using.frame = windows.frame(using.window);
+        let (window, at) = (using.window, using.spot(&*windows));
+        self.set_used_there(window, Used::All);
+        // The hand has gone on meanwhile.
+        if let Some(PxPoint { x, y }) = at {
+            self.do_in_window(vec![InputEvent::MouseMove { x, y }]);
+        }
+        self.act_in_window();
     }
 
     /// The window gets the mouse, which is `new` there, and the keyboard.
@@ -564,6 +692,7 @@ impl Engine {
         {
             self.let_go();
         }
+        self.forget_brought_into(number);
     }
 
     /// Whoever uses this window from afar has taken it by its own title bar. Nobody
@@ -596,6 +725,7 @@ impl Engine {
     /// this PC's own user's again.
     pub(super) fn let_go(&mut self) {
         self.stop_acting();
+        self.forget_brought();
         if let Some(using) = self.hands.using.take()
             && using.visit.is_some()
         {
@@ -608,6 +738,11 @@ impl Engine {
     /// Whoever uses a window has let go of everything there: nothing stays down (I3),
     /// and the keyboard goes back. What he does next gets it all again.
     pub(super) fn stop_acting(&mut self) {
+        // Nobody has let go of what is dragged there, so it is not dropped.
+        self.end_drag_in_window();
+        if self.hands.holds_button() {
+            self.spoil_drag();
+        }
         let Some(using) = self.hands.using.as_mut().filter(|using| using.acting) else {
             return;
         };

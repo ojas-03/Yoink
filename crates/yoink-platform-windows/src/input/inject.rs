@@ -423,7 +423,7 @@ fn send_all(outs: &[Out]) -> Result<(), InputError> {
 
 /// Moves the cursor as a mouse would, and not with `SetCursorPos`: the hook hears of that
 /// as of a movement of the own hand.
-pub(super) fn move_cursor(at: PxPoint) -> Result<(), InputError> {
+pub(crate) fn move_cursor(at: PxPoint) -> Result<(), InputError> {
     send_all(&[move_out(at.x, at.y, &[], sm_virtual_desktop())])
 }
 

@@ -43,7 +43,7 @@ use super::hold::is_free;
 use super::inhand::{self, Hand};
 use super::look::{self, Button, Face};
 use super::places::{self, Bar};
-use super::stage::{Life, Said, Shared, WM_END, WM_HOLD, WM_NEWS, WM_OPEN, lock};
+use super::stage::{Life, Said, Shared, WM_END, WM_HOLD, WM_LET_GO, WM_NEWS, WM_OPEN, lock};
 use super::touch::{self, Touch};
 
 const CONTROL: PCWSTR = w!("Yoink.Stage");
@@ -152,6 +152,13 @@ unsafe extern "system" fn control(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                     unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Queue).as_ref() };
                 while let Some(shared) = queue.and_then(|queue| lock(queue).pop_front()) {
                     open(&shared);
+                }
+            }
+            WM_LET_GO => {
+                for window in OPEN.with_borrow(Vec::clone) {
+                    if let Some(content) = with(window, |pane| pane.content) {
+                        touch::lose_mouse(content);
+                    }
                 }
             }
             // SAFETY: ends the loop in `run`.

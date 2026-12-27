@@ -12,8 +12,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, WM_APP,
+    GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_APP, WindowFromPoint,
 };
 use yoink_layout::PxPoint;
 use yoink_media::{FilmPart, Picture, Tile};
@@ -25,15 +27,20 @@ use super::film;
 use super::hold;
 use super::pane;
 use super::surface::Surface;
+use super::touch;
 
 /// To the hidden window of the thread: there is another window to open.
 pub(super) const WM_OPEN: u32 = WM_APP + 1;
+/// To the hidden window of the thread: what is held in one of them goes on beside it.
+pub(super) const WM_LET_GO: u32 = WM_APP + 5;
 /// To the hidden window of the thread: end.
 pub(super) const WM_END: u32 = WM_APP + 2;
 /// To a window: read again what it is to say.
 pub(super) const WM_NEWS: u32 = WM_APP + 3;
 /// To a window: the mouse is to do something with it.
 pub(super) const WM_HOLD: u32 = WM_APP + 4;
+/// How long the thread may take to let go of the mouse.
+const LET_GO_MS: u32 = 100;
 /// How long the thread may take to begin and to end.
 const THREAD_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a graphics card may take until it works again, and how long it is
@@ -365,6 +372,30 @@ impl WindowStage for WinWindowStage {
 
     fn is_at_hand(&self, id: ShownId) -> bool {
         self.handle(id).is_some_and(hold::is_under_cursor)
+    }
+
+    fn under(&self, at: PxPoint) -> Option<(ShownId, PxPoint)> {
+        let mut at = POINT { x: at.x, y: at.y };
+        // SAFETY: a plain query.
+        let hwnd = unsafe { WindowFromPoint(at) };
+        let opened = lock(&self.opened);
+        let mut opened = opened.iter().filter_map(Weak::upgrade);
+        let this = hwnd.0 as isize;
+        let is_it = |shared: &Arc<Shared>| matches!(*lock(&shared.life), Life::Open(_, content) if content == this);
+        let shared = opened.find(is_it)?;
+        let size = lock(&shared.said).size?;
+        // SAFETY: a live variable.
+        let _ = unsafe { ScreenToClient(hwnd, &mut at) };
+        let (x, y) = touch::place_in(hwnd, size, at)?;
+        Some((shared.id, PxPoint { x, y }))
+    }
+
+    fn let_go(&self) {
+        let (hwnd, how) = (HWND(self.control as _), SMTO_ABORTIFHUNG);
+        // SAFETY: a message without pointers. A thread that hangs is not waited for.
+        unsafe {
+            SendMessageTimeoutW(hwnd, WM_LET_GO, WPARAM(0), LPARAM(0), how, LET_GO_MS, None);
+        }
     }
 
     fn events(&self) -> async_channel::Receiver<ShownEvent> {

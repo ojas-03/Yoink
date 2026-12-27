@@ -182,6 +182,8 @@ impl Engine {
                 let what = Carried::Home { id, grip };
                 self.send_input(peer, InputMessage::Carry { session, what }, true);
             }
+            // Windows only go with a cursor over an edge.
+            Taker::Within(..) | Taker::Window { .. } => {}
         }
         true
     }
@@ -195,8 +197,8 @@ impl Engine {
         };
         let (grip, taker) = (leaving.grip, leaving.taker);
         let peer = match taker {
-            Taker::Own => None,
             Taker::Visitor(peer, _) => Some(peer),
+            _ => None,
         };
         let what = peer.and_then(|peer| self.as_carried((window, leaving.size), peer, grip));
         if let Some(windows) = self.catalog() {
@@ -218,6 +220,7 @@ impl Engine {
                 let what = what.unwrap_or(Carried::Nothing);
                 self.send_input(peer, InputMessage::Carry { session, what }, true);
             }
+            Taker::Within(..) | Taker::Window { .. } => {}
         }
     }
 
@@ -321,7 +324,7 @@ impl Engine {
         // one of this PC is known here, wherever it goes.
         self.drag.pull.load = None;
         match (what, place) {
-            (_, Place::Nowhere) => {}
+            (_, Place::Nowhere | Place::In(_)) => {}
             (Pulled::Mine(window, _), Place::Here) if thrown => self.stays_home(window),
             (Pulled::Mine(window, _), Place::Here) => {
                 self.comes_home(window, None, grip);

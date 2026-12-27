@@ -16,8 +16,12 @@
 //!
 //! `Grab` and `Carry` ride the input channel, so no release of the button
 //! can overtake them.
+//!
+//! A window of another PC that is shown here is one more place that files can
+//! be dragged into and out of (`window`).
 
 mod pull;
+mod window;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -65,6 +69,8 @@ enum Place {
     Here,
     /// On another one, in this session.
     There(DeviceId, u32),
+    /// On another one too, but in this window of it, which is shown here.
+    In(u64),
 }
 
 /// What our own cursor carries.
@@ -88,13 +94,25 @@ struct Guest {
     load: CursorLoad,
     /// The files, once their list is here.
     clip: Option<Arc<Clip>>,
+    /// They are in this window of another PC, which is shown here.
+    within: Option<u64>,
+}
+
+/// Whose hand a drag on this PC hangs on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whose {
+    /// Our own user's.
+    Own,
+    /// A visitor's.
+    Visitor(DeviceId),
+    /// That of whoever uses this window of ours from afar.
+    Window(u64),
 }
 
 /// The drag that goes on on this PC.
 struct Going {
     number: u64,
-    /// Whose cursor it hangs on; `None` for our own user's.
-    person: Option<DeviceId>,
+    whose: Whose,
     /// Since when Yoink holds the button down for it, engine clock, ms.
     begun: Option<u64>,
     clip: Arc<Clip>,
@@ -107,6 +125,20 @@ enum Taker {
     Own,
     /// A visitor's, in this session.
     Visitor(DeviceId, u32),
+    /// The same, but it stays here: it is over a window of another PC.
+    Within(DeviceId, u32),
+    /// That of whoever uses this window of ours from afar, which it leaves. It may be
+    /// our `own` one, over there.
+    Window { number: u64, own: bool },
+}
+
+/// Where it is said what was dragged.
+#[derive(Debug, Clone, Copy)]
+enum Answer {
+    /// As the answer to a `Grab` in this session.
+    Grab(u32),
+    /// Through the channel of this window.
+    Window(u64),
 }
 
 /// Dragged files that a peer may fetch (I7).
@@ -115,8 +147,8 @@ struct DragOffer {
     clip: Arc<Clip>,
     /// Engine clock, ms.
     until: u64,
-    /// The session whose `Grab` is yet to be answered.
-    answer: Option<u32>,
+    /// It has not been told of them yet.
+    answer: Option<Answer>,
 }
 
 /// The engine's book-keeping on what cursors carry.
@@ -139,6 +171,8 @@ pub(super) struct DragShare {
     asked: Option<(DeviceId, u32, u64)>,
     load: Option<Load>,
     guest: Option<Guest>,
+    /// What was brought into a window of ours from afar.
+    brought: Option<window::Brought>,
     going: Option<Going>,
     /// The number of the last one.
     last_going: u64,
@@ -162,9 +196,10 @@ impl DragShare {
     pub(super) fn clip(&self, id: u64) -> Option<Arc<Clip>> {
         let load = self.load.iter().filter_map(|load| load.clip.as_ref());
         let guest = self.guest.iter().filter_map(|guest| guest.clip.as_ref());
+        let brought = self.brought.iter().filter_map(|it| it.clip.as_ref());
         let going = self.going.iter().map(|going| &going.clip);
         let offers = self.offers.iter().map(|offer| &offer.clip);
-        let mut clips = load.chain(guest).chain(going).chain(offers);
+        let mut clips = load.chain(guest).chain(brought).chain(going).chain(offers);
         clips.find(|clip| clip.id == id).cloned()
     }
 
@@ -267,22 +302,30 @@ impl Engine {
     /// `false` when it cannot be ended without some program getting it.
     fn take_here(&mut self, at: PxPoint, taker: Taker) -> bool {
         let buttons = self.held_by(taker);
+        if buttons.is_empty() || !self.catch_drag(at) {
+            return false;
+        }
+        self.release_all_of(taker, at, buttons);
+        self.drag.taking = Some(taker);
+        true
+    }
+
+    /// Sees to it that no program gets what is dragged here when the button goes up at
+    /// `at` next.
+    fn catch_drag(&mut self, at: PxPoint) -> bool {
         let Some(input) = &mut self.input else {
             return false;
         };
         let ready = input.drags.as_ref().is_some_and(|drags| drags.take(at));
-        if !ready || buttons.is_empty() {
-            return false;
+        if ready {
+            // The program that drags looks again where the cursor is once it has
+            // moved, and only then notices what has appeared there.
+            let beside = if at.y > 0 { at.y - 1 } else { at.y + 1 };
+            let _ = input
+                .injector
+                .inject(&InputEvent::MouseMove { x: at.x, y: beside });
         }
-        // The program that drags looks again where the cursor is once it has
-        // moved, and only then notices what has appeared there.
-        let beside = if at.y > 0 { at.y - 1 } else { at.y + 1 };
-        let _ = input
-            .injector
-            .inject(&InputEvent::MouseMove { x: at.x, y: beside });
-        self.release_all_of(taker, at, buttons);
-        self.drag.taking = Some(taker);
-        true
+        ready
     }
 
     /// The buttons that `taker` holds here.
@@ -290,7 +333,7 @@ impl Engine {
         let injected = |input: &InputDevices| input.injector.held().buttons.into_iter().collect();
         match taker {
             Taker::Own => self.drag.pressed.iter().map(|(held, _)| *held).collect(),
-            Taker::Visitor(..) => self.input.as_ref().map(injected).unwrap_or_default(),
+            _ => self.input.as_ref().map(injected).unwrap_or_default(),
         }
     }
 
@@ -298,7 +341,10 @@ impl Engine {
     fn release_here(&mut self, taker: Taker) {
         let at = match taker {
             Taker::Own => None,
-            Taker::Visitor(peer, _) => self.control.as_ref().and_then(|c| c.in_leg_pos(peer)),
+            Taker::Visitor(peer, _) | Taker::Within(peer, _) => {
+                self.control.as_ref().and_then(|c| c.in_leg_pos(peer))
+            }
+            Taker::Window { .. } => self.place_in_window(),
         };
         let buttons = self.held_by(taker);
         self.release_all_of(taker, at.unwrap_or(self.cursor_pos), buttons);
@@ -346,19 +392,23 @@ impl Engine {
                 }
                 let leaving = self.drag.leaving.as_ref();
                 let to = leaving.map(|(crossing, _)| proto_device(crossing.to));
-                if let (Some(clip), Some(to)) = (&clip, to.or_else(|| self.pointer_on())) {
+                let into = || self.picture_at(self.cursor_pos).map(|into| into.peer);
+                let to = to.or_else(into).or_else(|| self.pointer_on());
+                if let (Some(clip), Some(to)) = (&clip, to) {
                     self.look_through(clip, to);
                 }
                 self.leave_now();
                 self.drag_tick();
             }
+            Taker::Within(peer, session) => self.on_taken_within(peer, session, clip),
+            Taker::Window { number, own } => self.on_taken_out(number, own, clip),
             Taker::Visitor(peer, session) => {
                 let what = match &clip {
                     None => Carried::Other,
                     Some(_) if !self.shares_files_with(peer) => Carried::Refused,
                     Some(clip) => {
                         // It hears of them once they have been looked through.
-                        self.offer_dragged(clip, peer, Some(session));
+                        self.offer_dragged(clip, peer, Some(Answer::Grab(session)));
                         self.look_through(clip, peer);
                         return;
                     }
@@ -406,22 +456,32 @@ impl Engine {
         self.hand_over();
         self.pull_tick(now);
         self.receive_guest();
+        self.brought_tick(now);
         self.drop_drag_offers(now);
         self.show_tags();
     }
 
     /// Lets the load of our cursor be dragged where the cursor is now.
     fn hand_over(&mut self) {
+        let Some(load) = &self.drag.load else {
+            return;
+        };
+        let has_files = matches!(load.what, Carried::Files { .. });
+        let mut into = None;
         let place = match self.control_phase() {
             ControlPhase::Entering { .. } => return,
             ControlPhase::Remote {
                 target, session, ..
             } => Place::There(target, session),
-            ControlPhase::Local => Place::Here,
+            ControlPhase::Local => {
+                into = self.picture_at(self.cursor_pos).filter(|_| has_files);
+                into.map_or(Place::Here, |into| Place::In(into.number))
+            }
         };
-        let Some(load) = self.drag.load.as_ref().filter(|load| load.place != place) else {
+        let was = load.place;
+        if was == place {
             return;
-        };
+        }
         let mut what = load.what;
         if let Carried::Files { .. } = what {
             // Its list may still be on its way.
@@ -439,8 +499,18 @@ impl Engine {
                 }
                 Place::There(..) => what = Carried::Refused,
                 // A visitor uses this PC's cursor until our user moves it.
-                Place::Here if self.floor_is_taken() => return,
-                Place::Here => self.begin_drag(None, &clip),
+                Place::Here | Place::In(_) if self.floor_is_taken() => return,
+                Place::Here => {
+                    self.leave_place(was);
+                    self.begin_drag(Whose::Own, &clip);
+                }
+                Place::In(_) => {
+                    self.leave_place(was);
+                    if let Some(into) = into {
+                        self.bring_into(into, &clip, what);
+                    }
+                    self.keep_escape(true);
+                }
                 Place::Nowhere => return,
             }
         }
@@ -466,12 +536,22 @@ impl Engine {
 
     /// Our cursor takes its load along again.
     fn pick_up_again(&mut self) {
-        // Another PC ends the drag there by itself.
-        if let Some(load) = &mut self.drag.load
-            && load.place == Place::Here
-        {
-            load.place = Place::Nowhere;
-            self.end_drag_here();
+        if let Some(load) = &mut self.drag.load {
+            let was = std::mem::replace(&mut load.place, Place::Nowhere);
+            self.leave_place(was);
+        }
+    }
+
+    /// Our own drag is over at this place, without a drop.
+    fn leave_place(&mut self, place: Place) {
+        match place {
+            Place::Here => self.end_drag_here(),
+            Place::In(number) => {
+                self.out_of_picture(number);
+                self.keep_escape(false);
+            }
+            // Another PC ends the drag there by itself.
+            Place::There(..) | Place::Nowhere => {}
         }
     }
 
@@ -489,9 +569,18 @@ impl Engine {
         }
         let load = self.drag.load.take_if(|load| load.button == button);
         let files = |load: &Load| matches!(load.what, Carried::Files { .. });
-        if load.is_none_or(|load| load.place != Place::Here || !files(&load)) {
+        let place = load.filter(files).map(|load| load.place);
+        match place {
+            Some(Place::Here) => {}
+            Some(Place::In(number)) => {
+                self.keep_escape(false);
+                return self.drop_into(number, self.cursor_pos, None);
+            }
+            Some(Place::Nowhere) if self.control_phase() == ControlPhase::Local => {
+                return self.hint(None, CursorLoad::TooEarly);
+            }
             // On another PC the release goes there as every one does.
-            return;
+            _ => return,
         }
         let begun = self.drag.going.as_ref().and_then(|going| going.begun);
         let Some(begun) = begun else {
@@ -530,12 +619,11 @@ impl Engine {
         };
         tracing::info!("Escape: the cursor carries nothing any more");
         match load.place {
-            Place::Here => self.end_drag_here(),
             Place::There(peer, session) if self.drags_with(peer) => {
                 let what = Carried::Nothing;
                 self.send_input(peer, InputMessage::Carry { session, what }, false);
             }
-            Place::There(..) | Place::Nowhere => {}
+            place => self.leave_place(place),
         }
         self.drag.escape = true;
         self.show_tags();
@@ -544,9 +632,12 @@ impl Engine {
 
     /// Nothing is carried any more, by anyone.
     pub(super) fn drop_loads(&mut self) {
+        self.pick_up_again();
+        self.leave_picture();
         self.end_drag_here();
         self.drag.load = None;
         self.drag.guest = None;
+        self.drag.brought = None;
         self.drag.leaving = None;
         self.drag.taking = None;
         self.drag.pressed.clear();
@@ -556,8 +647,10 @@ impl Engine {
 
 /// The drag that goes on on this PC, whoever's cursor it hangs on.
 impl Engine {
-    /// Lets a drag of `clip` begin under the cursor, for `person`.
-    fn begin_drag(&mut self, person: Option<DeviceId>, clip: &Arc<Clip>) {
+    /// Lets a drag of `clip` begin under the cursor.
+    fn begin_drag(&mut self, whose: Whose, clip: &Arc<Clip>) {
+        // It needs the mouse, which a window has while something is held in it.
+        self.take_mouse_from_windows();
         let shown = clip.files.as_ref().map(ClipFiles::shown);
         let drags = self.input.as_ref().and_then(|input| input.drags.as_ref());
         let (Some(files), Some(drags)) = (shown, drags) else {
@@ -566,12 +659,12 @@ impl Engine {
         self.drag.last_going += 1;
         let number = self.drag.last_going;
         let away = matches!(files, ClipboardFiles::Away(_));
-        tracing::info!(visitor = person.is_some(), away, "a drag goes on here");
+        tracing::info!(?whose, away, "a drag goes on here");
         drags.carry(number, files);
-        self.keep_escape(person.is_none());
+        self.keep_escape(whose == Whose::Own);
         self.drag.going = Some(Going {
             number,
-            person,
+            whose,
             begun: None,
             clip: Arc::clone(clip),
         });
@@ -595,15 +688,20 @@ impl Engine {
         let going = self.drag.going.as_mut().filter(|g| g.number == number);
         let Some(going) = going else {
             // Nobody wants it any more.
-            self.release_left(self.cursor_pos);
+            let there = self.place_in_window().filter(|_| self.is_mouse_lent());
+            self.release_left(there.unwrap_or(self.cursor_pos));
             return;
         };
         going.begun = Some(now);
+        let whose = going.whose;
         // Our own user's hand is right here, and its release is enough.
         let hand = self.drag.load.as_ref().map(|load| load.button);
-        let by_hand = going.person.is_none() && hand == Some(MouseButton::Left);
+        let by_hand = whose == Whose::Own && hand == Some(MouseButton::Left);
         if let Some(input) = self.input.as_mut().filter(|_| !by_hand) {
             input.injector.adopt(MouseButton::Left);
+        }
+        if let Whose::Window(number) = whose {
+            self.on_begun_in_window(number);
         }
     }
 
@@ -621,8 +719,12 @@ impl Engine {
         // that has not begun yet is seen to when it does.
         if going.begun.is_some() {
             let control = self.control.as_ref();
-            let visitor = going.person.and_then(|peer| control?.in_leg_pos(peer));
-            self.release_left(visitor.unwrap_or(self.cursor_pos));
+            let at = match going.whose {
+                Whose::Own => None,
+                Whose::Visitor(peer) => control.and_then(|c| c.in_leg_pos(peer)),
+                Whose::Window(_) => self.place_in_window(),
+            };
+            self.release_left(at.unwrap_or(self.cursor_pos));
         }
     }
 
@@ -682,8 +784,14 @@ impl Engine {
                 if button == BUTTON_LEFT {
                     self.visitor_pull_ends(peer, PxPoint { x, y });
                 }
-                let begun = |going: &Going| going.person == Some(peer) && going.begun.is_some();
-                if !self.drag.going.as_ref().is_some_and(begun) && self.forget_guest(peer) {
+                let his = |taker: &mut Taker| matches!(taker, Taker::Within(p, _) if *p == peer);
+                self.drag.taking.take_if(his);
+                let whose = Whose::Visitor(peer);
+                let begun = |going: &Going| going.whose == whose && going.begun.is_some();
+                let begun = self.drag.going.as_ref().is_some_and(begun);
+                let guest = self.drag.guest.as_ref();
+                let within = guest.is_some_and(|guest| guest.within.is_some());
+                if !begun && !within && self.forget_guest(peer) {
                     self.hint(Some(peer), CursorLoad::TooEarly);
                 }
                 false
@@ -698,7 +806,7 @@ impl Engine {
         let moves_cursor = control.is_some_and(|control| {
             control.in_leg_session(peer) == Some(session) && control.floor_holder() == Some(peer)
         });
-        if !moves_cursor {
+        if !moves_cursor || self.gives_guest_along(peer, session) {
             return;
         }
         let drags = self.input.as_ref().and_then(|input| input.drags.as_ref());
@@ -732,26 +840,30 @@ impl Engine {
             self.leave_now();
             return self.drag_tick();
         }
-        let allowed = self.shares_files_with(peer);
         if let Some((button, _)) = self.drag.pressed.last().copied() {
-            let what = match what {
-                Carried::Files { copy, .. } if allowed => {
-                    self.ask_for_files(peer, copy);
-                    what
-                }
-                Carried::Files { .. } => Carried::Refused,
-                other => other,
-            };
-            self.drag.load = Some(Load {
-                what,
-                clip: None,
-                from: Some(peer),
-                button,
-                place: Place::Nowhere,
-            });
+            self.now_carries(peer, what, button);
         }
         self.leave_now();
         self.drag_tick();
+    }
+
+    /// Our own cursor carries what was dragged on `peer`, with this button.
+    fn now_carries(&mut self, peer: DeviceId, what: Carried, button: MouseButton) {
+        let what = match what {
+            Carried::Files { copy, .. } if self.shares_files_with(peer) => {
+                self.ask_for_files(peer, copy);
+                what
+            }
+            Carried::Files { .. } => Carried::Refused,
+            other => other,
+        };
+        self.drag.load = Some(Load {
+            what,
+            clip: None,
+            from: Some(peer),
+            button,
+            place: Place::Nowhere,
+        });
     }
 
     /// A visitor's cursor has brought something along.
@@ -787,6 +899,7 @@ impl Engine {
             copy,
             load,
             clip: own,
+            within: None,
         });
         self.receive_guest();
         self.show_tags();
@@ -795,9 +908,13 @@ impl Engine {
     /// Whatever `peer`'s cursor carries here stays where it was. `true` when
     /// that was something.
     fn forget_guest(&mut self, peer: DeviceId) -> bool {
+        let is_his = |guest: &Guest| guest.peer == peer;
+        if self.drag.guest.as_ref().is_some_and(is_his) {
+            self.leave_picture();
+        }
         let guest = self.drag.guest.take_if(|guest| guest.peer == peer);
         let going = self.drag.going.as_ref();
-        if going.is_some_and(|going| going.person == Some(peer)) {
+        if going.is_some_and(|going| going.whose == Whose::Visitor(peer)) {
             self.end_drag_here();
         }
         self.show_tags();
@@ -815,15 +932,35 @@ impl Engine {
         };
         let peer = guest.peer;
         if control.in_leg_session(peer) != Some(guest.session) {
+            self.leave_picture();
             self.drag.guest = None;
             return;
         }
-        if let Some(clip) = guest.clip.clone()
-            && self.drag.going.is_none()
-            && control.floor_holder() == Some(peer)
-        {
-            self.begin_drag(Some(peer), &clip);
+        let known = guest.clip.clone();
+        let known = known.and_then(|clip| Some((about(&clip)?, clip)));
+        let Some((what, clip)) = known.filter(|_| control.floor_holder() == Some(peer)) else {
+            return;
+        };
+        let at = control.in_leg_pos(peer);
+        let (into, was) = (at.and_then(|at| self.picture_at(at)), guest.within);
+        if was.is_some() && was == into.map(|into| into.number) {
+            return;
         }
+        self.leave_picture();
+        if let Some(guest) = &mut self.drag.guest {
+            guest.within = into.map(|into| into.number);
+            guest.load = counted(what).unwrap_or(guest.load);
+        }
+        let his = |going: &Going| going.whose == Whose::Visitor(peer);
+        if let Some(into) = into {
+            if self.drag.going.as_ref().is_some_and(his) {
+                self.end_drag_here();
+            }
+            self.bring_into(into, &clip, what);
+        } else if self.drag.going.is_none() {
+            self.begin_drag(Whose::Visitor(peer), &clip);
+        }
+        self.show_tags();
     }
 
     /// What a visitor's hand did, before it happens here: `None` when it is
@@ -838,7 +975,12 @@ impl Engine {
         else {
             return Some(event);
         };
-        let visits = |going: &mut Going| going.person.is_some();
+        if let Some(guest) = self.drag.guest.take_if(|guest| guest.within.is_some()) {
+            let number = guest.within.unwrap_or_default();
+            self.drop_into(number, PxPoint { x, y }, Some(guest.peer));
+            return None;
+        }
+        let visits = |going: &mut Going| matches!(going.whose, Whose::Visitor(_));
         if self.drag.going.take_if(visits).is_some() {
             // Whichever button they held it with: this drops the files.
             self.drag.guest = None;
@@ -860,10 +1002,11 @@ impl Engine {
     /// Every button is about to be released here, because a visitor has left
     /// or somebody else moves the cursor now. That must not drop anything.
     pub(super) fn before_release_all(&mut self) {
-        let going = self.drag.going.as_ref();
-        if going.is_some_and(|going| going.person.is_some()) {
+        let visits = |going: &Going| matches!(going.whose, Whose::Visitor(_));
+        if self.drag.going.as_ref().is_some_and(visits) {
             self.end_drag_here();
         }
+        self.leave_picture();
         self.visitors_put_down();
     }
 
@@ -881,7 +1024,9 @@ impl Engine {
         let load = self.drag.load.as_mut().filter(asked_for).is_some();
         let brought = |guest: &&mut Guest| (guest.peer, guest.copy) == (peer, id);
         let guest = self.drag.guest.as_mut().filter(brought).is_some();
-        if !load && !guest {
+        let into_window = |it: &&mut window::Brought| (it.peer, it.copy) == (peer, id);
+        let into_window = self.drag.brought.as_mut().filter(into_window).is_some();
+        if !load && !guest && !into_window {
             return;
         }
         let files = result.ok();
@@ -897,10 +1042,17 @@ impl Engine {
             }
         }
         if guest {
-            match (clip, &mut self.drag.guest) {
-                (Some(clip), Some(guest)) => guest.clip = Some(clip),
+            match (&clip, &mut self.drag.guest) {
+                (Some(clip), Some(guest)) => guest.clip = Some(Arc::clone(clip)),
                 _ => self.drag.guest = None,
             }
+        }
+        if into_window {
+            match (clip, &mut self.drag.brought) {
+                (Some(clip), Some(brought)) => brought.clip = Some(clip),
+                _ => self.drag.brought = None,
+            }
+            self.act_in_window();
         }
         self.drag_tick();
     }
@@ -910,19 +1062,20 @@ impl Engine {
         let mut answers = Vec::new();
         for offer in &mut self.drag.offers {
             if offer.clip.id == id
-                && let Some(session) = offer.answer.take()
+                && let Some(answer) = offer.answer.take()
             {
                 let what = about(&offer.clip).unwrap_or(Carried::Other);
-                answers.push((offer.peer, InputMessage::Carry { session, what }));
+                answers.push((offer.peer, answer, what));
             }
         }
-        for (peer, answer) in answers {
-            self.send_input(peer, answer, true);
+        for (peer, answer, what) in answers {
+            self.answer(peer, answer, what);
         }
         if !offered {
             self.drag.offers.retain(|offer| offer.clip.id != id);
-            let same = |load: &mut Load| load.clip.as_ref().is_some_and(|clip| clip.id == id);
-            self.drag.load.take_if(same);
+            let same = |clip: &Option<Arc<Clip>>| clip.as_ref().is_some_and(|clip| clip.id == id);
+            self.drag.load.take_if(|load| same(&load.clip));
+            self.drag.guest.take_if(|guest| same(&guest.clip));
         }
         self.drag_tick();
     }
@@ -936,9 +1089,9 @@ impl Engine {
         }
     }
 
-    /// Lets `peer` fetch the files of `clip`. With `answer`, the session of a
-    /// `Grab`, it is told of them once they have been looked through.
-    fn offer_dragged(&mut self, clip: &Arc<Clip>, peer: DeviceId, answer: Option<u32>) {
+    /// Lets `peer` fetch the files of `clip`. With `answer` it is told of them
+    /// once they have been looked through.
+    fn offer_dragged(&mut self, clip: &Arc<Clip>, peer: DeviceId, answer: Option<Answer>) {
         let until = self.clock.now_ms() + OFFER_MS;
         let offers = &mut self.drag.offers;
         offers.retain(|offer| offer.peer != peer || offer.clip.id != clip.id);
@@ -976,6 +1129,7 @@ impl Engine {
 
     /// Our own user's cursor has moved on this PC. Its tag goes with it.
     pub(super) fn own_cursor_moved(&mut self) {
+        self.own_drag_moved();
         if self.own_load().is_some() {
             self.show_tags();
         }
@@ -990,7 +1144,7 @@ impl Engine {
 
     /// What our own user's cursor carries on this PC.
     fn own_load(&self) -> Option<CursorLoad> {
-        let here = |load: &&Load| load.place == Place::Here;
+        let here = |load: &&Load| matches!(load.place, Place::Here | Place::In(_));
         let load = self.drag.load.as_ref().filter(here);
         let load = load.and_then(|load| counted(load.what));
         load.or_else(|| self.hinted(None))

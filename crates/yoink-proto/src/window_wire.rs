@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::frame::{decode_within, encode_within, split_frame_within};
 use crate::messages::{check_name, sanitize_device};
 use crate::sanitize::sanitize_name;
-use crate::{BUTTON_X2, CodecError, Hello, ProtocolVersion, WireErrorCode};
+use crate::{BUTTON_X2, Carried, CodecError, Hello, ProtocolVersion, WireErrorCode};
 
 /// The most of a picture in one message.
 pub const PICTURE_PART_BYTES: usize = 256 * 1024;
@@ -87,6 +87,14 @@ pub enum WindowInput {
     Still,
     /// It is minimised, and the user wants to have it back.
     Restore,
+    /// The cursor is beside the picture, with a button held that went down in it
+    /// (minor 9). What is dragged with it goes on over there.
+    Beside {
+        /// The nearest place in the picture, from the left.
+        x: u16,
+        /// From the top.
+        y: u16,
+    },
 }
 
 impl fmt::Debug for WindowInput {
@@ -100,6 +108,7 @@ impl fmt::Debug for WindowInput {
             Self::Release => "Release",
             Self::Still => "Still",
             Self::Restore => "Restore",
+            Self::Beside { .. } => "Beside",
         })
     }
 }
@@ -236,6 +245,14 @@ pub enum WindowMessage {
     /// the window that shows it is to move with the mouse, and not the original,
     /// which nobody sees.
     Pulled,
+    /// About files that are dragged with the mouse (minor 9). The PC with the
+    /// window says that these were dragged out of it, and that the drag is over
+    /// there. The PC that shows it says that the cursor brings them into it, or with
+    /// `Nothing` that it has taken them away again.
+    Carry {
+        /// What. Never a window.
+        what: Carried,
+    },
 }
 
 impl WindowMessage {
@@ -259,6 +276,9 @@ impl WindowMessage {
                     },
                 ..
             } => Err(CodecError::Invalid("key without scan code or vk")),
+            Self::Carry {
+                what: Carried::Window { .. } | Carried::Home { .. },
+            } => Err(CodecError::Invalid("a window in a window")),
             Self::HelloReject { .. }
             | Self::Show { .. }
             | Self::Taken { .. }
@@ -271,7 +291,8 @@ impl WindowMessage {
             | Self::Cursor { .. }
             | Self::Access { .. }
             | Self::End { .. }
-            | Self::Pulled => Ok(()),
+            | Self::Pulled
+            | Self::Carry { .. } => Ok(()),
         }
     }
 
@@ -322,6 +343,7 @@ impl fmt::Debug for WindowMessage {
             Self::Access { access } => f.debug_struct("Access").field("access", access).finish(),
             Self::End { why } => f.debug_struct("End").field("why", why).finish(),
             Self::Pulled => f.write_str("Pulled"),
+            Self::Carry { what } => f.debug_struct("Carry").field("what", what).finish(),
         }
     }
 }
@@ -401,9 +423,45 @@ mod tests {
                 why: WindowEnd::SentBack,
             },
             WindowMessage::Pulled,
+            WindowMessage::Input {
+                by: WindowUser::Mine,
+                focused: false,
+                input: WindowInput::Beside { x: 3, y: 0 },
+            },
+            WindowMessage::Carry {
+                what: Carried::Files {
+                    copy: u64::MAX,
+                    files: 3,
+                    bytes: 1 << 40,
+                },
+            },
         ];
         for msg in all {
             assert_eq!(there(&msg), msg);
+        }
+    }
+
+    /// Windows go with the cursor, not through other windows.
+    #[test]
+    fn no_window_is_carried_into_a_window() {
+        for (what, fine) in [
+            (Carried::Nothing, true),
+            (Carried::Refused, true),
+            (Carried::Home { id: 1, grip: 5 }, false),
+            (
+                Carried::Window {
+                    id: 1,
+                    width: 5,
+                    height: 5,
+                    grip: 5,
+                },
+                false,
+            ),
+        ] {
+            let msg = WindowMessage::Carry { what };
+            assert_eq!(encode_window(&msg).is_ok(), fine, "{what:?}");
+            let framed = encode_within(&msg, usize::MAX).unwrap();
+            assert_eq!(decode_window_frame(&framed).is_ok(), fine, "{what:?}");
         }
     }
 

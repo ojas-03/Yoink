@@ -13,20 +13,22 @@
 //! mark can give it back: this process, the guard that outlives it, or the next
 //! Yoink (I10).
 
-use windows::Win32::Foundation::{COLORREF, HANDLE, HWND};
+use windows::Win32::Foundation::{COLORREF, HANDLE, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RedrawWindow,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetPropW, GetWindowLongPtrW,
-    HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
-    LWA_COLORKEY, RemovePropW, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
-    SWP_NOSIZE, SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, SetWindowPos,
-    WINDOW_EX_STYLE, WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetLayeredWindowAttributes, GetPropW, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, HWND_NOTOPMOST, HWND_TOPMOST, IsHungAppWindow,
+    IsWindowVisible, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, LWA_COLORKEY, RemovePropW,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE,
+    SetLayeredWindowAttributes, SetPropW, SetWindowLongPtrW, SetWindowPos, WINDOW_EX_STYLE,
+    WS_EX_LAYERED, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 use windows::core::{PCWSTR, Result, w};
 
 use super::family::all_windows;
+use crate::drag::is_drag_window;
 
 const MARK: PCWSTR = w!("Yoink.Unseen");
 
@@ -122,6 +124,9 @@ fn now(hwnd: HWND) -> Option<Before> {
     })
 }
 
+/// More windows than this do not lie above another one.
+const MOST_ABOVE: usize = 500;
+
 /// Whether we have taken it out of sight.
 pub fn is_unseen(hwnd: HWND) -> bool {
     mark(hwnd).is_some()
@@ -182,9 +187,43 @@ fn wanted(style: WINDOW_EX_STYLE, before: Before, opacity: u8) -> WINDOW_EX_STYL
     }
 }
 
-/// Above all others that are always on top. Never waits for the program.
+/// Whether the mouse gets to something that lies on it.
+fn is_covered(hwnd: HWND) -> bool {
+    let area = |hwnd: HWND| {
+        let mut area = RECT::default();
+        // SAFETY: a live variable.
+        let known = unsafe { GetWindowRect(hwnd, &mut area) }.is_ok();
+        known.then_some(area)
+    };
+    let Some(own) = area(hwnd) else {
+        return false;
+    };
+    let through = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+    let mut next = hwnd;
+    // The order may change meanwhile, so this comes to an end by itself.
+    for _ in 0..MOST_ABOVE {
+        // SAFETY: a plain query, also about a window that is gone.
+        let Ok(above) = (unsafe { GetWindow(next, GW_HWNDPREV) }) else {
+            return false;
+        };
+        next = above;
+        // SAFETY: a plain query.
+        let visible = unsafe { IsWindowVisible(above) }.as_bool() && !is_drag_window(above);
+        let meets = |other: RECT| {
+            let beside = other.left >= own.right || own.left >= other.right;
+            !beside && other.top < own.bottom && own.top < other.bottom
+        };
+        if visible && !style(above).contains(through) && area(above).is_some_and(meets) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Above all others that are always on top, if any of them lies on it. Never waits for
+/// the program, so it may come up at any time after this.
 pub fn raise(hwnd: HWND) {
-    if mark(hwnd).is_some() {
+    if mark(hwnd).is_some() && is_covered(hwnd) {
         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         // SAFETY: a plain window call.
         let _ = unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags) };
