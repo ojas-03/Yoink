@@ -43,3 +43,4 @@ jobs:
           showing::tests::a_new_ showing::tests::a_covered_ showing::tests::a_minimised_
           showing::tests::a_closed_ showing::tests::many_ showing::tests::a_lost_
           showing::tests::a_dialog_ showing::tests::a_menu_
+          showing::tests::desktop::
