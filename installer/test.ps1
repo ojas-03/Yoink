@@ -34,6 +34,33 @@ function Wait-Until([scriptblock] $holds) {
     $false
 }
 
+# A button, switch or page of Yoink's window, by the name that a screen reader finds.
+function Find-Control([string] $name) {
+    $window = [System.Windows.Automation.AutomationElement]::RootElement.FindFirst('Children',
+        (New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::ProcessIdProperty), @(Yoinks)[0].Id))
+    if (-not $window) { return $null }
+    $window.FindFirst('Descendants',
+        (New-Object System.Windows.Automation.PropertyCondition ([System.Windows.Automation.AutomationElement]::NameProperty), $name))
+}
+
+function Use-Control([string] $name) {
+    if (-not (Wait-Until { Find-Control $name })) { throw "there is no '$name'" }
+    $control = Find-Control $name
+    foreach ($pattern in [System.Windows.Automation.TogglePattern], [System.Windows.Automation.InvokePattern], [System.Windows.Automation.SelectionItemPattern]) {
+        $can = $null
+        if ($control.TryGetCurrentPattern($pattern::Pattern, [ref] $can)) {
+            switch ($pattern.Name) { 'TogglePattern' { $can.Toggle() } 'InvokePattern' { $can.Invoke() } default { $can.Select() } }
+            return
+        }
+    }
+    throw "'$name' cannot be used"
+}
+
+function Is-On([string] $name) {
+    $can = (Find-Control $name).GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+    $can.Current.ToggleState -eq 'On'
+}
+
 function Take-Picture([string] $name) {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
     $area = [System.Windows.Forms.SystemInformation]::VirtualScreen
@@ -85,6 +112,34 @@ $code = Run $Setup $quiet
 Check "it ends well ($code)" { $code -eq 0 }
 Check 'the running one has quit' { @(Yoinks).Count -eq 0 }
 Check 'there is still one rule' { @(Rules).Count -eq 1 }
+
+Write-Host 'START WITH WINDOWS'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+Check 'Yoink runs' { Start-Yoink }
+Check 'the settings open' { Use-Control 'Settings'; Wait-Until { Find-Control 'Start Yoink with Windows' } }
+Check 'the switch is off at first' { -not (Is-On 'Start Yoink with Windows') }
+Check 'it can be turned on' { Use-Control 'Start Yoink with Windows'; Wait-Until { Is-On 'Start Yoink with Windows' } }
+Take-Picture 'start-with-windows'
+Check 'Windows has one task for that' { @(Tasks).Count -eq 1 }
+Check 'with the rights and the time that Yoink needs' {
+    $task = @(Tasks)[0]
+    $how = $task.Settings
+    $task.Principal.RunLevel -eq 'Highest' -and $task.Actions[0].Execute -eq $program -and $task.Actions[0].Arguments -eq '--with-windows' -and
+        $how.Priority -eq 4 -and $how.ExecutionTimeLimit -eq 'PT0S' -and -not $how.DisallowStartIfOnBatteries -and -not $how.StopIfGoingOnBatteries
+}
+Check 'Yoink quits when it is asked to' { (Run $program '--quit') -eq 0 -and @(Yoinks).Count -eq 0 }
+Remove-Item $log -ErrorAction SilentlyContinue
+@(Tasks)[0] | Start-ScheduledTask
+Check 'Windows starts it' { Wait-Until { (Test-Path $log) -and (Select-String 'listening port' $log -Quiet) } }
+Start-Sleep 3
+Check 'without a window' { @(Yoinks).Count -ge 1 -and -not (@(Yoinks) | Where-Object { $_.MainWindowHandle -ne 0 }) }
+Take-Picture 'started-by-windows'
+Check 'started once more it shows its window' { Start-Process $program; Wait-Until { @(Yoinks) | Where-Object { $_.MainWindowHandle -ne 0 } } }
+Start-Sleep 2
+Take-Picture 'started-once-more'
+Check 'nobody else gets in until somebody here says so' { Use-Control 'Settings'; (Wait-Until { Find-Control 'Let paired devices control this PC' }) -and -not (Is-On 'Let paired devices control this PC') }
+Check 'it can be turned off' { Use-Control 'Start Yoink with Windows'; Wait-Until { @(Tasks).Count -eq 0 } }
+Check 'Yoink quits when it is asked to' { (Run $program '--quit') -eq 0 -and @(Yoinks).Count -eq 0 }
 
 Write-Host 'REMOVE, WHILE IT RUNS AND STARTS WITH WINDOWS'
 Check 'Yoink runs' { Start-Yoink }
