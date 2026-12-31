@@ -412,6 +412,7 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::FirewallBlocked { .. } => Severity::Error,
         Notice::SettingsRecoveredFromCorruption
         | Notice::StorageUnavailable
+        | Notice::StartNotChanged
         | Notice::DuplicateDeviceSession
         | Notice::InvalidAddress(_)
         | Notice::PairingFailed
@@ -427,6 +428,7 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::WindowNotShown { .. }
         | Notice::EdgeObstructed { .. } => Severity::Warning,
         Notice::AlreadyInRoom
+        | Notice::OthersKeptOut
         | Notice::AuthenticationRequired
         | Notice::JoinDenied
         | Notice::JoinTimedOut
@@ -452,6 +454,8 @@ pub fn render_notice_text(notice: &Notice) -> String {
         Notice::IdentityCorrupted => "This PC's Yoink identity is damaged, so rooms can't be used. Reset it, then pair your devices again.".to_owned(),
         Notice::SettingsRecoveredFromCorruption => "Your settings were damaged, so Yoink went back to the defaults. Check your settings and change anything you need.".to_owned(),
         Notice::StorageUnavailable => "Yoink can't save its settings, so changes will be lost when it closes. Check that your disk has free space.".to_owned(),
+        Notice::OthersKeptOut => "Yoink started with Windows, so nobody else can use this PC yet. Turn on \"Let paired devices control this PC\" in the settings to change that.".to_owned(),
+        Notice::StartNotChanged => "Windows didn't let Yoink change whether it starts with Windows. Nothing has changed. Try again in a moment.".to_owned(),
         Notice::NetworkUnavailable => "Yoink couldn't start its network connection, so rooms won't work. Close other programs that may use it, then restart Yoink.".to_owned(),
         Notice::AlreadyInRoom => "This PC is already in a room. Leave that room first, then try again.".to_owned(),
         Notice::DuplicateDeviceSession => "This PC is already connected to that room from another Yoink window. Close the other one, then try again.".to_owned(),
@@ -617,6 +621,8 @@ mod tests {
             Notice::IdentityCorrupted,
             Notice::SettingsRecoveredFromCorruption,
             Notice::StorageUnavailable,
+            Notice::OthersKeptOut,
+            Notice::StartNotChanged,
             Notice::NetworkUnavailable,
             Notice::AlreadyInRoom,
             Notice::DuplicateDeviceSession,
@@ -745,6 +751,8 @@ mod tests {
             Notice::ClipboardNotArrived { .. } => 34,
             Notice::EdgeObstructed { .. } => 35,
             Notice::WindowNotShown { .. } => 36,
+            Notice::OthersKeptOut => 37,
+            Notice::StartNotChanged => 38,
         }
     }
 
@@ -788,7 +796,7 @@ mod tests {
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 37);
+        assert_eq!(covered.len(), 39);
 
         let mut texts = HashSet::new();
         for notice in &notices {

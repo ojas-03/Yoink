@@ -3,7 +3,9 @@
 //! switch and the two hotkeys), and the paired devices with what each
 //! may do.
 
-use yoink_core::{Command, DevicePermissions, Hotkey, MapPlacement, Settings, Snapshot};
+use yoink_core::{
+    Command, DevicePermissions, Hotkey, MapPlacement, Settings, Snapshot, StartState,
+};
 use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId};
 
 use crate::display_name;
@@ -202,8 +204,27 @@ pub struct SettingsViewModel {
     pub clipboard_sharing_on: bool,
     /// Whether windows that another PC shows leave the screen here.
     pub windows_leave: bool,
+    /// Whether Windows starts Yoink.
+    pub starts_with_windows: bool,
+    /// Why that cannot be changed, if it cannot.
+    pub start_blocked: Option<&'static str>,
+    /// Others may use this PC right after that.
+    pub open_after_start: bool,
     /// Paired devices, in snapshot order.
     pub trusted_devices: Vec<TrustedDeviceRow>,
+}
+
+/// Why Windows cannot start Yoink, in plain words.
+fn start_blocked(state: StartState) -> Option<&'static str> {
+    match state {
+        StartState::On | StartState::Off => None,
+        StartState::NotFromHere => Some(
+            "Only an installed Yoink can start with Windows, and this copy runs from another folder. Put Yoink on this PC with its installer.",
+        ),
+        StartState::NotForThisUser => Some(
+            "Yoink runs with somebody else's administrator rights here, so Windows can't start it for you.",
+        ),
+    }
 }
 
 impl SettingsViewModel {
@@ -269,6 +290,9 @@ impl SettingsViewModel {
             remote_session: s.remote_session,
             clipboard_sharing_on: s.settings.clipboard_sharing,
             windows_leave: s.settings.windows_leave,
+            starts_with_windows: s.settings.start_with_windows == StartState::On,
+            start_blocked: start_blocked(s.settings.start_with_windows),
+            open_after_start: s.settings.open_after_start,
             trusted_devices,
         }
     }
@@ -308,6 +332,22 @@ mod tests {
             note(&s),
             "This room still shows this PC as \"Desk PC\". It shows \"Studio\" once you leave the room and join again."
         );
+    }
+
+    #[test]
+    fn whether_windows_starts_yoink() {
+        let mut s = snapshot();
+        for (state, on, can) in [
+            (StartState::On, true, true),
+            (StartState::Off, false, true),
+            (StartState::NotFromHere, false, false),
+            (StartState::NotForThisUser, false, false),
+        ] {
+            s.settings.start_with_windows = state;
+            let vm = SettingsViewModel::from_snapshot(&s);
+            assert_eq!(vm.starts_with_windows, on);
+            assert_eq!(vm.start_blocked.is_none(), can);
+        }
     }
 
     #[test]

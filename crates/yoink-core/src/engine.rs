@@ -11,6 +11,7 @@
 //! tasks report back only through one channel of [`net::NetEvent`]s; the
 //! run loop selects over commands, network events and a one-second tick.
 
+mod autostart;
 mod away;
 mod clipboard;
 mod drag;
@@ -316,6 +317,8 @@ struct Engine {
     hands: hands::Hands,
     /// The windows of this PC that have left its screen.
     absences: away::Absences,
+    /// Whether Windows starts Yoink, and has done so now.
+    start: autostart::Start,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -464,6 +467,8 @@ impl Engine {
             enable_mdns,
             displays,
             rights,
+            autostart,
+            by_windows,
             input,
         } = config;
         let mut notices = Vec::new();
@@ -592,6 +597,7 @@ impl Engine {
             windows: windows::WindowShare::default(),
             hands: hands::Hands::default(),
             absences: away::Absences::default(),
+            start: autostart::Start::new(autostart, by_windows),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -647,6 +653,7 @@ impl Engine {
                 engine.raise(notice);
             }
         }
+        engine.look_at_start();
         engine.rebuild_room_machine();
         engine.start_discovery();
         engine.start_endpoint();
@@ -785,7 +792,15 @@ impl Engine {
                 // Pausing ends every live session leg (phase-3 §1.7).
                 self.drive_control(|machine| machine.on_sharing_paused(paused));
             }
+            Command::SetStartWithWindows(on) => self.start_with_windows(on),
+            Command::SetOpenAfterStart(on) => {
+                if on {
+                    self.allowed_by_hand();
+                }
+                self.update_settings(|s| s.open_after_start = on);
+            }
             Command::SetAllowControl(on) => {
+                self.allowed_by_hand();
                 self.update_settings(|s| s.allow_control = on);
                 // I9: consent is checked while a session runs, not only
                 // at `Enter`.
@@ -1087,7 +1102,9 @@ impl Engine {
             device_name: name,
             sharing_paused: self.settings.sharing_paused,
             close_to_tray: self.settings.close_to_tray,
-            allow_control: self.settings.allow_control,
+            allow_control: self.lets_in(),
+            start_with_windows: self.start.state,
+            open_after_start: self.settings.open_after_start,
             panic_hotkey: self.settings.panic_hotkey,
             lock_cursor_hotkey: self.settings.lock_cursor_hotkey,
             send_window_hotkey: self.settings.send_window_hotkey,
@@ -1169,6 +1186,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetCloseToTray(_) => "SetCloseToTray",
         Command::SetSharingPaused(_) => "SetSharingPaused",
         Command::SetAllowControl(_) => "SetAllowControl",
+        Command::SetStartWithWindows(_) => "SetStartWithWindows",
+        Command::SetOpenAfterStart(_) => "SetOpenAfterStart",
         Command::SetPanicHotkey(_) => "SetPanicHotkey",
         Command::SetLockCursorHotkey(_) => "SetLockCursorHotkey",
         Command::SetSendWindowHotkey(_) => "SetSendWindowHotkey",
@@ -1209,6 +1228,8 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::IdentityCorrupted => "IdentityCorrupted",
         Notice::SettingsRecoveredFromCorruption => "SettingsRecoveredFromCorruption",
         Notice::StorageUnavailable => "StorageUnavailable",
+        Notice::OthersKeptOut => "OthersKeptOut",
+        Notice::StartNotChanged => "StartNotChanged",
         Notice::NetworkUnavailable => "NetworkUnavailable",
         Notice::AlreadyInRoom => "AlreadyInRoom",
         Notice::DuplicateDeviceSession => "DuplicateDeviceSession",
@@ -1322,6 +1343,8 @@ mod tests {
             enable_mdns: false,
             displays: None,
             rights: Arc::new(yoink_platform::OwnRights),
+            autostart: None,
+            by_windows: false,
             input: None,
         }
     }
@@ -1930,7 +1953,19 @@ mod tests {
             displays: Option<Arc<FakeDisplays>>,
             input: Option<FakeInput>,
         ) -> Self {
+            Self::spawn_as(dir, clock, displays, input, |_| {})
+        }
+
+        /// The same with something else in the configuration.
+        fn spawn_as(
+            dir: TestDir,
+            clock: Arc<FakeClock>,
+            displays: Option<Arc<FakeDisplays>>,
+            input: Option<FakeInput>,
+            change: impl FnOnce(&mut EngineConfig),
+        ) -> Self {
             let mut cfg = config(&dir.app_paths());
+            change(&mut cfg);
             cfg.clock = clock.clone();
             cfg.displays = displays.clone().map(|d| d as Arc<dyn Displays>);
             cfg.input = input.clone().map(FakeInput::bundle);
@@ -1982,6 +2017,11 @@ mod tests {
         /// Drops the engine, then starts a fresh one on the same data
         /// directory — as a process restart would.
         fn restart(self) -> Self {
+            self.restart_as(|_| {})
+        }
+
+        /// The same with something else in the configuration.
+        fn restart_as(self, change: impl FnOnce(&mut EngineConfig)) -> Self {
             let Device {
                 core,
                 events,
@@ -1992,7 +2032,7 @@ mod tests {
             } = self;
             drop(core);
             wait_closed(&events);
-            Self::spawn_parts(_dir, clock, displays, input)
+            Self::spawn_as(_dir, clock, displays, input, change)
         }
 
         /// The display fake this device was spawned with.
@@ -4724,6 +4764,7 @@ mod tests {
         });
     }
 
+    mod autostart;
     mod away;
     mod drag;
     mod drag_windows;

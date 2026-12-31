@@ -110,6 +110,9 @@ pub struct PersistedSettings {
     /// The global master switch (I9): peers may control this device's
     /// input only while it is on. Default on.
     pub allow_control: bool,
+    /// Others may use this PC as soon as Windows has started Yoink, though nobody here
+    /// has said so since then. Off at first.
+    pub open_after_start: bool,
     /// The panic hotkey (I2), in `ctrl+alt+shift+h` text form.
     pub panic_hotkey: Hotkey,
     /// The lock-cursor hotkey, in the same text form.
@@ -141,6 +144,7 @@ impl Default for PersistedSettings {
             close_to_tray: true,
             // I9's master switch defaults on; narrowing is per-device.
             allow_control: true,
+            open_after_start: false,
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,

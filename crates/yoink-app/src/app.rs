@@ -35,7 +35,8 @@ use yoink_core::{
     WindowCatalog as _, WindowId,
 };
 use yoink_platform_windows::{
-    SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, show_own_window, take_no_drops,
+    SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace, fit_own_window,
+    show_own_window, take_no_drops,
 };
 use yoink_ui_model::{
     ActiveModal, EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, MemberRow,
@@ -67,18 +68,25 @@ const SMALLEST_WINDOW: (f32, f32) = (800.0, 480.0);
 const MAX_HOTKEY_CHARS: usize = 40;
 
 /// Starts the GPUI application and blocks until it exits. `title` names
-/// the window and the tray icon.
-pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow::Result<()> {
+/// the window and the tray icon. If Windows has started Yoink there is only that icon.
+pub fn run(
+    core: CoreHandle,
+    instance: SingleInstance,
+    title: String,
+    by_windows: bool,
+) -> anyhow::Result<()> {
     gpui_platform::application().run(move |cx: &mut App| {
         ui::keys::bind_keys(cx);
         let (tray_tx, tray_rx) = async_channel::unbounded::<TrayEvent>();
-        let tray = match TrayIcon::spawn(&title, &title, tray_tx) {
+        let tray = match TrayIcon::spawn(&title, &title, by_windows, tray_tx) {
             Ok(tray) => Some(tray),
             Err(error) => {
                 tracing::warn!(%error, "no tray icon; closing the window will quit");
                 None
             }
         };
+        // Without an icon nobody would find it.
+        let hidden = by_windows && tray.is_some();
         let screen = cx.primary_display().map(|display| display.bounds().size);
         let fit = |wanted: f32, screen: Option<Pixels>| {
             px(screen.map_or(wanted, |screen| wanted.min(f32::from(screen) * 0.85)))
@@ -89,6 +97,7 @@ pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow:
         );
         let smallest = size(px(SMALLEST_WINDOW.0), px(SMALLEST_WINDOW.1)).min(&window_size);
         let bounds = Bounds::centered(None, window_size, cx);
+        let contents = (window_size.width.into(), window_size.height.into());
         let view_title = title.clone();
         let window_task = cx.open_window(
             WindowOptions {
@@ -98,9 +107,18 @@ pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow:
                     title: Some(title.clone().into()),
                     ..Default::default()
                 }),
+                show: !hidden,
+                focus: !hidden,
                 ..Default::default()
             },
-            move |window, cx| cx.new(|cx| YoinkView::new(core, view_title, tray, window, cx)),
+            move |window, cx| {
+                cx.new(|cx| {
+                    let mut view = YoinkView::new(core, view_title, tray, window, cx);
+                    view.hidden = hidden;
+                    view.never_shown = hidden.then_some(contents);
+                    view
+                })
+            },
         );
         // The focus watcher owns the single-instance guard for the rest of
         // the process. It only sends on a channel: `App` and windows are
@@ -146,7 +164,9 @@ pub fn run(core: CoreHandle, instance: SingleInstance, title: String) -> anyhow:
             }
         })
         .detach();
-        cx.activate(true);
+        if !hidden {
+            cx.activate(true);
+        }
     });
     Ok(())
 }
@@ -196,13 +216,19 @@ fn on_tray_event(
 /// Shows (un-hides) and focuses the main window. Returns `false` once the
 /// window is gone. Must run outside any GPUI update (see the module docs).
 fn reveal_window(window: WindowHandle<YoinkView>, title: &str, cx: &mut AsyncApp) -> bool {
+    // GPUI could do both, but it presses Alt for that, and the program in front gets it.
+    let first = window.update(cx, |view, _, _| view.never_shown.take());
+    if let Ok(Some(size)) = first
+        && let Err(error) = fit_own_window(title, size, WindowPlace::Middle)
+    {
+        tracing::warn!(%error, "cannot place the main window");
+    }
     if let Err(error) = show_own_window(title) {
         tracing::warn!(%error, "cannot show the main window");
     }
     window
-        .update(cx, |view, window, cx| {
+        .update(cx, |view, _, cx| {
             view.hidden = false;
-            window.activate_window();
             cx.notify();
         })
         .is_ok()
@@ -246,6 +272,8 @@ pub(crate) struct YoinkView {
     pub(crate) tray: Option<TrayIcon>,
     /// The window is hidden to the tray.
     pub(crate) hidden: bool,
+    /// It has never been anywhere else, as Windows has started Yoink. It will be so large.
+    never_shown: Option<(f32, f32)>,
     /// Which page is open.
     pub(crate) page: Page,
     /// Root focus: keeps the root on the key dispatch path before anything
@@ -445,6 +473,7 @@ impl YoinkView {
             _title: title,
             tray,
             hidden: false,
+            never_shown: None,
             page: Page::Main,
             focus_handle,
             topology_focus: cx.focus_handle(),

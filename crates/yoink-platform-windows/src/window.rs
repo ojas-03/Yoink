@@ -114,6 +114,8 @@ pub enum WindowPlace {
     Corner,
     /// Where it is: its bottom edge stays, and it stays on the screen.
     Here,
+    /// In the middle of the screen the cursor is on.
+    Middle,
 }
 
 /// The space between a window in the corner and the edges, at 96 dpi.
@@ -161,7 +163,9 @@ fn fit(hwnd: HWND, width: f32, height: f32, place: WindowPlace) -> Result<(), Wi
         let _ = GetCursorPos(&mut cursor);
         GetWindowRect(hwnd, &mut now).map_err(|error| os_error("GetWindowRect", &error))?;
         let monitor = match place {
-            WindowPlace::Corner => MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST),
+            WindowPlace::Corner | WindowPlace::Middle => {
+                MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST)
+            }
             WindowPlace::Here => MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST),
         };
         let _ = GetMonitorInfoW(monitor, &mut screen);
@@ -180,6 +184,10 @@ fn fit(hwnd: HWND, width: f32, height: f32, place: WindowPlace) -> Result<(), Wi
     let (right, bottom) = match place {
         WindowPlace::Corner => (work.right - margin, work.bottom - margin),
         WindowPlace::Here => (now.left + outer.0, now.bottom),
+        WindowPlace::Middle => (
+            (work.left + work.right + outer.0) / 2,
+            (work.top + work.bottom + outer.1) / 2,
+        ),
     };
     let (left, top) = (
         (right - outer.0).max(work.left),
@@ -425,6 +433,22 @@ mod tests {
         assert_eq!((second.left, second.bottom), (first.left, first.bottom));
         // SAFETY: no preconditions.
         assert_ne!(unsafe { GetForegroundWindow() }, window.0);
+        assert!(fit_own_window(&title, (300.0, 200.0), WindowPlace::Middle).unwrap());
+        let (size, third) = measure();
+        assert_eq!(size, [300.0, 200.0]);
+        let mut screen = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: as above.
+        unsafe {
+            let monitor = MonitorFromWindow(window.0, MONITOR_DEFAULTTONEAREST);
+            assert!(GetMonitorInfoW(monitor, &mut screen).as_bool());
+        }
+        let work = screen.rcWork;
+        let across = (third.left - work.left) - (work.right - third.right);
+        let down = (third.top - work.top) - (work.bottom - third.bottom);
+        assert!(across.abs() <= 1 && down.abs() <= 1, "{third:?} {work:?}");
         assert!(!fit_own_window(&unique_title("None"), (1.0, 1.0), WindowPlace::Here).unwrap());
     }
 

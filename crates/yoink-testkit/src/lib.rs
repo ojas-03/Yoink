@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod autostart;
 pub mod clipboard;
 pub mod clock;
 pub mod displays;
@@ -13,6 +14,7 @@ pub mod secret_store;
 pub mod sim_net;
 pub mod windows;
 
+pub use autostart::FakeAutostart;
 pub use clipboard::FakeClipboard;
 pub use clock::FakeClock;
 pub use displays::FakeDisplays;

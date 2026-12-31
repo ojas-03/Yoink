@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod autostart;
 pub mod clipboard;
 pub mod cursor_load;
 pub mod displays;
@@ -20,6 +21,7 @@ pub mod user_rights;
 pub mod virtual_files;
 pub mod windows;
 
+pub use autostart::{Autostart, StartState};
 pub use clipboard::{
     Clipboard, ClipboardChange, ClipboardContent, ClipboardError, ClipboardFiles, ClipboardFormat,
     ClipboardSnapshot, ClipboardWrite, ClipboardWritten, KeptClipboard,

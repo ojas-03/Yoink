@@ -49,13 +49,13 @@ use windows::Win32::UI::Shell::{
     NOTIFYICON_VERSION_4, NOTIFYICONDATAW, NOTIFYICONDATAW_0, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU, IDI_APPLICATION, LoadIconW,
-    MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassW, RegisterWindowMessageW, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, HMENU,
+    IDI_APPLICATION, KillTimer, LoadIconW, MENU_ITEM_FLAGS, MF_GRAYED, MF_SEPARATOR, MF_STRING,
+    MSG, MSGFLT_ALLOW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{GUID, HRESULT, HSTRING, PCWSTR, w};
 
@@ -93,6 +93,10 @@ const APP_ICON_RESOURCE_ID: usize = 1;
 
 /// Added to the tooltip while sharing is paused.
 const PAUSED_TOOLTIP_SUFFIX: &str = " (sharing paused)";
+
+/// The timer that asks for the icon again while there is no place for it.
+const TRY_AGAIN: usize = 1;
+const TRY_AGAIN_MS: u32 = 2_000;
 
 /// How long [`TrayIcon::spawn`] waits for the thread to add the icon.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -203,9 +207,13 @@ impl TrayIcon {
     /// profiles), and must be the same on every start: with the executable
     /// path it picks the icon's GUID (see [`icon_guid`]). An icon left under
     /// that GUID by an instance that crashed is removed first.
+    ///
+    /// Right after its user has signed in, Windows may have no notification area yet. With
+    /// `patient` that is no error: the icon comes as soon as there is one.
     pub fn spawn(
         tooltip: &str,
         instance: &str,
+        patient: bool,
         events: async_channel::Sender<TrayEvent>,
     ) -> Result<Self, TrayError> {
         let tooltip = sanitize_text(tooltip);
@@ -214,7 +222,7 @@ impl TrayIcon {
         let (ready_tx, ready_rx) = mpsc::channel();
         let thread = std::thread::Builder::new()
             .name("yoink-tray".to_string())
-            .spawn(move || run_tray_thread(tooltip, guid, events, command_rx, ready_tx))
+            .spawn(move || run_tray_thread((tooltip, guid), patient, events, command_rx, ready_tx))
             .map_err(TrayError::Thread)?;
         match ready_rx.recv_timeout(STARTUP_TIMEOUT) {
             Ok(Ok(ready)) => Ok(Self {
@@ -330,8 +338,8 @@ struct Ready {
 
 /// Body of the tray thread: window, icon, message loop, cleanup.
 fn run_tray_thread(
-    tooltip: String,
-    guid: GUID,
+    (tooltip, guid): (String, GUID),
+    patient: bool,
     events: async_channel::Sender<TrayEvent>,
     commands: mpsc::Receiver<Command>,
     ready: mpsc::Sender<Result<Ready, TrayError>>,
@@ -364,10 +372,23 @@ fn run_tray_thread(
         events,
         commands,
     });
+    // The shell has fewer rights than Yoink, so its messages do not get here by themselves.
+    // SAFETY: a window of this thread.
+    let hears = unsafe {
+        ChangeWindowMessageFilterEx(window.hwnd, state.taskbar_created, MSGFLT_ALLOW, None)
+    };
+    if let Err(error) = hears {
+        tracing::warn!(%error, "the tray icon does not come back when Explorer starts anew");
+    }
     let _installed = InstalledState::install(Rc::clone(&state));
     if !state.add_icon() {
-        let _ = ready.send(Err(TrayError::ShellUnavailable));
-        return;
+        if !patient {
+            let _ = ready.send(Err(TrayError::ShellUnavailable));
+            return;
+        }
+        // The broadcast may have been sent already, and the shell been too busy to answer.
+        // SAFETY: a window of this thread.
+        unsafe { SetTimer(Some(window.hwnd), TRY_AGAIN, TRY_AGAIN_MS, None) };
     }
     let report = Ready {
         hwnd: window.hwnd.0 as isize,
@@ -956,6 +977,13 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
             }
             Some(LRESULT(0))
         }
+        WM_TIMER if wparam.0 == TRY_AGAIN => {
+            if current_state().is_none_or(|state| state.add_icon()) {
+                // SAFETY: a window of this thread.
+                let _ = unsafe { KillTimer(Some(hwnd), TRY_AGAIN) };
+            }
+            Some(LRESULT(0))
+        }
         WM_TRAY_SHUTDOWN => {
             // Ends the message loop; an open menu closes first, because
             // modal loops exit on `WM_QUIT` and re-post it.
@@ -972,6 +1000,8 @@ fn handle_message(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Optio
         _ => {
             let state = current_state()?;
             if state.taskbar_created != 0 && msg == state.taskbar_created {
+                // SAFETY: a window of this thread. It does no harm if there is no timer.
+                let _ = unsafe { KillTimer(Some(hwnd), TRY_AGAIN) };
                 state.readd_icon();
                 Some(LRESULT(0))
             } else {
@@ -1157,7 +1187,7 @@ mod tests {
     /// shell refuses the icon; the test is then skipped. Anywhere else a
     /// failure is a test failure.
     fn spawn_or_skip(events: async_channel::Sender<TrayEvent>) -> Option<TrayIcon> {
-        match TrayIcon::spawn("Yoink test", "Yoink test spawn", events) {
+        match TrayIcon::spawn("Yoink test", "Yoink test spawn", false, events) {
             Ok(tray) => Some(tray),
             Err(TrayError::ShellUnavailable) if std::env::var_os("CI").is_some() => {
                 eprintln!("skipped: this runner has no notification area");
@@ -1339,7 +1369,7 @@ mod tests {
 
         // The next start clears it and takes the GUID over.
         let (tx, _rx) = async_channel::unbounded();
-        let tray = TrayIcon::spawn("Yoink test", instance, tx).unwrap();
+        let tray = TrayIcon::spawn("Yoink test", instance, false, tx).unwrap();
         assert!(tray.by_guid);
         assert!(icon_exists(tray.hwnd(), Some(guid)));
         drop(tray);
@@ -1352,7 +1382,7 @@ mod tests {
     #[ignore = "shows a desktop notification; run by hand"]
     fn tray_balloon_shows_notification_manually() {
         let (tx, _rx) = async_channel::unbounded();
-        let tray = TrayIcon::spawn("Yoink test", "Yoink test balloon", tx).unwrap();
+        let tray = TrayIcon::spawn("Yoink test", "Yoink test balloon", false, tx).unwrap();
         tray.set_paused(true);
         tray.show_balloon("Yoink test", "Join request from \u{202E}Test PC\r\n");
         std::thread::sleep(Duration::from_secs(4));

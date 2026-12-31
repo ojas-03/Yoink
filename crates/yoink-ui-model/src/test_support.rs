@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use yoink_core::{
     ControlState, DeviceInfo, Hotkey, MapPlacement, MemberInfo, RoomState, Settings, Snapshot,
+    StartState,
 };
 use yoink_proto::{CertFingerprint, DeviceId};
 
@@ -54,6 +55,8 @@ pub(crate) fn snapshot() -> Snapshot {
             sharing_paused: false,
             close_to_tray: true,
             allow_control: true,
+            start_with_windows: StartState::Off,
+            open_after_start: false,
             panic_hotkey: Hotkey::DEFAULT_PANIC,
             lock_cursor_hotkey: Hotkey::DEFAULT_LOCK_CURSOR,
             send_window_hotkey: Hotkey::DEFAULT_SEND_WINDOW,

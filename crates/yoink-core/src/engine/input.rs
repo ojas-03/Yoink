@@ -51,6 +51,8 @@ pub(super) struct ControlOwned {
     per_device: BTreeMap<DeviceId, DevicePermissions>,
     /// Display names for notices.
     pub(super) names: BTreeMap<DeviceId, String>,
+    /// Others may use this PC.
+    lets_in: bool,
 }
 
 /// The session tag of the leg the machine holds with `peer` in channel
@@ -205,6 +207,7 @@ impl Engine {
             .iter()
             .filter_map(|(key, perms)| DeviceId::from_hex(key).map(|id| (id, perms.clone())))
             .collect();
+        owned.lets_in = self.lets_in();
         owned
     }
 
@@ -225,7 +228,7 @@ impl Engine {
             online: &owned.online,
             per_device: &owned.per_device,
             names: &owned.names,
-            allow_control: settings.allow_control && input.is_some(),
+            allow_control: owned.lets_in && input.is_some(),
             sharing_paused: settings.sharing_paused,
             remote_session: input.is_some_and(|i| i.session_events.remote_session()),
         }
