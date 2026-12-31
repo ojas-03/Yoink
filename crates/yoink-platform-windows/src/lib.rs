@@ -38,7 +38,7 @@ pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;
 pub use window::{
     WindowError, WindowPlace, dress_own_window, fit_own_window, hide_own_window, show_own_window,
-    take_no_drops,
+    take_no_drops, yield_foreground,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.

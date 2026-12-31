@@ -15,10 +15,10 @@ use windows::Win32::System::Threading::{
     CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, OpenMutexW,
     SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    ASFW_ANY, AllowSetForegroundWindow, FindWindowW, PostMessageW, WM_CLOSE,
-};
+use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, PostMessageW, WM_CLOSE};
 use windows::core::{PCWSTR, w};
+
+use crate::window::yield_foreground;
 
 /// `dwMilliseconds` value that waits forever (`INFINITE`, 0xFFFFFFFF).
 const INFINITE_MS: u32 = u32::MAX;
@@ -205,8 +205,7 @@ fn close_window(title: &str) {
 /// The user has just started this one, so Windows lets it come to the front. It
 /// passes that on to the one that is there.
 fn signal_focus(name: &str) {
-    // SAFETY: a plain call. Without that right nothing changes.
-    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    yield_foreground();
     for attempt in 0..10 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(25));

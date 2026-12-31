@@ -45,7 +45,7 @@ use yoink_core::{
 };
 use yoink_platform_windows::{
     Asked, FileDrop, SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace,
-    dress_own_window, fit_own_window, show_own_window, take_drops,
+    dress_own_window, fit_own_window, show_own_window, take_drops, yield_foreground,
 };
 use yoink_ui_model::{
     ActiveModal, EditorModel, HomeViewModel, HotkeyField, LinearEditor, PeerId, SLOT_COUNT,
@@ -788,6 +788,10 @@ impl YoinkView {
         // Dropping the icon removes it now rather than leaving a ghost
         // icon until the pointer passes over it.
         drop(self.tray.take());
+        if self.ended.get() == Ended::ForUpdate {
+            // The new version comes to the front, as this one was there.
+            yield_foreground();
+        }
         cx.quit();
     }
 
