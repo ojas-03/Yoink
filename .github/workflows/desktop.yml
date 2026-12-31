@@ -31,5 +31,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Pictures of windows
         shell: bash
+        env:
+          # Without it those tests are content with the other way.
+          YOINK_TEST_CAPTURE: 1
         run: |
-          cargo test --release -p yoink-platform-windows --lib -- --ignored --test-threads=1 --nocapture showing::tests::diag_capture
+          cargo test --release -p yoink-platform-windows --lib --             --ignored --test-threads=1 --nocapture             showing::tests::a_window_ showing::tests::every_ showing::tests::the_last_             showing::tests::a_new_ showing::tests::a_covered_ showing::tests::a_minimised_             showing::tests::a_closed_ showing::tests::many_ showing::tests::a_lost_             showing::tests::a_dialog_ showing::tests::a_menu_

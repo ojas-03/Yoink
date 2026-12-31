@@ -106,12 +106,6 @@ impl Captured {
         }
         Self::begin(hwnd, card).map_err(|error| {
             tracing::info!(%error, "Windows does not capture this window");
-            #[cfg(test)]
-            println!(
-                "no capture: {error:?}, supported: {:?}, usual desktop: {}",
-                GraphicsCaptureSession::IsSupported(),
-                is_usual_desktop()
-            );
             WindowGone::Refused
         })
     }
