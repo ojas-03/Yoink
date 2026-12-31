@@ -61,6 +61,11 @@ fn header(s: &Snapshot) -> (String, Tone) {
 fn the_header_says_how_it_stands() {
     let mut s = snapshot();
     assert_eq!(header(&s), ("Not in a room".to_owned(), Tone::Quiet));
+    assert_eq!(view(&s).looking_for, None);
+    s.looking_for = Some("Desk".to_owned());
+    let looking = ("Looking for your room".to_owned(), Tone::Busy);
+    assert_eq!(header(&s), looking);
+    assert!(view(&s).looking_for.unwrap().contains("“Desk”"));
     s = hosting();
     assert_eq!(
         header(&s),

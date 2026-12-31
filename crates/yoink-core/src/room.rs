@@ -185,6 +185,12 @@ pub enum RoomAction {
     /// engine opens a host pairing gate, keeps the layout machine's
     /// history and writes the layout it already holds.
     Promoted,
+    /// This device goes back into that room only if its user wants it to: he
+    /// has left it, or it has ended, or he is not wanted there (ADR 0025).
+    StayAway {
+        /// The room.
+        room_id: RoomId,
+    },
     /// Drop the saved-room entry for `room_id` — the reclaim marker a
     /// host writes for the room it hosts (ADR 0009 §1.9) is cleared when
     /// the room ends for good: "Close room for everyone", or a leave no
@@ -629,8 +635,24 @@ impl RoomMachine {
             // Odds of 2^-128, but the sentinel must never be a real room.
             id[0] = 1;
         }
+        actions.extend(self.open_room(RoomId(id), name, port));
+        Ok(actions)
+    }
+
+    /// Opens the room again that this device has made, as nobody else has it
+    /// (ADR 0025): the same id and name, with nobody else in it yet. Nothing
+    /// happens unless `Idle`.
+    pub fn reopen_room(&mut self, room: &SavedRoom, port: u16) -> Vec<RoomAction> {
+        if self.state != RoomState::Idle || !room.made_here {
+            return Vec::new();
+        }
+        self.open_room(room.room_id, &room.room_name, port)
+    }
+
+    /// Hosts a room with only this device in it.
+    fn open_room(&mut self, id: RoomId, name: &str, port: u16) -> Vec<RoomAction> {
         self.state = RoomState::Hosting;
-        self.room_id = RoomId(id);
+        self.room_id = id;
         self.room_name = sanitize_name_or_default(name, DEFAULT_ROOM_NAME);
         self.has_room = true;
         self.port = port;
@@ -645,9 +667,7 @@ impl RoomMachine {
             addrs: Vec::new(),
             monitors: Vec::new(),
         }];
-        actions.push(self.advert());
-        actions.push(RoomAction::SaveRoom(self.self_marker()));
-        Ok(actions)
+        vec![self.advert(), RoomAction::SaveRoom(self.self_marker())]
     }
 
     /// Starts joining the room hosted by `host`; `room_id` is `None` when
@@ -936,6 +956,16 @@ impl RoomMachine {
     /// exactly as [`RoomMachine::close_room`] does and the marker is
     /// cleared. No-op when `Idle`.
     pub fn leave_room(&mut self) -> Vec<RoomAction> {
+        self.leave(false)
+    }
+
+    /// The same because this program ends. The next one goes back into the
+    /// room (ADR 0025), so every marker is kept.
+    pub fn leave_for_now(&mut self) -> Vec<RoomAction> {
+        self.leave(true)
+    }
+
+    fn leave(&mut self, comes_back: bool) -> Vec<RoomAction> {
         let mut actions = Vec::new();
         match self.state {
             RoomState::Idle => return actions,
@@ -979,7 +1009,7 @@ impl RoomMachine {
                     actions.extend(deny(request.device_id, WireErrorCode::RoomClosedByHost));
                 }
                 actions.push(RoomAction::StopAdvertising);
-                if !survives {
+                if !survives && !comes_back {
                     actions.push(RoomAction::ForgetSavedRoom {
                         room_id: self.room_id,
                     });
@@ -997,8 +1027,22 @@ impl RoomMachine {
                 }
             }
         }
+        if !comes_back {
+            actions.extend(self.stay_away());
+        }
         self.reset();
         actions
+    }
+
+    /// Nothing goes back by itself into the room this device is in, or was
+    /// about to join (ADR 0025).
+    fn stay_away(&self) -> Option<RoomAction> {
+        let room_id = if self.has_room {
+            self.room_id
+        } else {
+            self.expected_room
+        };
+        (room_id != ANY_ROOM).then_some(RoomAction::StayAway { room_id })
     }
 
     /// Closes the hosted room for everyone (ADR 0009 §1.11 — the
@@ -1176,6 +1220,14 @@ impl RoomMachine {
         if let (true, Some(peer)) = (disconnect, host) {
             actions.push(RoomAction::DisconnectPeer { peer });
         }
+        actions
+    }
+
+    /// The same, and it does not come back by itself.
+    fn sent_away(&mut self, notice: Notice) -> Vec<RoomAction> {
+        let stay_away = self.stay_away();
+        let mut actions = self.fail(notice, true);
+        actions.extend(stay_away);
         actions
     }
 
@@ -1674,9 +1726,9 @@ impl RoomMachine {
             ControlMessage::MemberRemoved { device, .. }
                 if device == self.me.id && self.state != RoomState::Joining =>
             {
-                self.fail(Notice::RemovedByHost, true)
+                self.sent_away(Notice::RemovedByHost)
             }
-            ControlMessage::RoomClosed => self.fail(Notice::RoomClosedByHost, true),
+            ControlMessage::RoomClosed => self.sent_away(Notice::RoomClosedByHost),
             _ => Vec::new(),
         }
     }
@@ -2252,7 +2304,14 @@ impl RoomMachine {
             last_addrs: Vec::new(),
             auto_rejoin: true,
             fallback_hosts: self.fallback_hosts(),
+            made_here: self.succession.is_none() || self.has_made_it(),
         }
+    }
+
+    /// This device has made the room, whoever hosts it now.
+    fn has_made_it(&self) -> bool {
+        let record = self.succession.as_ref();
+        record.is_some_and(|record| record.original_host.id == self.me.id)
     }
 
     /// The saved-room entry this room is worth: the recorded host plus
@@ -2269,6 +2328,7 @@ impl RoomMachine {
             last_addrs: cap_addrs(&host.addrs, MAX_SAVED_ADDRS),
             auto_rejoin: self.saved_remembered,
             fallback_hosts: self.fallback_hosts(),
+            made_here: self.has_made_it(),
         })
     }
 
@@ -2624,6 +2684,7 @@ mod tests {
                         obs.saved.retain(|r| r.room_id != s.room_id);
                         obs.saved.push(s);
                     }
+                    RoomAction::StayAway { .. } => {}
                     RoomAction::ForgetSavedRoom { room_id } => {
                         obs.saved.retain(|r| r.room_id != room_id);
                     }
@@ -2848,6 +2909,7 @@ mod tests {
                     last_addrs: vec![],
                     auto_rejoin: true,
                     fallback_hosts: vec![],
+                    made_here: true,
                 }),
             ]
         );
@@ -2980,6 +3042,7 @@ mod tests {
                     host_name: "Host".into(),
                     last_addrs: vec![addr(1, 1)],
                     auto_rejoin: false,
+                    made_here: false,
                     // No migration speakers here: the record has no
                     // candidates, so the chain has no fallbacks.
                     fallback_hosts: vec![],
@@ -3663,6 +3726,7 @@ mod tests {
                 host_name: "Host".into(),
                 last_addrs: vec![addr(1, 1)],
                 auto_rejoin: false,
+                made_here: false,
                 fallback_hosts: vec![SavedHost {
                     device_id: ms[1],
                     cert_fp: fp(3),
@@ -3727,6 +3791,7 @@ mod tests {
                 host_name: "Host".into(),
                 last_addrs: vec![addr(1, 1)],
                 auto_rejoin: false,
+                made_here: false,
                 fallback_hosts: vec![SavedHost {
                     device_id: c,
                     cert_fp: fp(4),
@@ -4942,6 +5007,7 @@ mod tests {
             host_name: "PC-2".into(),
             last_addrs: vec![addr(2, 1)],
             auto_rejoin: false,
+            made_here: false,
             fallback_hosts: vec![SavedHost {
                 device_id: host,
                 cert_fp: fp(1),
@@ -4987,6 +5053,7 @@ mod tests {
             host_name: "PC-2".into(),
             last_addrs: vec![addr(2, 1)],
             auto_rejoin: false,
+            made_here: false,
             fallback_hosts: vec![
                 SavedHost {
                     device_id: b,
@@ -5093,6 +5160,69 @@ mod tests {
                 .any(|act| matches!(act, RoomAction::DisconnectPeer { peer } if *peer == host))
         );
         assert!(h.obs(a).notices.is_empty());
+    }
+
+    /// Leaving because the program ends keeps the way back, also for a host
+    /// that is alone; leaving by hand does not (ADR 0025).
+    #[test]
+    fn whoever_leaves_by_hand_stays_away() {
+        let away = |h: &Harness, on: DeviceId, room_id: RoomId| {
+            h.logged(on, &RoomAction::StayAway { room_id })
+        };
+        for by_hand in [true, false] {
+            let leave = if by_hand {
+                RoomMachine::leave_room
+            } else {
+                RoomMachine::leave_for_now
+            };
+            let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+            let room_id = h.m(host).room_id().unwrap();
+            h.call(ms[0], leave);
+            assert_eq!(h.state(ms[0]), RoomState::Idle);
+            assert_eq!(away(&h, ms[0], room_id), by_hand);
+            // The host is alone now, so the room ends with it.
+            h.call(host, leave);
+            assert_eq!(h.state(host), RoomState::Idle);
+            assert_eq!(away(&h, host, room_id), by_hand);
+            let forgotten = h.logged(host, &RoomAction::ForgetSavedRoom { room_id });
+            assert_eq!(forgotten, by_hand);
+        }
+    }
+
+    /// Nobody goes back to where he was sent away from (ADR 0025).
+    #[test]
+    fn whoever_is_sent_away_stays_away() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING, MIGRATING]);
+        let room_id = h.m(host).room_id().unwrap();
+        h.try_call(host, |m| m.remove_member(ms[0])).unwrap();
+        assert!(h.logged(ms[0], &RoomAction::StayAway { room_id }));
+        assert!(!h.logged(ms[1], &RoomAction::StayAway { room_id }));
+        h.call(host, RoomMachine::close_room);
+        assert!(h.logged(ms[1], &RoomAction::StayAway { room_id }));
+    }
+
+    /// The one that has made the room opens the same one again. Whoever only
+    /// hosted it for a while does not (ADR 0025).
+    #[test]
+    fn only_the_one_that_made_the_room_opens_it_again() {
+        let (mut h, host, ms) = room_with_caps(&[MIGRATING]);
+        let room_id = h.m(host).room_id().unwrap();
+        let made = h.obs(host).saved.last().unwrap().clone();
+        assert!(made.made_here && !h.obs(ms[0]).saved.last().unwrap().made_here);
+        h.call(host, RoomMachine::leave_for_now);
+        assert_eq!(h.state(ms[0]), RoomState::Hosting);
+        let acting = h.obs(ms[0]).saved.last().unwrap().clone();
+        assert_eq!(acting.host_device_id, ms[0]);
+        assert!(!acting.made_here);
+        h.call(ms[0], RoomMachine::leave_for_now);
+        assert!(h.mm(ms[0]).reopen_room(&acting, PORT).is_empty());
+        assert_eq!(h.state(ms[0]), RoomState::Idle);
+        h.call(host, |m| m.reopen_room(&made, PORT));
+        assert_eq!(h.state(host), RoomState::Hosting);
+        assert_eq!(h.m(host).room_id(), Some(room_id));
+        assert_eq!(h.m(host).room_name(), Some(made.room_name.as_str()));
+        assert_eq!(h.ids(host), vec![host]);
+        assert!(h.obs(host).saved.last().unwrap().made_here);
     }
 
     /// The reclaim marker names the former host itself: the join skips

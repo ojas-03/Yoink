@@ -555,7 +555,8 @@ impl YoinkView {
                 }
             }
         });
-        let room = core.snapshot().room;
+        let snapshot = core.snapshot();
+        let room = snapshot.room;
         let mut view = Self {
             core,
             _title: title,
@@ -563,7 +564,7 @@ impl YoinkView {
             hidden: false,
             never_shown: None,
             // Without a room there is nothing on the desk yet.
-            page: if room == RoomState::Idle {
+            page: if room == RoomState::Idle && snapshot.looking_for.is_none() {
                 Page::Rooms
             } else {
                 Page::Workspace
@@ -769,7 +770,7 @@ impl YoinkView {
             QuitStep::AlreadyQuitting => {}
             QuitStep::QuitNow => self.finish_quit(cx),
             QuitStep::LeaveThenWait => {
-                self.core.send(Command::LeaveRoom);
+                self.core.send(Command::LeaveUntilNextStart);
                 self.quit_timer = Some(cx.spawn(async move |this, cx| {
                     cx.background_executor().timer(QUIT_LEAVE_TIMEOUT).await;
                     let _ = this.update(cx, |view, cx| {

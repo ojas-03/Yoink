@@ -13,6 +13,7 @@
 
 mod autostart;
 mod away;
+mod back;
 mod clipboard;
 mod drag;
 mod edges;
@@ -324,6 +325,7 @@ struct Engine {
     /// Whether Windows starts Yoink, and has done so now.
     start: autostart::Start,
     update: update::Update,
+    back: back::Back,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -607,6 +609,7 @@ impl Engine {
             absences: away::Absences::default(),
             start: autostart::Start::new(autostart, by_windows),
             update: update::Update::new(updates),
+            back: back::Back::default(),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -666,9 +669,7 @@ impl Engine {
         engine.rebuild_room_machine();
         engine.start_discovery();
         engine.start_endpoint();
-        // A reclaim marker left by the previous run starts a quiet walk
-        // down the room's host chain (ADR 0009 §1.9).
-        engine.startup_reclaim();
+        engine.begin_to_go_back();
         if let Some(displays) = displays {
             engine.displays_task = Some(tokio::spawn(net::watch_displays(
                 displays,
@@ -759,6 +760,7 @@ impl Engine {
                 remember,
             } => self.answer_join(device, allow, remember),
             Command::LeaveRoom => self.leave_room(),
+            Command::LeaveUntilNextStart => self.leave_for_now(),
             Command::CloseRoom => self.close_room(),
             Command::RemoveMember { device } => self.remove_member(device),
             Command::DismissNotice { index } => {
@@ -873,6 +875,8 @@ impl Engine {
             } => self.replace_layout(base_revision, layout),
             #[cfg(any(test, feature = "test-hooks"))]
             Command::SimulateLinkLoss => self.simulate_link_loss(),
+            #[cfg(any(test, feature = "test-hooks"))]
+            Command::SimulateAdvert(room) => self.simulate_advert(&room),
             #[cfg(any(test, feature = "test-hooks"))]
             Command::TamperControl {
                 to,
@@ -1140,7 +1144,13 @@ impl Engine {
         // The control machine maps its phase to the contract's
         // `ControlState` (`Local` without an identity).
         (self.view.control, self.view.floor) = self.control_view();
-        self.view.room = self.room_state();
+        // Whoever only looks for his last room can do anything else meanwhile.
+        self.view.room = if self.quiet_join_active() {
+            RoomState::Idle
+        } else {
+            self.room_state()
+        };
+        self.view.looking_for = self.looking_for().map(|room| room.room_name.clone());
         match &self.room {
             Some(room) => {
                 self.view.active_room_name = room.room_name().map(str::to_owned);
@@ -1192,6 +1202,7 @@ fn command_kind(command: &Command) -> &'static str {
         Command::JoinRoom { .. } => "JoinRoom",
         Command::AnswerJoinRequest { .. } => "AnswerJoinRequest",
         Command::LeaveRoom => "LeaveRoom",
+        Command::LeaveUntilNextStart => "LeaveUntilNextStart",
         Command::CloseRoom => "CloseRoom",
         Command::RemoveMember { .. } => "RemoveMember",
         Command::DismissNotice { .. } => "DismissNotice",
@@ -1223,6 +1234,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::ReplaceLayout { .. } => "ReplaceLayout",
         #[cfg(any(test, feature = "test-hooks"))]
         Command::SimulateLinkLoss => "SimulateLinkLoss",
+        #[cfg(any(test, feature = "test-hooks"))]
+        Command::SimulateAdvert(_) => "SimulateAdvert",
         #[cfg(any(test, feature = "test-hooks"))]
         Command::TamperControl { .. } => "TamperControl",
         #[cfg(any(test, feature = "test-hooks"))]
@@ -2045,17 +2058,27 @@ mod tests {
 
         /// The same with something else in the configuration.
         fn restart_as(self, change: impl FnOnce(&mut EngineConfig)) -> Self {
+            self.off().on_as(change)
+        }
+
+        /// Its program ends, without a word to anybody.
+        fn off(self) -> Off {
             let Device {
                 core,
                 events,
                 clock,
                 displays,
                 input,
-                _dir,
+                _dir: dir,
             } = self;
             drop(core);
             wait_closed(&events);
-            Self::spawn_as(_dir, clock, displays, input, change)
+            Off {
+                dir,
+                clock,
+                displays,
+                input,
+            }
         }
 
         /// The display fake this device was spawned with.
@@ -2120,6 +2143,25 @@ mod tests {
                 .host_pairing_code
                 .clone()
                 .expect("hosting devices show a code")
+        }
+    }
+
+    /// A device whose program does not run. All that is on its disk is there.
+    struct Off {
+        dir: TestDir,
+        clock: Arc<FakeClock>,
+        displays: Option<Arc<FakeDisplays>>,
+        input: Option<FakeInput>,
+    }
+
+    impl Off {
+        fn on(self) -> Device {
+            self.on_as(|_| {})
+        }
+
+        /// The same with something else in the configuration.
+        fn on_as(self, change: impl FnOnce(&mut EngineConfig)) -> Device {
+            Device::spawn_as(self.dir, self.clock, self.displays, self.input, change)
         }
     }
 
@@ -4789,6 +4831,7 @@ mod tests {
 
     mod autostart;
     mod away;
+    mod back;
     mod drag;
     mod drag_windows;
     mod files;
@@ -7063,8 +7106,8 @@ mod tests {
         wait_closed(&events);
 
         let host = host.restart();
-        // The reclaim attempt runs quietly — visible only as `Joining`.
-        host.wait(|s| s.room == RoomState::Joining);
+        // It looks for its room quietly: it is in none meanwhile.
+        host.wait(|s| s.room == RoomState::Idle && s.looking_for.is_some());
         host.send(Command::CreateRoom {
             name: "Other".into(),
         });
@@ -7078,10 +7121,10 @@ mod tests {
         assert_eq!(created.saved_rooms[0].host_device_id, host.id());
     }
 
-    /// A reclaim marker with nobody left to reclaim from: the quiet
-    /// attempt ends on its own with no notice (ADR 0009 §1.9).
+    /// Nobody else has the room any more: the one that made it opens it again,
+    /// without a word (ADR 0025).
     #[test]
-    fn headless_startup_reclaim_without_host_stays_idle_silently() {
+    fn headless_a_room_that_nobody_has_is_opened_again() {
         let host = host();
         let member = Device::spawn("member");
         join_and_approve(&host, &member, false);
@@ -7090,23 +7133,15 @@ mod tests {
                 .iter()
                 .any(|r| r.host_device_id == host.id() && !r.fallback_hosts.is_empty())
         });
-        let Device { core, events, .. } = member;
-        drop(core);
-        wait_closed(&events);
-
+        let _off = member.off();
         let host = host.restart();
-        host.wait(|s| s.room == RoomState::Joining);
+        host.wait(|s| s.looking_for.is_some());
         // Every target's window ends; the chain had no other host.
         host.clock.advance(Duration::from_secs(30));
-        let idle = host.wait(|s| s.room == RoomState::Idle);
-        assert!(idle.notices.is_empty());
-        assert_eq!(idle.active_room_name, None);
-        // A failed attempt keeps the marker: the room may still revive.
-        assert!(
-            idle.saved_rooms
-                .iter()
-                .any(|r| r.host_device_id == host.id())
-        );
+        let hosting = host.wait(|s| s.room == RoomState::Hosting);
+        assert!(hosting.notices.is_empty());
+        assert_eq!(hosting.active_room_name.as_deref(), Some("Desk"));
+        assert_eq!(hosting.roster.len(), 1);
     }
 
     /// The headline reclaim (ADR 0009 §1.9): the original host restarts
@@ -7132,7 +7167,7 @@ mod tests {
         });
 
         // The host leaves: `b` takes over by graceful handover.
-        host.send(Command::LeaveRoom);
+        host.send(Command::LeaveUntilNextStart);
         b.wait(|s| s.room == RoomState::Hosting);
         c.wait(|s| s.room == RoomState::Joined && s.roster[0].device_id == b.id());
 
@@ -7199,7 +7234,7 @@ mod tests {
         let paths = host._dir.app_paths();
 
         // The host leaves; `member` hosts and commits a layout edit.
-        host.send(Command::LeaveRoom);
+        host.send(Command::LeaveUntilNextStart);
         member.wait(|s| s.room == RoomState::Hosting);
         let mut edited = member.snap().layout.clone();
         let member_layout = layout_device(member.id());

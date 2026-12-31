@@ -30,6 +30,7 @@ pub(crate) fn snapshot() -> Snapshot {
         identity_corrupted: false,
         room: RoomState::Idle,
         active_room_name: None,
+        looking_for: None,
         host_pairing_code: None,
         listen_port: Some(yoink_core::DEFAULT_PORT),
         discovered: Vec::new(),

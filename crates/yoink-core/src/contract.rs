@@ -457,6 +457,9 @@ pub enum Command {
     /// room over to the next-ranked migration member — or closes it when
     /// nobody can take over.
     LeaveRoom,
+    /// The same because Yoink ends. It goes back into the room at its next
+    /// start (ADR 0025).
+    LeaveUntilNextStart,
     /// Host only: close the room for everyone (ADR 0009 §1.11 — the
     /// pre-migration `LeaveRoom` behaviour). Every member is told the
     /// room ended and returns to `Idle` without falling over, and the
@@ -583,6 +586,10 @@ pub enum Command {
     /// deterministically.
     #[cfg(any(test, feature = "test-hooks"))]
     SimulateLinkLoss,
+    /// Test builds only: this room is announced on the network, by a host on
+    /// this PC.
+    #[cfg(any(test, feature = "test-hooks"))]
+    SimulateAdvert(yoink_net::discovery::AdvertisedRoom),
     /// Test builds only: makes this device lie about its own certificate
     /// in the next `JoinRequest`, `Approved` or `RosterSync` it sends to
     /// `to` (every one if `persistent`), as a malicious peer would.
@@ -986,6 +993,9 @@ pub struct Snapshot {
     pub room: RoomState,
     /// The name of the room this device hosts or is in.
     pub active_room_name: Option<String>,
+    /// The name of the room it goes back into by itself, as soon as that is
+    /// there (ADR 0025). It is in none meanwhile.
+    pub looking_for: Option<String>,
     /// The code joiners type in. `Some` only while hosting.
     pub host_pairing_code: Option<PairingCode>,
     /// The UDP port this device listens on, shown for "join by address".
@@ -1067,6 +1077,7 @@ impl fmt::Debug for Snapshot {
             .field("identity_corrupted", &self.identity_corrupted)
             .field("room", &self.room)
             .field("active_room_name", &self.active_room_name)
+            .field("looking_for", &self.looking_for)
             .field(
                 "host_pairing_code",
                 &self.host_pairing_code.as_ref().map(|_| Redacted),
@@ -1267,6 +1278,7 @@ impl Snapshot {
             identity_corrupted: false,
             room: RoomState::Idle,
             active_room_name: None,
+            looking_for: None,
             host_pairing_code: None,
             listen_port: None,
             discovered: Vec::new(),
