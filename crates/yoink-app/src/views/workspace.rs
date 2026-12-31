@@ -67,7 +67,7 @@ impl YoinkView {
             .child(self.desk_buttons(&view, cx));
         let zone = self.drop_zone(&vm, cx);
         let desk = self.render_desk(&view, &vm, zone, desk_width(width), cx);
-        let hints = [desk_hint(&view), vm.control_hint.clone().map(hint)];
+        let hints = [desk_hint(&view, &vm), vm.control_hint.clone().map(hint)];
         let left = column(theme::LG)
             .p(space(theme::LG))
             .rounded(space(theme::RADIUS_2XL))
@@ -85,7 +85,7 @@ impl YoinkView {
         let right = column(theme::LG)
             .child(match &vm.room {
                 Some(room) => self.room_card(room, cx),
-                None => self.no_room_card(snapshot, cx),
+                None => self.no_room_card(snapshot, vm.looking_for.clone(), cx),
             })
             .children(others)
             .child(self.handoffs_card(&vm, cx));
@@ -276,7 +276,12 @@ impl YoinkView {
     }
 
     /// The ways into a room while this PC is in none.
-    fn no_room_card(&self, snapshot: &Snapshot, cx: &mut Context<Self>) -> Div {
+    fn no_room_card(
+        &self,
+        snapshot: &Snapshot,
+        looking_for: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let rooms = HomeViewModel::from_snapshot(snapshot).discovered_rows;
         let near = rooms.iter().filter(|room| !room.incompatible);
         let near = near.take(ROOMS_HERE).enumerate();
@@ -287,6 +292,16 @@ impl YoinkView {
         let all = Button::new("all-rooms", "Other ways to join")
             .variant(ButtonVariant::Secondary)
             .on_press(cx.listener(|this, _: &(), _, cx| this.open_page(Page::Rooms, cx)));
+        if let Some(which) = looking_for {
+            let stop = Button::new("stop-looking", "Stop looking")
+                .variant(ButtonVariant::Secondary)
+                .on_press(cx.listener(|this, _: &(), _, cx| this.leave_room(cx)));
+            return card()
+                .child(div().title_lg().child(said("Looking for your room")))
+                .child(hint(which))
+                .children(near)
+                .child(line(theme::SM).flex_wrap().child(stop).child(all));
+        }
         card()
             .child(div().title_lg().child(said("Not in a room yet")))
             .child(hint(

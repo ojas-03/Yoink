@@ -48,8 +48,7 @@ impl Engine {
     /// Somebody here has said whether others may use this PC.
     pub(super) fn allowed_by_hand(&mut self) {
         if std::mem::take(&mut self.start.held_back) {
-            self.view.notices.retain(|n| *n != Notice::OthersKeptOut);
-            self.dirty = true;
+            self.withdraw(|notice| *notice == Notice::OthersKeptOut);
         }
     }
 

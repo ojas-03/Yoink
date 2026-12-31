@@ -62,6 +62,9 @@ impl HeaderViewModel {
         };
         let paused = s.settings.sharing_paused;
         let (state, tone) = match s.room {
+            RoomState::Idle if s.looking_for.is_some() => {
+                ("Looking for your room".to_owned(), Tone::Busy)
+            }
             RoomState::Idle => ("Not in a room".to_owned(), Tone::Quiet),
             RoomState::Joining => ("Joining…".to_owned(), Tone::Busy),
             RoomState::Reconnecting => ("Reconnecting…".to_owned(), Tone::Warning),
@@ -199,6 +202,8 @@ pub struct WorkspaceViewModel {
     pub pcs: Vec<PcViewModel>,
     /// The room; `None` when this PC is in none.
     pub room: Option<RoomCard>,
+    /// This PC goes back into a room by itself; which one, in a sentence.
+    pub looking_for: Option<String>,
     /// What is under way first, then the latest.
     pub handoffs: Vec<Handoff>,
     /// What the zone for files says.
@@ -245,6 +250,12 @@ impl WorkspaceViewModel {
         let can_send_window = pcs.iter().any(|pc| pc.can_show_window);
         Self {
             room: room_card(s),
+            looking_for: s.looking_for.as_deref().map(|room| {
+                let room = display_name(room, DEFAULT_ROOM_NAME);
+                format!(
+                    "Yoink goes back into “{room}” by itself, as soon as one of its PCs is there."
+                )
+            }),
             handoffs: handoffs(s, unix_secs),
             zone,
             zone_target,

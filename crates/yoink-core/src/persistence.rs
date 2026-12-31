@@ -186,13 +186,17 @@ pub struct SavedRoom {
     pub host_name: String,
     /// Where the host was last reached, most recent first.
     pub last_addrs: Vec<SocketAddr>,
-    /// Rejoin automatically when the host is seen.
+    /// This device goes back into the room by itself (ADR 0025).
     pub auto_rejoin: bool,
     /// The room's host chain after the recorded host, tried in order on a
     /// saved-room join (ADR 0009 §1.9). Files written before reclaim have
     /// no key; they load as an empty list.
     #[serde(default)]
     pub fallback_hosts: Vec<SavedHost>,
+    /// This device has made the room. It opens it again when nobody else has
+    /// it any more (ADR 0025). Older files do not say so.
+    #[serde(default)]
+    pub made_here: bool,
 }
 
 /// The on-disk shape of `layouts.json` (spec 3.9, decision 1.5): the
@@ -538,6 +542,7 @@ mod tests {
                 "[2001:db8::1]:47100".parse().unwrap(),
             ],
             auto_rejoin: true,
+            made_here: true,
             fallback_hosts: vec![SavedHost {
                 device_id: DeviceId([n.wrapping_add(1); 32]),
                 cert_fp: CertFingerprint([n ^ 0x0f; 32]),

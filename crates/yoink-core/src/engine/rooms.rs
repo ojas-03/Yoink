@@ -315,6 +315,16 @@ impl Engine {
             self.raise(Notice::AlreadyInRoom);
             return;
         }
+        self.stop_going_back();
+        self.host_room(|room, port| room.create_room(name, port));
+    }
+
+    /// Hosts the room that `open` opens, with a fresh code and the stored
+    /// layout.
+    pub(super) fn host_room(
+        &mut self,
+        open: impl FnOnce(&mut RoomMachine, u16) -> Result<Vec<RoomAction>, Notice>,
+    ) {
         let gate = match HostPairingGate::new(Arc::clone(&self.clock)) {
             Ok(gate) => gate,
             Err(e) => {
@@ -329,7 +339,7 @@ impl Engine {
             return;
         };
         room.set_remembered(remembered);
-        match room.create_room(name, port) {
+        match open(room, port) {
             Ok(actions) => {
                 self.gate = Some(Arc::new(Mutex::new(gate)));
                 // The stored layout must be restored before the report
@@ -361,6 +371,7 @@ impl Engine {
                 return;
             }
         };
+        self.stop_going_back();
         let ResolvedJoin::Peer(resolved) = resolved else {
             if let ResolvedJoin::Saved(saved) = resolved {
                 self.begin_saved_join(saved, false);
@@ -473,7 +484,7 @@ impl Engine {
     /// proven by this device's own handshakes — and dropped when the
     /// attempt ends (§1.10). `quiet` marks the startup reclaim: it ends
     /// silently and yields to a `create_room`/`join_room`.
-    fn begin_saved_join(&mut self, saved: SavedRoom, quiet: bool) {
+    pub(super) fn begin_saved_join(&mut self, saved: SavedRoom, quiet: bool) {
         if self.room.is_none() {
             return;
         }
@@ -488,10 +499,10 @@ impl Engine {
         self.apply(actions);
     }
 
-    /// Whether a quiet saved-room join — the startup reclaim — is
+    /// Whether a quiet saved-room join — the way back (ADR 0025) — is
     /// running; a user action cancels it instead of raising
     /// `AlreadyInRoom` (ADR 0009 §1.9).
-    fn quiet_join_active(&self) -> bool {
+    pub(super) fn quiet_join_active(&self) -> bool {
         self.room
             .as_ref()
             .is_some_and(RoomMachine::quiet_join_active)
@@ -554,8 +565,23 @@ impl Engine {
         }
     }
 
-    /// Leaves the room, or stops a join still pairing.
+    /// Leaves the room, or stops a join still pairing or the search for the
+    /// last room.
     pub(super) fn leave_room(&mut self) {
+        if let Some(room) = self.looking_for().map(|saved| saved.room_id) {
+            self.stay_away(room);
+        }
+        self.leave_with(RoomMachine::leave_room);
+    }
+
+    /// The same because this program ends. The next one goes back into the
+    /// room, and this one does not turn around before that (ADR 0025).
+    pub(super) fn leave_for_now(&mut self) {
+        self.stop_going_back();
+        self.leave_with(RoomMachine::leave_for_now);
+    }
+
+    fn leave_with(&mut self, leave: fn(&mut RoomMachine) -> Vec<RoomAction>) {
         if !self.room_ready() {
             return;
         }
@@ -569,7 +595,7 @@ impl Engine {
             self.persist_layout();
         }
         if let Some(room) = &mut self.room {
-            let actions = room.leave_room();
+            let actions = leave(room);
             self.apply(actions);
         }
     }
@@ -1538,34 +1564,6 @@ impl Engine {
 
     // ----- timers -----
 
-    /// One-time startup reclaim (ADR 0009 §1.9): when this device was
-    /// hosting a room when it last ran — its saved-rooms marker names it
-    /// as host — it quietly walks the room's saved host chain to take
-    /// the room back. Without a marker, or with no reachable host left,
-    /// the device stays `Idle` with no notice.
-    pub(super) fn startup_reclaim(&mut self) {
-        let Some(me) = self
-            .identity
-            .as_ref()
-            .map(yoink_net::identity::DeviceIdentity::device_id)
-        else {
-            return;
-        };
-        if self.room_state() != RoomState::Idle {
-            return;
-        }
-        let Some(saved) = self
-            .view
-            .saved_rooms
-            .iter()
-            .find(|r| r.host_device_id == me && r.auto_rejoin)
-            .cloned()
-        else {
-            return;
-        };
-        self.begin_saved_join(saved, true);
-    }
-
     /// The periodic tick: room timers, code rotation, discovery expiry.
     pub(super) fn on_tick(&mut self) {
         if let Some(room) = &mut self.room {
@@ -1585,6 +1583,7 @@ impl Engine {
         self.expire_notices();
         self.sent_files_tick();
         self.look_at_round_trips();
+        self.go_back();
     }
 
     /// How long it takes to each PC and back. It is never quite the same, and small
@@ -1629,7 +1628,7 @@ impl Engine {
     /// A fresh advert for a room being joined through its saved chain
     /// also refreshes that target's addresses (ADR 0009 §1.9): the chain
     /// only proves the certificate; the advert is fresher addressing.
-    fn refresh_discovered(&mut self) {
+    pub(super) fn refresh_discovered(&mut self) {
         let own = self.hosted_room_id();
         let now = self.clock.now_ms();
         let rooms: Vec<_> = lock(&self.discovery)
@@ -1650,6 +1649,7 @@ impl Engine {
             }
             self.apply(actions);
         }
+        self.look_for_room_among(rooms.iter().map(|room| room.room_id));
         if rooms != self.view.discovered {
             self.view.discovered = rooms;
             self.dirty = true;
@@ -1703,13 +1703,11 @@ impl Engine {
                 RoomAction::ForgetSavedRoom { room_id } => {
                     let before = self.view.saved_rooms.len();
                     self.view.saved_rooms.retain(|r| r.room_id != room_id);
-                    if self.view.saved_rooms.len() != before
-                        && let Err(e) = save_saved_rooms(&self.paths, &self.view.saved_rooms)
-                    {
-                        tracing::warn!(error = %e, "saved rooms could not be written");
-                        self.raise(Notice::StorageUnavailable);
+                    if self.view.saved_rooms.len() != before {
+                        self.store_saved_rooms();
                     }
                 }
+                RoomAction::StayAway { room_id } => self.stay_away(room_id),
                 RoomAction::Promoted => {
                     // A host change ends every input session (§1.12).
                     self.end_control_sessions();
@@ -2221,6 +2219,7 @@ impl Engine {
         {
             saved.last_addrs = vec![addr];
         }
+        self.belongs_into(saved.room_id);
         let rooms = &mut self.view.saved_rooms;
         rooms.retain(|r| r.room_id != saved.room_id);
         // At most one room is ever hosted: a new entry — for the hosted
@@ -2231,6 +2230,10 @@ impl Engine {
         }
         rooms.insert(0, saved);
         rooms.truncate(MAX_SAVED_ROOMS);
+        self.store_saved_rooms();
+    }
+
+    pub(super) fn store_saved_rooms(&mut self) {
         if let Err(e) = save_saved_rooms(&self.paths, &self.view.saved_rooms) {
             tracing::warn!(error = %e, "saved rooms could not be written");
             self.raise(Notice::StorageUnavailable);
