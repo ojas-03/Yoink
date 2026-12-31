@@ -83,7 +83,7 @@ enum Order {
     /// With the window that had the keyboard before.
     Used(isize, Used, isize),
     /// There is room for this size where it is shown, and whether that is all of it.
-    Size(isize, ((i32, i32), bool)),
+    Size(isize, Wanted),
     /// It goes to where it belongs, still out of sight.
     GoHome(isize, Told),
     GiveBack(isize, Return, Told),
@@ -240,6 +240,9 @@ struct Member {
     shown: Option<Instant>,
 }
 
+/// The size that a window is to have, and whether that is the whole screen there.
+type Wanted = ((i32, i32), bool);
+
 /// A window that is on another PC.
 struct Away {
     hwnd: HWND,
@@ -267,7 +270,7 @@ struct Away {
     /// How large that one was in the hand.
     pulled: Option<(i32, i32)>,
     /// The size that it is to have over there, and whether its program has heard of that.
-    wanted: Option<(((i32, i32), bool), bool)>,
+    wanted: Option<(Wanted, bool)>,
     /// Since when it has the last one before that to do.
     resized: Option<Instant>,
     /// Hears what its program opens, and whether it is moved or minimised, for as long as

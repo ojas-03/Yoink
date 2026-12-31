@@ -201,6 +201,9 @@ unsafe extern "system" fn content(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     })
 }
 
+/// The size that a window is to have, and whether that is the whole screen.
+type Wanted = ((u32, u32), bool);
+
 /// What a window knows about itself.
 pub struct Pane {
     pub shared: Arc<Shared>,
@@ -220,7 +223,7 @@ pub struct Pane {
     zoom: f64,
     /// The size that the other PC was told last and whether that is the whole screen, and
     /// when.
-    asked: Option<(((u32, u32), bool), Instant)>,
+    asked: Option<(Wanted, Instant)>,
     /// It is told that in a moment.
     asks: bool,
     /// Its size is changed by us, and not by its user or Windows.
