@@ -9,8 +9,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    App, Context, Div, ElementId, FocusHandle, IntoElement, Render, RenderOnce, Role, SharedString,
-    Stateful, Window, div, prelude::*,
+    AccessibleAction, App, Context, Div, ElementId, FocusHandle, IntoElement, Render, RenderOnce,
+    Role, SharedString, Stateful, Window, div, prelude::*,
 };
 
 use super::assets::Icon;
@@ -139,7 +139,7 @@ impl Button {
     }
 }
 
-/// Makes `base` something to press, by mouse and keyboard.
+/// Makes `base` something to press, by mouse, keyboard and screen reader.
 pub fn pressable(
     base: Stateful<Div>,
     focus: Option<&FocusHandle>,
@@ -157,9 +157,15 @@ pub fn pressable(
         return base;
     };
     let (on_confirm, on_activate) = (Rc::clone(&handler), Rc::clone(&handler));
+    // GPUI would click where it is on the page. That may be out of sight, below
+    // something else.
+    let on_asked = Rc::clone(&handler);
     base.on_click(move |_, window, cx| handler(&(), window, cx))
         .on_action(move |_: &Confirm, window, cx| on_confirm(&(), window, cx))
         .on_action(move |_: &Activate, window, cx| on_activate(&(), window, cx))
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            on_asked(&(), window, cx);
+        })
 }
 
 impl RenderOnce for Button {
