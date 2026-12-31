@@ -31,4 +31,5 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Pictures of windows
         shell: bash
-        run: cargo test --release -p yoink-platform-windows --lib -- --ignored --test-threads=1 --nocapture showing::
+        run: |
+          cargo test --release -p yoink-platform-windows --lib -- --ignored --test-threads=1 --nocapture showing::
