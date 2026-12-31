@@ -17,6 +17,7 @@ pub mod minimap;
 pub mod persistence;
 pub mod room;
 pub mod succession;
+pub mod update;
 mod windows;
 
 pub use contract::{
@@ -63,6 +64,7 @@ pub use room::{
     RECONNECT_GIVE_UP_MS, RoomAction, RoomAdvert, RoomMachine,
 };
 pub use succession::{Succession, next_host, rank_order};
+pub use update::{UPDATE_KEY, UpdateError, UpdateState, Updates, Version};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-core";

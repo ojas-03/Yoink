@@ -15,6 +15,7 @@ pub mod found_files;
 pub mod image_files;
 pub mod input;
 pub mod persistence;
+pub mod releases;
 pub mod secret_store;
 pub mod time;
 pub mod user_rights;
@@ -46,6 +47,7 @@ pub use persistence::{
     AppPaths, MAX_QUARANTINE_SUFFIX, PersistenceError, atomic_write, quarantine_corrupt_file,
     read_bounded,
 };
+pub use releases::{GetError, Releases};
 pub use secret_store::{SecretStore, SecretStoreError};
 pub use time::{Clock, SystemClock};
 pub use user_rights::{OwnRights, UserRights};

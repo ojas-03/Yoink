@@ -11,13 +11,15 @@ mod dpapi;
 mod drag;
 mod files;
 mod input;
+mod installed;
+mod releases;
 mod showing;
 mod single_instance;
 mod tray;
 mod user_rights;
 mod window;
 
-pub use autostart::{WinAutostart, start_nobody};
+pub use autostart::{WinAutostart, protected_place, start_nobody};
 pub use clipboard::WinClipboard;
 pub use displays::WinDisplays;
 pub use dpapi::DpapiSecretStore;
@@ -26,6 +28,8 @@ pub use input::{
     WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputHeartbeat, WinInputInjector,
     WinSessionEvents, input_devices,
 };
+pub use installed::show_version;
+pub use releases::GitHubReleases;
 pub use showing::{WinAwayWindows, WinWindowCatalog, WinWindowStage, give_back_when_alone};
 pub use single_instance::{
     Asked, SingleInstance, SingleInstanceError, acquire_single_instance, ask_to_quit,
@@ -34,7 +38,7 @@ pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;
 pub use window::{
     WindowError, WindowPlace, dress_own_window, fit_own_window, hide_own_window, show_own_window,
-    take_no_drops,
+    take_no_drops, yield_foreground,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.

@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 mod app;
+mod change;
 mod profile;
 mod state;
 mod ui;
@@ -21,10 +22,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
-use yoink_core::AppPaths;
+use yoink_core::{AppPaths, UpdateState};
 use yoink_platform_windows::{
-    DpapiSecretStore, acquire_single_instance, ask_to_quit, start_nobody,
+    DpapiSecretStore, acquire_single_instance, ask_to_quit, show_version, start_nobody,
 };
+
+use crate::state::Ended;
 
 /// How long the closed app waits for the engine to clean up. It takes
 /// well under a second unless another app blocks the clipboard.
@@ -39,6 +42,9 @@ const GIVE_BACK: &str = "--give-back";
 const QUIT: &str = "--quit";
 /// How long that may take. It leaves its room first, and may have to ask its user.
 const QUIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// How long a new version waits for the name of this one.
+const NAME_LIMIT: Duration = Duration::from_secs(2);
 
 /// With this one it takes away what Yoink has set up in Windows for each user, before it
 /// is removed from this PC.
@@ -67,11 +73,25 @@ fn main() -> anyhow::Result<()> {
     }
     let core = yoink_core::CoreHandle::spawn_with(config);
     let engine = core.clone();
-    let result = app::run(core, instance, launch.window_title, launch.by_windows);
+    if launch.updated {
+        show_version(env!("CARGO_PKG_VERSION"));
+    }
+    change::forget_the_old();
+    let ended = app::run(core, instance, &launch);
+    let is_loaded = matches!(engine.snapshot().update, UpdateState::Ready(_));
     if !engine.stop(ENGINE_STOP_LIMIT) {
         tracing::warn!("the engine did not stop in time");
     }
-    result
+    match ended? {
+        Ended::ForUpdate => {
+            // The new one takes over the name of this one.
+            ask_to_quit(&launch.instance_name, "", NAME_LIMIT);
+            change::change_over(&launch.args);
+        }
+        Ended::Quit if is_loaded => change::forget_the_new(),
+        Ended::Quit => {}
+    }
+    Ok(())
 }
 
 /// What the installer needs from this program besides starting it. `None` when it is not

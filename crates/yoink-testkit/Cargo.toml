@@ -18,6 +18,7 @@ yoink-layout = { path = "../yoink-layout", version = "0.4.0-alpha.1" }
 yoink-net = { path = "../yoink-net", version = "0.4.0-alpha.1" }
 yoink-media = { path = "../yoink-media", version = "0.4.0-alpha.1" }
 async-channel.workspace = true
+minisign = "0.11.0"
 
 [dev-dependencies]
 # Tests build a real `EngineConfig` with the fake bundle. This is a

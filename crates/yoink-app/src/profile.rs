@@ -34,8 +34,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use anyhow::anyhow;
-use yoink_core::{AppPaths, Autostart, EngineConfig, InputDevices, SecretStore};
-use yoink_platform_windows::{WinAutostart, WinDisplays, WinUserRights};
+use yoink_core::{AppPaths, Autostart, EngineConfig, InputDevices, SecretStore, Updates};
+use yoink_platform_windows::{GitHubReleases, WinAutostart, WinDisplays, WinUserRights};
+#[cfg(not(feature = "update-test"))]
+use {yoink_core::UPDATE_KEY, yoink_platform_windows::protected_place};
+
+use crate::change::{NOT_UPDATED, UPDATED, new_beside};
 
 /// The environment variable that selects a developer profile.
 #[cfg(any(debug_assertions, test))]
@@ -79,6 +83,12 @@ pub struct Launch {
     pub window_title: String,
     /// Windows has started it.
     pub by_windows: bool,
+    /// It has just taken the place of an older version.
+    pub updated: bool,
+    /// It should have been changed for a newer one, which did not start.
+    not_updated: bool,
+    /// The options for another start of the same kind.
+    pub args: Vec<OsString>,
     place: Place,
 }
 
@@ -89,6 +99,9 @@ impl Launch {
             instance_name: INSTANCE_NAME.to_owned(),
             window_title: WINDOW_TITLE.to_owned(),
             by_windows: false,
+            updated: false,
+            not_updated: false,
+            args: Vec::new(),
             place: Place::AppData,
         }
     }
@@ -100,6 +113,9 @@ impl Launch {
             instance_name: format!("{INSTANCE_NAME}-{name}"),
             window_title: format!("{WINDOW_TITLE} ({name})"),
             by_windows: false,
+            updated: false,
+            not_updated: false,
+            args: Vec::new(),
             place: Place::Dev(name.to_owned()),
         }
     }
@@ -113,6 +129,9 @@ impl Launch {
             instance_name: format!("{INSTANCE_NAME}-{:016x}", hash.finish()),
             window_title: WINDOW_TITLE.to_owned(),
             by_windows: false,
+            updated: false,
+            not_updated: false,
+            args: Vec::new(),
             place: Place::Folder(folder),
         }
     }
@@ -129,14 +148,27 @@ impl Launch {
             .ok_or_else(|| anyhow!("{DATA_DIR_OPTION} needs the full path of a folder"))
     }
 
+    /// The same, started with these options. Those about this one start do not count for
+    /// the next.
+    fn started_with(self, mut args: Vec<OsString>) -> Self {
+        let mut take = |option: &str| {
+            let before = args.len();
+            args.retain(|arg| arg != option);
+            args.len() < before
+        };
+        Self {
+            by_windows: take(WITH_WINDOWS),
+            updated: take(UPDATED),
+            not_updated: take(NOT_UPDATED),
+            args,
+            ..self
+        }
+    }
+
     /// Reads the options, then [`PROFILE_ENV`] in debug builds; otherwise the real setup.
     pub fn from_env() -> anyhow::Result<Self> {
-        let by_windows = std::env::args_os().any(|arg| arg == WITH_WINDOWS);
         let launch = Self::from_options()?;
-        Ok(Self {
-            by_windows,
-            ..launch
-        })
+        Ok(launch.started_with(std::env::args_os().skip(1).collect()))
     }
 
     fn from_options() -> anyhow::Result<Self> {
@@ -190,12 +222,38 @@ impl Launch {
         config.rights = Arc::new(WinUserRights::new());
         config.by_windows = self.by_windows;
         config.autostart = self.autostart();
+        config.updates = Some(self.updates());
         config.input = input_stack(&config.paths);
         Ok(config)
     }
 }
 
 impl Launch {
+    /// New versions come from GitHub. Only a copy in a place that others cannot write to may
+    /// change itself, or they could put something else there.
+    fn updates(&self) -> Updates {
+        let exe = std::env::current_exe().ok();
+        #[cfg(not(feature = "update-test"))]
+        let (releases, key, exe) = (
+            GitHubReleases::default(),
+            UPDATE_KEY,
+            exe.and_then(|exe| protected_place(&exe)),
+        );
+        #[cfg(feature = "update-test")]
+        let (releases, key) = (
+            GitHubReleases::of(env!("YOINK_TEST_RELEASES")),
+            include_str!(env!("YOINK_TEST_KEY")),
+        );
+        Updates {
+            releases: Arc::new(releases),
+            key: key.to_owned(),
+            place: exe
+                .filter(|_| !key.trim().is_empty())
+                .map(|exe| new_beside(&exe)),
+            failed: self.not_updated,
+        }
+    }
+
     /// Lets Windows start the real setup, and no copy on trial.
     fn autostart(&self) -> Option<Arc<dyn Autostart>> {
         let exe = std::env::current_exe().ok();
@@ -304,6 +362,26 @@ mod tests {
         ] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A new version starts as this one was started, but for what was only about that start.
+    #[test]
+    fn the_next_start_has_the_same_options() {
+        let all = ["--data-dir", r"C:\Trial", "--with-windows"].map(OsString::from);
+        let launch = args(&["--data-dir", r"C:\Trial"]).unwrap().unwrap();
+        let launch = launch.started_with(all.to_vec());
+        assert!(launch.by_windows && !launch.updated && !launch.not_updated);
+        assert_eq!(launch.args, all[..2]);
+        let updated = Launch::production().started_with(vec![UPDATED.into()]);
+        assert!(updated.updated && updated.args.is_empty());
+        let back = Launch::production().started_with(vec![NOT_UPDATED.into()]);
+        assert!(back.updates().failed && !updated.updates().failed);
+    }
+
+    /// The tests run from a folder that everybody can write to.
+    #[test]
+    fn a_copy_that_is_not_installed_does_not_change_itself() {
+        assert_eq!(Launch::production().updates().place, None);
     }
 
     /// What Windows starts is the installed Yoink. A copy on trial must not change that.

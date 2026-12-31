@@ -1,6 +1,7 @@
 //! The `xtask release` subcommand: builds the statically linked app and
-//! packages it with the licenses into `dist/`: an installer, and a zip for
-//! trying it out, plus a `SHA256SUMS.txt`.
+//! packages it with the licenses into `dist/`: an installer, a zip for
+//! trying it out, and the program itself for those that update themselves,
+//! plus a `SHA256SUMS.txt`.
 
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -9,11 +10,14 @@ use std::process::{Command, ExitStatus};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
+use crate::updates::PUBLIC;
+
 /// The workspace version; xtask inherits it through `version.workspace`.
 pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// The app binary as it appears in the build output and in the zip.
-const EXE: &str = "yoink-app.exe";
+/// The app binary as it appears in the build output, in the zip and beside
+/// it.
+pub const EXE: &str = "yoink-app.exe";
 /// License files at the workspace root, shipped next to the binary.
 const LICENSES: [&str; 2] = ["LICENSE-APACHE", "LICENSE-MIT"];
 /// The installer. It has no version in its name, so that one link always
@@ -63,6 +67,9 @@ pub enum ReleaseError {
     /// Inno Setup is missing or refused the script.
     #[error("the installer failed: {0}")]
     Setup(String),
+    /// Nobody could ever update it.
+    #[error("{0} has no key for updates yet: cargo xtask key")]
+    NoKey(String),
     /// Reading an input or writing an output failed.
     #[error("{}: {source}", path.display())]
     Io {
@@ -76,12 +83,17 @@ pub enum ReleaseError {
     Zip(#[from] zip::result::ZipError),
 }
 
+/// The root of the repository.
+pub fn root() -> &'static Path {
+    let xtask = Path::new(env!("CARGO_MANIFEST_DIR"));
+    xtask.parent().unwrap_or(Path::new("."))
+}
+
 /// Parse `--version X.Y.Z`, build the app and package it into `dist/`.
 pub fn run_release(args: impl IntoIterator<Item = String>) -> Result<(), ReleaseError> {
     let version = requested_version(args, WORKSPACE_VERSION)?;
-    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap_or(Path::new("."));
+    let root = root();
+    needs_key(&version, root)?;
     println!(
         "=== build: RUSTFLAGS=\"{RUSTFLAGS}\" cargo {}",
         BUILD_ARGS.join(" ")
@@ -105,13 +117,27 @@ pub fn run_release(args: impl IntoIterator<Item = String>) -> Result<(), Release
     let zip = package(&version, &exe, root, &dist)?;
     let setup = make_setup(&version, &exe, root, &dist)?;
     sign_exe(&setup)?;
-    write_sums(&dist, &[&setup, &zip])?;
+    let program = dist.join(EXE);
+    std::fs::copy(&exe, &program).map_err(io_at(&program))?;
+    write_sums(&dist, &[&setup, &zip, &program])?;
     println!(
         "=== wrote {}, {} and {SUMS}",
         setup.display(),
         zip.display()
     );
     Ok(())
+}
+
+/// A version for everybody has the key for its updates. One with a word such
+/// as "alpha" may do without.
+fn needs_key(version: &str, root: &Path) -> Result<(), ReleaseError> {
+    let key = std::fs::read_to_string(root.join(PUBLIC));
+    let has_key = key.is_ok_and(|key| !key.trim().is_empty());
+    if has_key || version.contains('-') {
+        Ok(())
+    } else {
+        Err(ReleaseError::NoKey(version.to_owned()))
+    }
 }
 
 /// Lets Inno Setup make the installer for `exe`, and returns its path.
@@ -420,6 +446,21 @@ mod tests {
             sums_line(b"abc", "f.zip"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  f.zip\n"
         );
+    }
+
+    #[test]
+    fn no_version_for_everybody_goes_out_without_a_key() {
+        let dir = fixture("nokey");
+        assert!(needs_key("1.0.0-alpha.1", &dir).is_ok());
+        assert!(matches!(
+            needs_key("1.0.0", &dir),
+            Err(ReleaseError::NoKey(_))
+        ));
+        let key = dir.join(PUBLIC);
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(key, "the key").unwrap();
+        assert!(needs_key("1.0.0", &dir).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// Windows shows them in the properties of the installer.

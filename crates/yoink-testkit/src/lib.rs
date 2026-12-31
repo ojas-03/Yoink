@@ -10,6 +10,7 @@ pub mod clock;
 pub mod displays;
 pub mod drags;
 pub mod input;
+pub mod releases;
 pub mod secret_store;
 pub mod sim_net;
 pub mod windows;
@@ -23,6 +24,7 @@ pub use input::{
     CursorCall, FakeCursorPresenter, FakeForegroundState, FakeInput, FakeInputCapture,
     FakeInputHeartbeat, FakeInputInjector, FakeOverlay, FakeSessionEvents,
 };
+pub use releases::{FakeKey, FakeReleases};
 pub use secret_store::MemSecretStore;
 pub use sim_net::{SimNetwork, SimPacket};
 pub use windows::{FakeAway, FakeStage, FakeWindows};

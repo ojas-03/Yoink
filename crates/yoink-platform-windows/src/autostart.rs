@@ -89,7 +89,7 @@ impl WinAutostart {
         folder: &ITaskFolder,
         how: TASK_CREATION,
     ) -> Result<()> {
-        let exe = protected(&self.exe).ok_or(E_FAIL)?;
+        let exe = protected_place(&self.exe).ok_or(E_FAIL)?;
         let user = BSTR::from(own_number()?);
         let task = self.task(tasks, &exe, &user)?;
         let rights = format!("D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FR;;;{user})");
@@ -108,7 +108,7 @@ impl WinAutostart {
 
     /// Whether the task of this user is there, and starts this Yoink and not another copy.
     fn is_on(&self, tasks: &ITaskService) -> Result<bool> {
-        let Some(exe) = protected(&self.exe) else {
+        let Some(exe) = protected_place(&self.exe) else {
             return Ok(false);
         };
         let path = format!("\\{FOLDER}\\{}", own_number()?);
@@ -174,7 +174,7 @@ pub fn start_nobody() -> std::result::Result<(), String> {
 
 impl Autostart for WinAutostart {
     fn state(&self) -> StartState {
-        if protected(&self.exe).is_none() {
+        if protected_place(&self.exe).is_none() {
             return StartState::NotFromHere;
         }
         if !is_of_this_session() {
@@ -228,7 +228,7 @@ fn is_missing(error: &Error) -> bool {
 /// Where `exe` really is, if that is in the folder for programs. Only administrators can
 /// write there. Anywhere else a program of the user could take the place of Yoink, and
 /// would get administrator rights with the next start, without a question.
-fn protected(exe: &Path) -> Option<PathBuf> {
+pub fn protected_place(exe: &Path) -> Option<PathBuf> {
     let real = |path: &Path| std::fs::canonicalize(path).ok();
     let (exe, programs) = (real(exe)?, real(&programs()?)?);
     let plain = |path: PathBuf| {
@@ -317,7 +317,7 @@ mod tests {
             unsafe {
                 let root = tasks.GetFolder(&"\\".into())?;
                 start.hand_in(tasks, &root, TASK_VALIDATE_ONLY)?;
-                let exe = protected(&start.exe).ok_or(E_FAIL)?;
+                let exe = protected_place(&start.exe).ok_or(E_FAIL)?;
                 let task = start.task(tasks, &exe, &own_number()?.into())?;
                 let mut text = BSTR::new();
                 task.XmlText(&mut text)?;
@@ -361,8 +361,8 @@ mod tests {
         // Nor by a way around it.
         let from_root: PathBuf = exe.components().skip(2).collect();
         let around = programs().unwrap().join("..").join(from_root);
-        assert_eq!(protected(&around), None);
-        assert_eq!(protected(&folder.join("gone.exe")), None);
+        assert_eq!(protected_place(&around), None);
+        assert_eq!(protected_place(&folder.join("gone.exe")), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 }

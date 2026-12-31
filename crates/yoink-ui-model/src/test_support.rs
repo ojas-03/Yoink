@@ -51,6 +51,7 @@ pub(crate) fn snapshot() -> Snapshot {
         activity: Vec::new(),
         transfers: Vec::new(),
         windows: Vec::new(),
+        update: yoink_core::UpdateState::Unknown,
         settings: Settings {
             device_name: "Desk PC".to_owned(),
             sharing_paused: false,

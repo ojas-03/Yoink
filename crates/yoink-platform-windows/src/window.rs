@@ -24,10 +24,11 @@ use windows::Win32::System::Ole::RevokeDragDrop;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST, InternalGetWindowText, IsIconic,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    ASFW_ANY, AllowSetForegroundWindow, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, HWND_NOTOPMOST, HWND_TOPMOST,
+    InternalGetWindowText, IsIconic, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WINDOW_EX_STYLE,
+    WINDOW_STYLE,
 };
 use windows::core::BOOL;
 
@@ -89,6 +90,14 @@ pub fn show_own_window(title: &str) -> Result<bool, WindowError> {
         }
     }
     Ok(!windows.is_empty())
+}
+
+/// Lets the window of another program come to the front, for instance the one that this
+/// one starts next. Only the program in front can give that away, and only until its user
+/// presses something elsewhere: nobody's window is covered while he works.
+pub fn yield_foreground() {
+    // SAFETY: a plain call. Without that right nothing changes.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
 }
 
 /// Takes the promise from every top-level window of this thread titled
