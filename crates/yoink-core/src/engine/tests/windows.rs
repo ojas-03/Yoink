@@ -1184,3 +1184,24 @@ fn after_the_hotkey_the_other_pc_goes_on_at_once() {
     a.clock.advance(Duration::from_millis(500));
     wait_done(&a, &[click(20, 20), click(30, 30)].concat());
 }
+
+/// The button in Yoink's own window: that is in front itself, so the window behind it
+/// goes, and the next one with the next press. One that is minimised stays.
+#[test]
+fn the_button_sends_the_window_behind_yoink() {
+    let (a, b) = input_room();
+    a.send(Command::SendActiveWindow);
+    wait_trouble(&a, WindowTrouble::NothingInFront);
+    let (first, second) = (open(&a, 1, "Letter"), open(&a, 2, "Table"));
+    let hidden = open(&a, 3, "Minimised");
+    a.input().windows.minimize(hidden, true);
+    a.input().windows.bring_to_front(second, None);
+    a.send(Command::SendActiveWindow);
+    a.wait(|s| s.windows.iter().any(|w| w.window == Some(second)));
+    b.wait(|s| s.windows.len() == 1);
+    a.send(Command::SendActiveWindow);
+    a.wait(|s| s.windows.iter().any(|w| w.window == Some(first)));
+    a.send(Command::SendActiveWindow);
+    wait_trouble(&a, WindowTrouble::NothingInFront);
+    b.wait(|s| s.windows.len() == 2);
+}

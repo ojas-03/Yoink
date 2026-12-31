@@ -14,10 +14,10 @@ use gpui::{AnyElement, Context, IntoElement, div, prelude::*};
 use yoink_core::Command;
 use yoink_ui_model::{ActiveModal, JOIN_CONSENT_WARNING};
 
-use super::{error_text, muted, row};
 use crate::app::YoinkView;
 use crate::state::lockout_text;
-use crate::ui::theme::{self, color, space};
+use crate::ui::parts::{column, hint, inset, line, note, said, trouble};
+use crate::ui::theme::{self, Typeset, space};
 use crate::ui::{Button, ButtonVariant, Modal};
 
 /// The list of windows is not higher than this. More of them scroll.
@@ -45,12 +45,12 @@ impl YoinkView {
                     self.code_error.clone().or(error)
                 };
                 Modal::new("pairing-code", "Enter the pairing code", &self.modal_focus)
-                    .child(div().child(format!(
+                    .child(said(format!(
                         "{target_label} needs the 6-digit code shown on the host's screen."
                     )))
-                    .child(muted(JOIN_CONSENT_WARNING))
+                    .child(hint(JOIN_CONSENT_WARNING))
                     .when(!locked, |modal| modal.child(self.code_input.clone()))
-                    .when_some(message, |modal, message| modal.child(error_text(message)))
+                    .when_some(message, |modal, message| modal.child(trouble(message)))
                     .button(
                         Button::new("code-cancel", "Cancel")
                             .variant(ButtonVariant::Secondary)
@@ -86,9 +86,9 @@ impl YoinkView {
                     };
                 }
                 Modal::new("join-request", "Join request", &self.modal_focus)
-                    .child(div().text_lg().child(device_name))
-                    .child(div().child(consent_text))
-                    .child(muted(format!(
+                    .child(div().title_lg().child(said(device_name)))
+                    .child(said(consent_text))
+                    .child(hint(format!(
                         "Its device ID is #{fp_prefix}. Check that it matches the ID shown on that PC."
                     )))
                     .button(
@@ -117,8 +117,10 @@ impl YoinkView {
                 }
                 let title = "Files are still being copied";
                 Modal::new("quit", title, &self.modal_focus)
-                    .child("If Yoink quits now, the copy stops and files will be missing.")
-                    .child(muted(
+                    .child(said(
+                        "If Yoink quits now, the copy stops and files will be missing.",
+                    ))
+                    .child(hint(
                         "Leave this open and Yoink quits by itself when the copy is done.",
                     ))
                     .button(
@@ -137,38 +139,40 @@ impl YoinkView {
             }
             ActiveModal::PickWindow {
                 name,
-                note,
+                note: about,
                 choices,
             } => {
-                let mut list = div()
+                let mut list = column(theme::SM)
                     .id("window-choices")
-                    .flex()
-                    .flex_col()
-                    .gap(space(theme::SPACE_2))
                     .max_h(space(CHOICES_HEIGHT))
                     .overflow_y_scroll();
                 if choices.is_empty() {
-                    list = list.child(muted("There is no window open on this PC."));
+                    list = list.child(hint("There is no window open on this PC."));
                 }
                 for (index, choice) in choices.into_iter().enumerate() {
                     let window = choice.window;
-                    let title = div().flex_1().min_w_0().truncate().child(choice.title);
-                    let line = row().child(title);
-                    list = list.child(match choice.why_not {
-                        Some(why) => line.child(muted(why)),
-                        None => line.child(Button::new(("choose-window", index), "Show").on_press(
-                            cx.listener(move |this, _: &(), _, cx| {
-                                this.picked_window(Some(window), cx)
-                            }),
-                        )),
+                    let title = div().label_lg().flex_1().min_w_0().truncate();
+                    let choose = cx.listener(move |this: &mut Self, _: &(), _, cx| {
+                        this.picked_window(Some(window), cx)
                     });
+                    let row = line(theme::MD).child(title.child(said(choice.title)));
+                    let row = match choice.why_not {
+                        Some(why) => row.child(note(why)),
+                        None => row.child(
+                            Button::new(("choose-window", index), "Show")
+                                .small()
+                                .on_press(choose),
+                        ),
+                    };
+                    list = list.child(inset().flex_none().p(space(12.0)).child(row));
                 }
                 Modal::new(
                     "pick-window",
                     format!("Show a window on {name}"),
                     &self.modal_focus,
                 )
-                .child(muted(note))
+                .width(540.0)
+                .child(hint(about))
                 .child(list)
                 .button(
                     Button::new("pick-window-cancel", "Cancel")
@@ -183,7 +187,7 @@ impl YoinkView {
                 "This PC's identity needs a reset",
                 &self.modal_focus,
             )
-            .child(div().text_color(color(theme::TEXT)).child(explanation))
+            .child(said(explanation))
             .button(
                 Button::new("identity-reset-confirm", "Create new identity")
                     .track_focus(&self.reset_focus)

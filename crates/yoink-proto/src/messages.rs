@@ -399,6 +399,18 @@ pub enum ControlMessage {
         /// The offer that failed.
         offer_id: u64,
     },
+    /// The sender's user wants the receiver to have some files. It may ask for them as
+    /// `id` on a file-transfer channel, and puts them into its Downloads folder
+    /// (`SEND` peers only).
+    TakeFiles {
+        /// The unguessable id they are on offer by, to this peer alone (I7).
+        id: u64,
+    },
+    /// The user of the receiver takes no files from the sender.
+    FilesRefused {
+        /// The id in `TakeFiles`.
+        id: u64,
+    },
 }
 
 impl ControlMessage {
@@ -436,7 +448,9 @@ impl ControlMessage {
             | Self::LayoutAck { .. }
             | Self::ClipboardRevoke { .. }
             | Self::ClipboardFetch { .. }
-            | Self::ClipboardGone { .. } => Ok(()),
+            | Self::ClipboardGone { .. }
+            | Self::TakeFiles { .. }
+            | Self::FilesRefused { .. } => Ok(()),
         }
     }
 
@@ -686,7 +700,7 @@ mod tests {
         // Host migration made V1 minor 2; input sharing made it minor 3,
         // floor control minor 4, clipboard sharing minor 5, files minor 6
         // (see ids::tests).
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 9 });
+        assert_eq!(ProtocolVersion::V1.minor, 10);
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -936,7 +950,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 9 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 10 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");
@@ -944,6 +958,8 @@ mod tests {
     }
     #[test]
     fn clipboard_offer_roundtrips_and_debug_redacts_text() {
+        assert_roundtrips(&ControlMessage::TakeFiles { id: u64::MAX });
+        assert_roundtrips(&ControlMessage::FilesRefused { id: 7 });
         let offer = ControlMessage::ClipboardOffer {
             offer_id: 0x9E37_5B1C_D4F2_A8E0,
             session: 3,

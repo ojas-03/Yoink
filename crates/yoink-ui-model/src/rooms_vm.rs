@@ -1,4 +1,4 @@
-//! The home screen and the modal dialogs (spec 3.7, 4.6): rooms found on
+//! The ways into a room and the modal dialogs (spec 3.7, 4.6): rooms found on
 //! the network, rooms joined before, join by address, the pairing-code
 //! prompt, the host's join approval and the identity reset prompt.
 
@@ -14,7 +14,7 @@ use yoink_proto::{
 };
 
 use crate::display_name;
-use crate::roster_vm::{NoticeBanner, notice_banners, render_notice_text};
+use crate::roster_vm::render_notice_text;
 use crate::windows_vm::WindowChoice;
 
 /// Shown wherever the user starts joining a room. Spec 4.6: joining
@@ -47,35 +47,6 @@ const PAIRING_CODE_DIGITS: usize = 6;
 
 /// Digits per group when a pairing code is shown.
 const PAIRING_CODE_GROUP: usize = 3;
-
-/// Which screen the main window shows. Every room state of spec 3.7 has
-/// its own screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenKind {
-    /// Not in a room: discovered and saved rooms, create, join by address.
-    Home,
-    /// Hosting a room: pairing code, members, join requests.
-    Hosting,
-    /// A join request is in flight.
-    Joining,
-    /// In a room as a member.
-    Joined,
-    /// The room connection dropped and is being restored.
-    Reconnecting,
-}
-
-impl ScreenKind {
-    /// The screen for a room state.
-    pub fn from_room_state(state: RoomState) -> Self {
-        match state {
-            RoomState::Idle => Self::Home,
-            RoomState::Hosting => Self::Hosting,
-            RoomState::Joining => Self::Joining,
-            RoomState::Joined => Self::Joined,
-            RoomState::Reconnecting => Self::Reconnecting,
-        }
-    }
-}
 
 /// One room seen on the local network.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,16 +85,9 @@ pub struct SavedRoomRow {
     pub target: RoomTarget,
 }
 
-/// Everything the home screen shows.
+/// What the ways into a room need.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HomeViewModel {
-    /// Which screen the window should show; the home screen proper only
-    /// for [`ScreenKind::Home`].
-    pub screen: ScreenKind,
-    /// This device's name and fingerprint prefix, e.g.
-    /// `"Desk PC (#1a2b3c4d)"`; just the name while the identity is
-    /// unavailable.
-    pub device_label: String,
     /// Always [`JOIN_CONSENT_WARNING`]; show it next to every join action.
     pub consent_warning: &'static str,
     /// Rooms on the network, in snapshot order.
@@ -133,25 +97,12 @@ pub struct HomeViewModel {
     /// How others can reach this PC by address; `None` while the network
     /// is unavailable.
     pub listen_hint: Option<String>,
-    /// The identity is damaged; room actions are refused until the user
-    /// confirms a reset (see [`ActiveModal::ConfirmCorruptIdentityReset`]).
-    pub identity_problem: bool,
-    /// Notices to show as banners, oldest first.
-    pub notice_banners: Vec<NoticeBanner>,
 }
 
 impl HomeViewModel {
-    /// Builds the home screen from a snapshot.
+    /// Builds it from a snapshot.
     pub fn from_snapshot(s: &Snapshot) -> Self {
-        let name = display_name(&s.this_device.name, DEFAULT_DEVICE_NAME);
-        let device_label = if s.this_device.fp_prefix.is_empty() {
-            name
-        } else {
-            format!("{name} (#{})", s.this_device.fp_prefix)
-        };
         Self {
-            screen: ScreenKind::from_room_state(s.room),
-            device_label,
             consent_warning: JOIN_CONSENT_WARNING,
             discovered_rows: discovered_rows(s),
             // A rejoin row is only useful while the room is actually
@@ -164,8 +115,6 @@ impl HomeViewModel {
                 .map(saved_row)
                 .collect(),
             listen_hint: s.listen_port.map(listen_hint),
-            identity_problem: s.identity_corrupted,
-            notice_banners: notice_banners(s),
         }
     }
 
@@ -395,7 +344,6 @@ pub fn active_modal_from_snapshot(
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::collections::HashSet;
     use std::net::{IpAddr, Ipv4Addr};
 
     use yoink_core::{PendingJoin, TrustedPeer};
@@ -432,14 +380,6 @@ mod tests {
             fallback_hosts: Vec::new(),
         }
     }
-
-    const ALL_STATES: [RoomState; 5] = [
-        RoomState::Idle,
-        RoomState::Hosting,
-        RoomState::Joining,
-        RoomState::Joined,
-        RoomState::Reconnecting,
-    ];
 
     #[test]
     fn disambiguates_duplicate_room_names_with_host_and_fp_prefix() {
@@ -532,44 +472,12 @@ mod tests {
         let vm = HomeViewModel::from_snapshot(&s);
         assert_eq!(vm.consent_warning, JOIN_CONSENT_WARNING);
         assert!(JOIN_CONSENT_WARNING.contains("control this PC"));
-        assert_eq!(vm.device_label, "Desk PC (#11111111)");
         let hint = vm.listen_hint.unwrap();
         assert!(hint.contains("47800"), "{hint}");
-        assert!(!vm.identity_problem);
 
         let mut offline = snapshot();
         offline.listen_port = None;
-        offline.this_device.fp_prefix = String::new();
-        let vm = HomeViewModel::from_snapshot(&offline);
-        assert_eq!(vm.listen_hint, None);
-        assert_eq!(vm.device_label, "Desk PC");
-    }
-
-    #[test]
-    fn maps_every_room_state_to_distinct_screen_descriptor() {
-        let mut screens = HashSet::new();
-        let mut badges = HashSet::new();
-        for state in ALL_STATES {
-            let screen = ScreenKind::from_room_state(state);
-            screens.insert(format!("{screen:?}"));
-            let mut s = snapshot();
-            s.room = state;
-            assert_eq!(HomeViewModel::from_snapshot(&s).screen, screen);
-            let room = crate::RoomScreenViewModel::from_snapshot(&s);
-            assert_eq!(room.state, state);
-            assert!(!room.status_badge.is_empty());
-            badges.insert(room.status_badge);
-        }
-        assert_eq!(screens.len(), ALL_STATES.len());
-        assert_eq!(badges.len(), ALL_STATES.len());
-        assert_eq!(
-            ScreenKind::from_room_state(RoomState::Idle),
-            ScreenKind::Home
-        );
-        assert_eq!(
-            ScreenKind::from_room_state(RoomState::Reconnecting),
-            ScreenKind::Reconnecting
-        );
+        assert_eq!(HomeViewModel::from_snapshot(&offline).listen_hint, None);
     }
 
     #[test]
@@ -693,7 +601,6 @@ mod tests {
         };
         assert!(explanation.contains("damaged"), "{explanation}");
         assert!(explanation.contains("pair again"), "{explanation}");
-        assert!(HomeViewModel::from_snapshot(&s).identity_problem);
     }
 
     #[test]

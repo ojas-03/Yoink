@@ -1,23 +1,26 @@
-//! Reusable, keyboard-accessible GPUI building blocks for Yoink's screens.
+//! Reusable, keyboard-accessible GPUI building blocks for Yoink's screens,
+//! in the owner's design.
 //!
-//! - [`theme`]: palette, spacing, focus ring.
+//! - [`theme`]: colours, corners, spaces, type, shadows, focus ring.
+//! - [`assets`]: fonts and icons, which are part of the program.
+//! - [`parts`]: cards, chips, dots and hints.
 //! - [`keys`]: actions, key map ([`keys::bind_keys`]) and focus traversal.
-//! - [`Button`], [`Toggle`], [`Modal`]: stateless components built in
-//!   `render` (`RenderOnce`).
+//! - [`Button`], [`IconButton`], [`Toggle`], [`Modal`]: stateless components
+//!   built in `render` (`RenderOnce`).
 //! - [`TextInput`]: a single-line input entity (`cx.new(..)`), with its
 //!   window-free editing model [`text_input::EditBuffer`].
-//! - [`gallery`]: a developer view of all of the above
-//!   (`YOINK_UI_GALLERY=1`).
 
+pub mod assets;
 pub mod button;
-pub mod gallery;
 pub mod keys;
 pub mod modal;
+pub mod parts;
 pub mod text_input;
 pub mod theme;
 pub mod toggle;
 
-pub use button::{Button, ButtonVariant};
+pub use assets::Icon;
+pub use button::{Button, ButtonVariant, IconButton};
 pub use modal::Modal;
 pub use text_input::{CharFilter, TextInput, TextInputEvent};
 pub use toggle::Toggle;

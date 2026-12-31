@@ -171,6 +171,8 @@ pub struct SlotView {
     pub is_host: bool,
     /// The device's monitors as they stand next to each other.
     pub monitors: Vec<MonitorView>,
+    /// Where the cursor can leave it now: `"Right edge active"`.
+    pub edges: String,
 }
 
 /// One monitor inside a slot, for drawing it to scale. Coordinates are
@@ -644,6 +646,7 @@ impl LinearEditor {
                 is_self: slot.is_some() && *slot == self.this_device,
                 is_host: slot.is_some() && *slot == self.host_device,
                 monitors: member.map_or_else(Vec::new, |m| monitor_views(&m.monitors, &used)),
+                edges: edges_text(&pairs, index),
             }
         });
         LinearView {
@@ -840,6 +843,29 @@ fn linearize(layout: &Layout, members: &[EditorMember]) -> LinearDraft {
     draft
 }
 
+/// Where the cursor can leave the PC at `index` now.
+fn edges_text(pairs: &[PairView], index: usize) -> String {
+    let active = pairs.iter().filter(|pair| pair.active);
+    let sides = active.filter_map(|pair| match index {
+        i if i == pair.pair => Some(pair.left.side),
+        i if i == pair.pair + 1 => Some(pair.right.side),
+        _ => None,
+    });
+    let names = sides.map(|side| match side {
+        Side::Left => "left",
+        Side::Right => "right",
+        Side::Top => "top",
+        Side::Bottom => "bottom",
+    });
+    let names: Vec<_> = names.collect();
+    let text = match names[..] {
+        [] => return "No edge active".to_owned(),
+        [one] => format!("{one} edge active"),
+        _ => format!("{} edges active", names.join(" and ")),
+    };
+    text[..1].to_uppercase() + &text[1..]
+}
+
 /// Whether two layouts carry the same links and positions, regardless
 /// of their revision stamps.
 fn same_layout(a: &Layout, b: &Layout) -> bool {
@@ -965,6 +991,24 @@ mod tests {
                 }
             })
             .unwrap_or_else(|| panic!("no link"))
+    }
+
+    /// Each PC says where the cursor can leave it. Only what is saved counts.
+    #[test]
+    fn each_pc_names_its_active_edges() {
+        let mut ed = editor(plain_members(&[1, 2, 3]));
+        let edges = |ed: &LinearEditor| {
+            let slots = ed.view().slots.into_iter().take(3);
+            slots.map(|slot| slot.edges).collect::<Vec<_>>()
+        };
+        assert_eq!(edges(&ed), ["No edge active"; 3]);
+        save(&mut ed);
+        let all = [
+            "Right edge active",
+            "Left and right edges active",
+            "Left edge active",
+        ];
+        assert_eq!(edges(&ed), all);
     }
 
     /// The owner's desk: the host on the far right, its external monitor

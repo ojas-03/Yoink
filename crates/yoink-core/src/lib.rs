@@ -22,8 +22,8 @@ mod windows;
 pub use contract::{
     Command, ControlState, CoreHandle, DEFAULT_PORT, DeviceInfo, EngineConfig, Event,
     EventReceiver, FloorState, MAX_ACTIVITY, MAX_NOTICES, Notice, RecvEventError, RoomState,
-    RoomTarget, Settings, ShareDirection, ShareRecord, SharedWindow, SharedWindowState, Snapshot,
-    TransferInfo, TransferState, TryRecvEventError, WindowTrouble,
+    RoomTarget, SendTrouble, Settings, ShareDirection, ShareKind, ShareRecord, SharedWindow,
+    SharedWindowState, Snapshot, TransferInfo, TransferState, TryRecvEventError, WindowTrouble,
 };
 
 pub use files::TransferEnd;

@@ -8,6 +8,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -49,18 +50,46 @@ pub enum ShareDirection {
     Out,
 }
 
-/// One clipboard share for the activity list (phase-4 P4-T3). Records
-/// the format wire ids and total advertised bytes only — never content
-/// (invariant I6).
+/// What went from one PC to another.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ShareKind {
+    /// Somebody's clipboard, by the wire ids of its formats.
+    Clipboard(Vec<u8>),
+    /// Files: pasted, dragged or sent.
+    Files {
+        /// The first of them. Shown to the user, never logged (I6).
+        name: String,
+        /// How many there are.
+        files: usize,
+        /// How it ended.
+        end: TransferEnd,
+    },
+}
+
+impl fmt::Debug for ShareKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Clipboard(formats) => f.debug_tuple("Clipboard").field(formats).finish(),
+            Self::Files { files, end, .. } => f
+                .debug_struct("Files")
+                .field("files", files)
+                .field("end", end)
+                .finish_non_exhaustive(),
+        }
+    }
+}
+
+/// One thing that went to or came from another PC, for the list of them (phase-4
+/// P4-T3). Never content (invariant I6).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShareRecord {
     /// Which way it went.
     pub direction: ShareDirection,
     /// The session peer.
     pub peer: DeviceId,
-    /// The advertised format wire ids.
-    pub formats: Vec<u8>,
-    /// Total advertised bytes across formats.
+    /// What it was.
+    pub what: ShareKind,
+    /// How large all of it is.
     pub total_bytes: u64,
     /// When it happened, wall-clock seconds since the UNIX epoch —
     /// shown to the user, never used for timeouts.
@@ -115,6 +144,23 @@ impl fmt::Debug for SharedWindow {
             .field("state", &self.state)
             .finish_non_exhaustive()
     }
+}
+
+/// Why files do not go to another PC.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendTrouble {
+    /// The user of this PC has switched it off for that one.
+    NotAllowed,
+    /// The user of this PC has paused all sharing.
+    Paused,
+    /// The other PC does not take them.
+    Refused,
+    /// The other PC cannot be reached.
+    Unreachable,
+    /// Its Yoink is too old for this.
+    OldVersion,
+    /// They cannot be read.
+    NotReadable,
 }
 
 /// Why a window of this PC is not shown on another one.
@@ -495,6 +541,19 @@ pub enum Command {
     /// suppressed while locked (§1.10). A runtime toggle, not
     /// persisted.
     SetCursorLocked(bool),
+    /// Mouse and keyboard are this PC's own user's again, as with
+    /// [`Settings::panic_hotkey`].
+    TakeBackControl,
+    /// Shows the window behind Yoink's own on the PC that is likely meant, as with
+    /// [`Settings::send_window_hotkey`].
+    SendActiveWindow,
+    /// Sends files and folders into the Downloads folder of another PC.
+    SendFiles {
+        /// The other PC.
+        to: DeviceId,
+        /// What is sent. It stays here too.
+        paths: Vec<PathBuf>,
+    },
     /// The user agreed to replace a damaged identity with a new one.
     /// Ignored unless [`Snapshot::identity_corrupted`] is set.
     ConfirmResetIdentity,
@@ -749,6 +808,22 @@ pub enum Notice {
         /// Why.
         why: WindowTrouble,
     },
+    /// Files that the user has sent do not get to the other PC.
+    FilesNotSent {
+        /// The other PC.
+        peer_name: String,
+        /// Why.
+        why: SendTrouble,
+    },
+    /// Files that somebody on another PC has sent are in the Downloads folder.
+    FilesArrived {
+        /// The other PC.
+        peer_name: String,
+        /// What the first of them is called now. Shown to the user, never logged (I6).
+        name: String,
+        /// How many there are.
+        files: usize,
+    },
     /// The floor came back to this controller after the holder paused
     /// (ADR 0011): its input injects on the target again.
     FloorRegained {
@@ -842,6 +917,8 @@ impl Notice {
             | Self::ClipboardTooLarge { .. }
             | Self::ClipboardNotArrived { .. }
             | Self::WindowNotShown { .. }
+            | Self::FilesNotSent { .. }
+            | Self::FilesArrived { .. }
             | Self::EdgeObstructed { .. } => Some(NOTICE_WARNING_MS),
             Self::AlreadyInRoom
             | Self::AuthenticationRequired
@@ -914,6 +991,8 @@ pub struct Snapshot {
     pub trusted_peers: Vec<TrustedPeer>,
     /// The devices in the current room.
     pub roster: Vec<MemberInfo>,
+    /// How long it takes to those that are connected, and back.
+    pub round_trips: BTreeMap<DeviceId, Duration>,
     /// The device that created the room and takes it back automatically
     /// when it returns (host migration, ADR 0009). `None` outside a
     /// room and under a host that does not speak migration — such a
@@ -1183,6 +1262,7 @@ impl Snapshot {
             saved_rooms: Vec::new(),
             trusted_peers: Vec::new(),
             roster: Vec::new(),
+            round_trips: BTreeMap::new(),
             original_host: None,
             next_host: None,
             pending_joins: Vec::new(),

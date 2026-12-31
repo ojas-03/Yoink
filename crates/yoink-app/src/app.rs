@@ -9,47 +9,53 @@
 //! - **Tray.** A [`TrayIcon`] is spawned at startup. If the shell refuses
 //!   it there is no tray and closing the window quits. Tray events arrive
 //!   on an `async_channel` awaited by a foreground task.
-//! - **Close.** Closing the window hides it to the tray when "Keep running
-//!   in the tray" is on and the tray exists; otherwise it quits.
+//! - **Close.** Closing the window quits, unless a visitor from another PC
+//!   does it.
 //! - **Quit.** Leaves the room first and waits (at most
 //!   [`QUIT_LEAVE_TIMEOUT`]) for an idle snapshot, so members see "room
 //!   closed" at once instead of a dropped connection.
 //! - **Single instance.** A second launch signals the watcher thread,
 //!   which un-hides and focuses this window.
 //!
+//! - **Files.** What the user drops on the window goes to another PC. It says
+//!   where that would be while something is dragged over it.
+//!
 //! Win32 show/hide (`show_own_window`, `hide_own_window`) is called only
 //! from foreground tasks, never inside a GPUI update: `ShowWindow` sends
 //! messages to the window synchronously and GPUI's handlers would find the
 //! app already borrowed.
 
+use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    App, AsyncApp, Bounds, Context, Entity, FocusHandle, IntoElement, Pixels, SharedString,
-    Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle, WindowOptions, div,
-    prelude::*, px, size,
+    App, AsyncApp, Bounds, Context, Entity, FocusHandle, IntoElement, PathPromptOptions, Pixels,
+    SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
+    WindowOptions, div, point, prelude::*, px, size,
 };
 use yoink_core::{
     Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot,
     WindowCatalog as _, WindowId,
 };
 use yoink_platform_windows::{
-    SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace, fit_own_window,
-    show_own_window, take_no_drops,
+    FileDrop, SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace, dress_own_window,
+    fit_own_window, show_own_window, take_drops,
 };
 use yoink_ui_model::{
-    ActiveModal, EditorModel, EditorState, HomeViewModel, HotkeyField, LinearEditor, MemberRow,
-    RoomScreenViewModel, SLOT_COUNT, ScreenKind, WindowPicker, active_modal_from_snapshot,
-    copy_window_rows, is_copying, validate_pairing_code, window_targets,
+    ActiveModal, EditorModel, HomeViewModel, HotkeyField, LinearEditor, PeerId, SLOT_COUNT,
+    WindowPicker, WorkspaceViewModel, active_modal_from_snapshot, copy_window_rows, is_copying,
+    validate_pairing_code, window_targets,
 };
 
 use crate::state::{
-    CodePrompt, ModalKey, Nav, Page, QUIT_LEAVE_TIMEOUT, QuitFlow, QuitStep, TopologyPopup,
-    TrayMenu, default_room_name, lockout_remaining, pairing_notice_indices_desc,
+    CodePrompt, DeskPopup, Done, DropSpot, DropSpots, ModalKey, Page, QUIT_LEAVE_TIMEOUT, QuitFlow,
+    QuitStep, TrayMenu, default_room_name, lockout_remaining, pairing_notice_indices_desc,
 };
 use crate::ui::keys::Cancel;
-use crate::ui::{self, CharFilter, TextInput, TextInputEvent, gallery::Gallery, theme};
+use crate::ui::theme::{self, Typeset, color, space};
+use crate::ui::{self, CharFilter, TextInput, TextInputEvent};
+use crate::views::WIDEST;
 use crate::views::transfers::Copies;
 
 /// Longest name the engine keeps (`yoink_proto::MAX_NAME_CHARS`).
@@ -58,10 +64,14 @@ const MAX_NAME_CHARS: usize = 64;
 const MAX_ADDRESS_CHARS: usize = 64;
 /// Digits in a pairing code.
 const CODE_DIGITS: usize = 6;
-/// How long the layout page says why it cannot be saved.
+/// How long a message at the bottom stays.
 const SNACKBAR_TIME: Duration = Duration::from_secs(7);
+/// How long a button says that it has done its work.
+const DONE_TIME: Duration = Duration::from_millis(1_200);
+/// How often the page is drawn anew without a reason: it says how long ago things were.
+const REDRAW: Duration = Duration::from_secs(20);
 /// The window's size to start with, unless the screen is smaller.
-const WINDOW_SIZE: (f32, f32) = (1120.0, 720.0);
+const WINDOW_SIZE: (f32, f32) = (1320.0, 880.0);
 /// It cannot be made smaller than this: the text would break after each letter.
 const SMALLEST_WINDOW: (f32, f32) = (800.0, 480.0);
 /// Longest hotkey field input; `ctrl+alt+shift+win+scrolllock` fits.
@@ -75,8 +85,10 @@ pub fn run(
     title: String,
     by_windows: bool,
 ) -> anyhow::Result<()> {
-    gpui_platform::application().run(move |cx: &mut App| {
+    let app = gpui_platform::application().with_assets(ui::assets::Assets);
+    app.run(move |cx: &mut App| {
         ui::keys::bind_keys(cx);
+        ui::assets::add_fonts(cx);
         let (tray_tx, tray_rx) = async_channel::unbounded::<TrayEvent>();
         let tray = match TrayIcon::spawn(&title, &title, by_windows, tray_tx) {
             Ok(tray) => Some(tray),
@@ -145,9 +157,23 @@ pub fn run(
                     return;
                 }
             };
-            if let Err(error) = take_no_drops(&title) {
-                tracing::warn!(%error, "files can be dropped on the main window");
+            let (drop_tx, drop_rx) = async_channel::unbounded();
+            if let Err(error) = take_drops(&title, &drop_tx) {
+                tracing::warn!(%error, "no files can be dropped on the main window");
             }
+            drop(drop_tx);
+            if let Err(error) = dress_own_window(&title, theme::SURFACE) {
+                tracing::warn!(%error, "the title bar has another colour");
+            }
+            cx.spawn(async move |cx| {
+                while let Ok(event) = drop_rx.recv().await {
+                    let told = window.update(cx, |view, _, cx| view.on_file_drop(event, cx));
+                    if told.is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
             let tray_title = title.clone();
             cx.spawn(async move |cx| {
                 while let Ok(event) = tray_rx.recv().await {
@@ -257,8 +283,8 @@ pub(crate) struct Snackbar {
 enum FocusKey {
     /// A dialog is open.
     Modal(ModalKey),
-    /// No dialog; this page and room screen are showing.
-    Page(Page, ScreenKind),
+    /// No dialog; this page is showing.
+    Page(Page),
 }
 
 /// The root view. The page views in [`crate::views`] are `impl` blocks on
@@ -278,13 +304,15 @@ pub(crate) struct YoinkView {
     pub(crate) page: Page,
     /// Root focus: keeps the root on the key dispatch path before anything
     /// else has focus, so Tab reaches the traversal handlers.
-    focus_handle: FocusHandle,
-    /// The layout page's scene: focused while the page is open.
-    pub(crate) topology_focus: FocusHandle,
-    /// The layout page's model: the row of PCs the host arranges.
+    pub(crate) focus_handle: FocusHandle,
+    /// The row of PCs on the desk, which the host arranges.
     pub(crate) linear: LinearEditor,
-    /// Which picker pop-up the linear editor has open.
-    pub(crate) topology_popup: Option<TopologyPopup>,
+    /// What is open over the desk.
+    pub(crate) desk_popup: Option<DeskPopup>,
+    /// Where files could be dropped, as of the last time the page was drawn.
+    pub(crate) drop_spots: DropSpots,
+    /// Files are being dragged over this one.
+    pub(crate) drop_over: Option<DropSpot>,
     /// The PC a window is to be shown on, and the windows there were when the
     /// user asked for that.
     window_picker: Option<WindowPicker>,
@@ -296,14 +324,14 @@ pub(crate) struct YoinkView {
     /// Where the cards stand (window x of their centers), as of the last
     /// pointer move of a drag.
     pub(crate) card_centers: [f32; SLOT_COUNT],
-    /// The message at the bottom of the layout page, if any.
+    /// The message at the bottom of the window, if any.
     pub(crate) snackbar: Option<Snackbar>,
-    /// The latest room state the editor may load: members see it on
-    /// Refresh.
-    pub(crate) editor_state: EditorState,
-    /// False until the editor has seen room state once: the very first
-    /// sync loads whatever layout exists regardless of role.
-    pub(crate) editor_seeded: bool,
+    /// The button that has just done something, until it says so no more.
+    done: Option<(Done, Task<()>)>,
+    /// The paired devices take less room on the settings page.
+    pub(crate) compact: bool,
+    /// The room state of the last snapshot.
+    room: RoomState,
     /// Marks the extent of the open dialog for its Tab trap.
     pub(crate) modal_focus: FocusHandle,
     /// The "Deny" button of the join approval dialog (focused first).
@@ -350,8 +378,8 @@ pub(crate) struct YoinkView {
     tray_menu: Option<TrayMenu>,
     /// What focus was last moved for.
     focus_key: Option<FocusKey>,
-    /// The developer gallery, if requested.
-    gallery: Option<Entity<Gallery>>,
+    /// Draws the page anew now and then.
+    _redraw: Task<()>,
     /// Routes core events; dropped with the view.
     _event_pump: Task<()>,
     /// Text input subscriptions.
@@ -395,35 +423,60 @@ impl YoinkView {
 
         let device_name = core.snapshot().settings.device_name.clone();
         let room_name_input = cx.new(|cx| {
-            let mut input = TextInput::new(cx, "Room name", MAX_NAME_CHARS, CharFilter::Any);
+            let mut input = TextInput::new(
+                cx,
+                "Room name",
+                "Room name",
+                MAX_NAME_CHARS,
+                CharFilter::Any,
+            );
             input.set_text(&default_room_name(&device_name), cx);
             input
         });
         let address_input = cx.new(|cx| {
             TextInput::new(
                 cx,
+                "Host's IP address",
                 "192.168.1.20 or 192.168.1.20:47800",
                 MAX_ADDRESS_CHARS,
                 CharFilter::AsciiGraphic,
             )
         });
-        let code_input =
-            cx.new(|cx| TextInput::new(cx, "6-digit code", CODE_DIGITS, CharFilter::Digits));
-        let device_name_input =
-            cx.new(|cx| TextInput::new(cx, "Device name", MAX_NAME_CHARS, CharFilter::Any));
-        let hotkey_input = |placeholder: Hotkey, cx: &mut Context<Self>| {
+        let code_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Pairing code",
+                "6-digit code",
+                CODE_DIGITS,
+                CharFilter::Digits,
+            )
+        });
+        let device_name_input = cx.new(|cx| {
+            TextInput::new(
+                cx,
+                "Device name",
+                "Device name",
+                MAX_NAME_CHARS,
+                CharFilter::Any,
+            )
+        });
+        let hotkey_input = |field: HotkeyField, placeholder: Hotkey, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 TextInput::new(
                     cx,
+                    field.label(),
                     placeholder.to_string(),
                     MAX_HOTKEY_CHARS,
                     CharFilter::AsciiGraphic,
                 )
+                .mono()
             })
         };
-        let panic_hotkey_input = hotkey_input(Hotkey::DEFAULT_PANIC, cx);
-        let lock_hotkey_input = hotkey_input(Hotkey::DEFAULT_LOCK_CURSOR, cx);
-        let window_hotkey_input = hotkey_input(Hotkey::DEFAULT_SEND_WINDOW, cx);
+        let panic_hotkey_input = hotkey_input(HotkeyField::Panic, Hotkey::DEFAULT_PANIC, cx);
+        let lock_hotkey_input =
+            hotkey_input(HotkeyField::LockCursor, Hotkey::DEFAULT_LOCK_CURSOR, cx);
+        let window_hotkey_input =
+            hotkey_input(HotkeyField::SendWindow, Hotkey::DEFAULT_SEND_WINDOW, cx);
         let subscriptions = vec![
             cx.subscribe(
                 &room_name_input,
@@ -466,26 +519,45 @@ impl YoinkView {
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
-        let gallery = ui::gallery::requested().then(|| cx.new(|cx| Gallery::new(window, cx)));
-        let editor_state = EditorModel::state_from_snapshot(&core.snapshot());
+        let redraw = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(REDRAW).await;
+                let drawn = this.update(cx, |view: &mut Self, cx| {
+                    if !view.hidden {
+                        cx.notify();
+                    }
+                });
+                if drawn.is_err() {
+                    break;
+                }
+            }
+        });
+        let room = core.snapshot().room;
         let mut view = Self {
             core,
             _title: title,
             tray,
             hidden: false,
             never_shown: None,
-            page: Page::Main,
+            // Without a room there is nothing on the desk yet.
+            page: if room == RoomState::Idle {
+                Page::Rooms
+            } else {
+                Page::Workspace
+            },
             focus_handle,
-            topology_focus: cx.focus_handle(),
             linear: LinearEditor::new(),
-            topology_popup: None,
+            desk_popup: None,
+            drop_spots: DropSpots::default(),
+            drop_over: None,
             window_picker: None,
             linear_insert_at: None,
             linear_dragging: None,
             card_centers: [0.0; SLOT_COUNT],
             snackbar: None,
-            editor_state,
-            editor_seeded: false,
+            done: None,
+            compact: false,
+            room,
             modal_focus: cx.focus_handle(),
             deny_focus: cx.focus_handle(),
             reset_focus: cx.focus_handle(),
@@ -509,7 +581,7 @@ impl YoinkView {
             quit_timer: None,
             tray_menu: None,
             focus_key: None,
-            gallery,
+            _redraw: redraw,
             _event_pump: event_pump,
             _subscriptions: subscriptions,
         };
@@ -565,25 +637,11 @@ impl YoinkView {
         if self.linear.publish_pending() && layout_rejected {
             self.linear.note_publish_rejected();
         }
-        // Host edits stay in the draft until Save; members see the room
-        // layout at join and on Refresh (or when the roster or their
-        // role changes — a handover hands over the new truth either
-        // way). A newer room revision in between flags the toolbar
-        // hint instead of redrawing under them. The roster compare is
-        // on the whole member record so online flips and renames still
-        // refresh the page.
-        let roster_changed = self.editor_state.members != editor_state.members;
-        let role_changed = self.editor_state.editable != editor_state.editable;
-        if editor_state.editable || role_changed || roster_changed || !self.editor_seeded {
-            self.linear.sync(&editor_state);
-            self.editor_seeded = true;
-        }
-        if role_changed && !editor_state.editable {
-            // Stepped down to member: a picker open against the old
-            // linear editor must not resurface on the read-only page.
-            self.topology_popup = None;
-        }
-        self.editor_state = editor_state;
+        // What the host has changed stays in the draft until it is saved. Whoever is not the
+        // host sees what the room has.
+        self.linear.sync(&editor_state);
+        self.page = self.page.after(self.room, snapshot.room);
+        self.room = snapshot.room;
         if self.code_prompt.on_room_state(snapshot.room) {
             self.dismiss_pairing_notices();
             self.lockout = None;
@@ -601,7 +659,8 @@ impl YoinkView {
             }
         }
         let paused = snapshot.settings.sharing_paused;
-        let menu = TrayMenu::new(snapshot.room, paused, window_targets(&snapshot));
+        let others = window_targets(&snapshot).into_iter().map(|(_, name)| name);
+        let menu = TrayMenu::new(snapshot.room, paused, others.collect());
         if self.tray_menu.as_ref() != Some(&menu) {
             if let Some(tray) = &self.tray {
                 tray.set_paused(menu.paused);
@@ -700,7 +759,7 @@ impl YoinkView {
         cx.quit();
     }
 
-    /// Shows `text` at the bottom of the layout page for a few seconds.
+    /// Shows `text` at the bottom of the window for a few seconds.
     pub(crate) fn show_snackbar(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SNACKBAR_TIME).await;
@@ -716,16 +775,27 @@ impl YoinkView {
         cx.notify();
     }
 
-    /// Opens settings or goes back.
-    pub(crate) fn navigate(&mut self, nav: Nav, cx: &mut Context<Self>) {
-        let page = self.page.navigate(nav);
-        if page != Page::Topology {
-            self.topology_popup = None;
-            self.snackbar = None;
-        } else if !self.editor_state.editable {
-            // Opening the page is as good as pressing Refresh.
-            self.linear.sync(&self.editor_state);
-        }
+    /// The button for `what` says for a moment that it has done it.
+    pub(crate) fn mark_done(&mut self, what: Done, cx: &mut Context<Self>) {
+        let timer = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(DONE_TIME).await;
+            let _ = this.update(cx, |view, cx| {
+                view.done = None;
+                cx.notify();
+            });
+        });
+        self.done = Some((what, timer));
+        cx.notify();
+    }
+
+    /// Whether it still says so.
+    pub(crate) fn is_done(&self, what: Done) -> bool {
+        self.done.as_ref().is_some_and(|(done, _)| *done == what)
+    }
+
+    /// Opens a page.
+    pub(crate) fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.desk_popup = None;
         if page == Page::Settings && self.page != Page::Settings {
             let settings = self.core.snapshot().settings.clone();
             self.device_name_input
@@ -833,7 +903,7 @@ impl YoinkView {
     pub(crate) fn save_device_name(&mut self, cx: &mut Context<Self>) {
         let name = self.device_name_input.read(cx).text().to_owned();
         self.core.send(Command::UpdateDeviceName { name });
-        cx.notify();
+        self.mark_done(Done::NameSaved, cx);
     }
 
     /// Settings: a hotkey field's text input.
@@ -881,6 +951,7 @@ impl YoinkView {
                 let canonical = hotkey.to_string();
                 self.hotkey_input(field)
                     .update(cx, |input, cx| input.set_text(&canonical, cx));
+                self.mark_done(Done::HotkeySaved(field), cx);
             }
             Err(message) => *self.hotkey_error(field) = Some(message),
         }
@@ -896,21 +967,79 @@ impl YoinkView {
             .or_else(|| self.window_picker.as_ref()?.modal(snapshot))
     }
 
-    /// Room screen: "Show a window" in the row of another PC.
-    pub(crate) fn pick_window(&mut self, on: &MemberRow, cx: &mut Context<Self>) {
+    /// Somebody drags files over the window, or drops them there.
+    fn on_file_drop(&mut self, event: FileDrop, cx: &mut Context<Self>) {
+        let snapshot = self.core.snapshot();
+        // Yoink itself is not for visitors.
+        if snapshot.visitor_has_mouse {
+            return;
+        }
+        let vm = WorkspaceViewModel::from_snapshot(&snapshot, 0);
+        // Where only one PC can be meant, it does not matter where they are dropped.
+        let spot = |at: (f32, f32)| {
+            let at = point(px(at.0), px(at.1));
+            let spots = self.drop_spots.borrow();
+            let below = spots.iter().find(|(_, bounds)| bounds.contains(&at));
+            let below = below.map(|(spot, _)| *spot).filter(|spot| match spot {
+                DropSpot::Pc(on) => vm.pcs.iter().any(|pc| pc.device == *on && pc.takes_files),
+                DropSpot::Zone => vm.zone_target.is_some(),
+            });
+            below.or(vm.zone_target.map(|_| DropSpot::Zone))
+        };
+        let over = match event {
+            FileDrop::Over(at) => spot(at),
+            FileDrop::Gone => None,
+            FileDrop::Dropped(files, at) => {
+                let to = match spot(at) {
+                    Some(DropSpot::Pc(on)) => Some(on),
+                    Some(DropSpot::Zone) => vm.zone_target,
+                    None => None,
+                };
+                match to {
+                    Some(to) => self.send_files(to, files),
+                    None => self.show_snackbar(vm.zone, cx),
+                }
+                None
+            }
+        };
+        if self.drop_over != over {
+            self.drop_over = over;
+            cx.notify();
+        }
+    }
+
+    /// Lets the user choose files, and sends them to the PC `to`.
+    pub(crate) fn choose_files(&mut self, to: PeerId, cx: &mut Context<Self>) {
+        let asked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = asked.await {
+                let _ = this.update(cx, |view, _| view.send_files(to, paths));
+            }
+        })
+        .detach();
+    }
+
+    fn send_files(&self, to: PeerId, paths: Vec<PathBuf>) {
+        self.core.send(Command::SendFiles { to, paths });
+    }
+
+    /// "Show a window" on the card of another PC.
+    pub(crate) fn pick_window(&mut self, on: PeerId, cx: &mut Context<Self>) {
         self.window_picker = Some(WindowPicker::new(on, WinWindowCatalog.list()));
         cx.notify();
     }
 
     /// Tray menu: the same for the PC with this name, if it is still there.
     fn pick_window_for(&mut self, name: &str, cx: &mut Context<Self>) {
-        let room = RoomScreenViewModel::from_snapshot(&self.core.snapshot());
-        let mut members = room.members.iter().filter(|m| m.can_show_window);
-        if let Some(member) = members.find(|m| m.display_name == name) {
-            if self.page != Page::Main {
-                self.navigate(Nav::Back, cx);
-            }
-            self.pick_window(member, cx);
+        let targets = window_targets(&self.core.snapshot());
+        if let Some((on, _)) = targets.into_iter().find(|(_, there)| there == name) {
+            self.open_page(Page::Workspace, cx);
+            self.pick_window(on, cx);
         }
     }
 
@@ -936,13 +1065,12 @@ impl YoinkView {
             FocusKey::Modal(ModalKey::Reset) => self.reset_focus.clone(),
             FocusKey::Modal(ModalKey::Quit) => self.stay_focus.clone(),
             FocusKey::Modal(ModalKey::PickWindow) => self.modal_focus.clone(),
-            FocusKey::Page(Page::Topology, _) => self.topology_focus.clone(),
-            FocusKey::Page(..) => self.focus_handle.clone(),
+            FocusKey::Page(_) => self.focus_handle.clone(),
         };
         // The first frame keeps the page focus set in `new`, but a dialog
         // open from the start (identity reset) must still take focus so its
         // Tab trap engages.
-        let keep_initial = self.focus_key.is_none() && matches!(key, FocusKey::Page(..));
+        let keep_initial = self.focus_key.is_none() && matches!(key, FocusKey::Page(_));
         self.focus_key = Some(key);
         if !keep_initial {
             // After this frame, once the new elements are in the tree.
@@ -954,6 +1082,28 @@ impl YoinkView {
 impl Render for YoinkView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let snapshot = self.core.snapshot();
+        let modal = self.active_modal(&snapshot);
+        let locked = self.lockout_seconds_left() > 0;
+        // A dialog that comes from elsewhere takes the place of ours, which could not be
+        // reached below it.
+        if modal.is_some() {
+            self.desk_popup = None;
+        }
+        self.update_focus(
+            match &modal {
+                Some(modal) => FocusKey::Modal(ModalKey::of(modal, locked)),
+                None => FocusKey::Page(self.page),
+            },
+            window,
+            cx,
+        );
+        let width = f32::from(window.viewport_size().width);
+        self.drop_spots.borrow_mut().clear();
+        let page = match self.page {
+            Page::Workspace => self.render_workspace(&snapshot, width, cx),
+            Page::Rooms => self.render_rooms(&snapshot, width, cx),
+            Page::Settings => self.render_settings(&snapshot, width, cx),
+        };
         let root = ui::keys::with_focus_traversal(
             div()
                 .track_focus(&self.focus_handle)
@@ -961,66 +1111,45 @@ impl Render for YoinkView {
                 .flex()
                 .flex_col()
                 .size_full()
-                .bg(theme::color(theme::BG))
-                .text_color(theme::color(theme::TEXT)),
+                .bg(color(theme::SURFACE))
+                .body_md()
+                .text_color(color(theme::ON_SURFACE)),
         )
         .on_action(cx.listener(|this, _: &Cancel, _, cx| {
-            // Escape leaves Settings only when no dialog is open; dialogs
+            // Escape leaves a page only when no dialog is open; dialogs
             // without a cancel action must not switch the page behind them.
             let dialog_open = this.active_modal(&this.core.snapshot()).is_some();
-            if this.page == Page::Settings && !dialog_open {
-                this.navigate(Nav::Back, cx);
+            if this.page != Page::Workspace && !dialog_open {
+                this.open_page(Page::Workspace, cx);
             }
-        }));
-        if let Some(gallery) = &self.gallery {
-            return root
-                .child(div().flex_1().child(gallery.clone()))
-                .into_any_element();
-        }
-        let modal = self.active_modal(&snapshot);
-        let locked = self.lockout_seconds_left() > 0;
-        let screen = ScreenKind::from_room_state(snapshot.room);
-        let key = match &modal {
-            Some(modal) => FocusKey::Modal(ModalKey::of(modal, locked)),
-            None => FocusKey::Page(self.page, screen),
-        };
-        self.update_focus(key, window, cx);
-
-        let root = root
-            .child(self.render_header(&snapshot, cx))
-            .when(snapshot.settings.sharing_paused, |root| {
-                root.child(self.render_paused_bar(cx))
-            });
-        let root = match (self.page, screen) {
-            // Scrolls by itself, below its toolbar.
-            (Page::Topology, _) => root.child(self.render_topology(&snapshot, cx)),
-            (Page::Settings, _) => root.child(
-                div()
-                    .id("page")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(self.render_settings(&snapshot, cx)),
-            ),
-            (Page::Main, ScreenKind::Home) => root.child(
-                div()
-                    .id("page")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(self.render_home(&snapshot, cx)),
-            ),
-            (Page::Main, _) => root.child(
-                div()
-                    .id("page")
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .child(self.render_room(&snapshot, cx)),
-            ),
-        };
+        }))
+        .child(self.render_header(&snapshot, width, cx))
+        .child(
+            div()
+                .id(match self.page {
+                    Page::Workspace => "workspace",
+                    Page::Rooms => "rooms",
+                    Page::Settings => "settings",
+                })
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(
+                    div()
+                        .w_full()
+                        .max_w(space(WIDEST))
+                        .mx_auto()
+                        .px(space(theme::LG))
+                        .pt(space(theme::SM))
+                        .pb(space(theme::LG))
+                        .child(page),
+                ),
+        )
+        .children(self.render_messages(&snapshot, cx));
+        let popup = self.render_desk_popup(cx);
         match modal {
-            Some(modal) => root
-                .child(self.render_modal(modal, locked, cx))
-                .into_any_element(),
-            None => root.into_any_element(),
+            Some(modal) => root.child(self.render_modal(modal, locked, cx)),
+            None => root.children(popup),
         }
     }
 }

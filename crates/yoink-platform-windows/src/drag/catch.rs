@@ -33,7 +33,7 @@ const CLASS: PCWSTR = w!("Yoink.DragCatch");
 const WM_TAKE: u32 = WM_APP;
 /// How the list of files gets from one program to another. It has no name in
 /// the Windows headers.
-const WM_COPYGLOBALDATA: u32 = 0x49;
+pub(super) const WM_COPYGLOBALDATA: u32 = 0x49;
 /// How often the end of the drag is looked for.
 const CHECK_MS: u32 = 10;
 /// After this long, the window only covers the place where the button was

@@ -47,7 +47,7 @@ use yoink_proto::{
 use super::Engine;
 use super::files::ClipFiles;
 use super::net::{self, NetEvent};
-use crate::contract::{MAX_ACTIVITY, Notice, ShareDirection, ShareRecord};
+use crate::contract::{MAX_ACTIVITY, Notice, ShareDirection, ShareKind, ShareRecord};
 use crate::control::ControlPhase;
 use crate::files::TransferEnd;
 
@@ -600,16 +600,27 @@ impl Engine {
 
     /// Records one share in the activity feed (I6: ids and sizes only).
     fn record_share(&mut self, direction: ShareDirection, peer: DeviceId, formats: &[(u8, u64)]) {
-        self.view.activity.insert(
-            0,
-            ShareRecord {
-                direction,
-                peer,
-                formats: formats.iter().map(|(id, _)| *id).collect(),
-                total_bytes: formats.iter().map(|(_, size)| *size).sum(),
-                unix_secs: self.clock.unix_secs(),
-            },
-        );
+        let what = ShareKind::Clipboard(formats.iter().map(|(id, _)| *id).collect());
+        let total_bytes = formats.iter().map(|(_, size)| *size).sum();
+        self.record(direction, peer, what, total_bytes);
+    }
+
+    /// The same for anything.
+    pub(super) fn record(
+        &mut self,
+        direction: ShareDirection,
+        peer: DeviceId,
+        what: ShareKind,
+        total_bytes: u64,
+    ) {
+        let record = ShareRecord {
+            direction,
+            peer,
+            what,
+            total_bytes,
+            unix_secs: self.clock.unix_secs(),
+        };
+        self.view.activity.insert(0, record);
         self.view.activity.truncate(MAX_ACTIVITY);
         self.dirty = true;
     }
@@ -1297,7 +1308,9 @@ impl Engine {
         let (files, bytes) = list.map_or((0, 0), |l| (l.files(), l.total_bytes()));
         tracing::info!(peer = %peer.short_hex(), files, bytes, failed = ?list.err(), "list of copied files");
         let Some(person) = self.incoming_for(peer, id) else {
-            self.on_dragged_files_listed(peer, id, result);
+            if !self.on_sent_files_listed(peer, id, &result) {
+                self.on_dragged_files_listed(peer, id, result);
+            }
             return;
         };
         let files = result.ok().and_then(|l| self.incoming_files(peer, id, l));

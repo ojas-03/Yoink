@@ -304,14 +304,8 @@ impl Engine {
                 }
             }
             CaptureEvent::Kept(input) => self.on_kept(input),
-            CaptureEvent::PanicHotkey => {
-                // I2: the hook already restored `Observe` without
-                // waiting for this; the machine ends every leg.
-                self.drop_loads();
-                self.own_input_here(true);
-                self.let_go();
-                self.drive_control(ControlMachine::on_panic);
-            }
+            // I2: the hook already restored `Observe` without waiting for this.
+            CaptureEvent::PanicHotkey => self.take_back_control(),
             CaptureEvent::WatchdogTripped => {
                 // I1: the hook dropped `Swallow` after 2 s without a
                 // beat; the sessions it guarded end fail-open.
@@ -326,6 +320,14 @@ impl Engine {
                 self.dirty = true;
             }
         }
+    }
+
+    /// Everything is this PC's own user's again: the machine ends every leg.
+    pub(super) fn take_back_control(&mut self) {
+        self.drop_loads();
+        self.own_input_here(true);
+        self.let_go();
+        self.drive_control(ControlMachine::on_panic);
     }
 
     /// This PC's own user did something, whoever has done it for the programs.

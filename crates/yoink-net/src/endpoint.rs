@@ -1517,6 +1517,11 @@ impl PeerConnection {
         self.conn.stable_id()
     }
 
+    /// How long it takes to the peer and back, as an average of the last times.
+    pub fn rtt(&self) -> Duration {
+        self.conn.rtt()
+    }
+
     /// Why the connection closed, or `None` while it is open.
     pub fn close_reason(&self) -> Option<quinn::ConnectionError> {
         self.conn.close_reason()

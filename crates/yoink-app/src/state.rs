@@ -7,48 +7,56 @@
 //! engine's. These types only remember what the user did in this window
 //! (the last room they tried to join, whether they asked to quit).
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Duration;
 
+use gpui::{Bounds, Pixels};
 use yoink_core::{Notice, RoomState, RoomTarget};
-use yoink_ui_model::{ActiveModal, PairEnd, prompts_for_pairing_code};
+use yoink_ui_model::{ActiveModal, HotkeyField, PeerId, prompts_for_pairing_code};
 
 /// How long quitting waits for the engine to leave the room (members then
 /// see "room closed" at once) before quitting anyway.
 pub const QUIT_LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The page the main window shows. The room screens follow the room
-/// state; the settings and topology pages are chosen by the user.
+/// The page the main window shows. The user chooses it in the header.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
-    /// Home or the room screen, whichever the room state calls for.
+    /// The PCs on the desk, the room, and what goes from one to another.
     #[default]
-    Main,
-    /// The settings page.
+    Workspace,
+    /// Rooms to create and to join.
+    Rooms,
+    /// The settings.
     Settings,
-    /// The screen layout diagram (spec §1.10).
-    Topology,
-}
-
-/// A navigation request from the header or the keyboard.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Nav {
-    /// "Settings" was pressed.
-    OpenSettings,
-    /// "Layout" was pressed.
-    OpenTopology,
-    /// "Back" or Escape on the settings page.
-    Back,
 }
 
 impl Page {
-    /// The page after `nav`.
-    pub fn navigate(self, nav: Nav) -> Page {
-        match nav {
-            Nav::OpenSettings => Page::Settings,
-            Nav::OpenTopology => Page::Topology,
-            Nav::Back => Page::Main,
+    /// All of them, in the order the header shows them.
+    pub const ALL: [Self; 3] = [Self::Workspace, Self::Rooms, Self::Settings];
+
+    /// The page to be on after the room has gone from `before` to `now`: whoever has just
+    /// made or joined a room wants to see what is in it.
+    pub fn after(self, before: RoomState, now: RoomState) -> Self {
+        use RoomState::{Hosting, Idle, Joined, Joining};
+        let entered = matches!(before, Idle | Joining) && matches!(now, Hosting | Joined);
+        if entered && self == Self::Rooms {
+            Self::Workspace
+        } else {
+            self
         }
     }
+}
+
+/// A button that says for a moment that it has done something.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Done {
+    /// The pairing code is on the clipboard.
+    CodeCopied,
+    /// The name of this PC is saved.
+    NameSaved,
+    /// A hotkey is saved.
+    HotkeySaved(HotkeyField),
 }
 
 /// Remembers the room the user last tried to join from this window, so a
@@ -251,26 +259,25 @@ impl ModalKey {
     }
 }
 
-/// Which picker pop-up the linear topology editor has open, if any.
-/// Kept in window state: the model only stores what the user picked.
+/// Where files can be dropped for another PC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TopologyPopup {
-    /// Choosing the device for a slot.
-    Slot(usize),
-    /// Choosing a link end's side.
-    Side {
-        /// The pair's left slot index.
-        pair: usize,
-        /// Which end of the pair.
-        end: PairEnd,
-    },
-    /// Choosing a link end's monitor.
-    Monitor {
-        /// The pair's left slot index.
-        pair: usize,
-        /// Which end of the pair.
-        end: PairEnd,
-    },
+pub enum DropSpot {
+    /// On the card of that one.
+    Pc(PeerId),
+    /// In the place for that.
+    Zone,
+}
+
+/// Where those are on the page: whatever is drawn there reports it.
+pub type DropSpots = Rc<RefCell<Vec<(DropSpot, Bounds<Pixels>)>>>;
+
+/// What is open over the desk, if anything.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeskPopup {
+    /// Which PC stands at a place.
+    Place(usize),
+    /// Where the cursor crosses between the PC at this place and the next one.
+    Bridge(usize),
 }
 
 /// What the tray menu reflects, so the root view tells the tray only
@@ -282,7 +289,7 @@ pub struct TrayMenu {
     /// "Leave room" is enabled: this PC is in a room, joining included
     /// (leaving then cancels the join, like the room screen's Cancel).
     pub leave_enabled: bool,
-    /// The PCs a window can be shown on, by the names on the room page.
+    /// The PCs a window can be shown on, by the names on the workspace page.
     pub others: Vec<String>,
 }
 
@@ -343,24 +350,25 @@ mod tests {
         RoomTarget::Address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
     }
 
+    /// Whoever makes or joins a room sees it. Nobody is taken away from another page, and
+    /// not when only the host changes.
     #[test]
-    fn page_navigation_opens_settings_and_goes_back() {
-        assert_eq!(Page::default(), Page::Main);
-        assert_eq!(Page::Main.navigate(Nav::OpenSettings), Page::Settings);
-        assert_eq!(Page::Settings.navigate(Nav::Back), Page::Main);
-        assert_eq!(Page::Main.navigate(Nav::Back), Page::Main);
-        assert_eq!(Page::Settings.navigate(Nav::OpenSettings), Page::Settings);
-    }
-
-    #[test]
-    fn page_navigation_opens_topology_and_goes_back() {
-        assert_eq!(Page::Main.navigate(Nav::OpenTopology), Page::Topology);
-        assert_eq!(Page::Settings.navigate(Nav::OpenTopology), Page::Topology);
-        assert_eq!(Page::Topology.navigate(Nav::Back), Page::Main);
-        assert_eq!(Page::Topology.navigate(Nav::OpenSettings), Page::Settings);
-        // "Layout" is hidden while idle, but the page still answers the
-        // request — it explains that a room is needed (spec §1.10).
-        assert_eq!(Page::Topology.navigate(Nav::OpenTopology), Page::Topology);
+    fn a_new_room_is_shown() {
+        use RoomState::{Hosting, Idle, Joined, Joining, Reconnecting};
+        for (before, now) in [(Idle, Hosting), (Joining, Joined), (Joining, Hosting)] {
+            assert_eq!(Page::Rooms.after(before, now), Page::Workspace);
+            assert_eq!(Page::Settings.after(before, now), Page::Settings);
+        }
+        for (before, now) in [
+            (Idle, Joining),
+            (Joining, Idle),
+            (Hosting, Idle),
+            (Reconnecting, Joined),
+            (Joined, Hosting),
+            (Joined, Joined),
+        ] {
+            assert_eq!(Page::Rooms.after(before, now), Page::Rooms);
+        }
     }
 
     #[test]

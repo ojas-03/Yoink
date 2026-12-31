@@ -21,7 +21,7 @@
 //!   `...\<name>\data`, so each profile has its own identity and settings;
 //! - claims the single-instance name `App-<name>`;
 //! - listens on a random free UDP port (shown in the "Others can join this
-//!   PC..." hint on the home screen; join with `127.0.0.1:<port>`);
+//!   PC..." hint on the rooms page; join with `127.0.0.1:<port>`);
 //! - titles its window "Yoink (<name>)" (the title also names the tray
 //!   icon and is how the window is hidden and shown).
 //!

@@ -30,7 +30,7 @@ use yoink_proto::{
 use super::Engine;
 use super::clipboard::Clip;
 use super::net::NetEvent;
-use crate::contract::{RoomState, ShareDirection, TransferInfo, TransferState};
+use crate::contract::{RoomState, ShareDirection, ShareKind, TransferInfo, TransferState};
 use crate::files::{
     FileReadError, LaneTask, OfferedFiles, RemoteFile, RemoteFiles, Transfer, TransferEnd, fetch,
     fetch_list, serve,
@@ -225,6 +225,15 @@ pub(super) enum FilesEvent {
         /// The files on this PC.
         result: io::Result<(Vec<PathBuf>, OfferedFiles)>,
     },
+    /// Files that were sent here are in the Downloads folder, or not.
+    Saved {
+        /// Who has sent them.
+        peer: DeviceId,
+        /// How many there are.
+        files: usize,
+        /// What is at their top.
+        result: io::Result<Vec<PathBuf>>,
+    },
 }
 
 /// Both halves of a file-transfer channel a peer opened.
@@ -258,6 +267,8 @@ struct Running {
     resting: Option<(u64, (usize, u64))>,
     /// It has no connection yet, or none any more.
     waiting: bool,
+    /// It is in the list of what went to and fro.
+    recorded: bool,
 }
 
 impl Running {
@@ -517,13 +528,15 @@ impl Engine {
         for (peer, channel) in waiting {
             self.on_files_asked(peer, id, channel);
         }
+        self.on_sent_files_found(id, offered);
         self.on_dragged_files_found(id, offered);
     }
 
     /// The copy with this id, on a clipboard or carried by a cursor.
     fn copy(&self, id: u64) -> Option<Arc<Clip>> {
         let clip = self.clipboard_sync.clip(id);
-        clip.or_else(|| self.drag.clip(id))
+        let clip = clip.or_else(|| self.drag.clip(id));
+        clip.or_else(|| self.sent.clip(id))
     }
 
     /// A peer wants files. It gets those it was offered and no others (I7).
@@ -531,6 +544,7 @@ impl Engine {
         let allowed = self.shares_files_with(peer);
         let clip = self.clipboard_sync.offered_to(peer, id);
         let clip = clip.or_else(|| self.drag.offered_to(peer, id));
+        let clip = clip.or_else(|| self.sent.offered_to(peer, id));
         let clip = clip.filter(|_| allowed);
         let files = clip.as_ref().and_then(|clip| clip.files.as_ref());
         let offered = files.and_then(|files| files.state().offered.clone());
@@ -574,7 +588,7 @@ impl Engine {
     }
 
     /// The files `list` names, to be read here from `peer`.
-    fn remote_files(
+    pub(super) fn remote_files(
         &mut self,
         peer: DeviceId,
         id: u64,
@@ -782,6 +796,11 @@ impl Engine {
                 lane,
             } => self.on_files_wanted((peer, id), list, reader, lane),
             FilesEvent::Fetched { id, result } => self.on_files_fetched(id, result),
+            FilesEvent::Saved {
+                peer,
+                files,
+                result,
+            } => self.on_files_saved(peer, files, result),
         }
     }
 
@@ -811,6 +830,7 @@ impl Engine {
             steps: VecDeque::new(),
             resting: None,
             waiting: false,
+            recorded: false,
         };
         self.files.running.push((self.files.last_id, running));
     }
@@ -850,9 +870,16 @@ impl Engine {
             files.inspect(|files| files.tidy()).is_some()
         });
         let running = &mut self.files.running;
-        let mut transfers = Vec::new();
+        let (mut transfers, mut over) = (Vec::new(), Vec::new());
         for (id, running) in running.iter_mut() {
             let info = running.info(*id, now);
+            if let TransferState::Ended(end) = info.state
+                && !std::mem::replace(&mut running.recorded, true)
+                && running.reader == Reader::Paste
+                && (info.done > 0 || info.failed > 0)
+            {
+                over.push((info.clone(), end));
+            }
             // A paste that got nothing at all is worth a word; a channel that
             // was only for the list is not.
             let in_vain = info.direction == ShareDirection::In
@@ -885,6 +912,11 @@ impl Engine {
         if self.view.transfers != transfers {
             self.view.transfers = transfers;
             self.dirty = true;
+        }
+        for (info, end) in over {
+            let (files, name) = (info.files, info.name);
+            let what = ShareKind::Files { name, files, end };
+            self.record(info.direction, info.peer, what, info.total);
         }
     }
 
@@ -926,7 +958,7 @@ fn is_small(bytes: u64, entries: usize) -> bool {
 
 /// Hands an event to the engine from a thread that may wait. An engine that
 /// has stopped does not need it.
-fn report(net: &tokio::sync::mpsc::Sender<NetEvent>, event: FilesEvent) {
+pub(super) fn report(net: &tokio::sync::mpsc::Sender<NetEvent>, event: FilesEvent) {
     let _ = net.blocking_send(NetEvent::Files(Box::new(event)));
 }
 
@@ -943,7 +975,11 @@ pub(super) fn remove(folder: &Path) {
 /// Writes the files of a small copy below `folder`; returns the paths of
 /// what is at its top. All of them or none: nobody would be told about one
 /// that is missing here.
-fn store(files: &Arc<RemoteFiles>, folder: &Path, stop: &AtomicBool) -> io::Result<Vec<PathBuf>> {
+pub(super) fn store(
+    files: &Arc<RemoteFiles>,
+    folder: &Path,
+    stop: &AtomicBool,
+) -> io::Result<Vec<PathBuf>> {
     fs::create_dir_all(folder)?;
     let mut top = Vec::new();
     let mut buf = vec![0; FILE_BLOCK_BYTES];

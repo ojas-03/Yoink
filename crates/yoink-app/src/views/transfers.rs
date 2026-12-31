@@ -1,5 +1,5 @@
 //! Copies of files (phase-5 plan P5-T6): the copy window, which opens on the
-//! PC they are pasted on, and the card on the room page.
+//! PC they are pasted on.
 //!
 //! The root view opens the window, hands it the rows of every new snapshot
 //! and closes it when there are none left. It never takes the focus: whoever
@@ -7,22 +7,22 @@
 
 use gpui::{
     AsyncApp, Bounds, Context, Div, FocusHandle, IntoElement, Render, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*, px, relative, size,
+    Window, WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*, px, size,
 };
 use yoink_core::{Command, CoreHandle};
 use yoink_platform_windows::{WindowPlace, fit_own_window, take_no_drops};
-use yoink_ui_model::{CopyRow, copy_window_rows, room_copies};
+use yoink_ui_model::{CopyRow, copy_window_rows};
 
-use super::card;
 use crate::app::YoinkView;
-use crate::ui::theme::{self, color, space};
+use crate::ui::parts::{column, line, note, progress, said};
+use crate::ui::theme::{self, Typeset, color, space};
 use crate::ui::{Button, ButtonVariant, keys};
 
 /// The window's title, which also finds it.
 const TITLE: &str = "Copying files";
 /// The width of its contents, and the height of one copy in it.
-const WIDTH: f32 = 440.0;
-const ROW_HEIGHT: f32 = 96.0;
+const WIDTH: f32 = 460.0;
+const ROW_HEIGHT: f32 = 104.0;
 /// More copies than this scroll.
 const MOST_ROWS: usize = 4;
 
@@ -38,48 +38,24 @@ fn copy_row(row: &CopyRow, core: &CoreHandle) -> Div {
             .variant(ButtonVariant::Secondary)
             .on_press(move |_, _, _| core.send(Command::DismissTransfer(id)))
     };
-    let edge = if row.trouble {
-        theme::FOCUS_RING
+    let ink = if row.trouble {
+        theme::WARNING
     } else {
-        theme::TEXT_MUTED
+        theme::ON_SURFACE_VARIANT
     };
-    let small = |text: String| {
-        div()
-            .text_xs()
-            .text_color(color(theme::TEXT_MUTED))
-            .child(text)
-    };
-    let text = div()
-        .flex()
-        .flex_col()
+    let title = div().label_lg().truncate().child(said(row.title.clone()));
+    let text = column(theme::XS)
         .flex_1()
         .min_w_0()
-        .gap(space(theme::SPACE_1))
-        .child(div().text_sm().truncate().child(row.title.clone()))
-        .children(row.file.clone().map(|file| small(file).truncate()))
-        .when(row.running, |text| {
-            let done = div()
-                .h_full()
-                .w(relative(row.fraction))
-                .rounded_full()
-                .bg(color(theme::ACCENT));
-            text.child(
-                div()
-                    .my(space(2.0))
-                    .h(space(6.0))
-                    .w_full()
-                    .rounded_full()
-                    .bg(color(theme::SURFACE_RAISED))
-                    .child(done),
-            )
-        })
-        .child(small(row.detail.clone()).text_color(color(edge)));
-    div()
-        .flex()
-        .items_center()
-        .gap(space(theme::SPACE_4))
+        .child(title)
+        .children(row.file.clone().map(|file| note(file).truncate()))
+        .when(row.running, |text| text.child(progress(row.fraction)))
+        .child(note(row.detail.clone()).text_color(color(ink)));
+    line(theme::MD)
         .child(text)
-        .when(row.running || row.trouble, |line| line.child(button))
+        .when(row.running || row.trouble, |line| {
+            line.child(button.small())
+        })
 }
 
 /// The copy window's view.
@@ -125,9 +101,9 @@ impl Render for CopyWindow {
             let line = copy_row(row, &self.core)
                 .flex_shrink_0()
                 .h(space(ROW_HEIGHT))
-                .px(space(theme::SPACE_4))
+                .px(space(theme::LG))
                 .when(n > 0, |line| {
-                    line.border_t_1().border_color(color(theme::BORDER))
+                    line.border_t_1().border_color(theme::hairline())
                 });
             list = list.child(line);
         }
@@ -135,8 +111,8 @@ impl Render for CopyWindow {
             div()
                 .track_focus(&self.focus_handle)
                 .size_full()
-                .bg(color(theme::BG))
-                .text_color(color(theme::TEXT)),
+                .bg(color(theme::SURFACE_LOW))
+                .text_color(color(theme::ON_SURFACE)),
         )
         .child(list)
     }
@@ -237,16 +213,6 @@ impl YoinkView {
             });
         })
         .detach();
-    }
-
-    /// The room page's card: every copy, both ways. `None` without any.
-    pub(crate) fn render_copies(&self) -> Option<Div> {
-        let rows = room_copies(&self.core.snapshot());
-        let mut copies = (!rows.is_empty()).then(|| card("Copying files"))?;
-        for row in &rows {
-            copies = copies.child(copy_row(row, &self.core));
-        }
-        Some(copies)
     }
 }
 

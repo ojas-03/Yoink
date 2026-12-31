@@ -35,15 +35,19 @@ pub struct AppPaths {
     pub config_dir: PathBuf,
     /// Machine-local data such as logs (`%LOCALAPPDATA%\Yoink`).
     pub local_data_dir: PathBuf,
+    /// Where files go that others send to this PC: the user's Downloads folder.
+    pub downloads_dir: PathBuf,
 }
 
 impl AppPaths {
     /// The real locations for the current user, or `None` if the OS does
     /// not report them. Creates nothing.
     pub fn detect() -> Option<Self> {
+        let local_data_dir = dirs::data_local_dir()?.join(APP_DIR_NAME);
         Some(Self {
             config_dir: dirs::config_dir()?.join(APP_DIR_NAME),
-            local_data_dir: dirs::data_local_dir()?.join(APP_DIR_NAME),
+            downloads_dir: dirs::download_dir().unwrap_or_else(|| downloads_in(&local_data_dir)),
+            local_data_dir,
         })
     }
 
@@ -51,6 +55,7 @@ impl AppPaths {
     pub fn with_root(config_dir: PathBuf, local_data_dir: PathBuf) -> Self {
         Self {
             config_dir,
+            downloads_dir: downloads_in(&local_data_dir),
             local_data_dir,
         }
     }
@@ -90,6 +95,11 @@ impl AppPaths {
     pub fn logs_dir(&self) -> PathBuf {
         self.local_data_dir.join("logs")
     }
+}
+
+/// For a copy of Yoink that has nothing to do with the user's own folders.
+fn downloads_in(local_data_dir: &Path) -> PathBuf {
+    local_data_dir.join("Downloads")
 }
 
 /// Why a persistence operation failed. Messages name paths and sizes,
