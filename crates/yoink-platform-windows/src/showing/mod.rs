@@ -13,6 +13,7 @@ mod look;
 mod pane;
 mod places;
 mod reach;
+mod scale;
 mod sight;
 mod stage;
 mod surface;

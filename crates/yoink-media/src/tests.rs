@@ -3,7 +3,9 @@
 
 use proptest::prelude::*;
 
-use crate::{BadPacket, FilmPart, MAX_PIXELS, Packet, Picture, TILE, TileDecoder, TileEncoder};
+use crate::{
+    BadPacket, FilmPart, MAX_PIXELS, Packet, Patch, Picture, TILE, Tile, TileDecoder, TileEncoder,
+};
 
 /// A picture of one colour.
 fn plain(width: u32, height: u32, color: u8) -> Picture {
@@ -20,18 +22,36 @@ fn paint(picture: &mut Picture, (x, y): (u32, u32), color: [u8; 3]) {
 }
 
 /// What one side of the format says to the other.
-#[derive(Default)]
 struct Link {
     encoder: TileEncoder,
     decoder: TileDecoder,
+    /// What is on the screen over there.
+    shown: Picture,
+}
+
+impl Default for Link {
+    fn default() -> Self {
+        Self {
+            encoder: TileEncoder::default(),
+            decoder: TileDecoder::default(),
+            shown: Picture::new(1, 1).unwrap(),
+        }
+    }
 }
 
 impl Link {
+    /// Takes in a packet and shows it.
+    fn take(&mut self, packet: &[u8]) -> Result<Vec<Tile>, BadPacket> {
+        let patch = self.decoder.decode(packet)?;
+        patch.paint_into(&mut self.shown);
+        Ok(patch.tiles().to_vec())
+    }
+
     /// The tiles that have changed over there; `None` when nothing was sent.
     fn send(&mut self, picture: &Picture) -> Option<usize> {
         let packet = self.encoder.encode(picture)?;
-        let changed = self.decoder.decode(&packet).unwrap().len();
-        assert_eq!(self.decoder.picture(), Some(picture));
+        let changed = self.take(&packet).unwrap().len();
+        assert_eq!(&self.shown, picture);
         Some(changed)
     }
 }
@@ -54,12 +74,12 @@ fn one_letter_sends_one_tile() {
     }
     let packet = link.encoder.encode(&picture).unwrap();
     assert!(packet.len() < 400, "{} bytes", packet.len());
-    let changed = link.decoder.decode(&packet).unwrap();
+    let changed = link.take(&packet).unwrap();
     assert_eq!(changed.len(), 1);
     let tile = &changed[0];
     assert_eq!((tile.x, tile.y), (2 * TILE, TILE));
     assert_eq!((tile.width, tile.height), (TILE, TILE));
-    assert_eq!(link.decoder.picture(), Some(&picture));
+    assert_eq!(link.shown, picture);
 }
 
 /// The tiles at the right and at the bottom are smaller.
@@ -69,7 +89,7 @@ fn a_new_size_starts_over() {
     link.send(&plain(65, 64, 1)).unwrap();
     assert_eq!(link.send(&plain(64, 65, 1)), Some(2));
     let packet = link.encoder.encode(&plain(130, 70, 1)).unwrap();
-    let changed = link.decoder.decode(&packet).unwrap();
+    let changed = link.take(&packet).unwrap();
     let last = changed.last().unwrap();
     assert_eq!((last.x, last.y, last.width, last.height), (128, 64, 2, 6));
 }
@@ -85,7 +105,7 @@ fn a_lost_packet_asks_for_a_whole_one() {
     link.encoder.encode(&picture).unwrap();
     paint(&mut picture, (150, 90), [4, 5, 6]);
     let next = link.encoder.encode(&picture).unwrap();
-    assert_eq!(link.decoder.decode(&next).unwrap_err(), BadPacket::Missing);
+    assert_eq!(link.take(&next).unwrap_err(), BadPacket::Missing);
     link.encoder.start_over();
     assert_eq!(link.send(&picture), Some(4 * 2));
 }
@@ -98,10 +118,7 @@ fn only_colours_count() {
     link.send(&picture).unwrap();
     picture.bytes_mut()[3] = 0;
     picture.bytes_mut()[7] = 0;
-    if let Some(packet) = link.encoder.encode(&picture) {
-        link.decoder.decode(&packet).unwrap();
-    }
-    assert_eq!(link.decoder.picture(), Some(&plain(80, 80, 9)));
+    assert_eq!(link.send(&picture), None);
 }
 
 #[test]
@@ -183,13 +200,62 @@ fn comparing_says_how_much_has_changed() {
     assert_eq!(all.pixels(), 200 * 100);
     // Only packing makes a difference.
     assert!(encoder.compare(&picture).is_whole());
-    encoder.pack(&picture, &all).unwrap();
+    encoder.pack(&picture, all).unwrap();
     assert_eq!(encoder.compare(&picture).pixels(), 0);
     paint(&mut picture, (0, 0), [1, 2, 3]);
     paint(&mut picture, (199, 99), [1, 2, 3]);
     let some = encoder.compare(&picture);
     assert!(!some.is_whole());
     assert_eq!(some.pixels(), TILE * TILE + (200 - 3 * TILE) * (100 - TILE));
+}
+
+/// One pixel, wherever it is, in one colour or in the byte that means nothing: the look of
+/// its tile is another one, and that of no other tile.
+#[test]
+fn every_pixel_counts() {
+    let mut encoder = TileEncoder::default();
+    let mut picture = plain(131, 67, 200);
+    encoder.encode(&picture).unwrap();
+    for (n, at) in (0..131 * 67).step_by(37).enumerate() {
+        let (x, y) = (at % 131, at / 131);
+        picture.bytes_mut()[at as usize * 4 + n % 3] ^= 1;
+        let changes = encoder.compare(&picture);
+        let area = |side: u32, all: u32| TILE.min(all - side / TILE * TILE);
+        assert_eq!(changes.pixels(), area(x, 131) * area(y, 67), "{x},{y}");
+        encoder.pack(&picture, changes).unwrap();
+    }
+}
+
+/// A part of a picture and all of it, without a packet.
+#[test]
+fn a_patch_paints_what_it_is_of() {
+    let (mut shown, mut picture) = (plain(1, 1, 0), plain(150, 90, 30));
+    paint(&mut picture, (149, 89), [9, 8, 7]);
+    let whole = Patch::whole(&picture);
+    assert!(whole.is_whole());
+    assert_eq!(whole.size(), (150, 90));
+    whole.paint_into(&mut shown);
+    assert_eq!(shown, picture);
+    paint(&mut picture, (3, 4), [1, 2, 3]);
+    paint(&mut picture, (100, 80), [4, 5, 6]);
+    let part = Tile {
+        x: 2,
+        y: 3,
+        width: 20,
+        height: 5,
+    };
+    let patch = Patch::of(&picture, &[part]);
+    assert!(!patch.is_whole());
+    patch.each(|tile, pixels| {
+        assert_eq!((tile, pixels.len()), (part, 20 * 5 * 4));
+        assert_eq!(pixels[(20 + 1) * 4..][..3], [1, 2, 3]);
+    });
+    patch.paint_into(&mut shown);
+    assert_ne!(shown, picture);
+    paint(&mut shown, (100, 80), [4, 5, 6]);
+    assert_eq!(shown, picture);
+    // What is in it does not get into a log.
+    assert_eq!(format!("{patch:?}"), "Patch(1 tiles of 150x90)");
 }
 
 #[test]

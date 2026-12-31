@@ -7,6 +7,7 @@ mod desktop;
 mod icon;
 mod pile;
 mod pull;
+mod scale;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, mpsc};
@@ -38,7 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, w};
 use yoink_layout::PxPoint;
-use yoink_media::{FilmPart, Picture, Tile};
+use yoink_media::{FilmPart, Patch, Picture, Tile};
 use yoink_platform::{
     FilmLook, Hitch, InputEvent, Look, MouseButton, PATIENCE, ShownEvent, ShownId, ShownInput,
     ShownState, ShownWindow, WindowCatalog as _, WindowGone, WindowId, WindowStage as _,
@@ -642,16 +643,6 @@ fn fields(width: u32, height: u32, shift: u8) -> Picture {
     picture
 }
 
-fn all_of(picture: &Picture) -> [Tile; 1] {
-    let (width, height) = (picture.width(), picture.height());
-    [Tile {
-        x: 0,
-        y: 0,
-        width,
-        height,
-    }]
-}
-
 /// Waits until the four fields are on the screen, each in its place.
 #[track_caller]
 fn wait_fields(area: impl Fn() -> RECT, picture: &Picture) {
@@ -683,7 +674,7 @@ fn wait_fields(area: impl Fn() -> RECT, picture: &Picture) {
 fn a_picture_is_on_the_screen() {
     let seen = Seen::new("Fields");
     let first = fields(640, 400, 0);
-    seen.shown.paint(&first, &all_of(&first));
+    seen.shown.paint(&Patch::whole(&first));
     let hwnd = seen.wait();
     wait_fields(|| seen.picture(hwnd), &first);
     let at = seen.picture(hwnd);
@@ -699,7 +690,7 @@ fn a_picture_is_on_the_screen() {
         width: 320,
         height: 200,
     };
-    seen.shown.paint(&second, &[part]);
+    seen.shown.paint(&Patch::of(&second, &[part]));
     let mut mixed = first.clone();
     for y in 0..200 {
         let row = y * 640 * 4..(y * 640 + 320) * 4;
@@ -709,7 +700,7 @@ fn a_picture_is_on_the_screen() {
 
     for size in [(900, 300), (300, 500), (640, 400)] {
         let next = fields(size.0, size.1, 20);
-        seen.shown.paint(&next, &all_of(&next));
+        seen.shown.paint(&Patch::whole(&next));
         wait_fields(|| seen.picture(hwnd), &next);
         let at = seen.picture(hwnd);
         assert_eq!(
@@ -726,12 +717,14 @@ fn a_picture_is_on_the_screen() {
 fn a_lost_graphics_card_costs_nothing() {
     let seen = Seen::new("Lost");
     let first = fields(500, 300, 0);
-    seen.shown.paint(&first, &all_of(&first));
+    seen.shown.paint(&Patch::whole(&first));
     let hwnd = seen.wait();
     wait_fields(|| seen.picture(hwnd), &first);
     seen.shown.lose_card();
     let second = fields(500, 300, 9);
-    seen.shown.paint(&second, &[]);
+    // It says that it needs all of it.
+    assert!(!seen.shown.paint(&Patch::of(&second, &[])));
+    assert!(seen.shown.paint(&Patch::whole(&second)));
     wait_fields(|| seen.picture(hwnd), &second);
     drop(seen);
 
@@ -754,7 +747,7 @@ fn a_lost_graphics_card_costs_nothing() {
 fn the_picture_fits_the_window() {
     let seen = Seen::new("Fits");
     let picture = fields(640, 400, 0);
-    seen.shown.paint(&picture, &all_of(&picture));
+    seen.shown.paint(&Patch::whole(&picture));
     let hwnd = seen.wait();
     let shape = |at: RECT| f64::from(at.right - at.left) / f64::from(at.bottom - at.top);
     for (w, h) in [(700, 700), (900, 300)] {
@@ -797,7 +790,7 @@ fn it_says_why_there_is_no_picture() {
     };
     assert!(!part());
     let picture = fields(500, 300, 0);
-    seen.shown.paint(&picture, &all_of(&picture));
+    seen.shown.paint(&Patch::whole(&picture));
     wait_part(true);
     for state in [ShownState::Minimized, ShownState::Away] {
         seen.shown.set_state(state);
@@ -816,7 +809,7 @@ fn sending_it_back_is_told() {
     for how in ["button", "closed"] {
         let seen = Seen::new("Back");
         let picture = fields(500, 300, 0);
-        seen.shown.paint(&picture, &all_of(&picture));
+        seen.shown.paint(&Patch::whole(&picture));
         let hwnd = seen.wait();
         let mut all = RECT::default();
         // SAFETY: our own window; messages without pointers.
@@ -842,7 +835,7 @@ fn sending_it_back_is_told() {
             assert!(start.elapsed() < Duration::from_secs(1));
         }
         // Nobody minds a picture that comes late.
-        seen.shown.paint(&picture, &all_of(&picture));
+        seen.shown.paint(&Patch::whole(&picture));
     }
 }
 
@@ -854,7 +847,7 @@ fn sending_it_back_is_told() {
 fn it_finds_back_to_its_place() {
     let seen = Seen::new("Place");
     let usual = fields(640, 400, 0);
-    let show = |picture: &Picture| seen.shown.paint(picture, &all_of(picture));
+    let show = |picture: &Picture| seen.shown.paint(&Patch::whole(picture));
     show(&usual);
     let hwnd = seen.wait();
     let at = || {
@@ -1161,7 +1154,7 @@ fn only_what_lies_on_top_is_reached() {
 fn what_is_done_over_the_picture_is_told() {
     let seen = Seen::new("Touch");
     let picture = fields(500, 300, 0);
-    seen.shown.paint(&picture, &all_of(&picture));
+    seen.shown.paint(&Patch::whole(&picture));
     let hwnd = seen.wait();
     wait_fields(|| seen.picture(hwnd), &picture);
     // SAFETY: a plain query.
@@ -1283,7 +1276,7 @@ fn what_is_done_over_the_picture_is_told() {
 fn it_lets_go_and_asks_back() {
     let seen = Seen::new("Release");
     let picture = fields(500, 300, 0);
-    seen.shown.paint(&picture, &all_of(&picture));
+    seen.shown.paint(&Patch::whole(&picture));
     let hwnd = seen.wait();
     wait_fields(|| seen.picture(hwnd), &picture);
     // SAFETY: a plain query.
@@ -1381,20 +1374,20 @@ fn a_film_is_on_the_screen() {
     for (width, height) in [(640, 400), (641, 401), (1001, 600), (300, 503)] {
         let mut maker = Maker::new(Card::get().unwrap(), (width, height)).unwrap();
         let exact = fields(width, height, 0);
-        seen.shown.paint(&exact, &all_of(&exact));
+        seen.shown.paint(&Patch::whole(&exact));
         let hwnd = seen.wait();
         wait_fields(|| seen.picture(hwnd), &exact);
         // It leaves out what nobody can see, so each step is large.
         for (n, shift) in [0, 60, 10, 50, 20, 60, 0, 40].into_iter().enumerate() {
             let next = fields(width, height, shift);
-            maker.look_at(&next).unwrap();
+            maker.look_at(next.bytes(), next.width() * 4).unwrap();
             let part = maker.next(n == 0).unwrap();
             assert_eq!((part.width, part.height), (width, height));
             assert!(seen.shown.play(&part), "part {n}");
             wait_about(|| seen.picture(hwnd), &next);
         }
         // Nothing has changed since, as far as the exact pictures go.
-        seen.shown.paint(&exact, &[]);
+        seen.shown.paint(&Patch::of(&exact, &[]));
         wait_fields(|| seen.picture(hwnd), &exact);
     }
 }
@@ -1408,7 +1401,7 @@ fn a_film_can_begin_anew() {
     let mut maker = Maker::new(Card::get().unwrap(), (500, 300)).unwrap();
     let mut film = |n: u8, anew: bool| {
         let next = fields(500, 300, n);
-        maker.look_at(&next).unwrap();
+        maker.look_at(next.bytes(), next.width() * 4).unwrap();
         (maker.next(anew).unwrap(), next)
     };
     let (first, picture) = film(0, true);

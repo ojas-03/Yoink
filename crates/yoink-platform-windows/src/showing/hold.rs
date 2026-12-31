@@ -6,7 +6,7 @@ use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GUI_INMOVESIZE, GUITHREADINFO, GetAncestor, GetCursorPos, GetGUIThreadInfo,
@@ -149,6 +149,17 @@ pub fn work_area(hwnd: HWND) -> RECT {
         let _ = GetMonitorInfoW(screen, &mut about);
     }
     about.rcWork
+}
+
+/// How large things are on the screen of a window, whatever its program knows of that.
+pub fn dpi_of_screen(hwnd: HWND) -> u32 {
+    let (mut x, mut y) = (0, 0);
+    // SAFETY: live variables; without an answer they stay.
+    let _ = unsafe {
+        let screen = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        GetDpiForMonitor(screen, MDT_EFFECTIVE_DPI, &mut x, &mut y)
+    };
+    if x == 0 { 96 } else { x }
 }
 
 /// Whether a window has a place of its own: it neither fills the screen nor was put

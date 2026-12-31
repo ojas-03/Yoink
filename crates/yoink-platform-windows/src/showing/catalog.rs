@@ -5,19 +5,20 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindow,
-    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindowVisible,
-    WINDOW_EX_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsWindowVisible, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    WS_THICKFRAME,
 };
 use yoink_layout::PxPoint;
 use yoink_platform::{
     CursorShape, Hitch, InHand, WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo,
-    WindowView,
+    WindowScale, WindowView,
 };
 
 use super::family::all_windows;
 use super::unseen::{self, is_unseen};
-use super::{hold, is_minimized, reach, sight, title};
+use super::{hold, is_minimized, is_open, reach, sight, title};
 
 /// Windows that are the desktop, the taskbar and the menus around it.
 const SHELL: [&str; 6] = [
@@ -55,6 +56,16 @@ impl WindowCatalog for WinWindowCatalog {
 
     fn frame(&self, id: WindowId) -> Option<WindowFrame> {
         reach::frame_of(HWND(id.0 as _))
+    }
+
+    fn scale(&self, id: WindowId) -> Option<WindowScale> {
+        let hwnd = HWND(id.0 as _);
+        // SAFETY: a plain query; 0 for a window that is gone.
+        let style = WINDOW_STYLE(unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) } as u32);
+        is_open(hwnd).then(|| WindowScale {
+            dpi: hold::dpi_of_screen(hwnd),
+            sizable: style.contains(WS_THICKFRAME),
+        })
     }
 
     fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool {

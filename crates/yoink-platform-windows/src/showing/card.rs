@@ -14,8 +14,10 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
-use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_UNSUPPORTED, IDXGIDevice};
+use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_UNSUPPORTED, IDXGIDevice, IDXGIDevice3};
 use windows::core::{Error, Interface, Result};
+
+use super::scale::Scaler;
 
 /// A graphics card, and the way to give it orders.
 #[derive(Clone)]
@@ -25,11 +27,14 @@ pub struct Card(Arc<Parts>);
 pub struct Parts {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
+    /// Makes pictures larger and smaller. There from the first time on.
+    pub scaler: Mutex<Option<Scaler>>,
 }
 
 // SAFETY: a device may be used on any thread. Its context takes one order after the
 // other, as it is told to in `Card::make_one`. Nobody relies on what an earlier order has
-// set: there are only copies, and conversions that keep all they need to themselves.
+// set: there are copies, conversions that keep all they need to themselves, and the
+// scaler, which lets nobody in between.
 unsafe impl Send for Parts {}
 // SAFETY: as above.
 unsafe impl Sync for Parts {}
@@ -89,7 +94,12 @@ impl Card {
                     let both: ID3D11Multithread = device.cast()?;
                     // SAFETY: a live device.
                     let _ = unsafe { both.SetMultithreadProtected(true) };
-                    return Ok(Self(Arc::new(Parts { device, context })));
+                    let scaler = Mutex::default();
+                    return Ok(Self(Arc::new(Parts {
+                        device,
+                        context,
+                        scaler,
+                    })));
                 }
                 (Err(error), ..) if error.code() != DXGI_ERROR_UNSUPPORTED => return Err(error),
                 (Err(error), ..) => last = error,
@@ -109,11 +119,22 @@ impl Card {
         self.device.cast()
     }
 
+    /// Nothing happens for a while: its driver gives back what it has only kept to be
+    /// faster the next time.
+    pub fn rest(&self) {
+        let device: Result<IDXGIDevice3> = self.device.cast();
+        if let Ok(device) = device {
+            // SAFETY: a plain call on a live device.
+            unsafe { device.Trim() };
+        }
+    }
+
     /// Room for a picture of this size.
     pub fn texture(
         &self,
         (width, height): (u32, u32),
         usage: D3D11_USAGE,
+        bind: u32,
         access: u32,
     ) -> Result<ID3D11Texture2D> {
         self.make(D3D11_TEXTURE2D_DESC {
@@ -121,6 +142,7 @@ impl Card {
             Height: height,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
             Usage: usage,
+            BindFlags: bind,
             CPUAccessFlags: access,
             ..Default::default()
         })
@@ -180,8 +202,8 @@ mod tests {
             let card = Card::get().unwrap();
             let size = (64, 64);
             let reader = D3D11_CPU_ACCESS_READ.0 as u32;
-            let staging = card.texture(size, D3D11_USAGE_STAGING, reader).unwrap();
-            let picture = card.texture(size, D3D11_USAGE_DEFAULT, 0).unwrap();
+            let staging = card.texture(size, D3D11_USAGE_STAGING, 0, reader).unwrap();
+            let picture = card.texture(size, D3D11_USAGE_DEFAULT, 0, 0).unwrap();
             for round in 0..200u8 {
                 let bytes = vec![colour ^ round; 64 * 64 * 4];
                 let mut seen = D3D11_MAPPED_SUBRESOURCE::default();

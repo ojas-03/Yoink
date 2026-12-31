@@ -7,11 +7,12 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 use yoink_layout::{PxPoint, PxRect};
-use yoink_media::{FilmPart, Picture, Tile};
+use yoink_media::{FilmPart, Patch, Picture};
 use yoink_platform::{
     AwayEvent, AwayWindows, CursorShape, FilmLook, Hitch, InHand, Look, PATIENCE, Return,
     ShownAccess, ShownEvent, ShownId, ShownInput, ShownState, ShownWindow, Used, WidgetPlace,
-    WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowStage, WindowView,
+    WindowCatalog, WindowFrame, WindowGone, WindowId, WindowInfo, WindowScale, WindowStage,
+    WindowView,
 };
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -48,6 +49,8 @@ struct Desk {
     stopped: u32,
     /// How often the wheel will not get there yet.
     wheel_late: u32,
+    /// If not 100 % and with edges that can be dragged.
+    scale: Option<WindowScale>,
 }
 
 /// The windows of a made-up PC. `Arc`-shared, so a clone kept by the test
@@ -154,6 +157,12 @@ impl FakeWindows {
         self.change(|desk| desk.films = bytes);
     }
 
+    /// From now on their screen has this scaling, and they have edges that can be dragged,
+    /// or not.
+    pub fn set_scale(&self, dpi: u32, sizable: bool) {
+        self.change(|desk| desk.scale = Some(WindowScale { dpi, sizable }));
+    }
+
     /// How many pictures were taken of all windows.
     pub fn taken(&self) -> u64 {
         lock(&self.0.0).taken
@@ -215,6 +224,16 @@ impl WindowCatalog for FakeWindows {
             width: window.picture.width() as i32,
             height: window.picture.height() as i32,
         })
+    }
+
+    fn scale(&self, id: WindowId) -> Option<WindowScale> {
+        let desk = lock(&self.0.0);
+        let usual = WindowScale {
+            dpi: 96,
+            sizable: true,
+        };
+        let there = desk.open.contains_key(&id);
+        there.then(|| desk.scale.unwrap_or(usual))
     }
 
     fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool {
@@ -311,6 +330,10 @@ impl WindowView for FakeView {
         }
     }
 
+    fn again(&mut self) {
+        self.seen = 0;
+    }
+
     fn can_film(&mut self) -> bool {
         lock(&self.windows.0.0).films.is_some()
     }
@@ -378,6 +401,8 @@ pub struct Shown {
     pub access: ShownAccess,
     /// How the cursor looks over it.
     pub cursor: CursorShape,
+    /// What it was told about the screen of its original.
+    pub scale: Option<WindowScale>,
     /// It was put into a hand: how large, and where it is held.
     pub hand: Option<((u32, u32), u16)>,
     /// It was let go of before that.
@@ -443,6 +468,13 @@ impl FakeStage {
     /// From now on films can be shown here, or not.
     pub fn set_films(&self, on: bool) {
         lock(&self.shows.0).no_films = !on;
+    }
+
+    /// The graphics card begins anew: nothing is left of what was painted.
+    pub fn lose_card(&self) {
+        for shown in &mut lock(&self.shows.0).open {
+            (shown.exact, shown.picture) = (None, None);
+        }
     }
 
     /// The next part of a film cannot be shown.
@@ -523,6 +555,7 @@ impl WindowStage for FakeStage {
             exact: None,
             access: ShownAccess::Free,
             cursor: CursorShape::Arrow,
+            scale: None,
             hand: None,
             lies_at: None,
             along: 0,
@@ -585,34 +618,29 @@ impl FakeShown {
 }
 
 impl ShownWindow for FakeShown {
-    /// Takes over only what is said to be different, so that a part that was
-    /// forgotten shows.
-    fn paint(&self, picture: &Picture, changed: &[Tile]) {
+    fn paint(&self, patch: &Patch) -> bool {
         let mut shows = lock(&self.shows.0);
         while shows.busy {
             let waited = self.shows.1.wait(shows);
             shows = waited.unwrap_or_else(PoisonError::into_inner);
         }
         drop(shows);
+        // Nobody misses anything in one that is closed.
+        let mut done = true;
         self.change(|shown| {
+            let before = shown.exact.take();
+            let before = before.filter(|old| (old.width(), old.height()) == patch.size());
+            let empty = || Picture::new(1, 1).filter(|_| patch.is_whole());
+            let Some(mut now) = before.or_else(empty) else {
+                done = false;
+                return;
+            };
+            patch.paint_into(&mut now);
             shown.pictures += 1;
-            let (width, height) = (picture.width(), picture.height());
-            let fits = |old: &Picture| (old.width(), old.height()) == (width, height);
-            let mut now = shown.exact.take().filter(fits);
-            let now = now.get_or_insert_with(|| {
-                Picture::new(width, height).unwrap_or_else(|| picture.clone())
-            });
-            for tile in changed {
-                for y in tile.y..tile.y + tile.height {
-                    let from = ((y * width + tile.x) * 4) as usize;
-                    let row = from..from + (tile.width * 4) as usize;
-                    now.bytes_mut()[row.clone()].copy_from_slice(&picture.bytes()[row]);
-                }
-            }
-            shown.exact = Some(now.clone());
-            shown.picture = shown.exact.clone();
+            (shown.exact, shown.picture) = (Some(now.clone()), Some(now));
             shown.filming = false;
         });
+        done
     }
 
     fn shows_films(&self) -> bool {
@@ -670,6 +698,10 @@ impl ShownWindow for FakeShown {
         self.change(|shown| shown.cursor = shape);
     }
 
+    fn set_scale(&self, scale: WindowScale) {
+        self.change(|shown| shown.scale = Some(scale));
+    }
+
     fn take_in_hand(&self, size: (u32, u32), grip: u16) {
         self.change(|shown| shown.hand = Some((size, grip)));
         if !lock(&self.shows.0).slow_hands {
@@ -712,6 +744,8 @@ pub struct Gone {
     pub used: bool,
     /// The mouse gets to it.
     pub mouse: bool,
+    /// The size that it was given last while it is there.
+    pub size: Option<(u32, u32)>,
 }
 
 #[derive(Debug, Default)]
@@ -811,6 +845,7 @@ impl AwayWindows for FakeAway {
             reachable: true,
             used: false,
             mouse: false,
+            size: None,
         });
         if !trips.slow {
             self.tell(AwayEvent::Left(id));
@@ -834,6 +869,10 @@ impl AwayWindows for FakeAway {
         if let Some(windows) = trips.windows.as_ref().filter(|_| !used) {
             windows.cover(false);
         }
+    }
+
+    fn resize(&mut self, id: WindowId, size: (u32, u32)) {
+        lock(&self.trips).set(id, |gone| gone.size = Some(size));
     }
 
     fn come_back(&mut self, id: WindowId, how: Return) {

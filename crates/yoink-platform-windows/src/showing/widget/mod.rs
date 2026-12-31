@@ -49,6 +49,8 @@ enum Order {
     Put(WidgetPlace),
     /// Whether that PC can be reached.
     Reachable(isize, bool),
+    /// There is room for this size where it is shown.
+    Size(isize, (u32, u32)),
     /// It comes back.
     ComeBack(isize, Return),
     /// It is where it was before it left, though nobody sees it yet.
@@ -182,6 +184,11 @@ impl AwayWindows for WinAwayWindows {
 
     fn set_used(&mut self, id: WindowId, how: Used) {
         self.veil.set_used(HWND(id.0 as _), how);
+    }
+
+    fn resize(&mut self, id: WindowId, size: (u32, u32)) {
+        // It may only just be about to leave.
+        self.line.tell(Order::Size(id.0 as isize, size));
     }
 
     fn come_back(&mut self, id: WindowId, how: Return) {

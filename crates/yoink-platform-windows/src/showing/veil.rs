@@ -62,6 +62,9 @@ const TRY_FOR: Duration = Duration::from_secs(1);
 const FOLLOW: Duration = Duration::from_millis(1);
 /// How long a press may take to arrive.
 pub const ARRIVES_WITHIN: Duration = Duration::from_millis(12);
+/// How long a program may take to give its window another size before it hears of the
+/// next one.
+const WORKS_FOR: Duration = Duration::from_millis(100);
 /// How long Windows may take to give another window the keyboard.
 const SETTLED: Duration = Duration::from_millis(30);
 /// How long a program may take to hear that a button was released, in milliseconds, and
@@ -79,6 +82,8 @@ enum Order {
     Hide(isize, Told),
     /// With the window that had the keyboard before.
     Used(isize, Used, isize),
+    /// There is room for this size where it is shown.
+    Size(isize, (i32, i32)),
     /// It goes to where it belongs, still out of sight.
     GoHome(isize, Told),
     GiveBack(isize, Return, Told),
@@ -157,6 +162,12 @@ impl Veil {
             unseen::raise(hwnd);
         }
         self.tell(Order::Used(hwnd.0 as isize, how, front.0 as isize));
+    }
+
+    /// Gives a window that is away this size, without the edges that nobody sees. Its
+    /// program may refuse. When it comes back it is as large as before.
+    pub fn resize(&self, hwnd: HWND, size: (i32, i32)) {
+        self.tell(Order::Size(hwnd.0 as isize, size));
     }
 
     /// Moves a window to where it was before it left, and says when that is done.
@@ -254,6 +265,10 @@ struct Away {
     home: Option<Place>,
     /// How large that one was in the hand.
     pulled: Option<(i32, i32)>,
+    /// The size that it is to have over there, and whether its program has heard of that.
+    wanted: Option<((i32, i32), bool)>,
+    /// Since when it has the last one before that to do.
+    resized: Option<Instant>,
     /// Hears what its program opens, and whether it is moved or minimised, for as long as
     /// it is away.
     _hooks: [Hook; 3],
@@ -348,9 +363,28 @@ impl Away {
         }
     }
 
+    /// Gives it the size that it is to have, once it is known where it belongs. It has to
+    /// be done with one before it gets the next.
+    fn give_size(&mut self) {
+        let Some((size, false)) = self.wanted.filter(|_| self.home.is_some()) else {
+            return;
+        };
+        let at_work = self
+            .resized
+            .is_some_and(|since| since.elapsed() < WORKS_FOR);
+        if at_work && self.home.is_some_and(|home| !home.has_taken(self.hwnd)) {
+            return;
+        }
+        if let Some(home) = &mut self.home {
+            home.give(self.hwnd, size);
+        }
+        (self.wanted, self.resized) = (Some((size, true)), Some(Instant::now()));
+    }
+
     /// Whether all of it is still out of sight, and if not, it is again.
     fn look_after(&mut self) {
         self.look_for_home();
+        self.give_size();
         // Mostly only what has just come matters.
         if !self.is_young() || self.looked.elapsed() > LOOK_OFTEN / 2 {
             self.look_at_all();
@@ -404,7 +438,7 @@ impl Away {
     fn pause(&self) -> Duration {
         if self.is_young() {
             LOOK_NOW
-        } else if self.home.is_none() {
+        } else if self.home.is_none() || matches!(self.wanted, Some((_, false))) {
             LOOK_AT_HAND
         } else if self.came.is_some() {
             SETTLED / 2
@@ -619,6 +653,12 @@ impl Keeper {
                     }
                 }
             }
+            Order::Size(hwnd, size) => {
+                if let Some(away) = self.find(hwnd) {
+                    away.wanted = Some((size, false));
+                    away.give_size();
+                }
+            }
             Order::GoHome(hwnd, told) => {
                 if let Some(home) = self.find(hwnd).and_then(|away| away.home) {
                     home.restore(HWND(hwnd as _));
@@ -686,6 +726,8 @@ impl Keeper {
             still: None,
             home: None,
             pulled,
+            wanted: None,
+            resized: None,
             _hooks: [
                 Hook::new(EVENT_OBJECT_CREATE, EVENT_OBJECT_SHOW, process),
                 Hook::new(
@@ -754,6 +796,9 @@ impl Keeper {
     fn bring_into_hand(&mut self, hwnd: HWND, away: Option<&Away>, grip: u16) {
         // As when a window is pulled off the whole screen.
         home::unzoom(hwnd);
+        if let Some(home) = away.and_then(|away| away.home.filter(|_| away.wanted.is_some())) {
+            home.restore_size(hwnd);
+        }
         let bar = hold::title_bar(hwnd, grip);
         let (x, y) = bar.unwrap_or((40, 14));
         let follow = || hold::follow(hwnd, (x, y));

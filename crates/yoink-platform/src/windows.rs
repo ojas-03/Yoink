@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use yoink_layout::PxPoint;
-use yoink_media::{FilmPart, Picture, Tile};
+use yoink_media::{FilmPart, Patch, Picture};
 
 use crate::input::InputEvent;
 
@@ -43,6 +43,10 @@ pub trait WindowCatalog: Send + Sync {
     /// Where it is on the screen; `None` while it is minimised or when it is
     /// gone.
     fn frame(&self, id: WindowId) -> Option<WindowFrame>;
+
+    /// How large things are in it, and whether its user could give it another size.
+    /// `None` when it is gone.
+    fn scale(&self, id: WindowId) -> Option<WindowScale>;
 
     /// Whether the mouse reaches this window at a place on the screen.
     fn mouse_reaches(&self, id: WindowId, at: PxPoint) -> bool;
@@ -103,6 +107,15 @@ pub struct WindowFrame {
     pub width: i32,
     /// Rows.
     pub height: i32,
+}
+
+/// About the screen of a window, and what that means for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowScale {
+    /// How large things are there: so many dots per inch, 96 for 100 %.
+    pub dpi: u32,
+    /// It can have another size.
+    pub sizable: bool,
 }
 
 /// Why a window cannot be shown (any more).
@@ -196,6 +209,11 @@ pub trait AwayWindows: Send {
     /// When that is nothing any more, the keyboard goes back to where it was.
     fn set_used(&mut self, id: WindowId, how: Used);
 
+    /// There is room for a picture of this size where it is now, so it gets that size,
+    /// still out of sight and at most as large as its own screen. Its program may refuse.
+    /// Once it is here again, it is as large as before.
+    fn resize(&mut self, id: WindowId, size: (u32, u32));
+
     /// It is here again, as it was before.
     fn come_back(&mut self, id: WindowId, how: Return);
 
@@ -244,6 +262,10 @@ pub trait WindowView: Send {
     /// in between is left out. Answers at the latest after [`PATIENCE`].
     fn next(&mut self, picture: &mut Picture) -> Result<Look, WindowGone>;
 
+    /// The next picture comes at once, also if the window looks as it did. What was kept
+    /// of the last one is not needed any more.
+    fn again(&mut self);
+
     /// Whether this PC can make a film of it now. The first question may begin
     /// with preparations that take a moment: ask again. Never waits for them.
     fn can_film(&mut self) -> bool;
@@ -288,6 +310,9 @@ pub enum ShownInput {
     /// The cursor is beside the picture, with a button held that went down in it.
     /// This is the nearest place in it.
     Beside(PxPoint),
+    /// There is room for a picture this wide and high: the program would do best to make
+    /// its window as large.
+    Size(u32, u32),
 }
 
 impl fmt::Debug for ShownInput {
@@ -299,6 +324,7 @@ impl fmt::Debug for ShownInput {
             Self::Release => f.write_str("Release"),
             Self::Restore => f.write_str("Restore"),
             Self::Beside(at) => write!(f, "Beside({at:?})"),
+            Self::Size(width, height) => write!(f, "Size({width}x{height})"),
         }
     }
 }
@@ -383,8 +409,9 @@ pub trait WindowStage: Send {
 
 /// A window here that shows one of another PC.
 pub trait ShownWindow: Send + Sync {
-    /// Shows `picture`. Only the parts in `changed` differ from the one before.
-    fn paint(&self, picture: &Picture, changed: &[Tile]);
+    /// Shows what is new of a picture. `false` when what was there before it is missing:
+    /// then all of it is needed.
+    fn paint(&self, patch: &Patch) -> bool;
 
     /// Whether this PC can show films. The first answer may take a moment.
     fn shows_films(&self) -> bool;
@@ -396,6 +423,10 @@ pub trait ShownWindow: Send + Sync {
 
     /// How large the pictures are; `None` before the first one.
     fn size(&self) -> Option<(u32, u32)>;
+
+    /// How large things are in the pictures, and whether [`ShownInput::Size`] has any
+    /// effect. Without that they are shown as large as they are.
+    fn set_scale(&self, scale: WindowScale);
 
     /// The window calls itself something else now.
     fn set_title(&self, title: &str);

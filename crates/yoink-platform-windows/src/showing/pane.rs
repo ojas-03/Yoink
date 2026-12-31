@@ -9,6 +9,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
@@ -26,15 +27,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
     GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
     HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS, PostQuitMessage,
-    RegisterClassW, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE, SW_MINIMIZE, SW_SHOWNA,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_GETMINMAXINFO,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SETFOCUS, WM_SIZE,
-    WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_APPWINDOW,
-    WS_OVERLAPPEDWINDOW,
+    IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
+    PostQuitMessage, RegisterClassW, SET_WINDOW_POS_FLAGS, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE,
+    SW_MINIMIZE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING,
+    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
+    WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
 use yoink_platform::{ShownAccess, ShownEvent, ShownInput, ShownState};
@@ -43,7 +44,9 @@ use super::hold::is_free;
 use super::inhand::{self, Hand};
 use super::look::{self, Button, Face};
 use super::places::{self, Bar};
-use super::stage::{Life, Said, Shared, WM_END, WM_HOLD, WM_LET_GO, WM_NEWS, WM_OPEN, lock};
+use super::stage::{
+    Life, Said, Shared, WM_BUSY, WM_END, WM_HOLD, WM_LET_GO, WM_NEWS, WM_OPEN, lock,
+};
 use super::touch::{self, Touch};
 
 const CONTROL: PCWSTR = w!("Yoink.Stage");
@@ -54,6 +57,20 @@ const LATE: usize = 1;
 const LATE_MS: u32 = 800;
 /// Its inside then, at 96 dpi.
 const EMPTY: (i32, i32) = (560, 320);
+/// The other PC may take so long to give its window another size.
+const PATIENT: Duration = Duration::from_millis(900);
+/// Looks what has become of that a little later.
+const SETTLE: usize = 3;
+const SETTLE_MS: u32 = 950;
+/// Tells the other PC no more than so many sizes in a row, but always the last one.
+const ASK: usize = 4;
+const ASK_MS: u32 = 15;
+/// Shows the picture once more: somebody else was at it.
+const REDRAW: usize = 5;
+const REDRAW_MS: u32 = 10;
+/// Lets the graphics card rest when nothing was painted for so long.
+const REST: usize = 6;
+const REST_MS: u32 = 2_000;
 /// Each window opens this much further down and to the right than the last.
 const STEP: i32 = 32;
 
@@ -196,9 +213,17 @@ pub struct Pane {
     /// The button under the mouse, and the one that is held down.
     hot: Option<Button>,
     held: Option<Button>,
-    /// How large its user wants pictures: so many times as large as they are.
-    /// Those that do not fit on the screen are smaller, and tiny ones larger.
+    /// How large its user wants pictures: so many times as large as things are on this
+    /// screen. Those that do not fit are smaller, and tiny ones larger.
     zoom: f64,
+    /// The size that the other PC was told last, and when.
+    asked: Option<((u32, u32), Instant)>,
+    /// It is told that in a moment.
+    asks: bool,
+    /// Its size is changed by us, and not by its user or Windows.
+    ours: bool,
+    /// Its user drags one of its edges.
+    dragged: bool,
     /// Where he wants the window, while a picture is too large for that.
     corner: Option<(i32, i32)>,
     /// Somebody has it in his hand, or will in a moment.
@@ -208,6 +233,24 @@ pub struct Pane {
 }
 
 impl Pane {
+    /// How large things are on this screen, compared with the one it is from.
+    fn natural(&self, dpi: u32) -> f64 {
+        let there = self.said.scale.map_or(dpi, |scale| scale.dpi);
+        f64::from(dpi) / f64::from(there.max(1))
+    }
+
+    /// Whether the other PC gives its window the size that there is room for.
+    fn is_sizable(&self) -> bool {
+        self.said.scale.is_some_and(|scale| scale.sizable)
+    }
+
+    /// Whether it was told another size a moment ago that has not come yet.
+    fn waits(&self) -> bool {
+        let new =
+            |(size, since): (_, Instant)| Some(size) != self.said.size && since.elapsed() < PATIENT;
+        self.asked.is_some_and(new)
+    }
+
     /// The user does this in it. Nothing of that has any effect here.
     pub fn tell(&self, input: ShownInput) {
         let event = ShownEvent::Input(self.shared.id, input);
@@ -227,6 +270,10 @@ fn open(shared: &Arc<Shared>) {
         hot: None,
         held: None,
         zoom: 1.0,
+        asked: None,
+        asks: false,
+        ours: false,
+        dragged: false,
         corner: None,
         hand: None,
         expects: None,
@@ -393,11 +440,15 @@ fn news(hwnd: HWND) {
             return;
         }
         let _ = SetWindowTextW(hwnd, &HSTRING::from(titled));
-        if let Some(size) = now.size.filter(|_| now.size != old.size) {
+        let is_new = (now.size, now.scale) != (old.size, old.scale);
+        if let Some(size) = now.size.filter(|_| is_new) {
             resize(hwnd, size, old.size.is_none(), shown);
         }
         let live = now.size.is_some() && now.state == ShownState::Live;
-        let _ = ShowWindow(content, if live { SW_SHOWNA } else { SW_HIDE });
+        let was_shown = ShowWindow(content, if live { SW_SHOWNA } else { SW_HIDE });
+        if live && !was_shown.as_bool() {
+            redraw(hwnd);
+        }
         if live && GetFocus() == hwnd {
             let _ = SetFocus(Some(content));
         }
@@ -414,9 +465,9 @@ fn news(hwnd: HWND) {
 /// The picture has another size than before, or it is the `first`.
 fn resize(hwnd: HWND, size: (u32, u32), first: bool, shown: bool) {
     // In the hand it keeps its size: a window that was pulled off the whole screen
-    // may still look large there for a moment.
-    let in_hand = with(hwnd, |pane| pane.hand.is_some()) == Some(true);
-    if in_hand || shown && !is_free(hwnd) {
+    // may still look large there for a moment. The same while its user sizes it.
+    let held = with(hwnd, |pane| pane.hand.is_some() || pane.dragged) == Some(true);
+    if held || shown && !is_free(hwnd) {
         return layout(hwnd);
     }
     // One that came in a hand has its place already.
@@ -426,9 +477,10 @@ fn resize(hwnd: HWND, size: (u32, u32), first: bool, shown: bool) {
     layout(hwnd);
 }
 
-/// After it was in a hand, the window gets the size that belongs to its picture.
+/// After it was in a hand or its user has sized it, the window gets the size that belongs
+/// to its picture.
 pub fn fit(hwnd: HWND) {
-    let Some(size) = with(hwnd, |pane| pane.said.size).flatten() else {
+    let Some(size) = with(hwnd, |pane| pane.said.size.filter(|_| !pane.waits())).flatten() else {
         return;
     };
     let (now, wanted) = (outside(hwnd), whole_for(hwnd, size, false, true));
@@ -437,35 +489,126 @@ pub fn fit(hwnd: HWND) {
     }
 }
 
+/// There is room for a picture of this size: the other PC is told so, and the window waits
+/// for it. `false` when it was told already, and nothing came of it.
+fn ask(hwnd: HWND, size: (u32, u32)) -> bool {
+    let known = with(hwnd, |pane| {
+        let known = pane.asked.is_some_and(|(asked, _)| asked == size);
+        if !known {
+            pane.asked = Some((size, Instant::now()));
+        }
+        known
+    });
+    if known == Some(false) {
+        // SAFETY: a window of this thread. A clock that runs already begins anew, but only
+        // the second one: so it is told now and then while its user goes on.
+        unsafe {
+            SetTimer(Some(hwnd), SETTLE, SETTLE_MS, None);
+            if with(hwnd, |pane| std::mem::replace(&mut pane.asks, true)) == Some(false) {
+                SetTimer(Some(hwnd), ASK, ASK_MS, None);
+            }
+        }
+    }
+    known == Some(false) || with(hwnd, |pane| pane.waits()) == Some(true)
+}
+
+/// Now the other PC is told the last size.
+fn tell_size(hwnd: HWND) {
+    with(hwnd, |pane| {
+        pane.asks = false;
+        if let Some(((w, h), _)) = pane.asked {
+            pane.tell(ShownInput::Size(w, h));
+        }
+    });
+}
+
+/// The window has got another size, and not from us: there is room for a larger picture,
+/// or only for a smaller one.
+fn sized(hwnd: HWND) {
+    let asks = |pane: &mut Pane| pane.shown && !pane.ours && pane.is_sizable();
+    // SAFETY: a plain query.
+    if with(hwnd, asks) != Some(true) || unsafe { IsIconic(hwnd) }.as_bool() {
+        return;
+    }
+    let (room, dpi) = (below_bar(hwnd), dpi(hwnd));
+    let room = (places::width(&room).max(1), places::height(&room).max(1));
+    let natural = with(hwnd, |pane| pane.natural(dpi)).unwrap_or(1.0);
+    let (w, h) = places::times((room.0 as u32, room.1 as u32), 1.0 / natural);
+    ask(hwnd, (w as u32, h as u32));
+}
+
+/// What was asked for a while ago has come or never will.
+fn settle(hwnd: HWND) {
+    // SAFETY: a window of this thread.
+    let _ = unsafe { KillTimer(Some(hwnd), SETTLE) };
+    let held = with(hwnd, |pane| pane.hand.is_some() || pane.dragged);
+    if held == Some(false) && is_free(hwnd) {
+        fit(hwnd);
+    }
+    layout(hwnd);
+}
+
 /// Before the first picture is there, the window gets the size it will have for one
 /// this large.
 pub fn size_for(hwnd: HWND, size: (u32, u32)) {
     if with(hwnd, |pane| pane.said.size.is_some()) != Some(false) {
         return;
     }
-    let (w, h) = whole_for(hwnd, size, true, false);
+    let whole = whole_for(hwnd, size, true, false);
     with(hwnd, |pane| pane.expects = Some(size));
-    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE;
-    // SAFETY: a window of this thread.
-    let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, flags) };
+    place(hwnd, None, whole);
 }
 
-/// How large the window is for a picture of this size.
+/// Gives the window this size, and a place if there is one. That counts as ours, whatever
+/// Windows says to it meanwhile.
+fn place(hwnd: HWND, at: Option<(i32, i32)>, (w, h): (i32, i32)) {
+    let set = |now: bool| with(hwnd, |pane| std::mem::replace(&mut pane.ours, now));
+    let before = set(true);
+    let (x, y) = at.unwrap_or_default();
+    let stays = if at.is_none() {
+        SWP_NOMOVE
+    } else {
+        SET_WINDOW_POS_FLAGS(0)
+    };
+    let flags = stays | SWP_NOZORDER | SWP_NOACTIVATE;
+    // SAFETY: a window of this thread.
+    let _ = unsafe { SetWindowPos(hwnd, None, x, y, w, h, flags) };
+    set(before.unwrap_or(false));
+}
+
+/// How large the window is for a picture of this size. If there is no room for that, the
+/// other PC is asked for a smaller one.
 fn whole_for(hwnd: HWND, size: (u32, u32), first: bool, shown: bool) -> (i32, i32) {
-    let (area, extra) = (work_area(hwnd, shown), around(hwnd));
+    let (area, extra, dpi) = (work_area(hwnd, shown), around(hwnd), dpi(hwnd));
     // A new one leaves some of the screen free.
     let share = if shown { 100 } else { 94 };
     let room = (
         places::width(&area) * share / 100 - extra.0,
         places::height(&area) * share / 100 - extra.1,
     );
-    let zoom = with(hwnd, |pane| {
+    let known = with(hwnd, |pane| {
+        let (natural, sizable) = (pane.natural(dpi), pane.is_sizable());
         if first {
-            pane.zoom = places::largest(size, room).min(1.0);
+            pane.zoom = if sizable {
+                1.0
+            } else {
+                (places::largest(size, room) / natural).min(1.0)
+            };
         }
-        pane.zoom
+        (natural * pane.zoom, sizable)
     });
-    let (w, h) = places::shown_size(size, zoom.unwrap_or(1.0), room);
+    let (scale, sizable) = known.unwrap_or((1.0, false));
+    let (w, h) = places::times(size, scale);
+    let least = (w.min(room.0), h.min(room.1));
+    if sizable && least != (w, h) {
+        let smaller = places::times((least.0 as u32, least.1 as u32), 1.0 / scale);
+        let side = |now: u32, fits: bool, smaller: i32| if fits { now } else { smaller as u32 };
+        let wide = side(size.0, least.0 == w, smaller.0);
+        if ask(hwnd, (wide, side(size.1, least.1 == h, smaller.1))) {
+            return (least.0 + extra.0, least.1 + extra.1);
+        }
+    }
+    let (w, h) = places::shown_size(size, scale, room);
     (w + extra.0, h + extra.1)
 }
 
@@ -484,7 +627,7 @@ fn put(hwnd: HWND, (w, h): (i32, i32), area: &RECT, stays: bool) {
             middle(area.top, area.bottom, h),
         )
     };
-    let mut place = RECT {
+    let mut to = RECT {
         left,
         top,
         right: left + w,
@@ -492,36 +635,48 @@ fn put(hwnd: HWND, (w, h): (i32, i32), area: &RECT, stays: bool) {
     };
     // The hand that holds it decides where it is.
     if with(hwnd, |pane| pane.hand.is_none()) == Some(true) {
-        places::within(&mut place, area);
+        places::within(&mut to, area);
     }
-    let moved = stays && (place.left, place.top) != (left, top);
+    let moved = stays && (to.left, to.top) != (left, top);
     with(hwnd, |pane| pane.corner = moved.then_some((left, top)));
-    // SAFETY: a window of this thread.
-    let _ = unsafe {
-        let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-        SetWindowPos(hwnd, None, place.left, place.top, w, h, flags)
-    };
+    place(hwnd, Some((to.left, to.top)), (w, h));
 }
 
-/// Puts the picture where it belongs.
+/// Puts the picture where it belongs, and shows it as large.
 fn layout(hwnd: HWND) {
-    let Some((Some(size), content)) = with(hwnd, |pane| (pane.said.size, pane.content)) else {
+    let dpi = dpi(hwnd);
+    let about = |pane: &mut Pane| {
+        let scale = pane.is_sizable().then(|| pane.natural(dpi));
+        let waits = pane.waits() || pane.hand.is_some() || pane.dragged;
+        (pane.said.size, pane.content, scale, waits)
+    };
+    let Some((Some(size), content, scale, waits)) = with(hwnd, about) else {
         return;
     };
-    let at = places::fitted(size, &below_bar(hwnd));
-    // SAFETY: a window of this thread.
-    let _ = unsafe {
-        let (w, h) = (places::width(&at), places::height(&at));
-        SetWindowPos(
-            content,
-            None,
-            at.left,
-            at.top,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
+    let area = below_bar(hwnd);
+    let at = match scale {
+        Some(scale) => places::laid(size, scale, &area, waits, !is_free(hwnd)),
+        None => places::fitted(size, &area),
     };
+    let flags = SWP_NOZORDER | SWP_NOACTIVATE;
+    let (w, h) = (places::width(&at), places::height(&at));
+    // SAFETY: a window of this thread.
+    let _ = unsafe { SetWindowPos(content, None, at.left, at.top, w, h, flags) };
+    with(hwnd, |pane| *lock(&pane.shared.laid) = Some(size));
+    redraw(hwnd);
+}
+
+/// Shows the last picture once more, as large as its place is now.
+fn redraw(hwnd: HWND) {
+    let done = with(hwnd, |pane| pane.shared.redraw()) != Some(false);
+    // SAFETY: a window of this thread.
+    unsafe {
+        if done {
+            let _ = KillTimer(Some(hwnd), REDRAW);
+        } else {
+            SetTimer(Some(hwnd), REDRAW, REDRAW_MS, None);
+        }
+    }
 }
 
 /// Lets the user see the window, above all others but without the focus: he
@@ -748,17 +903,32 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
                 done
             }
             WM_SIZE => {
+                sized(hwnd);
                 layout(hwnd);
                 repaint(hwnd);
                 done
             }
             WM_SIZING => {
-                let size = with(hwnd, |pane| pane.said.size)??;
+                let dpi = dpi(hwnd);
+                let about = with(hwnd, |pane| {
+                    (pane.dragged, pane.corner) = (true, None);
+                    (pane.said.size, pane.is_sizable(), pane.natural(dpi))
+                });
+                let (Some(size), false, natural) = about? else {
+                    return None;
+                };
                 let (to, extra) = (&mut *(l.0 as *mut RECT), around(hwnd));
                 places::keep_shape(to, w.0 as u32, extra, size);
-                let zoom = f64::from(places::width(to) - extra.0) / f64::from(size.0.max(1));
-                with(hwnd, |pane| (pane.zoom, pane.corner) = (zoom, None));
+                let wide = f64::from(places::width(to) - extra.0);
+                let zoom = wide / (natural * f64::from(size.0.max(1)));
+                with(hwnd, |pane| pane.zoom = zoom);
                 Some(LRESULT(1))
+            }
+            WM_EXITSIZEMOVE => {
+                if with(hwnd, |pane| std::mem::take(&mut pane.dragged)) == Some(true) {
+                    fit(hwnd);
+                }
+                None
             }
             WM_MOVING => {
                 with(hwnd, |pane| pane.corner = None);
@@ -774,14 +944,15 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             }
             WM_DPICHANGED => {
                 let to = &*(l.0 as *const RECT);
-                let (wide, high) = (places::width(to), places::height(to));
-                let before = places::width(&outside(hwnd)).max(1);
-                let larger = f64::from(wide) / f64::from(before);
-                with(hwnd, |pane| {
-                    (pane.zoom, pane.corner) = (pane.zoom * larger, None)
+                let size = with(hwnd, |pane| {
+                    pane.corner = None;
+                    pane.said.size.or(pane.expects)
                 });
-                let flags = SWP_NOZORDER | SWP_NOACTIVATE;
-                let _ = SetWindowPos(hwnd, None, to.left, to.top, wide, high, flags);
+                let whole = match size.flatten().filter(|_| is_free(hwnd)) {
+                    Some(size) => whole_for(hwnd, size, false, true),
+                    None => (places::width(to), places::height(to)),
+                };
+                place(hwnd, Some((to.left, to.top)), whole);
                 done
             }
             WM_MOUSEMOVE => {
@@ -832,6 +1003,29 @@ unsafe fn on_message(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> Option<LRESU
             WM_TIMER if w.0 == LATE => {
                 let _ = KillTimer(Some(hwnd), LATE);
                 late(hwnd);
+                done
+            }
+            WM_TIMER if w.0 == SETTLE => {
+                settle(hwnd);
+                done
+            }
+            WM_TIMER if w.0 == ASK => {
+                let _ = KillTimer(Some(hwnd), ASK);
+                tell_size(hwnd);
+                done
+            }
+            WM_TIMER if w.0 == REDRAW => {
+                redraw(hwnd);
+                done
+            }
+            WM_BUSY => {
+                SetTimer(Some(hwnd), REST, REST_MS, None);
+                done
+            }
+            WM_TIMER if w.0 == REST => {
+                if with(hwnd, |pane| pane.shared.is_busy()) != Some(true) {
+                    let _ = KillTimer(Some(hwnd), REST);
+                }
                 done
             }
             WM_NEWS => {

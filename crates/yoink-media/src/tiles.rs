@@ -7,6 +7,7 @@
 //! what windows show is mostly even, and packs far better that way.
 
 use crate::Picture;
+use crate::picture::fits;
 
 /// The side of a tile. Those at the right and at the bottom may be smaller.
 pub const TILE: u32 = 64;
@@ -65,8 +66,10 @@ pub enum BadPacket {
 /// The side that shows a window to others.
 #[derive(Debug, Default)]
 pub struct TileEncoder {
-    /// What the other side has, and the number it came with.
-    last: Option<Picture>,
+    /// What the other side has: the size of the picture, and a number for the look of
+    /// each tile. The picture itself would be several megabytes.
+    last: Option<((u32, u32), Vec<u64>)>,
+    /// The number of the last packet.
     number: u32,
 }
 
@@ -78,6 +81,8 @@ pub struct Changes {
     /// One for each tile.
     bits: Vec<u8>,
     tiles: Vec<Tile>,
+    /// How all of them look now.
+    looks: Vec<u64>,
 }
 
 impl Changes {
@@ -96,30 +101,28 @@ impl TileEncoder {
     /// What the other side needs to have this picture too; `None` when it does.
     pub fn encode(&mut self, picture: &Picture) -> Option<Vec<u8>> {
         let changes = self.compare(picture);
-        self.pack(picture, &changes)
+        self.pack(picture, changes)
     }
 
     /// What the other side does not have yet. That changes nothing.
     pub fn compare(&self, picture: &Picture) -> Changes {
-        let last = self.last.as_ref().filter(|p| p.is_as_large_as(picture));
-        let same = |tile: Tile| {
-            last.is_some_and(|last| {
-                tile.rows().all(|y| {
-                    let part = picture.part(tile.x, y, tile.width);
-                    last.bytes()[part.clone()] == picture.bytes()[part]
-                })
-            })
-        };
+        let size = (picture.width(), picture.height());
+        let last = self.last.as_ref();
+        let last = last.and_then(|(before, looks)| (*before == size).then_some(looks));
         let mut changes = Changes {
             whole: last.is_none(),
             bits: Vec::new(),
             tiles: Vec::new(),
+            looks: Vec::with_capacity(last.map_or(0, Vec::len)),
         };
-        for (n, tile) in tiles(picture.width(), picture.height()).enumerate() {
+        for (n, tile) in tiles(size.0, size.1).enumerate() {
             if n % 8 == 0 {
                 changes.bits.push(0u8);
             }
-            if !same(tile) {
+            let rows = tile.rows().map(|y| picture.part(tile.x, y, tile.width));
+            let look = look(rows.map(|row| &picture.bytes()[row]));
+            changes.looks.push(look);
+            if last.is_none_or(|last| last[n] != look) {
                 changes.bits[n / 8] |= 1 << (n % 8);
                 changes.tiles.push(tile);
             }
@@ -129,26 +132,24 @@ impl TileEncoder {
 
     /// Packs these changes of `picture`. The other side has it after that;
     /// `None` when it does already.
-    pub fn pack(&mut self, picture: &Picture, changes: &Changes) -> Option<Vec<u8>> {
+    pub fn pack(&mut self, picture: &Picture, changes: Changes) -> Option<Vec<u8>> {
         if changes.tiles.is_empty() {
             return None;
         }
-        let (whole, mut flat) = (changes.whole, Vec::new());
+        self.number = self.number.wrapping_add(1);
+        let size = (picture.width(), picture.height());
+        let mut flat = Vec::with_capacity(changes.tiles.iter().map(|tile| tile.len()).sum());
         for tile in &changes.tiles {
             flatten(picture, *tile, &mut flat);
         }
-        self.number = self.number.wrapping_add(1);
         let mut packet = Vec::new();
-        for word in [picture.width(), picture.height(), self.number] {
+        for word in [size.0, size.1, self.number] {
             packet.extend(word.to_le_bytes());
         }
-        packet.push(whole.into());
+        packet.push(changes.whole.into());
         packet.extend(&changes.bits);
         packet.extend(lz4_flex::block::compress(&flat));
-        match &mut self.last {
-            Some(last) if !whole => last.clone_from(picture),
-            last => *last = Some(picture.clone()),
-        }
+        self.last = Some((size, changes.looks));
         Some(packet)
     }
 
@@ -156,6 +157,35 @@ impl TileEncoder {
     pub fn start_over(&mut self) {
         self.last = None;
     }
+}
+
+/// A number for how rows of pixels look. Others have the same one about once in 2^64
+/// times. The fourth byte of a pixel does not count.
+pub fn look<'a>(rows: impl Iterator<Item = &'a [u8]>) -> u64 {
+    // Any odd numbers do; these are well tried (wyhash).
+    const A: u64 = 0xa076_1d64_78bd_642f;
+    const B: u64 = 0xe703_7ed1_a0b4_28db;
+    const COLORS: u64 = 0x00ff_ffff_00ff_ffff;
+    let mix = |a: u64, b: u64| {
+        let wide = u128::from(a) * u128::from(b);
+        wide as u64 ^ (wide >> 64) as u64
+    };
+    let mut sum = A;
+    let mut take = |part: &[u8; 16]| {
+        let both = u128::from_le_bytes(*part);
+        let (one, two) = (both as u64 & COLORS, (both >> 64) as u64 & COLORS);
+        sum = mix(one ^ B, two ^ sum);
+    };
+    for row in rows {
+        let (parts, rest) = row.as_chunks::<16>();
+        parts.iter().for_each(&mut take);
+        if !rest.is_empty() {
+            let mut last = [0; 16];
+            last[..rest.len()].copy_from_slice(rest);
+            take(&last);
+        }
+    }
+    mix(sum ^ B, A)
 }
 
 fn flatten(picture: &Picture, tile: Tile, flat: &mut Vec<u8>) {
@@ -172,22 +202,106 @@ fn flatten(picture: &Picture, tile: Tile, flat: &mut Vec<u8>) {
     }
 }
 
-/// The side that shows the window of another PC.
+/// What has arrived of a picture: the tiles that are new.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Patch {
+    width: u32,
+    height: u32,
+    whole: bool,
+    tiles: Vec<Tile>,
+    /// Their colours one after the other, as they are packed.
+    flat: Vec<u8>,
+}
+
+impl Patch {
+    /// These tiles of a picture.
+    pub fn of(picture: &Picture, tiles: &[Tile]) -> Self {
+        let mut flat = Vec::new();
+        for tile in tiles {
+            flatten(picture, *tile, &mut flat);
+        }
+        Self {
+            width: picture.width(),
+            height: picture.height(),
+            whole: false,
+            tiles: tiles.to_vec(),
+            flat,
+        }
+    }
+
+    /// All of a picture.
+    pub fn whole(picture: &Picture) -> Self {
+        let all: Vec<Tile> = tiles(picture.width(), picture.height()).collect();
+        Self {
+            whole: true,
+            ..Self::of(picture, &all)
+        }
+    }
+
+    /// The width and height of the picture.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Whether it needs nothing before it.
+    pub fn is_whole(&self) -> bool {
+        self.whole
+    }
+
+    /// The tiles that are new.
+    pub fn tiles(&self) -> &[Tile] {
+        &self.tiles
+    }
+
+    /// Gives each of them with its pixels: blue, green, red and a byte that means
+    /// nothing, row by row without gaps.
+    pub fn each(&self, mut give: impl FnMut(Tile, &[u8])) {
+        let (mut flat, mut pixels) = (self.flat.as_slice(), Vec::new());
+        for tile in &self.tiles {
+            let own;
+            (own, flat) = flat.split_at(tile.len());
+            pixels.resize((tile.width * tile.height * 4) as usize, 0);
+            unflatten(&mut pixels, tile.width as usize, own);
+            give(*tile, &pixels);
+        }
+    }
+
+    /// Paints it into `picture`, which gets the size of a whole one.
+    pub fn paint_into(&self, picture: &mut Picture) {
+        if self.whole
+            && let Some(new) = Picture::new(self.width, self.height)
+        {
+            *picture = new;
+        }
+        self.each(|tile, pixels| {
+            let rows = pixels.chunks_exact(tile.width as usize * 4);
+            for (y, row) in tile.rows().zip(rows) {
+                let part = picture.part(tile.x, y, tile.width);
+                picture.bytes_mut()[part].copy_from_slice(row);
+            }
+        });
+    }
+}
+
+/// What it shows is nobody's business (I6).
+impl std::fmt::Debug for Patch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { width, height, .. } = self;
+        write!(f, "Patch({} tiles of {width}x{height})", self.tiles.len())
+    }
+}
+
+/// The side that shows the window of another PC. What has arrived is not kept here.
 #[derive(Debug, Default)]
 pub struct TileDecoder {
-    picture: Option<Picture>,
-    number: u32,
+    /// The size of the last picture, and the number of its packet.
+    last: Option<((u32, u32), u32)>,
 }
 
 impl TileDecoder {
-    /// What the other side shows, as far as it has arrived.
-    pub fn picture(&self) -> Option<&Picture> {
-        self.picture.as_ref()
-    }
-
-    /// Takes in a packet; returns what has changed. After an error the picture
-    /// is as it was, or none at all.
-    pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<Tile>, BadPacket> {
+    /// Takes in a packet; returns what is new. After an error it is as if that packet had
+    /// not been there.
+    pub fn decode(&mut self, packet: &[u8]) -> Result<Patch, BadPacket> {
         let (head, rest) = packet
             .split_first_chunk::<HEADER>()
             .ok_or(BadPacket::Malformed)?;
@@ -198,14 +312,11 @@ impl TileDecoder {
             1 => true,
             _ => return Err(BadPacket::Malformed),
         };
-        let here = self.picture.as_ref().map(|p| (p.width(), p.height()));
-        if !whole && (here != Some((width, height)) || number != self.number.wrapping_add(1)) {
+        let expected = self.last.map(|(size, last)| (size, last.wrapping_add(1)));
+        if !whole && expected != Some(((width, height), number)) {
             return Err(BadPacket::Missing);
         }
-        if width
-            .checked_mul(height)
-            .is_none_or(|n| n > crate::MAX_PIXELS)
-        {
+        if !fits(width, height) {
             return Err(BadPacket::Malformed);
         }
         let count = width.div_ceil(TILE) as usize * height.div_ceil(TILE) as usize;
@@ -226,29 +337,24 @@ impl TileDecoder {
         if lz4_flex::block::decompress_into(packed, &mut flat).ok() != Some(len) {
             return Err(BadPacket::Malformed);
         }
-        if here != Some((width, height)) {
-            self.picture = Picture::new(width, height);
-        }
-        let picture = self.picture.as_mut().ok_or(BadPacket::Malformed)?;
-        let mut flat = flat.as_slice();
-        for tile in &changed {
-            let (own, rest) = flat.split_at(tile.len());
-            unflatten(picture, *tile, own);
-            flat = rest;
-        }
-        self.number = number;
-        Ok(changed)
+        self.last = Some(((width, height), number));
+        Ok(Patch {
+            width,
+            height,
+            whole,
+            tiles: changed,
+            flat,
+        })
     }
 }
 
-fn unflatten(picture: &mut Picture, tile: Tile, flat: &[u8]) {
-    let mut rows = flat.chunks_exact(tile.width as usize);
+/// The pixels of a tile that is `width` wide, from its colours.
+fn unflatten(pixels: &mut [u8], width: usize, flat: &[u8]) {
+    let mut rows = flat.chunks_exact(width);
     for color in 0..3 {
-        for (y, steps) in tile.rows().zip(rows.by_ref()) {
-            let part = picture.part(tile.x, y, tile.width);
-            let row = picture.bytes_mut()[part].as_chunks_mut::<4>().0;
+        for (row, steps) in pixels.chunks_exact_mut(width * 4).zip(rows.by_ref()) {
             let mut left = 0u8;
-            for (pixel, step) in row.iter_mut().zip(steps) {
+            for (pixel, step) in row.as_chunks_mut::<4>().0.iter_mut().zip(steps) {
                 left = left.wrapping_add(*step);
                 pixel[color] = left;
             }

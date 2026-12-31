@@ -570,6 +570,7 @@ impl Engine {
                 }
                 if devices.stage.is_some() {
                     caps |= Capabilities::WINDOWS.0 | Capabilities::PULL.0;
+                    caps |= Capabilities::SIZE.0;
                 }
                 Capabilities(caps)
             }
@@ -4853,6 +4854,7 @@ mod tests {
     mod files;
     mod onward;
     mod pull;
+    mod scale;
     mod sent;
     mod two_hands;
     mod update;

@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{E_FAIL, LUID, RECT, VARIANT_TRUE};
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX, D3D11_TEX2D_VPIV,
-    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BIND_VIDEO_ENCODER, D3D11_BOX,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
     D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
@@ -49,7 +49,7 @@ use windows::Win32::System::Variant::{
     VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_BOOL, VT_UI4,
 };
 use windows::core::{Error, GUID, Interface, Result};
-use yoink_media::{FilmPart, Picture};
+use yoink_media::FilmPart;
 
 use super::card::Card;
 use crate::input::touch;
@@ -379,15 +379,17 @@ impl Maker {
         }
     }
 
-    /// Looks at a picture in memory.
-    pub fn look_at(&self, picture: &Picture) -> Result<()> {
-        let (width, height) = (picture.width(), picture.height());
-        let texture = self.card.texture((width, height), D3D11_USAGE_DEFAULT, 0)?;
-        let bytes = picture.bytes().as_ptr().cast();
-        // SAFETY: a texture of the same size, whose rows are as long as these.
+    /// Looks at a picture in memory, whose rows are `row` bytes apart.
+    pub fn look_at(&self, bytes: &[u8], row: u32) -> Result<()> {
+        let texture = self.card.texture(self.size, D3D11_USAGE_DEFAULT, 0, 0)?;
+        let (width, height) = (self.size.0 as usize * 4, self.size.1 as usize);
+        if row as usize * (height - 1) + width > bytes.len() {
+            return Err(Error::empty());
+        }
+        // SAFETY: a texture of this size, and enough bytes for all of its rows.
         unsafe {
             let context = &self.card.context;
-            context.UpdateSubresource(&texture, 0, None, bytes, width * 4, 0);
+            context.UpdateSubresource(&texture, 0, None, bytes.as_ptr().cast(), row, 0);
         }
         self.see(&texture);
         Ok(())
@@ -619,7 +621,7 @@ impl Player {
             Width: room.0,
             Height: room.1,
             Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
             ..Default::default()
         })?;
         // SAFETY: plain calls in the order that the library asks for.

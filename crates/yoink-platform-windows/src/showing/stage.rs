@@ -7,7 +7,8 @@
 //! the graphics card from the thread that brings them.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak, mpsc};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, Weak, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -17,10 +18,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, PostMessageW, SC_MINIMIZE, SMTO_ABORTIFHUNG,
     SendMessageTimeoutW, WM_APP, WM_SYSCOMMAND, WindowFromPoint,
 };
+use windows::core::Result;
 use yoink_layout::PxPoint;
-use yoink_media::{FilmPart, Picture, Tile};
+use yoink_media::{FilmPart, Patch};
 use yoink_platform::{
-    CursorShape, InHand, ShownAccess, ShownEvent, ShownId, ShownState, ShownWindow, WindowStage,
+    CursorShape, InHand, ShownAccess, ShownEvent, ShownId, ShownState, ShownWindow, WindowScale,
+    WindowStage,
 };
 
 use super::film;
@@ -39,6 +42,8 @@ pub(super) const WM_END: u32 = WM_APP + 2;
 pub(super) const WM_NEWS: u32 = WM_APP + 3;
 /// To a window: the mouse is to do something with it.
 pub(super) const WM_HOLD: u32 = WM_APP + 4;
+/// To a window: something is painted in it, after nothing was for a while.
+pub(super) const WM_BUSY: u32 = WM_APP + 6;
 /// How long the thread may take to let go of the mouse.
 const LET_GO_MS: u32 = 100;
 /// How long the thread may take to begin and to end.
@@ -63,6 +68,8 @@ pub(super) struct Said {
     pub access: ShownAccess,
     /// How the cursor looks over the picture.
     pub cursor: CursorShape,
+    /// How large things are in the picture, if that is known.
+    pub scale: Option<WindowScale>,
     pub closed: bool,
 }
 
@@ -100,6 +107,10 @@ pub(super) struct Shared {
     /// Says that `life` has changed.
     born: Condvar,
     surface: Mutex<Option<Surface>>,
+    /// The size of the pictures that the window was laid out for last.
+    pub laid: Mutex<Option<(u32, u32)>>,
+    /// Something was painted since it was looked last.
+    busy: AtomicBool,
     /// What the window has not done yet, the first one first.
     pub holds: Mutex<VecDeque<Hold>>,
     pub events: async_channel::Sender<ShownEvent>,
@@ -120,6 +131,34 @@ impl Shared {
             Life::Open(window, content) => Some((window, content)),
             Life::Opening | Life::Gone => None,
         }
+    }
+
+    /// Puts the last picture on the screen, as large as the window is now. For its own
+    /// thread, which does not wait: `false` when somebody else is at it.
+    pub(super) fn redraw(&self) -> bool {
+        let mut surface = match self.surface.try_lock() {
+            Ok(surface) => surface,
+            Err(TryLockError::Poisoned(surface)) => surface.into_inner(),
+            Err(TryLockError::WouldBlock) => return false,
+        };
+        if let Some(Err(error)) = surface.as_mut().map(Surface::show) {
+            tracing::info!(%error, "a picture could not be shown");
+            *surface = None;
+        }
+        true
+    }
+
+    /// Asked now and then: lets the graphics card rest once nothing is painted any more.
+    /// Gives whether something was since the last time.
+    pub(super) fn is_busy(&self) -> bool {
+        let busy = self.busy.swap(false, Ordering::Relaxed);
+        if !busy
+            && let Ok(surface) = self.surface.try_lock()
+            && let Some(surface) = &*surface
+        {
+            surface.rest();
+        }
+        busy
     }
 
     /// Changes what the window is to say.
@@ -157,44 +196,74 @@ impl Shown {
 }
 
 impl Shown {
-    /// The picture has this size now.
-    fn sized(&self, size: (u32, u32)) {
-        if lock(&self.0.said).size != Some(size) {
-            self.0.say(|said| said.size = Some(size));
+    /// Does something with the graphics card. That can be gone from one picture to the
+    /// next; then it is waited for this long, and what was there before is lost. `None`
+    /// when the window is closed, so that nobody misses anything.
+    fn on_card(
+        &self,
+        patience: Duration,
+        mut work: impl FnMut(&mut Surface) -> Result<bool>,
+    ) -> Option<bool> {
+        let (window, content) = self.0.handles()?;
+        if !self.0.busy.swap(true, Ordering::Relaxed) {
+            post(window, WM_BUSY);
         }
-    }
-}
-
-impl ShownWindow for Shown {
-    fn paint(&self, picture: &Picture, changed: &[Tile]) {
-        let Some((_, content)) = self.0.handles() else {
-            return;
-        };
-        let size = (picture.width(), picture.height());
         let mut surface = lock(&self.0.surface);
         let begun = Instant::now();
-        // The graphics card can be gone from one picture to the next. A new
-        // surface begins with the whole one.
         loop {
             let done = match &mut *surface {
-                Some(surface) => surface.paint(picture, changed),
-                none => Surface::new(HWND(content as _), size)
-                    .and_then(|new| none.insert(new).paint(picture, changed)),
+                Some(surface) => work(surface),
+                none => Surface::new(HWND(content as _)).and_then(|new| work(none.insert(new))),
             };
-            let Err(error) = done else { break };
+            let error = match done {
+                Ok(done) => return Some(done),
+                Err(error) => error,
+            };
             *surface = None;
             if *lock(&self.0.life) == Life::Gone {
-                return;
+                return None;
             }
-            if begun.elapsed() > CARD_TIMEOUT {
-                tracing::warn!(%error, "no way to show a picture");
-                break;
+            if begun.elapsed() >= patience {
+                tracing::info!(%error, "a picture could not be shown");
+                return Some(false);
             }
             tracing::info!(%error, "the graphics card begins anew");
             std::thread::sleep(CARD_PAUSE);
         }
-        drop(surface);
-        self.sized(size);
+    }
+
+    /// The last picture has this size. It goes to the screen at once if the window was
+    /// made for that. Otherwise the thread of the window does both.
+    fn shows(&self, size: (u32, u32)) -> bool {
+        let new = lock(&self.0.said).size != Some(size);
+        if new || *lock(&self.0.laid) != Some(size) {
+            self.0.say(|said| said.size = Some(size));
+            return true;
+        }
+        let mut surface = lock(&self.0.surface);
+        // It may have got another size while this was at it.
+        while let Some(shown) = &mut *surface {
+            if let Err(error) = shown.show() {
+                tracing::info!(%error, "a picture could not be shown");
+                *surface = None;
+                return *lock(&self.0.life) == Life::Gone;
+            }
+            if !shown.is_stale() {
+                break;
+            }
+        }
+        true
+    }
+}
+
+impl ShownWindow for Shown {
+    fn paint(&self, patch: &Patch) -> bool {
+        let taken = self.on_card(CARD_TIMEOUT, |surface| surface.take(patch));
+        match taken {
+            Some(true) => self.shows(patch.size()),
+            Some(false) => false,
+            None => true,
+        }
     }
 
     fn shows_films(&self) -> bool {
@@ -202,27 +271,8 @@ impl ShownWindow for Shown {
     }
 
     fn play(&self, part: &FilmPart) -> bool {
-        let Some((_, content)) = self.0.handles() else {
-            // It is closed, and nobody misses anything.
-            return true;
-        };
-        let size = (part.width, part.height);
-        let mut surface = lock(&self.0.surface);
-        let done = match &mut *surface {
-            Some(surface) => surface.play(part),
-            none => {
-                Surface::new(HWND(content as _), size).and_then(|new| none.insert(new).play(part))
-            }
-        };
-        if let Err(error) = done {
-            tracing::info!(%error, "a film begins anew");
-            // Whatever is wrong with it, the next picture does without.
-            *surface = None;
-            return false;
-        }
-        drop(surface);
-        self.sized(size);
-        true
+        let played = self.on_card(Duration::ZERO, |surface| surface.play(part).map(|()| true));
+        played.is_none_or(|played| played && self.shows((part.width, part.height)))
     }
 
     fn size(&self) -> Option<(u32, u32)> {
@@ -243,6 +293,10 @@ impl ShownWindow for Shown {
 
     fn set_cursor(&self, shape: CursorShape) {
         self.0.say(|said| said.cursor = shape);
+    }
+
+    fn set_scale(&self, scale: WindowScale) {
+        self.0.say(|said| said.scale = Some(scale));
     }
 
     fn take_in_hand(&self, size: (u32, u32), grip: u16) {
@@ -338,11 +392,14 @@ impl WinWindowStage {
                 size: None,
                 access: ShownAccess::Free,
                 cursor: CursorShape::Arrow,
+                scale: None,
                 closed: false,
             }),
             life: Mutex::new(Life::Opening),
             born: Condvar::new(),
             surface: Mutex::new(None),
+            laid: Mutex::new(None),
+            busy: AtomicBool::new(false),
             holds: Mutex::default(),
             events: self.tx.clone(),
         });

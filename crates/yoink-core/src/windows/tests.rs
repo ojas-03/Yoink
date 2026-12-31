@@ -4,8 +4,7 @@
 use std::sync::Mutex;
 
 use yoink_layout::PxPoint;
-use yoink_media::FilmPart;
-use yoink_media::Tile;
+use yoink_media::{FilmPart, Patch};
 use yoink_net::AcceptedChannel;
 use yoink_platform::{CursorShape, ShownAccess, ShownState};
 use yoink_proto::Capabilities;
@@ -19,14 +18,18 @@ use crate::files::tests::{Pc, connect};
 struct Wall(Mutex<Option<Picture>>);
 
 impl ShownWindow for Wall {
-    fn paint(&self, picture: &Picture, _changed: &[Tile]) {
-        *self.0.lock().unwrap() = Some(picture.clone());
+    fn paint(&self, patch: &Patch) -> bool {
+        let mut now = Picture::new(1, 1).unwrap();
+        patch.paint_into(&mut now);
+        *self.0.lock().unwrap() = Some(now);
+        true
     }
     fn size(&self) -> Option<(u32, u32)> {
         None
     }
 
     fn set_title(&self, _title: &str) {}
+    fn set_scale(&self, _scale: WindowScale) {}
     fn set_state(&self, _state: ShownState) {}
     fn shows_films(&self) -> bool {
         true
@@ -61,6 +64,14 @@ fn line() -> (Line, LineEnds) {
         out,
     };
     (line, (stop, told, say))
+}
+
+fn letter() -> Opening {
+    Opening {
+        id: 7,
+        title: "Letter".into(),
+        scale: None,
+    }
 }
 
 type Ends = (PeerConnection, Hello, PeerConnection, Hello, (Pc, Pc));
@@ -174,10 +185,10 @@ async fn a_flood_of_answers_is_cut_off() {
     let window = windows.open(1, "Letter", Picture::new(10, 10).unwrap());
     let camera = Camera::new(Arc::new(windows), window).unwrap();
     let (line, _ends) = line();
-    let here = show(at_a, a, (7, "Letter".into()), camera, line);
+    let here = show(at_a, a, letter(), camera, line);
     let there = async {
         let (mut tx, mut rx) = accept(&at_b, &b).await;
-        assert_eq!(opened(&mut rx).await, Some((7, "Letter".into())));
+        assert_eq!(opened(&mut rx, false).await, Some(letter()));
         while tx
             .send(&WindowMessage::Arrived { start_over: false })
             .await
@@ -199,11 +210,10 @@ async fn a_new_connection_begins_from_scratch() {
     let mut ends = (at_a, at_b);
     for round in 1..=4u8 {
         let (line, _ends) = line();
-        let title = (7, "Letter".to_owned());
-        let here = show(ends.0.clone(), a.clone(), title, camera, line);
+        let here = show(ends.0.clone(), a.clone(), letter(), camera, line);
         let there = async {
             let (mut tx, mut rx) = accept(&ends.1, &b).await;
-            opened(&mut rx).await.unwrap();
+            opened(&mut rx, false).await.unwrap();
             tx.send(&WindowMessage::Taken { films: false })
                 .await
                 .unwrap();

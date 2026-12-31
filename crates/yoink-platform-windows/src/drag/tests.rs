@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_DROPFILES, WM_LBUTTONDOWN, WM_QUIT, WS_CAPTION, WS_VISIBLE,
 };
 use windows::core::{Ref, implement};
-use yoink_media::{Picture, Tile};
+use yoink_media::{Patch, Picture, Tile};
 use yoink_platform::{
     InputEvent, InputInjector as _, MouseButton, ShownEvent, ShownId, ShownInput, ShownWindow,
     VirtualFile, VirtualFiles, VirtualRead, VirtualReadError, WindowStage as _,
@@ -697,7 +697,7 @@ fn picture() -> (WinWindowStage, Arc<dyn ShownWindow>, PxPoint, PxPoint) {
         width,
         height,
     };
-    shown.paint(&picture, &[whole]);
+    shown.paint(&Patch::of(&picture, &[whole]));
     let places = (0..40).flat_map(|row| (0..60).map(move |n| (n * 30 + 10, row * 25 + 10)));
     let mut inside = None;
     wait(|| {

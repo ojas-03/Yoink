@@ -22,6 +22,8 @@ pub const PICTURE_PART_BYTES: usize = 256 * 1024;
 pub const MAX_WINDOW_FRAME_BYTES: usize = PICTURE_PART_BYTES + 4 * 1024;
 /// The longest name of a window. Longer ones are cut.
 pub const MAX_TITLE_CHARS: usize = 200;
+/// The scalings there may be. Windows has 96 to 480.
+const DPI: std::ops::RangeInclusive<u16> = 48..=1_920;
 
 /// Why a window is not shown any more.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,6 +97,13 @@ pub enum WindowInput {
         /// From the top.
         y: u16,
     },
+    /// There is room for a window of this size (minor 11). Its program may refuse.
+    Size {
+        /// Pixels in a row.
+        width: u16,
+        /// Rows.
+        height: u16,
+    },
 }
 
 impl fmt::Debug for WindowInput {
@@ -109,6 +118,7 @@ impl fmt::Debug for WindowInput {
             Self::Still => "Still",
             Self::Restore => "Restore",
             Self::Beside { .. } => "Beside",
+            Self::Size { .. } => "Size",
         })
     }
 }
@@ -265,6 +275,14 @@ pub enum WindowMessage {
         /// else can guess it.
         id: u64,
     },
+    /// About its screen (minor 11). Comes right behind `Show`, and again when that
+    /// changes.
+    About {
+        /// How large things are there: so many dots per inch, 96 for 100 %.
+        dpi: u16,
+        /// It takes the size that it is given with [`WindowInput::Size`].
+        sizable: bool,
+    },
 }
 
 impl WindowMessage {
@@ -288,6 +306,13 @@ impl WindowMessage {
                     },
                 ..
             } => Err(CodecError::Invalid("key without scan code or vk")),
+            Self::Input {
+                input: WindowInput::Size { width, height },
+                ..
+            } if *width == 0 || *height == 0 => Err(CodecError::Invalid("no such size")),
+            Self::About { dpi, .. } if !DPI.contains(dpi) => {
+                Err(CodecError::Invalid("no such scaling"))
+            }
             Self::Carry {
                 what: Carried::Window { .. } | Carried::Home { .. } | Carried::Handed { .. },
             } => Err(CodecError::Invalid("a window in a window")),
@@ -306,6 +331,7 @@ impl WindowMessage {
             | Self::Pulled
             | Self::Minimize
             | Self::GoOn { .. }
+            | Self::About { .. }
             | Self::Carry { .. } => Ok(()),
         }
     }
@@ -360,6 +386,11 @@ impl fmt::Debug for WindowMessage {
             Self::Minimize => f.write_str("Minimize"),
             Self::Carry { what } => f.debug_struct("Carry").field("what", what).finish(),
             Self::GoOn { to, .. } => f.debug_struct("GoOn").field("to", to).finish(),
+            Self::About { dpi, sizable } => f
+                .debug_struct("About")
+                .field("dpi", dpi)
+                .field("sizable", sizable)
+                .finish(),
         }
     }
 }
@@ -440,6 +471,18 @@ mod tests {
             },
             WindowMessage::Pulled,
             WindowMessage::Minimize,
+            WindowMessage::About {
+                dpi: 144,
+                sizable: true,
+            },
+            WindowMessage::Input {
+                by: WindowUser::Yours,
+                focused: false,
+                input: WindowInput::Size {
+                    width: 1,
+                    height: u16::MAX,
+                },
+            },
             WindowMessage::GoOn {
                 to: DeviceId([3; 32]),
                 id: u64::MAX,
@@ -459,6 +502,30 @@ mod tests {
         ];
         for msg in all {
             assert_eq!(there(&msg), msg);
+        }
+    }
+
+    /// A size without an area or an impossible scaling would be divided by later on.
+    #[test]
+    fn sizes_and_scalings_are_possible_ones() {
+        for (width, height, fine) in [(0, 5, false), (5, 0, false), (1, 1, true)] {
+            let msg = WindowMessage::Input {
+                by: WindowUser::Mine,
+                focused: true,
+                input: WindowInput::Size { width, height },
+            };
+            assert_eq!(encode_window(&msg).is_ok(), fine, "{width}x{height}");
+        }
+        for (dpi, fine) in [
+            (0, false),
+            (47, false),
+            (96, true),
+            (480, true),
+            (u16::MAX, false),
+        ] {
+            let sizable = true;
+            let msg = WindowMessage::About { dpi, sizable };
+            assert_eq!(encode_window(&msg).is_ok(), fine, "{dpi}");
         }
     }
 

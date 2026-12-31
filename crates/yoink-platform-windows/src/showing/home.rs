@@ -4,8 +4,8 @@
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowPlacement, GetWindowRect, IsZoomed, SW_SHOWMAXIMIZED,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPlacement, SetWindowPos, ShowWindow,
-    WINDOWPLACEMENT,
+    SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SetWindowPlacement, SetWindowPos, ShowWindow, WINDOWPLACEMENT,
 };
 
 use super::places::{height, width};
@@ -22,6 +22,8 @@ pub struct Place {
     zoomed: bool,
     /// It neither does that nor was put to one of its sides.
     free: bool,
+    /// What it was given last by [`Self::give`], with its edges.
+    given: Option<(i32, i32)>,
 }
 
 fn whole(hwnd: HWND) -> Option<RECT> {
@@ -75,6 +77,7 @@ impl Place {
             seen: frame(hwnd)?,
             zoomed: is_zoomed(hwnd),
             free: hold::is_free(hwnd),
+            given: None,
         })
     }
 
@@ -131,6 +134,53 @@ impl Place {
             unzoom(hwnd);
             put(hwnd, &to);
         }
+    }
+
+    /// While it is away, a window is to be this large, without the edges that nobody sees,
+    /// but never larger than its screen: the mouse has to get everywhere. Does not wait
+    /// until it is.
+    pub fn give(&mut self, hwnd: HWND, (w, h): (i32, i32)) {
+        unzoom(hwnd);
+        let (Some(whole), Some(seen)) = (whole(hwnd), frame(hwnd)) else {
+            return;
+        };
+        let area = hold::work_area(hwnd);
+        let mut to = RECT {
+            right: seen.left + w.min(width(&area)),
+            bottom: seen.top + h.min(height(&area)),
+            ..seen
+        };
+        super::places::within(&mut to, &area);
+        let to = RECT {
+            left: to.left - (seen.left - whole.left),
+            top: to.top - (seen.top - whole.top),
+            right: to.right + (whole.right - seen.right),
+            bottom: to.bottom + (whole.bottom - seen.bottom),
+        };
+        self.given = Some((width(&to), height(&to)));
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+        let (w, h) = (width(&to), height(&to));
+        // SAFETY: a plain window call.
+        let _ = unsafe { SetWindowPos(hwnd, None, to.left, to.top, w, h, flags) };
+    }
+
+    /// Whether it is as large as it was told to be last.
+    pub fn has_taken(&self, hwnd: HWND) -> bool {
+        let now = whole(hwnd).map(|now| (width(&now), height(&now)));
+        self.given.is_none() || now == self.given
+    }
+
+    /// Gives it the size that it had before, wherever it is now.
+    pub fn restore_size(&self, hwnd: HWND) {
+        let before = if self.zoomed {
+            &self.about.rcNormalPosition
+        } else {
+            &self.whole
+        };
+        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOMOVE;
+        let (w, h) = (width(before), height(before));
+        // SAFETY: a plain window call. It waits for the program.
+        let _ = unsafe { SetWindowPos(hwnd, None, 0, 0, w, h, flags) };
     }
 
     /// While it is away, a window that was pulled off the edge of its screen or from

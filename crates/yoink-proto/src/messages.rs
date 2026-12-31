@@ -700,7 +700,7 @@ mod tests {
         // Host migration made V1 minor 2; input sharing made it minor 3,
         // floor control minor 4, clipboard sharing minor 5, files minor 6
         // (see ids::tests).
-        assert_eq!(ProtocolVersion::V1.minor, 10);
+        assert_eq!(ProtocolVersion::V1.minor, 11);
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -950,7 +950,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 10 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 11 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");

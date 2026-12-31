@@ -18,7 +18,7 @@ use tokio::time::timeout;
 use yoink_media::{Changes, FilmPart, MAX_PACKET_BYTES, Packet, Picture, TileDecoder, TileEncoder};
 use yoink_net::{PeerConnection, WindowReceiver, WindowSender};
 use yoink_platform::{
-    FilmLook, Look, ShownWindow, WindowCatalog, WindowGone, WindowId, WindowView,
+    FilmLook, Look, ShownWindow, WindowCatalog, WindowGone, WindowId, WindowScale, WindowView,
 };
 use yoink_proto::{
     Carried, CursorShape, DeviceId, Hello, PICTURE_PART_BYTES, WindowAccess, WindowEnd,
@@ -53,6 +53,8 @@ pub enum News {
     Cursor(CursorShape),
     /// On the other side: whether it can be used.
     Access(WindowAccess),
+    /// On the other side: how large things are in it now.
+    Scale(WindowScale),
     /// On the other side: it was taken by its own title bar.
     Pulled,
     /// On the other side: its own button was pressed that minimises it.
@@ -97,6 +99,25 @@ enum Order {
     Everything(u32, bool),
 }
 
+/// How a window introduces itself to another PC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opening {
+    /// Its name between the two PCs.
+    pub id: u64,
+    /// What it calls itself.
+    pub title: String,
+    /// How large things are in it, if both know of that.
+    pub scale: Option<WindowScale>,
+}
+
+/// The same for the wire.
+pub fn about(scale: WindowScale) -> WindowMessage {
+    WindowMessage::About {
+        dpi: scale.dpi.min(u16::MAX.into()) as u16,
+        sizable: scale.sizable,
+    }
+}
+
 /// Decides when a window is shown as a film: while much of it changes. Then an
 /// exact picture is a hundred times as large. It loses the finest colours, so
 /// the exact picture comes back as soon as there is a rest.
@@ -118,6 +139,8 @@ const MUCH: u32 = 50_000;
 const BUSY: u32 = 3;
 /// How many rests a moment is: about ten seconds.
 const MOMENT: u32 = 50;
+/// After so many rests in a row the last picture is given up: about two seconds.
+const QUIET: u32 = 10;
 /// The most bytes of a part in which nearly nothing has changed.
 const SMALL: usize = 1_500;
 /// So many of those in a row, and at most as many.
@@ -255,36 +278,43 @@ fn take_pictures(
     out: &mpsc::Sender<(u32, Shot)>,
 ) -> Result<(), WindowGone> {
     let mut encoder = TileEncoder::default();
-    let (mut picture, mut any) = (Picture::new(1, 1).ok_or(WindowGone::Refused)?, false);
+    let nothing = || Picture::new(1, 1).ok_or(WindowGone::Refused);
+    let (mut picture, mut rests) = (nothing()?, 0);
     let (mut title, mut minimized) = (view.title(), false);
-    let (mut connection, mut owed) = (0, false);
+    let mut connection = 0;
     let (mut film, mut was_film) = (Film::default(), false);
     loop {
         if let Order::Everything(number, films) = order {
             encoder.start_over();
+            view.again();
             if number != connection {
                 film.failures = 0;
             } else if was_film {
                 film.failures += 1;
             }
             film.start_over(films);
-            (connection, owed, minimized) = (number, true, false);
+            (connection, minimized) = (number, false);
         }
         let (mut part, mut tiles) = (film.next(&mut *view)?, None);
         let mut look = Look::New;
         if part.is_none() {
             look = view.next(&mut picture)?;
-            any |= look == Look::New;
-            if look == Look::New || owed && any {
+            if look == Look::New {
+                rests = 0;
                 let changes = encoder.compare(&picture);
                 if film.begins(&changes, &mut *view) {
                     part = film.next(&mut *view)?;
                 }
                 if part.is_none() {
-                    tiles = encoder.pack(&picture, &changes);
+                    tiles = encoder.pack(&picture, changes);
                 }
             } else if look == Look::Same {
                 film.pace.rested();
+                rests += 1;
+                if rests == QUIET {
+                    // It takes as much memory as a program that does something.
+                    picture = nothing()?;
+                }
             }
         }
         was_film = part.is_some();
@@ -309,7 +339,6 @@ fn take_pictures(
         // Until there is a picture the order stands, unless a new connection
         // has another one.
         let next = if done {
-            owed = false;
             todo.recv().map_err(|_| TryRecvError::Disconnected)
         } else {
             todo.try_recv()
@@ -322,13 +351,12 @@ fn take_pictures(
     }
 }
 
-/// Shows a window on the PC at the other end of `conn`, as `id` and called
-/// `title`, until something ends it. Gives the camera back: after a broken
-/// connection it goes on with the next one.
+/// Shows a window on the PC at the other end of `conn` until something ends it. Gives
+/// the camera back: after a broken connection it goes on with the next one.
 pub async fn show(
     conn: PeerConnection,
     hello: Hello,
-    (id, title): (u64, String),
+    Opening { id, title, scale }: Opening,
     mut camera: Camera,
     line: Line,
 ) -> (ChannelEnd, Camera) {
@@ -346,8 +374,10 @@ pub async fn show(
         let mut hears = std::pin::pin!(hear(&mut rx, connection, orders, &tell));
         let speaks = async {
             let show = WindowMessage::Show { id, title };
-            if tx.send(&show).await.is_err() {
-                return ChannelEnd::Lost;
+            for msg in [Some(show), scale.map(about)].into_iter().flatten() {
+                if tx.send(&msg).await.is_err() {
+                    return ChannelEnd::Lost;
+                }
             }
             let why = match speak(&mut tx, connection, shots, stop, &tell, out).await {
                 Ok(why) => why,
@@ -487,12 +517,22 @@ pub async fn turn_down(mut tx: WindowSender, why: WindowEnd) {
     last_word(&mut tx, why).await;
 }
 
-/// The first message on the channel of a window: its id and name.
-pub async fn opened(rx: &mut WindowReceiver) -> Option<(u64, String)> {
-    match rx.recv().await {
-        Ok(Some(WindowMessage::Show { id, title })) => Some((id, title)),
-        _ => None,
-    }
+/// What comes first on the channel of a window. The other PC `scales` if it knows of the
+/// scale of windows, and so does this one.
+pub async fn opened(rx: &mut WindowReceiver, scales: bool) -> Option<Opening> {
+    let Ok(Some(WindowMessage::Show { id, title })) = rx.recv().await else {
+        return None;
+    };
+    let scale = if scales {
+        let Ok(Some(WindowMessage::About { dpi, sizable })) = rx.recv().await else {
+            return None;
+        };
+        let dpi = dpi.into();
+        Some(WindowScale { dpi, sizable })
+    } else {
+        None
+    };
+    Some(Opening { id, title, scale })
 }
 
 /// What the engine has of a channel, seen from the task that works on it.
@@ -544,6 +584,10 @@ pub async fn take_in(
                         WindowMessage::Visit { number } => News::Visit(number),
                         WindowMessage::Cursor { shape } => News::Cursor(shape),
                         WindowMessage::Access { access } => News::Access(access),
+                        WindowMessage::About { dpi, sizable } => {
+                            let dpi = dpi.into();
+                            News::Scale(WindowScale { dpi, sizable })
+                        }
                         WindowMessage::Pulled => News::Pulled,
                         WindowMessage::Minimize => News::Minimize,
                         WindowMessage::Carry { what } => News::Carry(what),
@@ -590,21 +634,25 @@ pub async fn take_in(
     said.get().map_or(end, |why| ChannelEnd::Said(*why))
 }
 
-/// A message and all that wait behind it. Of several moves in a row only the
+/// A message and all that wait behind it. Of several moves or sizes in a row only the
 /// last one matters.
 fn with_the_rest(
     first: WindowMessage,
     out: &mut mpsc::UnboundedReceiver<WindowMessage>,
 ) -> Vec<WindowMessage> {
-    let moves = |msg: &WindowMessage| {
+    let kind = |msg: &WindowMessage| {
         let WindowMessage::Input { input, .. } = msg else {
-            return false;
+            return None;
         };
-        matches!(input, WindowInput::Move { .. } | WindowInput::Beside { .. })
+        match input {
+            WindowInput::Move { .. } | WindowInput::Beside { .. } => Some("move"),
+            WindowInput::Size { .. } => Some("size"),
+            _ => None,
+        }
     };
     let mut all = vec![first];
     while let Ok(next) = out.try_recv() {
-        if moves(&next) && all.last().is_some_and(moves) {
+        if kind(&next).is_some() && all.last().and_then(kind) == kind(&next) {
             all.pop();
         }
         all.push(next);
@@ -633,11 +681,8 @@ impl Painter {
                 let shown = match Packet::read(&packet) {
                     Ok(Packet::Film(part)) => window.play(&part),
                     Ok(Packet::Tiles(tiles)) => {
-                        let changed = decoder.decode(tiles);
-                        if let (Ok(changed), Some(picture)) = (&changed, decoder.picture()) {
-                            window.paint(picture, changed);
-                        }
-                        changed.is_ok()
+                        let patch = decoder.decode(tiles);
+                        patch.is_ok_and(|patch| window.paint(&patch))
                     }
                     Err(_) => false,
                 };

@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow};
 use windows::Win32::UI::HiDpi::{GetWindowDpiAwarenessContext, SetThreadDpiAwarenessContext};
 use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsHungAppWindow};
-use yoink_media::Picture;
+use yoink_media::{Picture, look};
 use yoink_platform::{FilmLook, Look, PATIENCE, WindowGone, WindowView};
 
 use super::card::Card;
@@ -110,16 +110,43 @@ impl Canvas {
         }
     }
 
-    /// The part of it that starts at `x` and `y`, as large as `picture`.
-    fn copy(&self, (x, y): (u32, u32), picture: &mut Picture) {
-        let (width, row) = (picture.width() as usize * 4, self.width as usize * 4);
-        for (n, to) in picture.bytes_mut().chunks_exact_mut(width).enumerate() {
-            let from = (y as usize + n) * row + x as usize * 4;
-            // SAFETY: `x` and `y` leave room for the picture, so the row ends
-            // within the bitmap.
-            to.copy_from_slice(unsafe { std::slice::from_raw_parts(self.bits.add(from), width) });
-        }
+    /// All of it from the first pixel of a part on. The part has to lie in it.
+    fn from(&self, part: Part) -> &[u8] {
+        let len = self.width as usize * self.height as usize * 4;
+        // SAFETY: that is how large the bitmap is, and it lives as long as this.
+        let bits = unsafe { std::slice::from_raw_parts(self.bits, len) };
+        let first = (part.y * self.width + part.x) as usize * 4;
+        bits.get(first..).unwrap_or_default()
     }
+
+    /// The rows of a part of it.
+    fn rows(&self, part: Part) -> impl Iterator<Item = &[u8]> {
+        let rows = self.from(part).chunks(self.width as usize * 4);
+        let rows = rows.take(part.height as usize);
+        rows.filter_map(move |row| row.get(..part.width as usize * 4))
+    }
+
+    /// The same as a picture.
+    fn copy(&self, part: Part, picture: &mut Picture) -> Option<()> {
+        let size = (part.width, part.height);
+        if (picture.width(), picture.height()) != size {
+            *picture = Picture::new(size.0, size.1)?;
+        }
+        let to = picture.bytes_mut().chunks_exact_mut(size.0 as usize * 4);
+        for (to, from) in to.zip(self.rows(part)) {
+            to.copy_from_slice(from);
+        }
+        Some(())
+    }
+}
+
+/// Where the window is in what was painted, without the edges that nobody sees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Part {
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
 }
 
 impl Drop for Canvas {
@@ -139,9 +166,11 @@ pub struct Asked {
     canvas: Option<Canvas>,
     /// For a window that is larger on the screen than its program knows.
     larger: Option<Canvas>,
-    /// What was given last as a picture, and as a part of a film.
-    last: Option<Picture>,
-    filmed: Option<Picture>,
+    /// Where the window is in the last one that was painted, and a number for how it
+    /// looked when it was given as a picture, and as a part of a film.
+    part: Option<Part>,
+    last: Option<(Part, u64)>,
+    filmed: Option<(Part, u64)>,
     films: Films,
     asked: Option<Instant>,
     /// When it looked different the last time.
@@ -159,6 +188,7 @@ impl Asked {
             hwnd: hwnd.0 as isize,
             canvas: None,
             larger: None,
+            part: None,
             last: None,
             filmed: None,
             films: Films::default(),
@@ -169,8 +199,9 @@ impl Asked {
         })
     }
 
-    /// How it looks now; `None` when it does not answer.
-    fn ask(&mut self) -> Option<Picture> {
+    /// Has it painted; `None` when it does not answer. Otherwise a number for how it
+    /// looks now.
+    fn ask(&mut self) -> Option<(Part, u64)> {
         let hwnd = HWND(self.hwnd as _);
         // What is around the frame that one sees belongs to the window too.
         let mut whole = RECT::default();
@@ -183,10 +214,15 @@ impl Asked {
         let ((width, height), (w, h)) = (size(&whole)?, size(&seen)?);
         let x = u32::try_from(seen.left - whole.left).ok()?;
         let y = u32::try_from(seen.top - whole.top).ok()?;
-        let mut picture = Picture::new(w, h)?;
         if x + w > width || y + h > height {
             return None;
         }
+        let part = Part {
+            x,
+            y,
+            width: w,
+            height: h,
+        };
         let painted_size = own_size(hwnd)?;
         let canvas = canvas_of(self.canvas.take(), painted_size)?;
         // SAFETY: a canvas of our own. A program that hangs is not asked.
@@ -196,17 +232,25 @@ impl Asked {
             ok && GdiFlush().as_bool()
         };
         let done = if painted_size == (width, height) {
-            canvas.copy((x, y), &mut picture);
             painted
         } else {
             let larger = canvas_of(self.larger.take(), (width, height))?;
             let done = painted && larger.stretch(&canvas);
-            larger.copy((x, y), &mut picture);
             self.larger = Some(larger);
             done
         };
+        if painted_size == (width, height) {
+            self.larger = None;
+        }
         self.canvas = Some(canvas);
-        done.then_some(picture)
+        self.part = Some(part);
+        let look = look(self.painted()?.0.rows(part));
+        done.then_some((part, look))
+    }
+
+    /// What was painted last, and where the window is in it.
+    fn painted(&self) -> Option<(&Canvas, Part)> {
+        Some((self.larger.as_ref().or(self.canvas.as_ref())?, self.part?))
     }
 }
 
@@ -302,14 +346,10 @@ impl Source for Asked {
     ) -> Result<Look, WindowGone> {
         self.films.rest();
         let look = self.wait(false, patience)?;
-        if let (Look::New, Some(last)) = (look, &self.last) {
-            picture.clone_from(last);
+        if let (Look::New, Some((canvas, part))) = (look, self.painted()) {
+            canvas.copy(part, picture).ok_or(WindowGone::Refused)?;
         }
         Ok(look)
-    }
-
-    fn again(&mut self) {
-        self.last = None;
     }
 
     fn card(&self) -> Option<Card> {
@@ -326,16 +366,23 @@ impl WindowView for Asked {
         self.next_within(picture, PATIENCE)
     }
 
+    fn again(&mut self) {
+        self.last = None;
+    }
+
     fn can_film(&mut self) -> bool {
-        let size = self.last.as_ref().map(|p| (p.width(), p.height()));
+        let size = self.part.map(|part| (part.width, part.height));
         size.is_some_and(|size| self.films.ready(None, size))
     }
 
     fn next_as_film(&mut self, anew: bool) -> Result<FilmLook, WindowGone> {
-        Ok(match (self.wait(true, PATIENCE)?, &self.filmed) {
-            (Look::New, Some(now)) => {
-                let size = (now.width(), now.height());
-                let seen = self.films.see(size, |maker| maker.look_at(now));
+        let look = self.wait(true, PATIENCE)?;
+        let painted = self.larger.as_ref().or(self.canvas.as_ref());
+        Ok(match (look, painted.zip(self.part)) {
+            (Look::New, Some((canvas, part))) => {
+                let size = (part.width, part.height);
+                let (bytes, row) = (canvas.from(part), canvas.width * 4);
+                let seen = self.films.see(size, |maker| maker.look_at(bytes, row));
                 let part = seen.then(|| self.films.next(anew)).flatten();
                 part.map_or(FilmLook::No, FilmLook::Part)
             }

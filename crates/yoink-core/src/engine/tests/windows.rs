@@ -186,6 +186,21 @@ pub(super) fn allow_windows(this: &Device, other: &Device, allow_windows: bool) 
     });
 }
 
+/// Whether windows of `this` may be used on `other`.
+pub(super) fn allow_control(this: &Device, other: &Device, allow_control: bool) {
+    this.send(Command::UpdateDevicePermissions {
+        device: other.id(),
+        perms: DevicePermissions {
+            allow_control,
+            ..Default::default()
+        },
+    });
+    this.wait(|s| {
+        let perms = s.settings.per_device.get(&other.id());
+        perms.is_some_and(|perms| perms.allow_control == allow_control)
+    });
+}
+
 /// Why windows are not shown, as `device`'s user was told.
 pub(super) fn troubles(device: &Device) -> Vec<WindowTrouble> {
     let snap = device.snap();

@@ -22,10 +22,7 @@ pub struct Picture {
 impl Picture {
     /// A black one. `None` for a size that no window has.
     pub fn new(width: u32, height: u32) -> Option<Self> {
-        let fits = (1..=MAX_SIDE).contains(&width)
-            && (1..=MAX_SIDE).contains(&height)
-            && width * height <= MAX_PIXELS;
-        fits.then(|| Self {
+        fits(width, height).then(|| Self {
             width,
             height,
             bytes: vec![0; (width * height * 4) as usize],
@@ -53,7 +50,7 @@ impl Picture {
     }
 
     /// Whether both have the same size.
-    pub(crate) fn is_as_large_as(&self, other: &Self) -> bool {
+    fn is_as_large_as(&self, other: &Self) -> bool {
         (self.width, self.height) == (other.width, other.height)
     }
 
@@ -62,6 +59,12 @@ impl Picture {
         let from = ((y * self.width + x) * 4) as usize;
         from..from + (width * 4) as usize
     }
+}
+
+/// Whether a window can be this large.
+pub(crate) fn fits(width: u32, height: u32) -> bool {
+    let side = 1..=MAX_SIDE;
+    side.contains(&width) && side.contains(&height) && width * height <= MAX_PIXELS
 }
 
 /// Only colours count.

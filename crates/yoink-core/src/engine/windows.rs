@@ -15,7 +15,7 @@ use yoink_layout::PxPoint;
 use yoink_net::{PeerConnection, WindowReceiver, WindowSender};
 use yoink_platform::{
     AwayEvent, CursorShape, InputEvent, Return, ShownAccess, ShownEvent, ShownId, ShownInput,
-    ShownState, ShownWindow, WindowId,
+    ShownState, ShownWindow, WindowId, WindowScale,
 };
 use yoink_proto::{
     BUTTON_LEFT, Capabilities, CursorShape as WireShape, DeviceId, InputMessage, WindowAccess,
@@ -29,7 +29,7 @@ use crate::contract::{
 };
 use crate::control::{ControlPhase, button_code};
 use crate::layout_wire::proto_device;
-use crate::windows::{Camera, ChannelEnd, Line, News, show, take_in, turn_down};
+use crate::windows::{Camera, ChannelEnd, Line, News, Opening, about, show, take_in, turn_down};
 
 /// As many windows go out at a time, and as many come in. One in which nothing happens
 /// costs next to nothing.
@@ -81,8 +81,8 @@ struct Shared {
 }
 
 enum Side {
-    /// It is a window of this PC.
-    Ours(WindowId),
+    /// It is a window of this PC. The other one was told this about its scale last.
+    Ours(WindowId, Option<WindowScale>),
     /// It is one of the other PC, shown here.
     Theirs(Here),
 }
@@ -143,7 +143,7 @@ enum Link {
 
 impl Shared {
     fn is_ours(&self) -> bool {
-        matches!(self.side, Side::Ours(_))
+        matches!(self.side, Side::Ours(..))
     }
 
     fn on_channel(&self, number: u64) -> bool {
@@ -171,7 +171,7 @@ impl Shared {
                 ShareDirection::In
             },
             window: match self.side {
-                Side::Ours(window) => Some(window),
+                Side::Ours(window, _) => Some(window),
                 Side::Theirs(_) => None,
             },
             title: self.title.clone(),
@@ -195,10 +195,8 @@ pub(super) enum WindowsEvent {
     Asked {
         /// Who.
         peer: DeviceId,
-        /// Its name for it.
-        id: u64,
-        /// What it calls itself.
-        title: String,
+        /// What it says about it.
+        opening: Opening,
         /// Its channel.
         channel: (WindowSender, WindowReceiver),
     },
@@ -235,10 +233,9 @@ impl Engine {
         match event {
             WindowsEvent::Asked {
                 peer,
-                id,
-                title,
+                opening,
                 channel,
-            } => self.on_window_asked(peer, id, title, channel),
+            } => self.on_window_asked(peer, opening, channel),
             WindowsEvent::News { channel, news } => self.on_window_news(channel, news),
             WindowsEvent::Ended {
                 channel,
@@ -288,7 +285,7 @@ impl Engine {
     /// is one of his own, he goes on with it.
     pub(super) fn end_window_here(&mut self, number: u64) {
         let mut all = self.windows.all.iter();
-        if let Some(Side::Ours(id)) = all.find(|w| w.number == number).map(|w| &w.side) {
+        if let Some(Side::Ours(id, _)) = all.find(|w| w.number == number).map(|w| &w.side) {
             self.returns_as(*id, Return::InFront);
         }
         self.end_window(number);
@@ -370,6 +367,11 @@ impl Engine {
                     window.access = access;
                 }
             }
+            News::Scale(scale) => {
+                if let Side::Theirs(shown) = &window.side {
+                    shown.window.set_scale(scale);
+                }
+            }
             News::GoOn { to, id } if window.is_ours() => {
                 let number = window.number;
                 self.on_handed_on(number, to, id);
@@ -419,7 +421,7 @@ impl Engine {
             }
             return;
         }
-        if let (Side::Ours(id), ChannelEnd::Said(WindowEnd::SentBack)) = (&window.side, &end) {
+        if let (Side::Ours(id, _), ChannelEnd::Said(WindowEnd::SentBack)) = (&window.side, &end) {
             let id = *id;
             self.returns_as(id, Return::OnTop);
         }
@@ -454,6 +456,7 @@ impl Engine {
             self.end_window(number);
         }
         self.connect_windows();
+        self.tell_scales();
         self.hands_tick();
         for window in &self.windows.all {
             if let (Side::Theirs(here), Link::Up { out, .. }) = (&window.side, &window.link)
@@ -550,7 +553,7 @@ impl Engine {
         }
         let front = self.catalog().and_then(|windows| windows.in_front());
         let front = front.map(|window| window.id);
-        let same = |w: &&Shared| matches!(w.side, Side::Ours(id) if Some(id) == front);
+        let same = |w: &&Shared| matches!(w.side, Side::Ours(id, _) if Some(id) == front);
         if let Some(number) = self.windows.all.iter().find(same).map(|w| w.number) {
             self.end_window(number);
             return self.publish_windows();
@@ -571,7 +574,7 @@ impl Engine {
     pub(super) fn send_active_window(&mut self) {
         let away = |window: WindowId| {
             let mut all = self.windows.all.iter();
-            all.any(|w| matches!(w.side, Side::Ours(id) if id == window))
+            all.any(|w| matches!(w.side, Side::Ours(id, _) if id == window))
         };
         let open = self.catalog().map(|windows| windows.list());
         let mut open = open.unwrap_or_default().into_iter();
@@ -619,7 +622,7 @@ impl Engine {
         id: u64,
     ) -> Result<(), WindowTrouble> {
         let ours = || self.windows.all.iter().filter(|w| w.is_ours());
-        let same = |w: &Shared| matches!(w.side, Side::Ours(id) if id == window);
+        let same = |w: &Shared| matches!(w.side, Side::Ours(id, _) if id == window);
         if ours().any(|w| w.peer == peer && same(w)) {
             return Ok(());
         }
@@ -646,7 +649,7 @@ impl Engine {
             access: WindowAccess::Free,
             pulled,
             gone_on: None,
-            side: Side::Ours(window),
+            side: Side::Ours(window, None),
             link: Link::Down {
                 until: self.clock.now_ms() + RESUME_MS,
                 camera: Some(camera),
@@ -709,7 +712,7 @@ impl Engine {
             let Link::Down { until, camera } = &mut window.link else {
                 return true;
             };
-            let (peer, ours) = (window.peer, matches!(window.side, Side::Ours(_)));
+            let (peer, ours) = (window.peer, matches!(window.side, Side::Ours(..)));
             let session = self.sessions.get(&peer);
             let caps = session.map_or(Capabilities::default(), |s| s.capabilities);
             let conn = self.links.get(&peer).cloned();
@@ -725,11 +728,17 @@ impl Engine {
             } else if now >= *until {
                 WindowTrouble::Unreachable
             } else {
-                if let Some(conn) = conn.filter(|_| ours)
+                if let (Some(conn), Side::Ours(id, scale)) = (conn, &mut window.side)
                     && let Some(camera) = camera.take()
                 {
-                    window.link =
-                        self.open_channel(conn, (window.id, window.title.clone()), camera);
+                    let knows = caps.contains(Capabilities::SIZE);
+                    *scale = self.scale_of(*id, peer).filter(|_| knows);
+                    let opening = Opening {
+                        id: window.id,
+                        title: window.title.clone(),
+                        scale: *scale,
+                    };
+                    window.link = self.open_channel(conn, opening, camera);
                 }
                 return true;
             };
@@ -745,15 +754,57 @@ impl Engine {
     }
 
     /// Shows a window through a new channel on `conn`.
-    fn open_channel(&mut self, conn: PeerConnection, about: (u64, String), camera: Camera) -> Link {
+    fn open_channel(&mut self, conn: PeerConnection, opening: Opening, camera: Camera) -> Link {
         let hello = self.local_hello();
         self.channel(move |line| async move {
             let Some(hello) = hello else {
                 return (ChannelEnd::Lost, Some(camera));
             };
-            let (end, camera) = show(conn, hello, about, camera, line).await;
+            let (end, camera) = show(conn, hello, opening, camera, line).await;
             (end, Some(camera))
         })
+    }
+
+    /// How large things are in a window of this PC, and whether `peer` may give it another
+    /// size. One that is on its own screen as well keeps the one that its user gave it.
+    fn scale_of(&self, window: WindowId, peer: DeviceId) -> Option<WindowScale> {
+        let scale = self.catalog()?.scale(window)?;
+        let away = self
+            .input
+            .as_ref()
+            .is_some_and(|input| input.away.is_some());
+        let leaves = away && self.settings.windows_leave;
+        Some(WindowScale {
+            sizable: scale.sizable && leaves && self.lets_use(peer),
+            ..scale
+        })
+    }
+
+    /// Says so where that has changed.
+    fn tell_scales(&mut self) {
+        let mut all = std::mem::take(&mut self.windows.all);
+        for window in &mut all {
+            if let (Side::Ours(id, told @ Some(_)), Link::Up { out, .. }) =
+                (&mut window.side, &window.link)
+                && let Some(scale) = self.scale_of(*id, window.peer)
+                && told.replace(scale) != Some(scale)
+            {
+                let _ = out.send(about(scale));
+            }
+        }
+        self.windows.all = all;
+    }
+
+    /// There is room for this size where window `number` is shown.
+    pub(super) fn resize_window(&mut self, number: u64, size: (u16, u16)) {
+        let Some((peer, window)) = self.shown_window(number) else {
+            return;
+        };
+        let sizable = self.scale_of(window, peer).is_some_and(|s| s.sizable);
+        let away = self.input.as_mut().and_then(|input| input.away.as_mut());
+        if let Some(away) = away.filter(|_| sizable) {
+            away.resize(window, (size.0.into(), size.1.into()));
+        }
     }
 }
 
@@ -781,7 +832,10 @@ impl Engine {
         match input {
             ShownInput::Focus => here.focused = true,
             ShownInput::Release => here.focused = false,
-            ShownInput::Event(_) | ShownInput::Beside(_) | ShownInput::Restore => {}
+            ShownInput::Event(_)
+            | ShownInput::Beside(_)
+            | ShownInput::Restore
+            | ShownInput::Size(..) => {}
         }
         let Some(input) = wire_input(input) else {
             return;
@@ -839,7 +893,7 @@ impl Engine {
         let held = |here: &Here| here.held.iter().any(is_button);
         self.windows.all.iter().any(|w| match &w.side {
             Side::Theirs(here) => held(here),
-            Side::Ours(_) => false,
+            Side::Ours(..) => false,
         })
     }
 
@@ -874,7 +928,7 @@ impl Engine {
     pub(super) fn visit_there(&self) -> Option<(DeviceId, u32)> {
         let mut visits = self.windows.all.iter().filter_map(|w| match &w.side {
             Side::Theirs(here) => Some((w.peer, here.visit?)),
-            Side::Ours(_) => None,
+            Side::Ours(..) => None,
         });
         visits.next()
     }
@@ -883,7 +937,7 @@ impl Engine {
     pub(super) fn shown_window(&self, number: u64) -> Option<(DeviceId, WindowId)> {
         let window = self.windows.all.iter().find(|w| w.number == number)?;
         match (&window.side, &window.link) {
-            (Side::Ours(id), Link::Up { .. }) => Some((window.peer, *id)),
+            (Side::Ours(id, _), Link::Up { .. }) => Some((window.peer, *id)),
             _ => None,
         }
     }
@@ -908,7 +962,7 @@ impl Engine {
         for window in &self.windows.all {
             let reachable = window.state != SharedWindowState::Away;
             match window.side {
-                Side::Ours(id)
+                Side::Ours(id, _)
                     if window.pulled || window.state != SharedWindowState::Connecting =>
                 {
                     match there.iter_mut().find(|(known, ..)| *known == id) {
@@ -924,14 +978,15 @@ impl Engine {
 
     /// The numbers under which a window of this PC is shown, and where.
     pub(super) fn shown_on(&self, id: WindowId) -> Vec<(u64, DeviceId)> {
-        let same = |w: &&Shared| matches!(w.side, Side::Ours(own) if own == id);
+        let same = |w: &&Shared| matches!(w.side, Side::Ours(own, _) if own == id);
         let all = self.windows.all.iter().filter(same);
         all.map(|w| (w.number, w.peer)).collect()
     }
 
     /// What this PC and `peer` call a window of this one between them.
     pub(super) fn name_there(&self, id: WindowId, peer: DeviceId) -> Option<u64> {
-        let same = |w: &&Shared| w.peer == peer && matches!(w.side, Side::Ours(own) if own == id);
+        let same =
+            |w: &&Shared| w.peer == peer && matches!(w.side, Side::Ours(own, _) if own == id);
         self.windows.all.iter().find(same).map(|w| w.id)
     }
 
@@ -943,7 +998,7 @@ impl Engine {
             .iter()
             .filter(|w| (w.peer, w.id) == (peer, id));
         all.find_map(|w| match w.side {
-            Side::Ours(window) => Some(window),
+            Side::Ours(window, _) => Some(window),
             Side::Theirs(_) => None,
         })
     }
@@ -971,13 +1026,13 @@ impl Engine {
             .filter(|w| (w.peer, w.id) == (peer, id));
         all.find_map(|w| match &w.side {
             Side::Theirs(here) => Some(Arc::clone(&here.window)),
-            Side::Ours(_) => None,
+            Side::Ours(..) => None,
         })
     }
 
     /// The numbers under which a window of this PC is shown.
     pub(super) fn numbers_of(&self, id: WindowId) -> Vec<u64> {
-        let same = |w: &&Shared| matches!(w.side, Side::Ours(own) if own == id);
+        let same = |w: &&Shared| matches!(w.side, Side::Ours(own, _) if own == id);
         let all = self.windows.all.iter().filter(same);
         all.map(|w| w.number).collect()
     }
@@ -1008,8 +1063,7 @@ impl Engine {
     fn on_window_asked(
         &mut self,
         peer: DeviceId,
-        id: u64,
-        title: String,
+        Opening { id, title, scale }: Opening,
         (tx, rx): (WindowSender, WindowReceiver),
     ) {
         let at = match self.place_for(peer, id, &title) {
@@ -1025,6 +1079,9 @@ impl Engine {
         };
         let window = Arc::clone(&window.window);
         window.set_title(&title);
+        if let Some(scale) = scale {
+            window.set_scale(scale);
+        }
         // The cursor that has brought it may be here already.
         self.fill_hand();
         let link =
@@ -1101,6 +1158,13 @@ fn wire_input(input: ShownInput) -> Option<WindowInput> {
         ShownInput::Focus => return None,
         ShownInput::Release => WindowInput::Release,
         ShownInput::Restore => WindowInput::Restore,
+        ShownInput::Size(width, height) => {
+            let side = |n: u32| n.clamp(1, u16::MAX.into()) as u16;
+            WindowInput::Size {
+                width: side(width),
+                height: side(height),
+            }
+        }
         ShownInput::Beside(PxPoint { x, y }) => WindowInput::Beside {
             x: place(x),
             y: place(y),

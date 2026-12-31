@@ -11,4 +11,4 @@ mod tiles;
 
 pub use packet::{FilmPart, Packet};
 pub use picture::{MAX_PACKET_BYTES, MAX_PIXELS, Picture};
-pub use tiles::{BadPacket, Changes, TILE, Tile, TileDecoder, TileEncoder};
+pub use tiles::{BadPacket, Changes, Patch, TILE, Tile, TileDecoder, TileEncoder, look};

@@ -47,9 +47,6 @@ pub trait Source: WindowView {
         patience: Duration,
     ) -> Result<Look, WindowGone>;
 
-    /// The next picture is given in any case, even if nothing has changed.
-    fn again(&mut self);
-
     /// The graphics card that it works with.
     fn card(&self) -> Option<Card>;
 
@@ -338,8 +335,7 @@ impl Whole {
         }
         if had == self.members.is_empty() {
             // From now on there is something in the picture, or nothing any more.
-            self.source.again();
-            self.laid.clear();
+            self.again();
         }
         Ok(())
     }
@@ -397,6 +393,11 @@ impl WindowView for Whole {
                 return Ok(look);
             }
         }
+    }
+
+    fn again(&mut self) {
+        self.source.again();
+        self.laid.clear();
     }
 
     fn can_film(&mut self) -> bool {

@@ -190,7 +190,7 @@ fn a_picture_comes_into_the_hand() {
     );
     // The first picture comes meanwhile.
     let picture = fields(800, 500, 0);
-    seen.shown.paint(&picture, &all_of(&picture));
+    seen.shown.paint(&Patch::whole(&picture));
     std::thread::sleep(Duration::from_millis(100));
     let (now, wide) = (area_of(hwnd), first.right - first.left);
     assert!((now.left - first.left - 200).abs() < 5 && now.right - now.left == wide);
@@ -286,7 +286,7 @@ fn a_picture_lies_where_it_was_let_go() {
     assert!(holds(hwnd, at.x, at.y));
     wait_inside(hwnd);
     let picture = fields(800, 500, 0);
-    seen.shown.paint(&picture, &all_of(&picture));
+    seen.shown.paint(&Patch::whole(&picture));
     std::thread::sleep(Duration::from_millis(150));
     assert!(holds(hwnd, at.x, at.y), "it stays there");
     assert_eq!(seen.stage.moved(), None);

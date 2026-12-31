@@ -71,6 +71,9 @@ windows = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[build-dependencies]
+find-msvc-tools.workspace = true
+
 [dev-dependencies]
 # The I1 watchdog tests drive the same fake-clock path engine tests use.
 yoink-testkit = { path = "../yoink-testkit", version = "0.4.0-alpha.1" }

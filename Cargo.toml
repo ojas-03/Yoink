@@ -22,6 +22,8 @@ anyhow = "1"
 # GPUI crates are pinned exactly and always upgraded together (spec 4.2).
 gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
+# Finds the compiler for what the graphics card does; GPUI builds with it too.
+find-msvc-tools = "0.1.11"
 # Matches the `windows` version gpui 0.3.0 depends on (spec 4.2).
 windows = "0.62"
 # The `implement` macro for COM objects names this crate in what it writes.

@@ -315,7 +315,10 @@ fn event_of(input: WindowInput) -> Option<InputEvent> {
             extended,
             down,
         },
-        WindowInput::Release | WindowInput::Still | WindowInput::Restore => return None,
+        WindowInput::Release
+        | WindowInput::Still
+        | WindowInput::Restore
+        | WindowInput::Size { .. } => return None,
     })
 }
 
@@ -336,6 +339,9 @@ impl Engine {
         }
         if input == WindowInput::Release {
             return self.let_go_of(number);
+        }
+        if let WindowInput::Size { width, height } = input {
+            return self.resize_window(number, (width, height));
         }
         if self.may_use(number, peer) != WindowAccess::Free {
             return;
@@ -413,9 +419,7 @@ impl Engine {
 
     /// The same, however busy this PC's own user is: for him things only wait.
     fn may_use(&self, number: u64, peer: DeviceId) -> WindowAccess {
-        let perms = self.settings.per_device.get(&peer.to_hex());
-        let allowed = perms.is_none_or(|perms| perms.allow_control);
-        if !self.lets_in() || !allowed || self.settings.sharing_paused {
+        if !self.lets_use(peer) {
             return WindowAccess::WatchOnly;
         }
         if self.hands.locked {
@@ -435,6 +439,13 @@ impl Engine {
         } else {
             WindowAccess::Free
         }
+    }
+
+    /// Whether the user lets `peer` do anything in windows of this PC.
+    pub(super) fn lets_use(&self, peer: DeviceId) -> bool {
+        let perms = self.settings.per_device.get(&peer.to_hex());
+        let allowed = perms.is_none_or(|perms| perms.allow_control);
+        self.lets_in() && allowed && !self.settings.sharing_paused
     }
 
     /// Does what waits, as far as the window can be reached.

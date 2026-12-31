@@ -752,7 +752,7 @@ fn only_yoinks_own_windows_are_yoink() {
     drop(window);
     let seen = Seen::new("Not Yoink");
     let picture = fields(800, 500, 0);
-    seen.shown.paint(&picture, &all_of(&picture));
+    seen.shown.paint(&Patch::whole(&picture));
     let at = area_of(seen.wait());
     let middle = PxPoint {
         x: (at.left + at.right) / 2,

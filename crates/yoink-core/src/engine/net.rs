@@ -922,15 +922,16 @@ pub(super) async fn channel_acceptor(
                     }
                 });
             }
-            Ok(AcceptedChannel::Window(tx, mut rx, _peer_hello)) => {
+            Ok(AcceptedChannel::Window(tx, mut rx, peer_hello)) => {
                 let (peer, net) = (conn.peer_device_id, net.clone());
+                let both = peer_hello.capabilities.intersection(hello.capabilities);
+                let scales = both.contains(Capabilities::SIZE);
                 tokio::spawn(async move {
                     // The engine knows whose windows may come here.
-                    if let Some((id, title)) = crate::windows::opened(&mut rx).await {
+                    if let Some(opening) = crate::windows::opened(&mut rx, scales).await {
                         let asked = super::windows::WindowsEvent::Asked {
                             peer,
-                            id,
-                            title,
+                            opening,
                             channel: (tx, rx),
                         };
                         report(&net, NetEvent::Windows(Box::new(asked))).await;

@@ -47,8 +47,12 @@ use super::{frame, is_minimized, is_open, title};
 const FORMAT: DirectXPixelFormat = DirectXPixelFormat::B8G8R8A8UIntNormalized;
 /// Frames that Windows may have under way.
 const BUFFERS: i32 = 2;
+/// They are larger than the window by up to one and a half times this.
+const ROOM: i32 = 256;
 /// How long the frames may take to become as large as the window.
 const SETTLES: Duration = Duration::from_millis(300);
+/// After so many times without a change the memory for pictures is given back.
+const QUIET: u32 = 10;
 /// How long Windows may take to say whether a border is needed.
 const ACCESS_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -96,6 +100,8 @@ pub struct Captured {
     trouble: Option<Instant>,
     /// Since when the frames are not as large as the window.
     odd: Option<Instant>,
+    /// How often in a row nothing has changed.
+    rests: u32,
 }
 
 impl Captured {
@@ -174,6 +180,7 @@ impl Captured {
             films: Films::default(),
             trouble: None,
             odd: None,
+            rests: 0,
         })
     }
 
@@ -190,6 +197,7 @@ impl Captured {
                 let new = self.card.texture(
                     (size.Width as u32, size.Height as u32),
                     D3D11_USAGE_STAGING,
+                    0,
                     access,
                 )?;
                 self.staging.insert((*size, new))
@@ -236,8 +244,9 @@ fn is_usual_desktop() -> bool {
     known.is_ok() && String::from_utf16_lossy(&name[..len]) == "Default"
 }
 
-/// How large the frames are to be: as the screen, so that the window hardly
-/// ever outgrows them.
+/// How large the frames are to be: a little larger than the window, so that it does not
+/// outgrow them with every step, but no larger than the screen. For each window there are
+/// some of them.
 fn room_for(hwnd: HWND, window: SizeInt32) -> SizeInt32 {
     let mut about = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
@@ -252,9 +261,13 @@ fn room_for(hwnd: HWND, window: SizeInt32) -> SizeInt32 {
         )
     };
     let screen = about.rcMonitor;
+    let room = |window: i32, screen: i32| {
+        let larger = (window + ROOM / 2) / ROOM * ROOM + ROOM;
+        larger.min(screen).max(window)
+    };
     SizeInt32 {
-        Width: window.Width.max(screen.right - screen.left),
-        Height: window.Height.max(screen.bottom - screen.top),
+        Width: room(window.Width, screen.right - screen.left),
+        Height: room(window.Height, screen.bottom - screen.top),
     }
 }
 
@@ -289,6 +302,7 @@ fn take_in(
         None => card.texture(
             (content.Width as u32, content.Height as u32),
             D3D11_USAGE_DEFAULT,
+            0,
             0,
         )?,
     };
@@ -364,6 +378,7 @@ impl Captured {
                 } else {
                     &mut self.seen
                 }) = latest.number;
+                self.rests = 0;
                 match take(self, &latest) {
                     Ok(taken) => return Ok(Next::New(taken)),
                     Err(error) => tracing::debug!(%error, "a picture could not be read"),
@@ -371,6 +386,11 @@ impl Captured {
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
+                self.rests += 1;
+                if self.rests == QUIET {
+                    self.staging = None;
+                    self.card.rest();
+                }
                 let minimized = is_minimized(hwnd);
                 return Ok(if minimized {
                     Next::Minimized
@@ -420,10 +440,6 @@ impl Source for Captured {
         })
     }
 
-    fn again(&mut self) {
-        self.seen = 0;
-    }
-
     fn card(&self) -> Option<Card> {
         Some(self.card.clone())
     }
@@ -436,6 +452,10 @@ impl Source for Captured {
 impl WindowView for Captured {
     fn next(&mut self, picture: &mut Picture) -> std::result::Result<Look, WindowGone> {
         self.next_within(picture, PATIENCE)
+    }
+
+    fn again(&mut self) {
+        self.seen = 0;
     }
 
     fn can_film(&mut self) -> bool {

@@ -15,7 +15,7 @@ use crate::contract::{SharedWindow, SharedWindowState};
 
 /// Waits until this window has left the screen of `device`.
 #[track_caller]
-fn wait_left(device: &Device, window: WindowId) -> Gone {
+pub(super) fn wait_left(device: &Device, window: WindowId) -> Gone {
     let gone = || device.input().away.gone().into_iter();
     wait_for(|| gone().find(|gone| gone.id == window))
 }
