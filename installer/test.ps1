@@ -25,6 +25,7 @@ function Run([string] $exe, [string[]] $with) {
     $done.ExitCode
 }
 
+# What a function gives back is no list any more when it is only one. So whoever counts puts @() around it.
 function Yoinks { @(Get-Process 'yoink-app' -ErrorAction SilentlyContinue) }
 function Rules { @(Get-NetFirewallRule -DisplayName 'Yoink' -ErrorAction SilentlyContinue) }
 function Tasks { @(Get-ScheduledTask -TaskPath '\Yoink\' -ErrorAction SilentlyContinue) }
@@ -71,7 +72,7 @@ Check 'and in the list of installed apps, with its version' {
     $shown.DisplayName -eq 'Yoink' -and $shown.DisplayVersion -eq (Get-Item $program).VersionInfo.ProductVersion
 }
 Check 'other PCs reach it, on private networks only' {
-    $rules = Rules
+    $rules = @(Rules)
     $rules.Count -eq 1 -and $rules[0].Profile -eq 'Private' -and $rules[0].Action -eq 'Allow' -and
         ($rules[0] | Get-NetFirewallApplicationFilter).Program -eq $program
 }
@@ -82,22 +83,22 @@ Start-Sleep 3
 Take-Picture 'yoink'
 $code = Run $Setup $quiet
 Check "it ends well ($code)" { $code -eq 0 }
-Check 'the running one has quit' { (Yoinks).Count -eq 0 }
-Check 'there is still one rule' { (Rules).Count -eq 1 }
+Check 'the running one has quit' { @(Yoinks).Count -eq 0 }
+Check 'there is still one rule' { @(Rules).Count -eq 1 }
 
 Write-Host 'REMOVE, WHILE IT RUNS AND STARTS WITH WINDOWS'
 Check 'Yoink runs' { Start-Yoink }
 $starts = New-ScheduledTaskAction -Execute $program -Argument '--with-windows'
 foreach ($user in 'one', 'two') { Register-ScheduledTask -TaskPath '\Yoink' -TaskName $user -Action $starts | Out-Null }
-Check 'two users start it with Windows' { (Tasks).Count -eq 2 }
+Check 'two users start it with Windows' { @(Tasks).Count -eq 2 }
 $code = Run (Join-Path $folder 'unins000.exe') $quiet
 Check "it ends well ($code)" { $code -eq 0 }
 Check 'the program is gone' { Wait-Until { -not (Test-Path $folder) } }
-Check 'and does not run any more' { (Yoinks).Count -eq 0 }
+Check 'and does not run any more' { @(Yoinks).Count -eq 0 }
 Check 'nor is it in the start menu' { -not (Test-Path $link) }
 Check 'nor in the list of installed apps' { -not (Test-Path $entry) }
-Check 'no rule is left' { (Rules).Count -eq 0 }
-Check 'nobody starts it with Windows' { (Tasks).Count -eq 0 }
+Check 'no rule is left' { @(Rules).Count -eq 0 }
+Check 'nobody starts it with Windows' { @(Tasks).Count -eq 0 }
 Check 'the settings are still there' { Test-Path (Join-Path $env:APPDATA 'Yoink') }
 
 if ($script:failed) { Get-Content $log -Tail 30 -ErrorAction SilentlyContinue; throw "$($script:failed) checks failed" }
