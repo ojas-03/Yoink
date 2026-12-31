@@ -32,4 +32,4 @@ jobs:
       - name: Pictures of windows
         shell: bash
         run: |
-          cargo test --release -p yoink-platform-windows --lib -- --ignored --test-threads=1 --nocapture showing::tests::a_window_fills
+          cargo test --release -p yoink-platform-windows --lib -- --ignored --test-threads=1 --nocapture showing::tests::diag_capture

@@ -374,6 +374,40 @@ fn the_last_change_is_never_lost() {
     });
 }
 
+#[test]
+#[ignore = "opens windows"]
+fn diag_capture() {
+    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
+    // SAFETY: a plain setting of this process; fails when it is made already.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let tool = Painted::new(200, 150, 400, 300);
+    let plain = Painted::new(300, 250, 400, 300).no_tool();
+    // SAFETY: a window of a class that Windows has.
+    let usual = unsafe {
+        CreateWindowExW(
+            WS_EX_APPWINDOW, w!("STATIC"), w!("Usual"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500, 400, None, None, None, None,
+        )
+    }
+    .unwrap();
+    for round in 0..4 {
+        for (name, hwnd) in [("tool", tool.hwnd()), ("plain", plain.hwnd()), ("usual", usual)] {
+            println!("round {round}, {name}:");
+            println!("   works: {}", Captured::new(hwnd, None).is_ok());
+        }
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(700) {
+            let mut msg = MSG::default();
+            // SAFETY: a live variable; the messages of this thread.
+            unsafe {
+                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(&mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 /// They share one graphics card, and nobody gets the picture of another.
 #[test]
 #[ignore = "opens windows"]
