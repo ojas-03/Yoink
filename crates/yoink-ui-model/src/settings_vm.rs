@@ -11,12 +11,12 @@ use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId};
 use crate::display_name;
 
 /// The label of the action that forgets a paired device.
-const REMOVE_TRUSTED_DEVICE_LABEL: &str = "Forget this device";
+const REMOVE_TRUSTED_DEVICE_LABEL: &str = "Forget this PC";
 
 /// One thing a paired device may be allowed to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PermissionKind {
-    /// Control this PC's mouse and keyboard.
+    /// It may use this PC's mouse and keyboard.
     Control,
     /// Share the clipboard.
     Clipboard,
@@ -33,20 +33,10 @@ impl PermissionKind {
     /// The toggle's label, in plain words.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Control => "Control this PC's mouse and keyboard",
+            Self::Control => "It may use this PC's mouse and keyboard",
             Self::Clipboard => "Share the clipboard",
-            Self::Files => "Send files to this PC",
-            Self::Windows => "Show windows on each other's screen",
-        }
-    }
-
-    /// The same with fewer words, beside the PC it is about.
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Control => "Control mouse & keyboard",
-            Self::Clipboard => "Share clipboard",
-            Self::Files => "Send files to this PC",
-            Self::Windows => "Show windows on each screen",
+            Self::Files => "It may send files here",
+            Self::Windows => "Windows may move between the two",
         }
     }
 
@@ -95,22 +85,18 @@ impl HotkeyField {
     /// The field's caption.
     pub fn label(self) -> &'static str {
         match self {
-            Self::Panic => "Take back control",
+            Self::Panic => "Take back the mouse",
             Self::LockCursor => "Keep the cursor on this PC",
-            Self::SendWindow => "Send the window to the other PC",
+            Self::SendWindow => "Send the window in front",
         }
     }
 
     /// What the hotkey does, in plain words.
     pub fn hint(self) -> &'static str {
         match self {
-            Self::Panic => "Press it at any time to bring the mouse and keyboard back to this PC.",
-            Self::LockCursor => {
-                "Press it to stop the cursor crossing to other PCs; press it again to unlock."
-            }
-            Self::SendWindow => {
-                "Press it to send the window in front to the other PC; press it there to send it back."
-            }
+            Self::Panic => "Brings the mouse and keyboard back to this PC at any time.",
+            Self::LockCursor => "The cursor stops crossing to other PCs, until you press it again.",
+            Self::SendWindow => "It goes to the other PC. Pressed there, it comes back.",
         }
     }
 
@@ -129,7 +115,7 @@ impl HotkeyField {
     /// and differ from the other hotkeys; the engine enforces the same.
     pub fn parse(self, text: &str, settings: &Settings) -> Result<Hotkey, String> {
         let hotkey = Hotkey::parse(text)
-            .ok_or_else(|| "Type a key combination such as ctrl+alt+shift+h.".to_owned())?;
+            .ok_or_else(|| "Press or type keys such as ctrl+alt+shift+h.".to_owned())?;
         if !hotkey.is_usable() {
             return Err(
                 "Use ctrl, alt or win plus one ordinary key, such as ctrl+alt+shift+h.".to_owned(),
@@ -138,7 +124,7 @@ impl HotkeyField {
         let taken = |field: &Self| *field != self && field.current(settings) == hotkey;
         if let Some(field) = Self::ALL.into_iter().find(taken) {
             return Err(format!(
-                "That's already the hotkey for \"{}\". Choose a different combination.",
+                "Those keys are already for \"{}\". Choose others.",
                 field.label()
             ));
         }
@@ -287,12 +273,12 @@ impl SettingsViewModel {
         let device_name_note = in_room.map_or_else(
             || {
                 format!(
-                    "Other PCs see this PC as \"{device_name}\". Leave it empty to use the computer name."
+                    "Other PCs see this one as {device_name}. Leave it empty to use the computer name."
                 )
             },
             |old| {
                 format!(
-                    "This room still shows this PC as \"{old}\". It shows \"{device_name}\" once you leave the room and join again."
+                    "The other PCs still see {old}. They see {device_name} once this PC has connected again."
                 )
             },
         );
@@ -330,7 +316,7 @@ mod tests {
     fn the_note_under_the_name_tells_what_others_see() {
         let mut s = snapshot();
         let note = |s: &Snapshot| SettingsViewModel::from_snapshot(s).device_name_note;
-        let now = "Other PCs see this PC as \"Desk PC\". Leave it empty to use the computer name.";
+        let now = "Other PCs see this one as Desk PC. Leave it empty to use the computer name.";
         assert_eq!(note(&s), now);
 
         s.roster = [(1, "Desk PC"), (2, "Laptop")]
@@ -349,7 +335,7 @@ mod tests {
         s.settings.device_name = "Studio".to_owned();
         assert_eq!(
             note(&s),
-            "This room still shows this PC as \"Desk PC\". It shows \"Studio\" once you leave the room and join again."
+            "The other PCs still see Desk PC. They see Studio once this PC has connected again."
         );
     }
 
@@ -422,7 +408,7 @@ mod tests {
         );
 
         // Invalid text gets a message and no hotkey.
-        let unknown = "Type a key combination such as ctrl+alt+shift+h.";
+        let unknown = "Press or type keys such as ctrl+alt+shift+h.";
         for bad in ["", "ctrl+alt", "ctrl+banana", "ctrl+a+b", "hello"] {
             assert_eq!(
                 HotkeyField::Panic.parse(bad, &s.settings).unwrap_err(),
@@ -471,9 +457,9 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Take back control",
+                "Take back the mouse",
                 "Keep the cursor on this PC",
-                "Send the window to the other PC"
+                "Send the window in front"
             ]
         );
         assert!(HotkeyField::ALL.iter().all(|f| f.hint().ends_with('.')));

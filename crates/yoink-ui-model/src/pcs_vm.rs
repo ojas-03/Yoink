@@ -1,18 +1,18 @@
-//! What the window's header and the workspace page say: the state of this PC, each PC on
-//! the desk, the room, and what went from one PC to another lately.
+//! What stands at the top of the window, and what the page of the PCs says: how they hold
+//! together, each of them, what is so right now, and what goes from one to another.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use yoink_core::{
-    ControlState, DevicePermissions, MemberInfo, RoomState, ShareDirection, ShareKind, Snapshot,
-    TransferEnd, TransferState, format_size,
+    ControlState, DEFAULT_PORT, DevicePermissions, MemberInfo, RoomState, ShareDirection,
+    ShareKind, Snapshot, TransferEnd, TransferState, format_size,
 };
 use yoink_proto::{DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId};
 
 use crate::display_name;
 use crate::rooms_vm::format_pairing_code;
-use crate::roster_vm::{control_hint, member_display_name, peer_name};
+use crate::roster_vm::{member_display_name, peer_name};
 use crate::settings_vm::{PermissionKind, PermissionToggle};
 use crate::windows_vm::shared_window_rows;
 
@@ -32,12 +32,10 @@ pub enum Tone {
     Quiet,
 }
 
-/// The bar at the top of every page.
+/// What stands at the top of every page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderViewModel {
-    /// This PC: `"DELTAX · #0d53fb91"`.
-    pub device: String,
-    /// `"Hosting · 2 PCs linked"`.
+    /// `"Connected to DELTAX"`.
     pub state: String,
     /// How that is meant.
     pub tone: Tone,
@@ -48,35 +46,33 @@ pub struct HeaderViewModel {
 impl HeaderViewModel {
     /// Builds it from a snapshot.
     pub fn from_snapshot(s: &Snapshot) -> Self {
-        let name = display_name(&s.this_device.name, DEFAULT_DEVICE_NAME);
-        let device = match s.this_device.fp_prefix.as_str() {
-            "" => name,
-            id => format!("{name} · #{id}"),
-        };
-        let linked = || {
-            let online = s.roster.iter().filter(|m| m.online || is_self(s, m));
-            match online.count() {
-                0 | 1 => "no other PC yet".to_owned(),
-                n => format!("{n} PCs linked"),
-            }
-        };
         let paused = s.settings.sharing_paused;
         let (state, tone) = match s.room {
-            RoomState::Idle if s.looking_for.is_some() => {
-                ("Looking for your room".to_owned(), Tone::Busy)
+            RoomState::Idle if s.looking_for.is_some() => ("Looking for your PCs…", Tone::Busy),
+            RoomState::Idle => ("Not connected", Tone::Quiet),
+            RoomState::Joining => ("Connecting…", Tone::Busy),
+            RoomState::Reconnecting => ("Connection lost, trying again…", Tone::Warning),
+            RoomState::Hosting | RoomState::Joined if paused => ("Sharing paused", Tone::Warning),
+            RoomState::Hosting | RoomState::Joined => {
+                let there = s.roster.iter().filter(|m| m.online && !is_self(s, m));
+                let there: Vec<&MemberInfo> = there.collect();
+                let (state, tone) = match there[..] {
+                    [] => ("No other PC here yet".to_owned(), Tone::Quiet),
+                    [only] => {
+                        let name = member_display_name(only);
+                        (format!("Connected to {name}"), Tone::Good)
+                    }
+                    _ => (format!("Connected to {} PCs", there.len()), Tone::Good),
+                };
+                return Self {
+                    state,
+                    tone,
+                    paused,
+                };
             }
-            RoomState::Idle => ("Not in a room".to_owned(), Tone::Quiet),
-            RoomState::Joining => ("Joining…".to_owned(), Tone::Busy),
-            RoomState::Reconnecting => ("Reconnecting…".to_owned(), Tone::Warning),
-            RoomState::Hosting | RoomState::Joined if paused => {
-                ("Sharing paused".to_owned(), Tone::Warning)
-            }
-            RoomState::Hosting => (format!("Hosting · {}", linked()), Tone::Good),
-            RoomState::Joined => (format!("Connected · {}", linked()), Tone::Good),
         };
         Self {
-            device,
-            state,
+            state: state.to_owned(),
             tone,
             paused,
         }
@@ -92,29 +88,25 @@ pub enum CursorHere {
     From(String),
 }
 
-/// One PC of the room: on the desk, and on its card beside that.
+/// One PC: on the desk, and what there is to say about it below that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PcViewModel {
     /// Which one.
     pub device: DeviceId,
     /// Its name.
     pub name: String,
-    /// `"#a86a8956"`.
+    /// `"#a86a8956"`, to tell two of the same name apart.
     pub id: String,
     /// It is this one.
     pub is_self: bool,
-    /// `"This PC · Host"`, `"Connected"` or the like.
+    /// `"This PC"`, `"Connected"` or `"Not here now"`.
     pub state: &'static str,
     /// How that is meant.
     pub tone: Tone,
-    /// `"2560 × 1440"`, or how many displays it has.
-    pub displays: String,
-    /// Its address without the port.
-    pub address: Option<String>,
+    /// `"Connected, 6 ms · 2560 × 1600"`.
+    pub about: String,
     /// Whose cursors are there now.
     pub cursors: Vec<CursorHere>,
-    /// How long it takes there and back: `"1.2 ms"`.
-    pub round_trip: Option<String>,
     /// Files that are dropped on it go there.
     pub takes_files: bool,
     /// What it may do here, in the order of [`PermissionKind::ALL`]. Empty for this one.
@@ -123,45 +115,66 @@ pub struct PcViewModel {
     pub permissions: DevicePermissions,
     /// A window of this PC can be shown on it.
     pub can_show_window: bool,
-    /// This PC hosts the room and can remove it from there.
+    /// This PC can disconnect it from all of them.
     pub can_remove: bool,
-    /// It has made the room, and hosts it again when it comes back (ADR 0009).
-    pub made_room: bool,
 }
 
-/// The card about the room.
+/// How this PC and the others hold together.
 #[derive(Clone, PartialEq, Eq)]
-pub struct RoomCard {
-    /// The room's name.
-    pub title: String,
-    /// Where others reach it, or who hosts it.
-    pub place: Option<String>,
-    /// `"Hosting"`.
-    pub state: &'static str,
-    /// How that is meant.
-    pub tone: Tone,
-    /// `"896 543"`, only on the PC that hosts it.
+pub struct Connection {
+    /// Through whom, and what happens when this PC goes.
+    pub about: String,
+    /// It is only just being made: with which PC, if that is known.
+    pub joining: bool,
+    /// Where new PCs reach this one: `"192.168.1.20"`. Only where they connect to it.
+    pub address: Option<String>,
+    /// `"896 543"`, only on the PC that new ones connect to.
     pub code: Option<String>,
-    /// What happens when this PC leaves.
-    pub leave_hint: Option<String>,
-    /// Only the host may end it for everybody.
-    pub can_close: bool,
+    /// This PC may end it for everybody.
+    pub can_end: bool,
 }
 
 /// Never shows the code (I6).
-impl std::fmt::Debug for RoomCard {
+impl std::fmt::Debug for Connection {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("RoomCard")
-            .field("title", &self.title)
-            .field("state", &self.state)
+        f.debug_struct("Connection")
+            .field("about", &self.about)
             .field("has_code", &self.code.is_some())
             .finish_non_exhaustive()
     }
 }
 
-/// What a [`Handoff`] is about, for its icon.
+/// Something that is so right now and that the user may want to end.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Now {
+    /// What.
+    pub text: String,
+    /// What the button does about it.
+    pub undo: Undo,
+}
+
+/// What ends a [`Now`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HandoffKind {
+pub enum Undo {
+    /// The mouse and the keyboard come back to this PC.
+    TakeBack,
+    /// The cursor may leave this PC again.
+    LetGo,
+}
+
+impl Undo {
+    /// What stands on the button.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::TakeBack => "Take back",
+            Self::LetGo => "Let it go",
+        }
+    }
+}
+
+/// What an [`Activity`] is about, for its icon.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityKind {
     /// Files and folders.
     Files,
     /// A clipboard.
@@ -170,9 +183,9 @@ pub enum HandoffKind {
     Window,
 }
 
-/// How a [`Handoff`] stands.
+/// How an [`Activity`] stands.
 #[derive(Debug, Clone, PartialEq)]
-pub enum HandoffState {
+pub enum ActivityState {
     /// It is over: how it went, or how long ago that was.
     Over(String, Tone),
     /// Files under way: names the transfer in `Command::CancelTransfer`, and how far it
@@ -184,45 +197,39 @@ pub enum HandoffState {
 
 /// Something that goes or went from one PC to another.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Handoff {
+pub struct Activity {
     /// What it is.
-    pub kind: HandoffKind,
+    pub kind: ActivityKind,
     /// Its name.
     pub title: String,
     /// From or to where, and how large.
     pub detail: String,
     /// How it stands.
-    pub state: HandoffState,
+    pub state: ActivityState,
 }
 
-/// Everything on the workspace page but for the arrangement of the PCs.
+/// Everything on the page of the PCs but for their order.
 #[derive(Debug, Clone, PartialEq)]
-pub struct WorkspaceViewModel {
-    /// The PCs in the room, this one first. Without a room only this one.
+pub struct PcsViewModel {
+    /// The connected PCs, this one first. Without a connection only this one.
     pub pcs: Vec<PcViewModel>,
-    /// The room; `None` when this PC is in none.
-    pub room: Option<RoomCard>,
-    /// This PC goes back into a room by itself; which one, in a sentence.
+    /// What holds them together; `None` when this PC is on its own.
+    pub connection: Option<Connection>,
+    /// This PC connects again by itself; with what, in a sentence.
     pub looking_for: Option<String>,
     /// What is under way first, then the latest.
-    pub handoffs: Vec<Handoff>,
-    /// What the zone for files says.
-    pub zone: String,
-    /// Files dropped into the zone go to this PC.
-    pub zone_target: Option<DeviceId>,
+    pub activity: Vec<Activity>,
+    /// Files that are dropped anywhere in the window go to this PC: it is the only one.
+    pub drop_target: Option<DeviceId>,
     /// The cursor stays on this PC.
     pub cursor_locked: bool,
-    /// The hotkey for that.
+    /// The keys for that.
     pub lock_hotkey: String,
-    /// Somebody else uses this PC, or this one uses another.
-    pub can_take_back: bool,
-    /// There is a PC that a window can be sent to.
-    pub can_send_window: bool,
-    /// The hotkey that undoes the current state, in a sentence.
-    pub control_hint: Option<String>,
+    /// Who uses which mouse right now, or that the cursor stays here.
+    pub now: Option<Now>,
 }
 
-impl WorkspaceViewModel {
+impl PcsViewModel {
     /// Builds it from a snapshot. `unix_secs` is the time now.
     pub fn from_snapshot(s: &Snapshot, unix_secs: u64) -> Self {
         let mut pcs: Vec<PcViewModel> = s.roster.iter().map(|m| pc(s, m)).collect();
@@ -232,38 +239,18 @@ impl WorkspaceViewModel {
         }
         let mut takers = pcs.iter().filter(|pc| pc.takes_files);
         let (first, more) = (takers.next(), takers.next().is_some());
-        let zone = match first {
-            _ if more => {
-                "Drag any file onto one of the PCs above, or across the edge of the screen to it."
-                    .to_owned()
-            }
-            Some(pc) => format!(
-                "Drag any file here or across the edge of the screen to send it directly to {}.",
-                pc.name
-            ),
-            None if pcs.len() > 1 => {
-                "No other PC takes files from this one at the moment.".to_owned()
-            }
-            None => "Once another PC is in the room, files you drag here go to it.".to_owned(),
-        };
-        let zone_target = first.filter(|_| !more).map(|pc| pc.device);
-        let can_send_window = pcs.iter().any(|pc| pc.can_show_window);
+        let drop_target = first.filter(|_| !more).map(|pc| pc.device);
         Self {
-            room: room_card(s),
+            connection: connection(s),
             looking_for: s.looking_for.as_deref().map(|room| {
                 let room = display_name(room, DEFAULT_ROOM_NAME);
-                format!(
-                    "Yoink goes back into “{room}” by itself, as soon as one of its PCs is there."
-                )
+                format!("“{room}” is not here yet. This PC connects by itself as soon as it is.")
             }),
-            handoffs: handoffs(s, unix_secs),
-            zone,
-            zone_target,
+            activity: activity(s, unix_secs),
+            drop_target,
             cursor_locked: s.cursor_locked,
             lock_hotkey: s.settings.lock_cursor_hotkey.to_string(),
-            can_take_back: s.control != ControlState::Local,
-            can_send_window,
-            control_hint: control_hint(s),
+            now: now(s),
             pcs,
         }
     }
@@ -281,24 +268,29 @@ fn is_self(s: &Snapshot, member: &MemberInfo) -> bool {
 fn pc(s: &Snapshot, member: &MemberInfo) -> PcViewModel {
     let device = member.device_id;
     let is_self = is_self(s, member);
-    let (state, tone) = match (is_self, member.is_host, member.online) {
-        (true, true, _) => ("This PC · Host", Tone::Good),
-        (true, false, _) => ("This PC", Tone::Good),
-        (false, true, true) => ("Host", Tone::Good),
-        (false, false, true) => ("Connected", Tone::Good),
-        (false, _, false) => ("Offline", Tone::Quiet),
+    let (state, tone) = match (is_self, member.online) {
+        (true, _) => ("This PC", Tone::Good),
+        (false, true) => ("Connected", Tone::Good),
+        (false, false) => ("Not here now", Tone::Quiet),
     };
     let permissions = s.settings.per_device.get(&device);
     let permissions = permissions.cloned().unwrap_or_default();
     let toggles = PermissionKind::ALL.iter().filter(|_| !is_self);
     let toggles = toggles.map(|&kind| PermissionToggle {
         kind,
-        label: kind.short_label(),
+        label: kind.label(),
         enabled: kind.is_allowed(&permissions),
     });
     let there = member.online && !is_self;
     let displays = member.monitors.iter();
     let displays = displays.map(|m| (m.rect.width(), m.rect.height()));
+    let displays = displays_text(&displays.collect::<Vec<_>>());
+    let far = s.round_trips.get(&device).filter(|_| there);
+    let about = match far {
+        Some(time) => format!("{state}, {} · {displays}", time_text(*time)),
+        None if member.online || is_self => format!("{state} · {displays}"),
+        None => state.to_owned(),
+    };
     PcViewModel {
         device,
         name: member_display_name(member),
@@ -306,10 +298,8 @@ fn pc(s: &Snapshot, member: &MemberInfo) -> PcViewModel {
         is_self,
         state,
         tone,
-        displays: displays_text(&displays.collect::<Vec<_>>()),
-        address: address(&member.addrs).map(|at| at.ip().to_string()),
+        about,
         cursors: cursors_on(s, device, is_self),
-        round_trip: s.round_trips.get(&device).map(|time| time_text(*time)),
         takes_files: there
             && !s.settings.sharing_paused
             && PermissionKind::Files.is_allowed(&permissions)
@@ -318,11 +308,10 @@ fn pc(s: &Snapshot, member: &MemberInfo) -> PcViewModel {
         permissions,
         can_show_window: there,
         can_remove: s.room == RoomState::Hosting && !is_self,
-        made_room: s.original_host == Some(device),
     }
 }
 
-/// This PC while it is in no room.
+/// This PC while it is connected to none.
 fn alone(s: &Snapshot) -> PcViewModel {
     PcViewModel {
         device: s.this_device.id,
@@ -331,17 +320,41 @@ fn alone(s: &Snapshot) -> PcViewModel {
         is_self: true,
         state: "This PC",
         tone: Tone::Good,
-        displays: String::new(),
-        address: None,
+        about: "This PC".to_owned(),
         cursors: vec![CursorHere::Mine],
-        round_trip: None,
         takes_files: false,
         toggles: Vec::new(),
         permissions: DevicePermissions::default(),
         can_show_window: false,
         can_remove: false,
-        made_room: false,
     }
+}
+
+/// Who is where with the mouse. If somebody is here, that comes first.
+fn now(s: &Snapshot) -> Option<Now> {
+    let panic = &s.settings.panic_hotkey;
+    let (text, undo) = match s.control {
+        ControlState::ControlledBy(by)
+        | ControlState::Mutual {
+            controlled_by: by, ..
+        } => {
+            let who = peer_name(s, by);
+            let text = format!("{who} is using this PC's mouse and keyboard.");
+            (text, Undo::TakeBack)
+        }
+        ControlState::Controlling(on) => {
+            let on = peer_name(s, on);
+            let text = format!("Your mouse and keyboard are on {on}. {panic} brings them back.");
+            (text, Undo::TakeBack)
+        }
+        ControlState::Local | ControlState::Entering(_) if s.cursor_locked => {
+            let keys = &s.settings.lock_cursor_hotkey;
+            let text = format!("The cursor stays on this PC. {keys} lets it go again.");
+            (text, Undo::LetGo)
+        }
+        ControlState::Local | ControlState::Entering(_) => return None,
+    };
+    Some(Now { text, undo })
 }
 
 /// Our own cursor is on this PC or on the one we control. Of the others we only know who
@@ -394,39 +407,38 @@ fn time_text(time: Duration) -> String {
     }
 }
 
-fn room_card(s: &Snapshot) -> Option<RoomCard> {
-    let (state, tone) = match s.room {
-        RoomState::Idle => return None,
-        RoomState::Hosting => ("Hosting", Tone::Good),
-        RoomState::Joining => ("Joining…", Tone::Busy),
-        RoomState::Joined => ("Connected", Tone::Good),
-        RoomState::Reconnecting => ("Reconnecting…", Tone::Warning),
-    };
+fn connection(s: &Snapshot) -> Option<Connection> {
+    if s.room == RoomState::Idle {
+        return None;
+    }
     let hosts = s.room == RoomState::Hosting;
     let own = s.roster.iter().find(|m| is_self(s, m));
     let host = s.roster.iter().find(|m| m.is_host);
-    let place = if hosts {
-        own.and_then(|m| address(&m.addrs)).map(|at| at.to_string())
-    } else {
-        host.map(|m| format!("Hosted by {}", member_display_name(m)))
-    };
-    let code = s.host_pairing_code.as_ref().filter(|_| hosts);
     let next = s.next_host.filter(|_| hosts);
     let next = next.and_then(|next| s.roster.iter().find(|m| m.device_id == next));
-    Some(RoomCard {
-        title: display_name(
-            s.active_room_name.as_deref().unwrap_or_default(),
-            DEFAULT_ROOM_NAME,
+    let about = match (s.room, next, host) {
+        (RoomState::Joining, ..) => {
+            "Somebody may have to let this PC in on the other one.".to_owned()
+        }
+        (RoomState::Hosting, Some(next), _) => format!(
+            "New PCs connect to this one. When it leaves, {} takes over.",
+            member_display_name(next)
         ),
-        place,
-        state,
-        tone,
-        code: code.map(|code| format_pairing_code(code.expose_display())),
-        leave_hint: next.map(|m| {
-            let name = display_name(&m.name, DEFAULT_DEVICE_NAME);
-            format!("If you leave, {name} hosts the room.")
+        (RoomState::Hosting, None, _) => "New PCs connect to this one.".to_owned(),
+        (_, _, Some(host)) => format!("New PCs connect to {}.", member_display_name(host)),
+        _ => "It comes back by itself once the other PC is there again.".to_owned(),
+    };
+    let code = s.host_pairing_code.as_ref().filter(|_| hosts);
+    let address = own.filter(|_| hosts).and_then(|m| address(&m.addrs));
+    Some(Connection {
+        about,
+        joining: s.room == RoomState::Joining,
+        address: address.map(|at| match at.port() {
+            DEFAULT_PORT => at.ip().to_string(),
+            _ => at.to_string(),
         }),
-        can_close: hosts,
+        code: code.map(|code| format_pairing_code(code.expose_display())),
+        can_end: hosts,
     })
 }
 
@@ -446,56 +458,53 @@ fn files_text(name: &str, files: usize) -> String {
     }
 }
 
-fn handoffs(s: &Snapshot, now: u64) -> Vec<Handoff> {
-    let windows = shared_window_rows(s).into_iter().map(|window| Handoff {
-        kind: HandoffKind::Window,
+fn activity(s: &Snapshot, now: u64) -> Vec<Activity> {
+    let windows = shared_window_rows(s).into_iter().map(|window| Activity {
+        kind: ActivityKind::Window,
         title: window.title,
         detail: window.detail,
-        state: HandoffState::Away(window.id, window.button),
+        state: ActivityState::Away(window.id, window.button),
     });
     let running = s.transfers.iter();
     let running = running.filter(|t| t.state == TransferState::Running && !t.ahead);
     let running = running.map(|t| {
         let way = way(t.direction, &peer_name(s, t.peer));
         let (done, total) = (format_size(t.done), format_size(t.total));
-        Handoff {
-            kind: HandoffKind::Files,
+        Activity {
+            kind: ActivityKind::Files,
             title: files_text(&t.name, t.files),
             detail: if t.waiting {
-                format!("{way} · waiting for that PC")
+                format!("{way}, waiting for that PC")
             } else {
-                format!("{way} · {done} of {total}")
+                format!("{way}, {done} of {total}")
             },
-            state: HandoffState::Running(t.id, part(t.done, t.total)),
+            state: ActivityState::Running(t.id, part(t.done, t.total)),
         }
     });
     let latest = s.activity.iter().take(LATEST).map(|record| {
         let peer = peer_name(s, record.peer);
         let ago = ago_text(now.saturating_sub(record.unix_secs));
         match &record.what {
-            ShareKind::Clipboard(formats) => Handoff {
-                kind: HandoffKind::Clipboard,
+            ShareKind::Clipboard(formats) => Activity {
+                kind: ActivityKind::Clipboard,
                 title: clipboard_text(formats).to_owned(),
-                detail: match record.direction {
-                    ShareDirection::Out => format!("Shared with {peer}"),
-                    ShareDirection::In => format!("From {peer}"),
-                },
-                state: HandoffState::Over(ago, Tone::Quiet),
+                detail: way(record.direction, &peer),
+                state: ActivityState::Over(ago, Tone::Quiet),
             },
-            ShareKind::Files { name, files, end } => Handoff {
-                kind: HandoffKind::Files,
+            ShareKind::Files { name, files, end } => Activity {
+                kind: ActivityKind::Files,
                 title: files_text(name, *files),
                 detail: format!(
-                    "{} · {}",
+                    "{}, {}",
                     way(record.direction, &peer),
                     format_size(record.total_bytes)
                 ),
                 state: match end {
-                    TransferEnd::Finished => HandoffState::Over("Done".to_owned(), Tone::Good),
+                    TransferEnd::Finished => ActivityState::Over(ago, Tone::Quiet),
                     TransferEnd::Cancelled | TransferEnd::GivenUp => {
-                        HandoffState::Over("Stopped".to_owned(), Tone::Quiet)
+                        ActivityState::Over("Stopped".to_owned(), Tone::Quiet)
                     }
-                    _ => HandoffState::Over("Not complete".to_owned(), Tone::Warning),
+                    _ => ActivityState::Over("Not complete".to_owned(), Tone::Warning),
                 },
             },
         }

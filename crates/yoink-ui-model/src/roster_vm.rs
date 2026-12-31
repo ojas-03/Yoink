@@ -58,28 +58,6 @@ pub(crate) fn member_display_name(member: &MemberInfo) -> String {
     }
 }
 
-/// How to undo the current state: the take-back hotkey during a
-/// session, else the lock-cursor hotkey while locked.
-pub(crate) fn control_hint(s: &Snapshot) -> Option<String> {
-    let panic = s.settings.panic_hotkey;
-    match s.control {
-        // Mutual too (ADR 0013): the panic ends every leg, local input
-        // included.
-        ControlState::ControlledBy(_) | ControlState::Mutual { .. } => Some(format!(
-            "Press {panic} to take this PC's mouse and keyboard back."
-        )),
-        ControlState::Controlling(_) => Some(format!(
-            "Press {panic} to bring the mouse and keyboard back to this PC."
-        )),
-        ControlState::Local | ControlState::Entering(_) => s.cursor_locked.then(|| {
-            format!(
-                "The cursor stays on this PC. Press {} to unlock it.",
-                s.settings.lock_cursor_hotkey
-            )
-        }),
-    }
-}
-
 /// The notices in a snapshot as banners, oldest first.
 pub fn notice_banners(s: &Snapshot) -> Vec<NoticeBanner> {
     // Promotion vs reclaim is decided where the notice is emitted
@@ -149,44 +127,44 @@ pub fn notice_severity(notice: &Notice) -> Severity {
 /// cut to [`yoink_proto::MAX_NAME_CHARS`] characters.
 pub fn render_notice_text(notice: &Notice) -> String {
     match notice {
-        Notice::IdentityCorrupted => "This PC's Yoink identity is damaged, so rooms can't be used. Reset it, then pair your devices again.".to_owned(),
+        Notice::IdentityCorrupted => "This PC's Yoink identity is damaged, so it can't connect. Reset it, then connect your PCs again.".to_owned(),
         Notice::SettingsRecoveredFromCorruption => "Your settings were damaged, so Yoink went back to the defaults. Check your settings and change anything you need.".to_owned(),
         Notice::StorageUnavailable => "Yoink can't save its settings, so changes will be lost when it closes. Check that your disk has free space.".to_owned(),
-        Notice::OthersKeptOut => "Yoink started with Windows, so nobody else can use this PC yet. Turn on \"Let paired devices control this PC\" in the settings to change that.".to_owned(),
+        Notice::OthersKeptOut => "Yoink started with Windows, so nobody else can use this PC yet. Turn on \"Other PCs may use this one\" in the settings to change that.".to_owned(),
         Notice::StartNotChanged => "Windows didn't let Yoink change whether it starts with Windows. Nothing has changed. Try again in a moment.".to_owned(),
-        Notice::NetworkUnavailable => "Yoink couldn't start its network connection, so rooms won't work. Close other programs that may use it, then restart Yoink.".to_owned(),
-        Notice::AlreadyInRoom => "This PC is already in a room. Leave that room first, then try again.".to_owned(),
-        Notice::DuplicateDeviceSession => "This PC is already connected to that room from another Yoink window. Close the other one, then try again.".to_owned(),
-        Notice::AuthenticationRequired => "The host doesn't know this PC yet. Enter the 6-digit code shown on the host to pair.".to_owned(),
+        Notice::NetworkUnavailable => "Yoink couldn't start its network connection, so PCs can't connect. Close other programs that may use it, then restart Yoink.".to_owned(),
+        Notice::AlreadyInRoom => "This PC is connected already. Disconnect it first, then try again.".to_owned(),
+        Notice::DuplicateDeviceSession => "This PC is already connected there from another Yoink window. Close the other one, then try again.".to_owned(),
+        Notice::AuthenticationRequired => "That PC doesn't know this one yet. Type the 6-digit code that it shows.".to_owned(),
         Notice::ProtocolError => "The other PC sent something Yoink didn't expect, so the connection was closed. Try again, and update Yoink if it keeps happening.".to_owned(),
         // The typed text is not repeated: the user still has it in the box.
         Notice::InvalidAddress(_) => "That isn't an address Yoink can connect to. Type an IP address such as 192.168.1.20.".to_owned(),
         Notice::IncompatibleVersion { peer_major, local_major } => format!(
             "The other PC runs Yoink version {peer_major} and this PC runs version {local_major}. Update both PCs to the same version."
         ),
-        Notice::PairingFailed => "That code didn't work. Check the code on the host's screen and try again.".to_owned(),
+        Notice::PairingFailed => "That code didn't work. Look at the code on the other PC and try again.".to_owned(),
         Notice::PairingLockedOut { seconds } => {
             let unit = if *seconds == 1 { "second" } else { "seconds" };
             format!("Too many wrong codes. Try again in {seconds} {unit}.")
         }
-        Notice::JoinDenied => "The host said no to your request to join. Ask the host to let you in, then try again.".to_owned(),
-        Notice::JoinTimedOut => "The host didn't answer in time. Ask the host to watch for your request, then try again.".to_owned(),
+        Notice::JoinDenied => "The other PC said no. Let this one in there, then try again.".to_owned(),
+        Notice::JoinTimedOut => "Nobody answered on the other PC in time. Let this one in there, then try again.".to_owned(),
         Notice::RoomFull => format!(
-            "That room already has {MAX_ROOM_DEVICES} PCs, the most it can hold. Ask someone to leave, then try again."
+            "{MAX_ROOM_DEVICES} PCs are connected there already, and more don't fit. Disconnect one of them, then try again."
         ),
-        Notice::RemovedByHost => "The host removed this PC from the room. Ask the host if you want to join again.".to_owned(),
-        Notice::RoomClosedByHost => "The host closed the room. Create or join another room to carry on.".to_owned(),
-        Notice::ConnectionLostReconnecting => "Lost the connection to the room. Yoink is reconnecting, so there is nothing to do yet.".to_owned(),
-        Notice::DisconnectedTimeout => "The connection to the room is lost. Check the network, and join again if Yoink doesn't get back in by itself.".to_owned(),
+        Notice::RemovedByHost => "Another PC has disconnected this one. Connect it again if you want to go on.".to_owned(),
+        Notice::RoomClosedByHost => "The connection was ended for all PCs.".to_owned(),
+        Notice::ConnectionLostReconnecting => "The connection is lost. Yoink is trying again, so there is nothing to do yet.".to_owned(),
+        Notice::DisconnectedTimeout => "The connection is lost. Check the network, and connect again if Yoink doesn't find its way back by itself.".to_owned(),
         Notice::FirewallBlocked { peer_name } => format!(
             "Couldn't reach {}. Check that Windows Firewall allows Yoink on both PCs.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::LayoutUpdateRejected => {
-            "The layout changed while you were editing, so that change was refused. Try again from the current layout.".to_owned()
+            "The desk was changed at the same moment, so that change was not taken. Move the PC once more.".to_owned()
         }
         Notice::DisplaysUnavailable => {
-            "Yoink couldn't see this PC's monitors, so other devices can't link to them. Check the display settings.".to_owned()
+            "Yoink couldn't see this PC's screens, so no cursor can come here. Check the display settings.".to_owned()
         }
         Notice::LayoutSynced {
             confirmed,
@@ -195,7 +173,7 @@ pub fn render_notice_text(notice: &Notice) -> String {
         } => {
             let device_word = |n: usize| if n == 1 { "device" } else { "devices" };
             if *total == 0 {
-                "Layout saved — no other devices are online right now.".to_owned()
+                "The new order counts as soon as another PC is here.".to_owned()
             } else if unconfirmed.is_empty() {
                 format!("Layout synced to {} {}.", total, device_word(*total))
             } else {
@@ -207,19 +185,19 @@ pub fn render_notice_text(notice: &Notice) -> String {
             }
         }
         Notice::NowHosting => {
-            "You now host this room. Approve joins and arrange screens here.".to_owned()
+            "This PC keeps the others together now. New PCs connect to it.".to_owned()
         }
-        Notice::HostingAgain => "You're hosting again.".to_owned(),
+        Notice::HostingAgain => "New PCs connect to this one again.".to_owned(),
         Notice::HostChanged { host_name } => format!(
-            "{} now hosts the room.",
+            "{} keeps the PCs together now. New PCs connect to it.",
             display_name(host_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::HostReclaimed { host_name } => format!(
-            "{} took the room back.",
+            "{} is back. New PCs connect to it again.",
             display_name(host_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::ControlRefused { peer_name } => format!(
-            "{} refused control. On that PC, check that Settings allows control and sharing isn't paused.",
+            "{} doesn't let this PC in. Check the settings there: other PCs may use it, and sharing isn't paused.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)
         ),
         Notice::ControlBusy { peer_name } => format!(
@@ -611,7 +589,7 @@ mod tests {
                 Notice::ControlRefused {
                     peer_name: name("Office PC"),
                 },
-                "Office PC refused control. On that PC, check that Settings allows control and sharing isn't paused.",
+                "Office PC doesn't let this PC in. Check the settings there: other PCs may use it, and sharing isn't paused.",
                 Severity::Info,
             ),
             (
@@ -660,11 +638,11 @@ mod tests {
         // The promotion and reclaim notices named by ADR 0009 §1.7.
         assert_eq!(
             render_notice_text(&Notice::NowHosting),
-            "You now host this room. Approve joins and arrange screens here."
+            "This PC keeps the others together now. New PCs connect to it."
         );
         assert_eq!(
             render_notice_text(&Notice::HostingAgain),
-            "You're hosting again."
+            "New PCs connect to this one again."
         );
 
         // A member whose walk landed under a successor (not the

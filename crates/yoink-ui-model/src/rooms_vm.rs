@@ -1,34 +1,28 @@
-//! The ways into a room and the modal dialogs (spec 3.7, 4.6): rooms found on
-//! the network, rooms joined before, join by address, the pairing-code
-//! prompt, the host's join approval and the identity reset prompt.
+//! The ways to connect this PC and the modal dialogs (spec 3.7, 4.6): PCs found on the
+//! network, connecting by address, the pairing-code prompt, letting another PC in, and the
+//! identity reset prompt.
 
-use std::collections::HashMap;
 use std::net::SocketAddr;
 
 use yoink_core::{
-    DEFAULT_PORT, DiscoveredRoom, Notice, PairingCode, RoomState, RoomTarget, SavedRoom, Snapshot,
+    DEFAULT_PORT, DiscoveredRoom, Notice, PairingCode, RoomState, RoomTarget, Snapshot,
 };
 use yoink_net::discovery::{AddressParseError, parse_join_address};
-use yoink_proto::{
-    DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, MAX_ROOM_DEVICES, ProtocolVersion, RoomId,
-};
+use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId, ProtocolVersion};
 
 use crate::display_name;
 use crate::roster_vm::render_notice_text;
 use crate::windows_vm::WindowChoice;
 
-/// Shown wherever the user starts joining a room. Spec 4.6: joining
-/// grants linked members control of this PC, and the join screen must say
-/// so in plain words.
-pub const JOIN_CONSENT_WARNING: &str =
-    "Joining a room lets linked members control this PC while your sharing settings allow it.";
+/// Shown wherever the user connects this PC. Spec 4.6: that lets the others control it,
+/// and the page must say so in plain words.
+pub const JOIN_CONSENT_WARNING: &str = "Connected PCs can use the mouse, the keyboard and the clipboard of this one. You decide that for each of them.";
 
 /// The error for a pairing code that is not 6 digits.
-const PAIRING_CODE_HINT: &str = "Enter the 6-digit code shown on the host.";
+const PAIRING_CODE_HINT: &str = "Type the 6 digits that the other PC shows.";
 
 /// The error for an empty join address.
-const EMPTY_ADDRESS_HINT: &str =
-    "Type the host's IP address, for example 192.168.1.20. Find it on the host's room screen.";
+const EMPTY_ADDRESS_HINT: &str = "Type the address of the other PC, for example 192.168.1.20.";
 
 /// The error for a join address that is not a usable IP address. Never
 /// echoes the input.
@@ -36,10 +30,10 @@ const INVALID_ADDRESS_HINT: &str = "That isn't an IP address Yoink can connect t
 
 /// The error shown in the pairing prompt after a wrong or expired code.
 const WRONG_CODE_TEXT: &str =
-    "That code didn't work. Check the code on the host's screen and try again.";
+    "That code didn't work. Look at the code on the other PC and try again.";
 
 /// Explains the identity reset prompt.
-const IDENTITY_RESET_EXPLANATION: &str = "Yoink's identity file on this PC is damaged, so rooms can't be used. Reset it to create a new one. Devices that paired with this PC before will need to pair again.";
+const IDENTITY_RESET_EXPLANATION: &str = "Yoink's identity on this PC is damaged, so it can't connect. Make a new one to go on. PCs that were connected before then need a code again.";
 
 /// Digits in a pairing code, shown as two groups of
 /// [`PAIRING_CODE_GROUP`].
@@ -48,79 +42,62 @@ const PAIRING_CODE_DIGITS: usize = 6;
 /// Digits per group when a pairing code is shown.
 const PAIRING_CODE_GROUP: usize = 3;
 
-/// One room seen on the local network.
+/// A PC on the network that this one can connect to.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiscoveredRoomRow {
-    /// The advertised room id.
-    pub room_id: RoomId,
-    /// The room name. When another visible room has the same name
-    /// (ignoring case), followed by `" (<host name> · <fp prefix>)"`.
-    pub title: String,
-    /// `"Hosted by <host> · <n> of 5 PCs"`.
-    pub subtitle: String,
-    /// The host's certificate fingerprint prefix, for the user to compare
-    /// with the host's screen.
-    pub host_fp_prefix: String,
-    /// A paired device's certificate starts with the host's advertised
-    /// prefix, so joining probably needs no code. A hint only: prefixes
-    /// are not unique, and the engine checks the full certificate.
-    pub already_trusted: bool,
-    /// The host speaks another protocol major and cannot be joined.
-    pub incompatible: bool,
+pub struct NearPc {
+    /// Its name; with the beginning of its certificate where another one has the same.
+    pub name: String,
+    /// What to expect.
+    pub note: String,
+    /// They were connected before, so it probably needs no code. A hint only: beginnings
+    /// of certificates are not unique, and the engine checks all of it.
+    pub known: bool,
+    /// Both speak the same language.
+    pub can_connect: bool,
     /// What to put in [`yoink_core::Command::JoinRoom`].
     pub target: RoomTarget,
 }
 
-/// One room joined before.
+/// The ways to connect this PC.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedRoomRow {
-    /// The room id.
-    pub room_id: RoomId,
-    /// The room name.
-    pub title: String,
-    /// `"Hosted by <host>"`.
-    pub subtitle: String,
-    /// What to put in [`yoink_core::Command::JoinRoom`]:
-    /// [`RoomTarget::Saved`].
-    pub target: RoomTarget,
-}
-
-/// What the ways into a room need.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HomeViewModel {
-    /// Always [`JOIN_CONSENT_WARNING`]; show it next to every join action.
+pub struct ConnectViewModel {
+    /// Always [`JOIN_CONSENT_WARNING`]; show it wherever somebody connects.
     pub consent_warning: &'static str,
-    /// Rooms on the network, in snapshot order.
-    pub discovered_rows: Vec<DiscoveredRoomRow>,
-    /// Rooms joined before, in snapshot order.
-    pub saved_rows: Vec<SavedRoomRow>,
-    /// How others can reach this PC by address; `None` while the network
-    /// is unavailable.
-    pub listen_hint: Option<String>,
+    /// The PCs on the network: those that were connected before come first.
+    pub near: Vec<NearPc>,
 }
 
-impl HomeViewModel {
+impl ConnectViewModel {
     /// Builds it from a snapshot.
     pub fn from_snapshot(s: &Snapshot) -> Self {
+        let known: Vec<String> = s
+            .trusted_peers
+            .iter()
+            .map(|peer| peer.cert_fp.prefix_hex())
+            .collect();
+        let name = |room: &DiscoveredRoom| display_name(&room.host_name, DEFAULT_DEVICE_NAME);
+        let shared = |room: &DiscoveredRoom| {
+            let same =
+                |other: &&DiscoveredRoom| name(other).to_lowercase() == name(room).to_lowercase();
+            s.discovered.iter().filter(same).count() > 1
+        };
+        let near = s.discovered.iter().map(|room| {
+            let known = known
+                .iter()
+                .any(|prefix| prefix.eq_ignore_ascii_case(&room.host_fp_prefix));
+            near_pc(room, name(room), shared(room), known)
+        });
+        let mut near: Vec<NearPc> = near.collect();
+        near.sort_by_key(|pc| (!pc.can_connect, !pc.known));
         Self {
             consent_warning: JOIN_CONSENT_WARNING,
-            discovered_rows: discovered_rows(s),
-            // A rejoin row is only useful while the room is actually
-            // live on the network — a room nobody is in anymore can
-            // never be rejoined (alpha finding).
-            saved_rows: s
-                .saved_rooms
-                .iter()
-                .filter(|r| s.discovered.iter().any(|d| d.room_id == r.room_id))
-                .map(saved_row)
-                .collect(),
-            listen_hint: s.listen_port.map(listen_hint),
+            near,
         }
     }
 
-    /// Checks a typed "join by address" input: an IPv4 or IPv6 address,
-    /// optionally with a port (the default port otherwise). The error is
-    /// a plain-English sentence for the user and never repeats the input.
+    /// Checks a typed address: an IPv4 or IPv6 address, optionally with a port (the
+    /// default port otherwise). The error is a plain-English sentence for the user and
+    /// never repeats the input.
     pub fn validate_join_address(raw: &str) -> Result<SocketAddr, String> {
         parse_join_address(raw, DEFAULT_PORT).map_err(|err| match err {
             AddressParseError::Empty => EMPTY_ADDRESS_HINT.to_owned(),
@@ -129,84 +106,34 @@ impl HomeViewModel {
     }
 }
 
-/// How others reach this PC by address.
-fn listen_hint(port: u16) -> String {
-    if port == DEFAULT_PORT {
-        format!("Others can join this PC by typing its IP address (port {port}).")
-    } else {
-        format!("Others can join this PC by typing its IP address followed by :{port}.")
-    }
-}
-
-/// The rows for every discovered room. A room whose name (ignoring case)
-/// is shared with another visible room gets the host's name and
-/// fingerprint prefix in its title.
-fn discovered_rows(s: &Snapshot) -> Vec<DiscoveredRoomRow> {
-    let mut name_counts: HashMap<String, usize> = HashMap::new();
-    for room in &s.discovered {
-        *name_counts
-            .entry(display_name(&room.room_name, DEFAULT_ROOM_NAME).to_lowercase())
-            .or_default() += 1;
-    }
-    let trusted_prefixes: Vec<String> = s
-        .trusted_peers
-        .iter()
-        .map(|peer| peer.cert_fp.prefix_hex())
-        .collect();
-    s.discovered
-        .iter()
-        .map(|room| {
-            let shared = name_counts
-                .get(&display_name(&room.room_name, DEFAULT_ROOM_NAME).to_lowercase())
-                .is_some_and(|&count| count > 1);
-            discovered_row(room, shared, &trusted_prefixes)
-        })
-        .collect()
-}
-
-/// One discovered room's row. `shared_name`: another visible room has the
-/// same name.
-fn discovered_row(
-    room: &DiscoveredRoom,
-    shared_name: bool,
-    trusted_prefixes: &[String],
-) -> DiscoveredRoomRow {
-    let room_name = display_name(&room.room_name, DEFAULT_ROOM_NAME);
-    let host = display_name(&room.host_name, DEFAULT_DEVICE_NAME);
-    let title = if shared_name {
-        format!("{room_name} ({host} · {})", room.host_fp_prefix)
-    } else {
-        room_name
+/// One of them. `shared`: another one has the same name.
+fn near_pc(room: &DiscoveredRoom, name: String, shared: bool, known: bool) -> NearPc {
+    let can_connect = room.protocol_major == ProtocolVersion::V1.major;
+    let note = match (can_connect, known) {
+        (false, _) => "Has another version of Yoink. Bring both to the same one.",
+        (true, true) => "Connected before, no code needed",
+        (true, false) => "New here, it shows a code to type in",
     };
-    DiscoveredRoomRow {
-        room_id: room.room_id,
-        title,
-        subtitle: format!(
-            "Hosted by {host} · {} of {MAX_ROOM_DEVICES} PCs",
-            room.member_count
-        ),
-        host_fp_prefix: room.host_fp_prefix.clone(),
-        already_trusted: trusted_prefixes
-            .iter()
-            .any(|prefix| prefix.eq_ignore_ascii_case(&room.host_fp_prefix)),
-        incompatible: room.protocol_major != ProtocolVersion::V1.major,
+    let others = usize::from(room.member_count).saturating_sub(1);
+    let note = match others {
+        _ if !can_connect => note.to_owned(),
+        0 => note.to_owned(),
+        1 => format!("{note}. Another PC is connected to it."),
+        n => format!("{note}. {n} other PCs are connected to it."),
+    };
+    NearPc {
+        name: if shared {
+            format!("{name} (#{})", room.host_fp_prefix)
+        } else {
+            name
+        },
+        note,
+        known,
+        can_connect,
         target: RoomTarget::Discovered {
             room_id: room.room_id,
             host_fp_prefix: room.host_fp_prefix.clone(),
         },
-    }
-}
-
-/// One saved room's row.
-fn saved_row(room: &SavedRoom) -> SavedRoomRow {
-    SavedRoomRow {
-        room_id: room.room_id,
-        title: display_name(&room.room_name, DEFAULT_ROOM_NAME),
-        subtitle: format!(
-            "Hosted by {}",
-            display_name(&room.host_name, DEFAULT_DEVICE_NAME)
-        ),
-        target: RoomTarget::Saved(room.room_id),
     }
 }
 
@@ -310,7 +237,7 @@ pub fn active_modal_from_snapshot(
         return Some(ActiveModal::ApproveJoinRequest {
             device_id: join.device_id,
             consent_text: format!(
-                "{device_name} wants to join. They will be able to control this PC through linked edges."
+                "{device_name} wants to connect. It can then use this PC's mouse, keyboard and clipboard, unless you switch that off."
             ),
             device_name,
             fp_prefix: join.cert_fp.prefix_hex(),
@@ -368,143 +295,81 @@ mod tests {
         }
     }
 
-    fn saved(id: u8, name: &str, host: &str) -> SavedRoom {
-        SavedRoom {
-            room_id: RoomId([id; 16]),
-            room_name: name.to_owned(),
-            host_device_id: device(id),
-            host_cert_fp: cert(id),
-            host_name: host.to_owned(),
-            last_addrs: Vec::new(),
-            auto_rejoin: true,
-            made_here: false,
-            fallback_hosts: Vec::new(),
-        }
-    }
-
+    /// Those that were connected before are the ones the user most likely wants.
     #[test]
-    fn disambiguates_duplicate_room_names_with_host_and_fp_prefix() {
+    fn a_pc_says_what_to_expect() {
         let mut s = snapshot();
+        s.trusted_peers = vec![TrustedPeer {
+            device_id: device(0xaa),
+            cert_fp: cert(0xaa),
+            name: "Alice".to_owned(),
+            paired_unix_secs: 0,
+            remember_for_rooms: true,
+        }];
+        let mut other = discovered(4, "Future", "Dana", "dddddddd", 3);
+        other.protocol_major = ProtocolVersion::V1.major + 1;
+        let known = cert(0xaa).prefix_hex().to_uppercase();
         s.discovered = vec![
-            discovered(1, "Office", "Alice", "aaaaaaaa", 1),
-            discovered(2, "office", "Bob", "bbbbbbbb", 3),
-            discovered(3, "Lab", "Carol", "cccccccc", 2),
-            discovered(9, "Studio", "Dana", "dddddddd", 2),
+            other,
+            discovered(1, "Lab", "Laptop", "bbbbbbbb", 1),
+            discovered(2, "Office", "laptop", "cccccccc", 4),
+            discovered(3, "Desk", "Alice", &known, 2),
         ];
-        s.saved_rooms = vec![saved(9, "Studio", "Dana")];
-        let vm = HomeViewModel::from_snapshot(&s);
-
-        let titles: Vec<&str> = vm
-            .discovered_rows
+        let vm = ConnectViewModel::from_snapshot(&s);
+        assert_eq!(vm.consent_warning, JOIN_CONSENT_WARNING);
+        let near: Vec<_> = vm
+            .near
             .iter()
-            .map(|r| r.title.as_str())
+            .map(|pc| (pc.name.as_str(), pc.note.as_str(), pc.can_connect))
             .collect();
+        let new = "New here, it shows a code to type in";
+        let crowd = format!("{new}. 3 other PCs are connected to it.");
+        let known = "Connected before, no code needed. Another PC is connected to it.";
+        let old = "Has another version of Yoink. Bring both to the same one.";
         assert_eq!(
-            titles,
+            near,
             [
-                "Office (Alice · aaaaaaaa)",
-                "office (Bob · bbbbbbbb)",
-                "Lab",
-                "Studio"
+                ("Alice", known, true),
+                ("Laptop (#bbbbbbbb)", new, true),
+                ("laptop (#cccccccc)", crowd.as_str(), true),
+                ("Dana", old, false),
             ]
         );
-        let lab = &vm.discovered_rows[2];
-        assert_eq!(lab.subtitle, "Hosted by Carol · 2 of 5 PCs");
-        assert_eq!(lab.host_fp_prefix, "cccccccc");
-        assert_eq!(lab.room_id, RoomId([3; 16]));
+        assert!(vm.near[0].known && !vm.near[1].known);
         assert_eq!(
-            lab.target,
+            vm.near[1].target,
             RoomTarget::Discovered {
-                room_id: RoomId([3; 16]),
-                host_fp_prefix: "cccccccc".to_owned(),
+                room_id: RoomId([1; 16]),
+                host_fp_prefix: "bbbbbbbb".to_owned(),
             }
         );
-
-        assert_eq!(
-            vm.saved_rows,
-            [SavedRoomRow {
-                room_id: RoomId([9; 16]),
-                title: "Studio".to_owned(),
-                subtitle: "Hosted by Dana".to_owned(),
-                target: RoomTarget::Saved(RoomId([9; 16])),
-            }]
-        );
-    }
-
-    /// Alpha finding: a room nobody is in can never be rejoined, so a
-    /// saved row shows only while the room advertises on the network.
-    #[test]
-    fn saved_rows_only_list_rooms_live_on_the_network() {
-        let mut s = snapshot();
-        s.discovered = vec![discovered(1, "Office", "Alice", "aaaaaaaa", 1)];
-        s.saved_rooms = vec![saved(1, "Office", "Alice"), saved(9, "Studio", "Dana")];
-        let vm = HomeViewModel::from_snapshot(&s);
-        assert_eq!(vm.saved_rows.len(), 1);
-        assert_eq!(vm.saved_rows[0].room_id, RoomId([1; 16]));
     }
 
     #[test]
-    fn validates_join_by_address_input_and_exposes_consent_warning() {
+    fn an_address_is_checked_before_it_is_used() {
         assert_eq!(
-            HomeViewModel::validate_join_address(" 192.168.1.20 "),
+            ConnectViewModel::validate_join_address(" 192.168.1.20 "),
             Ok(SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20)),
                 DEFAULT_PORT
             ))
         );
         assert_eq!(
-            HomeViewModel::validate_join_address("10.0.0.5:5000"),
+            ConnectViewModel::validate_join_address("10.0.0.5:5000"),
             Ok(SocketAddr::new(
                 IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),
                 5000
             ))
         );
-        assert!(HomeViewModel::validate_join_address("[::1]:5000").is_ok());
+        assert!(ConnectViewModel::validate_join_address("[::1]:5000").is_ok());
 
-        let empty = HomeViewModel::validate_join_address("   ").unwrap_err();
-        assert!(empty.contains("IP address"), "{empty}");
+        let empty = ConnectViewModel::validate_join_address("   ").unwrap_err();
+        assert!(empty.contains("192.168.1.20"), "{empty}");
         for bad in ["my-laptop.local", "0.0.0.0", "10.0.0.5:0", "999.1.1.1"] {
-            let err = HomeViewModel::validate_join_address(bad).unwrap_err();
+            let err = ConnectViewModel::validate_join_address(bad).unwrap_err();
             assert!(err.contains("IP address"), "{err}");
             assert!(!err.contains(bad), "error echoes the input: {err}");
         }
-
-        let s = snapshot();
-        let vm = HomeViewModel::from_snapshot(&s);
-        assert_eq!(vm.consent_warning, JOIN_CONSENT_WARNING);
-        assert!(JOIN_CONSENT_WARNING.contains("control this PC"));
-        let hint = vm.listen_hint.unwrap();
-        assert!(hint.contains("47800"), "{hint}");
-
-        let mut offline = snapshot();
-        offline.listen_port = None;
-        assert_eq!(HomeViewModel::from_snapshot(&offline).listen_hint, None);
-    }
-
-    #[test]
-    fn marks_trusted_and_incompatible_rooms() {
-        let mut s = snapshot();
-        let trusted_fp = cert(0xaa);
-        s.trusted_peers = vec![TrustedPeer {
-            device_id: device(0xaa),
-            cert_fp: trusted_fp,
-            name: "Alice".to_owned(),
-            paired_unix_secs: 0,
-            remember_for_rooms: true,
-        }];
-        let mut future = discovered(3, "Future", "Carol", "cccccccc", 1);
-        future.protocol_major = ProtocolVersion::V1.major + 1;
-        s.discovered = vec![
-            discovered(1, "Known", "Alice", &trusted_fp.prefix_hex(), 1),
-            discovered(2, "New", "Bob", "bbbbbbbb", 1),
-            future,
-        ];
-        let rows = HomeViewModel::from_snapshot(&s).discovered_rows;
-        let flags: Vec<(bool, bool)> = rows
-            .iter()
-            .map(|r| (r.already_trusted, r.incompatible))
-            .collect();
-        assert_eq!(flags, [(true, false), (false, false), (false, true)]);
     }
 
     #[test]
@@ -588,10 +453,10 @@ mod tests {
         assert_eq!(device_name, "Laptop");
         assert_eq!(fp_prefix, "44444444");
         assert!(
-            consent_text.starts_with("Laptop wants to join."),
+            consent_text.starts_with("Laptop wants to connect."),
             "{consent_text}"
         );
-        assert!(consent_text.contains("control this PC"), "{consent_text}");
+        assert!(consent_text.contains("mouse"), "{consent_text}");
 
         // The identity reset beats everything.
         s.identity_corrupted = true;
@@ -621,7 +486,7 @@ mod tests {
         for bad in ["", "12345", "1234567", "abcdef", "12345x"] {
             assert_eq!(
                 validate_pairing_code(bad).unwrap_err(),
-                "Enter the 6-digit code shown on the host."
+                "Type the 6 digits that the other PC shows."
             );
         }
 

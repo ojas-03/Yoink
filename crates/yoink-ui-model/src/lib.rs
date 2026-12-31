@@ -2,15 +2,14 @@
 //! renderable state. Holds no business logic and has no GPUI dependency,
 //! so it can be tested without a window.
 //!
-//! - [`rooms_vm`]: the rooms page (discovered and saved rooms, join by
-//!   address) and the modal dialogs (pairing code, join approval,
-//!   identity reset).
+//! - [`rooms_vm`]: the ways to connect (PCs on the network, by address) and the
+//!   modal dialogs (pairing code, letting a PC in, identity reset).
 //! - [`roster_vm`]: notices in plain English.
 //! - [`copies_vm`]: copies of files, in the copy window.
 //! - [`windows_vm`]: windows that are shown on another PC, and the list to
 //!   choose one from.
-//! - [`workspace_vm`]: the header, and the workspace page but for the
-//!   arrangement of the PCs.
+//! - [`pcs_vm`]: the top of the window, and the page of the PCs but for their
+//!   order.
 //! - [`settings_vm`]: the settings screen (device name, sharing, mouse
 //!   and keyboard control and hotkeys, paired devices and their
 //!   permissions).
@@ -26,12 +25,12 @@
 pub mod copies_vm;
 pub mod editor_vm;
 pub mod linear_editor;
+pub mod pcs_vm;
 pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
 pub mod update_vm;
 pub mod windows_vm;
-pub mod workspace_vm;
 
 pub use copies_vm::{CopyRow, copy_window_rows, is_copying};
 pub use editor_vm::{
@@ -44,10 +43,13 @@ pub use linear_editor::{
     DeviceRow, EndView, LinearEditor, LinearView, MonitorView, PairEnd, PairView, SLOT_COUNT,
     SaveState, SlotChoice, SlotView,
 };
+pub use pcs_vm::{
+    Activity, ActivityKind, ActivityState, Connection, CursorHere, HeaderViewModel, Now,
+    PcViewModel, PcsViewModel, Tone, Undo,
+};
 pub use rooms_vm::{
-    ActiveModal, DiscoveredRoomRow, HomeViewModel, JOIN_CONSENT_WARNING, SavedRoomRow,
-    active_modal_from_snapshot, format_pairing_code, prompts_for_pairing_code,
-    validate_pairing_code,
+    ActiveModal, ConnectViewModel, JOIN_CONSENT_WARNING, NearPc, active_modal_from_snapshot,
+    format_pairing_code, prompts_for_pairing_code, validate_pairing_code,
 };
 pub use roster_vm::{NoticeBanner, Severity, notice_banners, notice_severity, render_notice_text};
 pub use settings_vm::{
@@ -56,10 +58,6 @@ pub use settings_vm::{
 pub use update_vm::{UpdateAction, UpdateViewModel};
 pub use windows_vm::{
     SharedWindowRow, WindowChoice, WindowPicker, shared_window_rows, window_targets,
-};
-pub use workspace_vm::{
-    CursorHere, Handoff, HandoffKind, HandoffState, HeaderViewModel, PcViewModel, RoomCard, Tone,
-    WorkspaceViewModel,
 };
 // `yoink-app` must not name `yoink-layout` (or `yoink-proto`): the types
 // that go through its hands come from here.

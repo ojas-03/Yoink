@@ -31,7 +31,7 @@ pub fn shared_window_rows(s: &Snapshot) -> Vec<SharedWindowRow> {
             detail: match (w.state, ours) {
                 (SharedWindowState::Away, _) => format!("{peer} is out of reach, waiting for it…"),
                 (SharedWindowState::Connecting, true) => format!("Opening on {peer}…"),
-                (SharedWindowState::Live, true) => format!("Shown on {peer}"),
+                (SharedWindowState::Live, true) => format!("On {peer}"),
                 (SharedWindowState::Minimized, true) => {
                     format!("Minimised here, so {peer} can't see it")
                 }
@@ -172,7 +172,7 @@ mod tests {
         use SharedWindowState::{Away, Connecting, Live, Minimized};
         let cases = [
             (Out, Connecting, "Opening on Laptop…"),
-            (Out, Live, "Shown on Laptop"),
+            (Out, Live, "On Laptop"),
             (Out, Minimized, "Minimised here, so Laptop can't see it"),
             (Out, Away, "Laptop is out of reach, waiting for it…"),
             (In, Live, "From Laptop"),

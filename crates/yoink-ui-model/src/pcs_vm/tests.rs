@@ -47,43 +47,42 @@ fn hosting() -> Snapshot {
     s
 }
 
-fn view(s: &Snapshot) -> WorkspaceViewModel {
-    WorkspaceViewModel::from_snapshot(s, NOW)
+fn view(s: &Snapshot) -> PcsViewModel {
+    PcsViewModel::from_snapshot(s, NOW)
 }
 
 fn header(s: &Snapshot) -> (String, Tone) {
     let header = HeaderViewModel::from_snapshot(s);
-    assert_eq!(header.device, "Desk PC · #11111111");
     (header.state, header.tone)
 }
 
 #[test]
 fn the_header_says_how_it_stands() {
+    let says = |s: &Snapshot, text: &str, tone| {
+        assert_eq!(header(s), (text.to_owned(), tone));
+    };
     let mut s = snapshot();
-    assert_eq!(header(&s), ("Not in a room".to_owned(), Tone::Quiet));
+    says(&s, "Not connected", Tone::Quiet);
     assert_eq!(view(&s).looking_for, None);
     s.looking_for = Some("Desk".to_owned());
-    let looking = ("Looking for your room".to_owned(), Tone::Busy);
-    assert_eq!(header(&s), looking);
+    says(&s, "Looking for your PCs…", Tone::Busy);
     assert!(view(&s).looking_for.unwrap().contains("“Desk”"));
+    s.room = RoomState::Joining;
+    says(&s, "Connecting…", Tone::Busy);
     s = hosting();
-    assert_eq!(
-        header(&s),
-        ("Hosting · 2 PCs linked".to_owned(), Tone::Good)
-    );
+    says(&s, "Connected to Laptop", Tone::Good);
     s.roster[0].online = false;
-    let alone = ("Hosting · no other PC yet".to_owned(), Tone::Good);
-    assert_eq!(header(&s), alone);
+    says(&s, "No other PC here yet", Tone::Quiet);
     s.settings.sharing_paused = true;
-    assert_eq!(header(&s), ("Sharing paused".to_owned(), Tone::Warning));
+    says(&s, "Sharing paused", Tone::Warning);
     assert!(HeaderViewModel::from_snapshot(&s).paused);
     s.settings.sharing_paused = false;
     s.roster[0].online = true;
+    s.roster.push(member(3, "Tablet", false, true));
     s.room = RoomState::Joined;
-    let joined = ("Connected · 2 PCs linked".to_owned(), Tone::Good);
-    assert_eq!(header(&s), joined);
+    says(&s, "Connected to 2 PCs", Tone::Good);
     s.room = RoomState::Reconnecting;
-    assert_eq!(header(&s), ("Reconnecting…".to_owned(), Tone::Warning));
+    says(&s, "Connection lost, trying again…", Tone::Warning);
 }
 
 /// This PC comes first, wherever it is in the room's own list.
@@ -96,35 +95,25 @@ fn each_pc_says_what_it_is() {
     let [this, other] = &pcs[..] else {
         panic!("{pcs:?}");
     };
-    assert_eq!(
-        (this.name.as_str(), this.state),
-        ("Desk PC", "This PC · Host")
-    );
-    assert_eq!(this.displays, "2560 × 1440");
+    assert_eq!((this.name.as_str(), this.state), ("Desk PC", "This PC"));
+    assert_eq!(this.about, "This PC · 2560 × 1440");
     assert_eq!(this.cursors, [CursorHere::Mine]);
     assert!(this.toggles.is_empty() && !this.takes_files && !this.can_remove);
     assert_eq!((other.name.as_str(), other.state), ("Laptop", "Connected"));
     assert_eq!(other.id, format!("#{}", cert(2).prefix_hex()));
-    assert_eq!(other.displays, "2 displays");
-    assert_eq!(other.address.as_deref(), Some("192.168.1.24"));
-    assert_eq!(other.round_trip.as_deref(), Some("1.2 ms"));
+    assert_eq!(other.about, "Connected, 1.2 ms · 2 displays");
     assert_eq!(other.cursors, []);
     assert!(other.takes_files && other.can_show_window && other.can_remove);
     let labels: Vec<_> = other.toggles.iter().map(|t| (t.label, t.enabled)).collect();
-    let wanted = [
-        "Control mouse & keyboard",
-        "Share clipboard",
-        "Send files to this PC",
-        "Show windows on each screen",
-    ];
-    assert_eq!(labels, wanted.map(|label| (label, true)));
+    assert_eq!(labels, PermissionKind::ALL.map(|kind| (kind.label(), true)));
     // From 10 ms on nobody needs the fraction.
     s.round_trips
         .insert(device(2), Duration::from_micros(23_600));
-    assert_eq!(view(&s).pcs[1].round_trip.as_deref(), Some("24 ms"));
+    assert!(view(&s).pcs[1].about.contains(", 24 ms ·"));
     s.roster[0].online = false;
     let gone = &view(&s).pcs[1];
-    assert_eq!((gone.state, gone.tone), ("Offline", Tone::Quiet));
+    assert_eq!((gone.state, gone.tone), ("Not here now", Tone::Quiet));
+    assert_eq!(gone.about, "Not here now");
     assert!(!gone.takes_files && !gone.can_show_window && gone.can_remove);
 }
 
@@ -137,10 +126,9 @@ fn a_cursor_is_where_it_is() {
     };
     let from = || CursorHere::From("Laptop".to_owned());
     assert_eq!(on(&s), (vec![CursorHere::Mine], vec![]));
-    assert!(!view(&s).can_take_back);
+    assert_eq!(view(&s).now, None);
     s.control = ControlState::Controlling(device(2));
     assert_eq!(on(&s), (vec![], vec![CursorHere::Mine]));
-    assert!(view(&s).can_take_back);
     s.control = ControlState::ControlledBy(device(2));
     assert_eq!(on(&s), (vec![CursorHere::Mine, from()], vec![]));
     s.control = ControlState::Mutual {
@@ -159,7 +147,6 @@ fn twins_are_told_apart() {
     s.roster[0].display_disambiguator = Some(device(2).short_hex());
     s.roster.push(twin);
     s.control = ControlState::ControlledBy(device(5));
-    s.original_host = Some(device(5));
     let pcs = view(&s).pcs;
     let names: Vec<_> = pcs.iter().map(|pc| pc.name.as_str()).collect();
     assert_eq!(
@@ -168,68 +155,72 @@ fn twins_are_told_apart() {
     );
     let visitor = CursorHere::From("laptop (#05050505)".to_owned());
     assert_eq!(pcs[0].cursors, [CursorHere::Mine, visitor]);
-    let made: Vec<_> = pcs.iter().map(|pc| pc.made_room).collect();
-    assert_eq!(made, [false, false, true]);
 }
 
-/// The page says which hotkey undoes what is going on, as it is set.
+/// What is so right now, and which keys end it, as they are set.
 #[test]
-fn the_hotkey_that_helps_now() {
+fn what_is_so_now_and_what_ends_it() {
     let mut s = hosting();
-    let hint = |s: &Snapshot| view(s).control_hint.unwrap_or_default();
-    assert_eq!(hint(&s), "");
+    let says = |s: &Snapshot, text: &str, undo| {
+        let text = text.to_owned();
+        assert_eq!(view(s).now, Some(Now { text, undo }));
+    };
     s.cursor_locked = true;
-    let locked = "The cursor stays on this PC. Press ctrl+alt+l to unlock it.";
-    assert_eq!(hint(&s), locked);
-    s.control = ControlState::Controlling(device(2));
-    let away = "Press ctrl+alt+shift+h to bring the mouse and keyboard back to this PC.";
-    assert_eq!(hint(&s), away);
+    let locked = "The cursor stays on this PC. ctrl+alt+l lets it go again.";
+    says(&s, locked, Undo::LetGo);
     s.settings.panic_hotkey = yoink_core::Hotkey::parse("ctrl+f12").unwrap();
+    s.control = ControlState::Controlling(device(2));
+    let away = "Your mouse and keyboard are on Laptop. ctrl+f12 brings them back.";
+    says(&s, away, Undo::TakeBack);
+    let visited = "Laptop is using this PC's mouse and keyboard.";
     s.control = ControlState::ControlledBy(device(2));
-    let visited = "Press ctrl+f12 to take this PC's mouse and keyboard back.";
-    assert_eq!(hint(&s), visited);
+    says(&s, visited, Undo::TakeBack);
+    s.control = ControlState::Mutual {
+        controlling: device(2),
+        controlled_by: device(2),
+    };
+    says(&s, visited, Undo::TakeBack);
 }
 
 #[test]
-fn the_card_of_the_room() {
+fn what_holds_them_together() {
     let mut s = snapshot();
-    assert_eq!(view(&s).room, None);
+    assert_eq!(view(&s).connection, None);
     s = hosting();
-    let card = view(&s).room.unwrap();
-    assert_eq!(card.title, "Desk PC's room");
-    assert_eq!(card.place.as_deref(), Some("192.168.1.20:47800"));
-    assert_eq!((card.state, card.can_close), ("Hosting", true));
-    assert_eq!(card.code.as_deref(), Some("896 543"));
+    let all = view(&s).connection.unwrap();
+    assert_eq!(all.about, "New PCs connect to this one.");
+    assert_eq!(all.address.as_deref(), Some("192.168.1.20"));
+    assert_eq!(all.code.as_deref(), Some("896 543"));
+    assert!(all.can_end && !all.joining);
     // Never in a log.
-    assert!(!format!("{card:?}").contains("896"));
+    assert!(!format!("{all:?}").contains("896"));
     s.next_host = Some(device(2));
-    let hint = view(&s).room.unwrap().leave_hint;
-    assert_eq!(
-        hint.as_deref(),
-        Some("If you leave, Laptop hosts the room.")
-    );
+    let about = view(&s).connection.unwrap().about;
+    let wanted = "New PCs connect to this one. When it leaves, Laptop takes over.";
+    assert_eq!(about, wanted);
+    s.roster[1].addrs = vec!["192.168.1.20:5000".parse().unwrap()];
+    let address = view(&s).connection.unwrap().address;
+    assert_eq!(address.as_deref(), Some("192.168.1.20:5000"));
     s.room = RoomState::Joined;
     (s.roster[0].is_host, s.roster[1].is_host) = (true, false);
-    let card = view(&s).room.unwrap();
-    assert_eq!(card.place.as_deref(), Some("Hosted by Laptop"));
-    assert_eq!(
-        (card.code, card.leave_hint, card.can_close),
-        (None, None, false)
-    );
+    let all = view(&s).connection.unwrap();
+    assert_eq!(all.about, "New PCs connect to Laptop.");
+    assert_eq!((all.code, all.address, all.can_end), (None, None, false));
+    s.room = RoomState::Joining;
+    assert!(view(&s).connection.unwrap().joining);
 }
 
-/// Files go to the only other PC. With several of them the user has to say to which.
+/// Files dropped anywhere go to the only other PC. With several of them the user has to say
+/// to which.
 #[test]
-fn the_zone_says_where_files_go() {
+fn files_go_to_the_only_other_pc() {
     let mut s = snapshot();
-    assert_eq!(view(&s).zone_target, None);
-    assert!(view(&s).zone.contains("Once another PC is in the room"));
+    let target = |s: &Snapshot| view(s).drop_target;
+    assert_eq!(target(&s), None);
     s = hosting();
-    assert_eq!(view(&s).zone_target, Some(device(2)));
-    assert!(view(&s).zone.ends_with("directly to Laptop."));
+    assert_eq!(target(&s), Some(device(2)));
     s.roster.push(member(3, "Tablet", false, true));
-    assert_eq!(view(&s).zone_target, None);
-    assert!(view(&s).zone.contains("onto one of the PCs above"));
+    assert_eq!(target(&s), None);
     let files = |s: &mut Snapshot, n: u8, allow_files: bool| {
         let perms = DevicePermissions {
             allow_files,
@@ -238,10 +229,9 @@ fn the_zone_says_where_files_go() {
         s.settings.per_device.insert(device(n), perms);
     };
     files(&mut s, 3, false);
-    assert_eq!(view(&s).zone_target, Some(device(2)));
+    assert_eq!(target(&s), Some(device(2)));
     files(&mut s, 2, false);
-    assert_eq!(view(&s).zone_target, None);
-    assert!(view(&s).zone.starts_with("No other PC takes files"));
+    assert_eq!(target(&s), None);
 }
 
 fn transfer(id: u64, state: TransferState) -> TransferInfo {
@@ -269,7 +259,7 @@ fn transfer(id: u64, state: TransferState) -> TransferInfo {
 #[test]
 fn what_went_from_one_to_the_other() {
     let mut s = hosting();
-    assert_eq!(view(&s).handoffs, []);
+    assert_eq!(view(&s).activity, []);
     s.windows = vec![SharedWindow {
         id: 7,
         peer: device(2),
@@ -346,35 +336,27 @@ fn what_went_from_one_to_the_other() {
         ),
     ];
     let shown: Vec<_> = view(&s)
-        .handoffs
+        .activity
         .into_iter()
         .map(|h| (h.title, h.detail, h.state))
         .collect();
-    let quiet = |text: &str| HandoffState::Over(text.to_owned(), Tone::Quiet);
+    let quiet = |text: &str| ActivityState::Over(text.to_owned(), Tone::Quiet);
     let wanted = [
-        (
-            "Letter",
-            "Shown on Laptop",
-            HandoffState::Away(7, "Bring back"),
-        ),
+        ("Letter", "On Laptop", ActivityState::Away(7, "Bring back")),
         (
             "release-notes.pdf",
-            "To Laptop · 1.0 MB of 4.0 MB",
-            HandoffState::Running(1, 0.25),
+            "To Laptop, 1.0 MB of 4.0 MB",
+            ActivityState::Running(1, 0.25),
         ),
-        (
-            "design.fig",
-            "To Laptop · 12.4 MB",
-            HandoffState::Over("Done".to_owned(), Tone::Good),
-        ),
+        ("design.fig", "To Laptop, 12.4 MB", quiet("just now")),
         (
             "3 files",
-            "From Laptop · 900 B",
-            HandoffState::Over("Not complete".to_owned(), Tone::Warning),
+            "From Laptop, 900 B",
+            ActivityState::Over("Not complete".to_owned(), Tone::Warning),
         ),
         ("Copied text", "From Tablet", quiet("2 min ago")),
-        ("Copied picture", "Shared with Laptop", quiet("2 h ago")),
-        ("Copied files", "Shared with Laptop", quiet("just now")),
+        ("Copied picture", "To Laptop", quiet("2 h ago")),
+        ("Copied files", "To Laptop", quiet("just now")),
     ];
     let wanted = wanted.map(|(title, detail, state)| (title.to_owned(), detail.to_owned(), state));
     assert_eq!(shown, wanted);
@@ -392,5 +374,5 @@ fn old_things_fall_off_the_list() {
         unix_secs: NOW,
     };
     s.activity = vec![record; 40];
-    assert_eq!(view(&s).handoffs.len(), LATEST);
+    assert_eq!(view(&s).activity.len(), LATEST);
 }

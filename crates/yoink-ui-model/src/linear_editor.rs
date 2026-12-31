@@ -171,8 +171,8 @@ pub struct SlotView {
     pub is_host: bool,
     /// The device's monitors as they stand next to each other.
     pub monitors: Vec<MonitorView>,
-    /// Where the cursor can leave it now: `"Right edge active"`.
-    pub edges: String,
+    /// How large all of them are together, in pixels at 100 %.
+    pub size: (f32, f32),
 }
 
 /// One monitor inside a slot, for drawing it to scale. Coordinates are
@@ -223,6 +223,8 @@ pub struct PairView {
     pub right: EndView,
     /// The room has exactly this link: the cursor can cross here now.
     pub active: bool,
+    /// The way of the cursor in words.
+    pub about: String,
 }
 
 /// One link end for painting.
@@ -618,11 +620,21 @@ impl LinearEditor {
                     (Ok(a), Ok(b)) => self.base.links.iter().any(|l| same_ends(l, &a, &b)),
                     _ => false,
                 };
+                let left = self.end_view(a, PairEnd::Left, &ends.left);
+                let right = self.end_view(b, PairEnd::Right, &ends.right);
+                let about = format!(
+                    "The cursor crosses between the {} edge of {} and the {} edge of {}.",
+                    edge_name(left.side),
+                    left.name,
+                    edge_name(right.side),
+                    right.name
+                );
                 PairView {
                     pair,
-                    left: self.end_view(a, PairEnd::Left, &ends.left),
-                    right: self.end_view(b, PairEnd::Right, &ends.right),
+                    left,
+                    right,
                     active,
+                    about,
                 }
             })
             .collect();
@@ -646,7 +658,7 @@ impl LinearEditor {
                 is_self: slot.is_some() && *slot == self.this_device,
                 is_host: slot.is_some() && *slot == self.host_device,
                 monitors: member.map_or_else(Vec::new, |m| monitor_views(&m.monitors, &used)),
-                edges: edges_text(&pairs, index),
+                size: member.map_or((1920.0, 1080.0), |m| size_together(&m.monitors)),
             }
         });
         LinearView {
@@ -843,27 +855,26 @@ fn linearize(layout: &Layout, members: &[EditorMember]) -> LinearDraft {
     draft
 }
 
-/// Where the cursor can leave the PC at `index` now.
-fn edges_text(pairs: &[PairView], index: usize) -> String {
-    let active = pairs.iter().filter(|pair| pair.active);
-    let sides = active.filter_map(|pair| match index {
-        i if i == pair.pair => Some(pair.left.side),
-        i if i == pair.pair + 1 => Some(pair.right.side),
-        _ => None,
-    });
-    let names = sides.map(|side| match side {
+/// The edge of a screen, in words.
+fn edge_name(side: Side) -> &'static str {
+    match side {
         Side::Left => "left",
         Side::Right => "right",
-        Side::Top => "top",
-        Side::Bottom => "bottom",
-    });
-    let names: Vec<_> = names.collect();
-    let text = match names[..] {
-        [] => return "No edge active".to_owned(),
-        [one] => format!("{one} edge active"),
-        _ => format!("{} edges active", names.join(" and ")),
+        Side::Top => "upper",
+        Side::Bottom => "lower",
+    }
+}
+
+/// How large all monitors of a PC are together, in pixels at 100 %. That is what counts on
+/// the desk: a small screen with many pixels is still a small one.
+fn size_together(monitors: &[Monitor]) -> (f32, f32) {
+    let views = monitor_views(monitors, &[]);
+    let Some(first) = views.first() else {
+        return (1_920.0, 1_080.0);
     };
-    text[..1].to_uppercase() + &text[1..]
+    let scale = main_monitor(monitors).map_or(100, |m| m.scale_percent.max(50));
+    let side = |px: i32| px as f32 * 100.0 / scale as f32;
+    (side(first.box_px.0), side(first.box_px.1))
 }
 
 /// Whether two layouts carry the same links and positions, regardless
@@ -993,22 +1004,16 @@ mod tests {
             .unwrap_or_else(|| panic!("no link"))
     }
 
-    /// Each PC says where the cursor can leave it. Only what is saved counts.
+    /// The way of the cursor in words, and how large the screens are to the eye.
     #[test]
-    fn each_pc_names_its_active_edges() {
-        let mut ed = editor(plain_members(&[1, 2, 3]));
-        let edges = |ed: &LinearEditor| {
-            let slots = ed.view().slots.into_iter().take(3);
-            slots.map(|slot| slot.edges).collect::<Vec<_>>()
-        };
-        assert_eq!(edges(&ed), ["No edge active"; 3]);
-        save(&mut ed);
-        let all = [
-            "Right edge active",
-            "Left and right edges active",
-            "Left edge active",
-        ];
-        assert_eq!(edges(&ed), all);
+    fn a_pair_and_its_screens_in_words_and_numbers() {
+        let mut members = plain_members(&[1, 2]);
+        members[0].monitors[0].scale_percent = 200;
+        let view = editor(members).view();
+        let about = "The cursor crosses between the right edge of PC 1 and the left edge of PC 2.";
+        assert_eq!(view.pairs[0].about, about);
+        let sizes: Vec<_> = view.slots.iter().map(|slot| slot.size).collect();
+        assert_eq!(sizes[..2], [(500.0, 400.0), (1_000.0, 800.0)]);
     }
 
     /// The owner's desk: the host on the far right, its external monitor
