@@ -1,19 +1,24 @@
 //! Single-instance machinery (spec 3.1). A named mutex marks the owning
-//! process; a named auto-reset event lets a later launch ask the first
-//! instance to raise its window. Both objects live in the `Local\`
+//! process; named auto-reset events let a later launch ask the first
+//! instance to raise its window, and an installer ask it to quit. All live in the `Local\`
 //! namespace, so the instance is per user session, not per machine.
 //!
 //! Every kernel object is owned by [`OwnedHandle`], so handles can never
 //! leak — including on panic or early exit (I10).
 
+use std::time::{Duration, Instant};
+
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, WAIT_OBJECT_0,
+    CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, LPARAM, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, SetEvent, WaitForSingleObject,
+    CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, OpenEventW, OpenMutexW,
+    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects,
 };
-use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
-use windows::core::PCWSTR;
+use windows::Win32::UI::WindowsAndMessaging::{
+    ASFW_ANY, AllowSetForegroundWindow, FindWindowW, PostMessageW, WM_CLOSE,
+};
+use windows::core::{PCWSTR, w};
 
 /// `dwMilliseconds` value that waits forever (`INFINITE`, 0xFFFFFFFF).
 const INFINITE_MS: u32 = u32::MAX;
@@ -65,16 +70,26 @@ impl Drop for OwnedHandle {
     }
 }
 
+/// What another process wants from the one that is there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Asked {
+    /// To show its window: somebody has started it once more.
+    Focus,
+    /// To quit, as its user would: there is a new version to put in its place.
+    Quit,
+}
+
 /// The live single-instance claim for this process. While a guard exists,
 /// [`acquire_single_instance`] calls with the same name return `None`.
 ///
-/// Move it to the watcher thread and call [`SingleInstance::wait_for_focus`]
-/// in a loop; drop it to release the claim.
+/// Move it to the watcher thread and call [`SingleInstance::wait`] in a
+/// loop; drop it to release the claim.
 pub struct SingleInstance {
     /// Held for the guard's lifetime; the OS releases it on exit (I10).
     _mutex: OwnedHandle,
-    /// The auto-reset event a second instance pulses to ask for focus.
-    signal: OwnedHandle,
+    /// The auto-reset events others pulse, one for each [`Asked`].
+    focus: OwnedHandle,
+    quit: OwnedHandle,
 }
 
 // SAFETY: Win32 kernel handles are process-wide; they may be waited on,
@@ -82,14 +97,18 @@ pub struct SingleInstance {
 unsafe impl Send for SingleInstance {}
 
 impl SingleInstance {
-    /// Blocks until a second instance pulses the focus signal, then returns
-    /// `true`. Returns `false` on an OS-level wait failure; callers should
-    /// stop watching when that happens.
-    pub fn wait_for_focus(&self) -> bool {
-        // SAFETY: `self.signal.raw()` is a valid auto-reset event owned by
-        // this guard; waiting on it mutates only the event's own state.
-        let status = unsafe { WaitForSingleObject(self.signal.raw(), INFINITE_MS) };
-        status == WAIT_OBJECT_0
+    /// Blocks until another process wants something. `None` on an OS-level
+    /// wait failure; callers should stop watching when that happens.
+    pub fn wait(&self) -> Option<Asked> {
+        let events = [self.focus.raw(), self.quit.raw()];
+        // SAFETY: valid auto-reset events owned by this guard; waiting on
+        // them mutates only their own state.
+        let status = unsafe { WaitForMultipleObjects(&events, false, INFINITE_MS) };
+        match status.0.checked_sub(WAIT_OBJECT_0.0) {
+            Some(0) => Some(Asked::Focus),
+            Some(1) => Some(Asked::Quit),
+            _ => None,
+        }
     }
 }
 
@@ -119,18 +138,64 @@ pub fn acquire_single_instance(name: &str) -> Result<Option<SingleInstance>, Sin
         signal_focus(name);
         return Ok(None);
     }
-    let event_name = wide(&format!(r"Local\Yoink.{name}.focus"));
-    // SAFETY: `None` attributes give default security; `event_name` is a
-    // live NUL-terminated UTF-16 string for the call. The event is
-    // auto-reset and starts non-signaled.
-    let raw = unsafe { CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) }
-        .map_err(|_| last_error("CreateEventW"))?;
-    // SAFETY: `raw` is a valid handle returned by `CreateEventW`.
-    let signal = unsafe { OwnedHandle::new(raw) };
+    let event = |what: &str| {
+        let event_name = wide(&format!(r"Local\Yoink.{name}.{what}"));
+        // SAFETY: `None` attributes give default security; `event_name` is a
+        // live NUL-terminated UTF-16 string for the call. The event is
+        // auto-reset and starts non-signaled.
+        let raw = unsafe { CreateEventW(None, false, false, PCWSTR(event_name.as_ptr())) }
+            .map_err(|_| last_error("CreateEventW"))?;
+        // SAFETY: `raw` is a valid handle returned by `CreateEventW`.
+        Ok(unsafe { OwnedHandle::new(raw) })
+    };
     Ok(Some(SingleInstance {
         _mutex: mutex,
-        signal,
+        focus: event("focus")?,
+        quit: event("quit")?,
     }))
+}
+
+/// Asks the instance named `name`, whose window has this title, to quit, and waits until
+/// it has. `false` when it is still there after `patience`: its user may have been asked
+/// whether to stop a copy of files.
+pub fn ask_to_quit(name: &str, title: &str, patience: Duration) -> bool {
+    let since = Instant::now();
+    let is_there = || {
+        let mutex = wide(&format!(r"Local\Yoink.{name}.mutex"));
+        // SAFETY: a live name; the handle is closed at once.
+        let opened =
+            unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, PCWSTR(mutex.as_ptr())) };
+        // SAFETY: a valid handle that is only ours.
+        opened
+            .map(|raw| drop(unsafe { OwnedHandle::new(raw) }))
+            .is_ok()
+    };
+    if !is_there() {
+        return true;
+    }
+    if !pulse(name, "quit") {
+        // An older Yoink does not know the question, but it quits with its window.
+        close_window(title);
+    }
+    while is_there() {
+        if since.elapsed() > patience {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
+/// Presses the close button of a Yoink's main window.
+fn close_window(title: &str) {
+    let title = wide(title);
+    // SAFETY: live names. A window that is gone, or that belongs to somebody with more
+    // rights, only gives an error.
+    unsafe {
+        if let Ok(window) = FindWindowW(w!("Zed::Window"), PCWSTR(title.as_ptr())) {
+            let _ = PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Pulses the running instance's focus event. Best effort: retries briefly
@@ -142,23 +207,30 @@ pub fn acquire_single_instance(name: &str) -> Result<Option<SingleInstance>, Sin
 fn signal_focus(name: &str) {
     // SAFETY: a plain call. Without that right nothing changes.
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let event_name = wide(&format!(r"Local\Yoink.{name}.focus"));
     for attempt in 0..10 {
-        // SAFETY: `event_name` is a live NUL-terminated UTF-16 string for
-        // the call; the opened handle is wrapped below.
-        let opened = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) };
-        if let Ok(raw) = opened {
-            // SAFETY: `raw` is a valid event handle returned by `OpenEventW`.
-            let event = unsafe { OwnedHandle::new(raw) };
-            // SAFETY: `event.raw()` is a valid event handle for the call;
-            // `event` closes it on return.
-            let _ = unsafe { SetEvent(event.raw()) };
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        if pulse(name, "focus") {
             return;
         }
-        if attempt + 1 < 10 {
-            std::thread::sleep(std::time::Duration::from_millis(25));
-        }
     }
+}
+
+/// Pulses one of the events of the running instance. `false` when it has none.
+fn pulse(name: &str, what: &str) -> bool {
+    let event_name = wide(&format!(r"Local\Yoink.{name}.{what}"));
+    // SAFETY: `event_name` is a live NUL-terminated UTF-16 string for the
+    // call; the opened handle is wrapped below.
+    let opened = unsafe { OpenEventW(EVENT_MODIFY_STATE, false, PCWSTR(event_name.as_ptr())) };
+    let Ok(raw) = opened else {
+        return false;
+    };
+    // SAFETY: `raw` is a valid event handle returned by `OpenEventW`.
+    let event = unsafe { OwnedHandle::new(raw) };
+    // SAFETY: `event.raw()` is a valid event handle for the call; `event`
+    // closes it on return.
+    unsafe { SetEvent(event.raw()) }.is_ok()
 }
 
 /// Builds a [`SingleInstanceError`] from the current `GetLastError` value.
@@ -175,6 +247,8 @@ fn wide(s: &str) -> Vec<u16> {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
+
     use super::*;
 
     /// A kernel-object name unique to this test process run, so parallel
@@ -199,6 +273,36 @@ mod tests {
         drop(first);
         // Once the guard drops, the name is free to claim again.
         assert!(matches!(acquire_single_instance(&name), Ok(Some(_))));
+    }
+
+    /// How long one that does not quit is waited for here.
+    const PATIENCE: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn whoever_is_asked_to_quit_hears_it() {
+        let name = unique_name("quit");
+        assert!(ask_to_quit(&name, "", PATIENCE), "nobody is there");
+        let first = acquire_single_instance(&name).unwrap().unwrap();
+        let heard = std::thread::spawn(move || {
+            let asked = first.wait();
+            std::thread::sleep(PATIENCE / 2);
+            asked
+        });
+        let since = Instant::now();
+        assert!(ask_to_quit(&name, "", Duration::from_secs(5)));
+        assert!(since.elapsed() >= PATIENCE / 2, "it was still there");
+        assert_eq!(heard.join().unwrap(), Some(Asked::Quit));
+    }
+
+    #[test]
+    fn one_that_stays_is_not_waited_for_forever() {
+        let name = unique_name("stays");
+        let first = acquire_single_instance(&name).unwrap().unwrap();
+        assert!(!ask_to_quit(&name, "", PATIENCE));
+        // It has been asked, and a second start is something else.
+        assert!(matches!(acquire_single_instance(&name), Ok(None)));
+        let asked = [first.wait(), first.wait()];
+        assert!(asked.contains(&Some(Asked::Quit)) && asked.contains(&Some(Asked::Focus)));
     }
 
     #[test]

@@ -18,8 +18,8 @@ use windows::Win32::System::RemoteDesktop::{
 };
 use windows::Win32::System::TaskScheduler::{
     IExecAction, ILogonTrigger, ITaskDefinition, ITaskFolder, ITaskService, TASK_ACTION_EXEC,
-    TASK_CREATE_OR_UPDATE, TASK_CREATION, TASK_INSTANCES_IGNORE_NEW, TASK_LOGON_INTERACTIVE_TOKEN,
-    TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON, TaskScheduler,
+    TASK_CREATE_OR_UPDATE, TASK_CREATION, TASK_ENUM_HIDDEN, TASK_INSTANCES_IGNORE_NEW,
+    TASK_LOGON_INTERACTIVE_TOKEN, TASK_RUNLEVEL_HIGHEST, TASK_TRIGGER_LOGON, TaskScheduler,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::Win32::System::Variant::VARIANT;
@@ -147,6 +147,29 @@ impl WinAutostart {
             }
         }
     }
+}
+
+/// Takes away the tasks of all users, before Yoink is removed from this PC. It needs
+/// administrator rights.
+pub fn start_nobody() -> std::result::Result<(), String> {
+    let remove = |tasks: &ITaskService| {
+        // SAFETY: calls to objects of our own.
+        unsafe {
+            let root = tasks.GetFolder(&"\\".into())?;
+            let folder = match root.GetFolder(&FOLDER.into()) {
+                Err(error) if is_missing(&error) => return Ok(()),
+                folder => folder?,
+            };
+            let all = folder.GetTasks(TASK_ENUM_HIDDEN.0)?;
+            // The list is made once, and counts from 1.
+            let names = (1..=all.Count()?).map(|n| all.get_Item(&VARIANT::from(n))?.Name());
+            for name in names.collect::<Result<Vec<BSTR>>>()? {
+                folder.DeleteTask(&name, 0)?;
+            }
+            root.DeleteFolder(&FOLDER.into(), 0)
+        }
+    };
+    with_tasks(remove).map_err(|error| error.to_string())
 }
 
 impl Autostart for WinAutostart {

@@ -1,5 +1,6 @@
 //! The `xtask release` subcommand: builds the statically linked app and
-//! packages it with the licenses into `dist/`, plus a `SHA256SUMS.txt`.
+//! packages it with the licenses into `dist/`: an installer, and a zip for
+//! trying it out, plus a `SHA256SUMS.txt`.
 
 use std::io::{self, Cursor, Write};
 use std::path::{Path, PathBuf};
@@ -15,7 +16,15 @@ pub const WORKSPACE_VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXE: &str = "yoink-app.exe";
 /// License files at the workspace root, shipped next to the binary.
 const LICENSES: [&str; 2] = ["LICENSE-APACHE", "LICENSE-MIT"];
-/// The sums file written next to the zip.
+/// The installer. It has no version in its name, so that one link always
+/// leads to the newest.
+pub const SETUP: &str = "Yoink-Setup.exe";
+/// What Inno Setup makes it from.
+const SCRIPT: &str = "installer/yoink.iss";
+/// Its compiler, where Inno Setup puts it. [`ISCC_ENV`] names another one.
+const ISCC: &str = r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe";
+const ISCC_ENV: &str = "YOINK_ISCC";
+/// The sums file written next to them.
 pub const SUMS: &str = "SHA256SUMS.txt";
 /// Links the MSVC C runtime statically, so the zip runs without the VC++
 /// redistributable.
@@ -51,6 +60,9 @@ pub enum ReleaseError {
     /// refused the signature.
     #[error("signing failed: {0}")]
     Sign(String),
+    /// Inno Setup is missing or refused the script.
+    #[error("the installer failed: {0}")]
+    Setup(String),
     /// Reading an input or writing an output failed.
     #[error("{}: {source}", path.display())]
     Io {
@@ -89,9 +101,43 @@ pub fn run_release(args: impl IntoIterator<Item = String>) -> Result<(), Release
     let exe = target.join("release").join(EXE);
     stamp_manifest(&exe, root)?;
     sign_exe(&exe)?;
-    let zip = package(&version, &exe, root, &root.join("dist"))?;
-    println!("=== wrote {} and {SUMS}", zip.display());
+    let dist = root.join("dist");
+    let zip = package(&version, &exe, root, &dist)?;
+    let setup = make_setup(&version, &exe, root, &dist)?;
+    sign_exe(&setup)?;
+    write_sums(&dist, &[&setup, &zip])?;
+    println!(
+        "=== wrote {}, {} and {SUMS}",
+        setup.display(),
+        zip.display()
+    );
     Ok(())
+}
+
+/// Lets Inno Setup make the installer for `exe`, and returns its path.
+fn make_setup(version: &str, exe: &Path, root: &Path, out: &Path) -> Result<PathBuf, ReleaseError> {
+    let compiler = std::env::var_os(ISCC_ENV).map_or_else(|| PathBuf::from(ISCC), PathBuf::from);
+    println!("=== installer: {} {SCRIPT}", compiler.display());
+    let status = Command::new(&compiler)
+        .arg("/Qp")
+        .arg(format!("/DVersion={version}"))
+        .arg(format!("/DNumbers={}", numbers(version)))
+        .arg(format!("/DExe={}", exe.display()))
+        .arg(format!("/O{}", out.display()))
+        .arg(root.join(SCRIPT))
+        .status()
+        .map_err(|e| ReleaseError::Setup(format!("{} ({e})", compiler.display())))?;
+    if !status.success() {
+        return Err(ReleaseError::Setup(status.to_string()));
+    }
+    Ok(out.join(SETUP))
+}
+
+/// The four numbers that Windows wants of a version, without a word such as
+/// "alpha".
+fn numbers(version: &str) -> String {
+    let plain = version.split('-').next().unwrap_or_default();
+    format!("{plain}.0")
 }
 
 /// Replaces the exe's embedded manifest with [`MANIFEST`] via `mt.exe`,
@@ -244,8 +290,8 @@ pub fn zip_name(version: &str) -> String {
     format!("yoink-{version}-windows-x64.zip")
 }
 
-/// Zip `exe` with the license files under `root` into `out`, then write the
-/// sums file for the zip. Returns the zip's path.
+/// Zip `exe` with the license files under `root` into `out`. Returns the
+/// zip's path.
 pub fn package(
     version: &str,
     exe: &Path,
@@ -259,9 +305,19 @@ pub fn package(
     let zip = out.join(&name);
     std::fs::create_dir_all(out).map_err(io_at(out))?;
     std::fs::write(&zip, &bytes).map_err(io_at(&zip))?;
-    let sums = out.join(SUMS);
-    std::fs::write(&sums, sums_line(&bytes, &name)).map_err(io_at(&sums))?;
     Ok(zip)
+}
+
+/// Writes the sums of `files` beside them.
+fn write_sums(out: &Path, files: &[&Path]) -> Result<(), ReleaseError> {
+    let mut lines = String::new();
+    for file in files {
+        let bytes = std::fs::read(file).map_err(io_at(file))?;
+        let name = file.file_name().unwrap_or_default();
+        lines += &sums_line(&bytes, &name.to_string_lossy());
+    }
+    let sums = out.join(SUMS);
+    std::fs::write(&sums, lines).map_err(io_at(&sums))
 }
 
 fn io_at(path: &Path) -> impl FnOnce(io::Error) -> ReleaseError + '_ {
@@ -334,10 +390,19 @@ mod tests {
     }
 
     #[test]
-    fn sums_file_matches_zip() {
+    fn sums_file_matches_what_is_beside_it() {
         let dir = fixture("sums");
-        let zip = package("1.2.3", &dir.join(EXE), &dir, &dir.join("dist")).unwrap();
-        let sums = std::fs::read_to_string(dir.join("dist").join(SUMS)).unwrap();
+        let dist = dir.join("dist");
+        let zip = package("1.2.3", &dir.join(EXE), &dir, &dist).unwrap();
+        let setup = dist.join(SETUP);
+        std::fs::write(&setup, b"MZ fake setup").unwrap();
+        write_sums(&dist, &[&setup, &zip]).unwrap();
+        let sums = std::fs::read_to_string(dist.join(SUMS)).unwrap();
+        let (first, sums) = sums.split_once('\n').unwrap();
+        assert_eq!(
+            format!("{first}\n"),
+            sums_line(b"MZ fake setup", "Yoink-Setup.exe")
+        );
         let (hex, name) = sums.strip_suffix('\n').unwrap().split_once("  ").unwrap();
         assert_eq!(name, "yoink-1.2.3-windows-x64.zip");
         assert_eq!(hex.len(), 64);
@@ -355,6 +420,13 @@ mod tests {
             sums_line(b"abc", "f.zip"),
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  f.zip\n"
         );
+    }
+
+    /// Windows shows them in the properties of the installer.
+    #[test]
+    fn a_version_becomes_four_numbers() {
+        assert_eq!(numbers("1.2.3"), "1.2.3.0");
+        assert_eq!(numbers("0.4.0-alpha.1"), "0.4.0.0");
     }
 
     #[test]
