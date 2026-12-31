@@ -662,7 +662,7 @@ fn a_killed_yoink_leaves_nothing_unseen() {
 }
 
 /// A mouse as the engine has it.
-pub fn injector() -> WinInputInjector {
+fn injector() -> WinInputInjector {
     let dir = std::env::temp_dir().join(format!("yoink-away-{}", std::process::id()));
     WinInputInjector::new(dir)
 }

@@ -30,7 +30,7 @@ fn gray(shade: u8) -> u32 {
     u32::from_le_bytes([shade, shade, shade, 0])
 }
 
-/// What the keys Windows+D do, there and back again.
+/// What the keys Windows+D do.
 fn show_desktop() {
     let ask = "(New-Object -ComObject Shell.Application).ToggleDesktop()";
     let mut shell = Command::new("powershell");
@@ -57,35 +57,19 @@ fn show_desktop_does_not_matter_to_it() {
     let at = area_of(wait_arrived(1));
     let is_here = || on_screen(140, 110) == gray(200);
     soon("the one that stays", is_here);
-    let tell = |when: &str| {
-        // SAFETY: plain queries.
-        let small = |w: &Painted| unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(w.hwnd()) }.as_bool();
-        let (x, y) = ((at.left + at.right) / 2, (at.top + at.bottom) / 2);
-        // SAFETY: as above.
-        let there = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        println!("DIAG {when}: here {} small {} | away small {} unseen {} | widgets {} on top {}", is_here(), small(&here), small(&window), is_unseen(window.hwnd()), widgets().len(), widgets().first() == Some(&there));
-    };
-    tell("before");
-    for round in 0..4u8 {
-        show_desktop();
-        tell(&format!("toggled {round}"));
-        std::thread::sleep(Duration::from_secs(2));
-        tell("  2 s later");
-        let shade = 80 + 20 * round;
+    show_desktop();
+    soon("the others are gone", || !is_here());
+    for shade in [80, 110, 140] {
         window.show(shade);
-        let start = Instant::now();
-        let mut came = false;
-        while !came && start.elapsed() < Duration::from_secs(2) { came = view.next(&mut picture).unwrap() == Look::New && super::shade(&picture) == shade; }
-        println!("DIAG   its picture goes on: {came}");
+        wait_shades(&mut *view, &mut picture, [(200, 150)], [shade]);
     }
-    let mut keys = super::away::injector();
-    for round in 0..4u8 {
-        use yoink_platform::{InputEvent, InputInjector as _};
-        let key = |scan_code, vk, extended, down| InputEvent::Key { scan_code, vk, extended, down };
-        for event in [key(0x5B, 0x5B, true, true), key(0x20, 0x44, false, true), key(0x20, 0x44, false, false), key(0x5B, 0x5B, true, false)] { let _ = keys.inject(&event); std::thread::sleep(Duration::from_millis(40)); }
-        std::thread::sleep(Duration::from_secs(2));
-        tell(&format!("keys {round}"));
-    }
+    assert!(is_unseen(window.hwnd()));
+    let all: Vec<RECT> = widgets().into_iter().map(area_of).collect();
+    assert_eq!(all, [at]);
+    let (x, y) = ((at.left + at.right) / 2, (at.top + at.bottom) / 2);
+    // SAFETY: plain queries.
+    let there = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    assert_eq!(there, widgets()[0], "the widget is covered");
     away.come_back(id(&window), Return::OnTop);
     soon("back", || widgets().is_empty() && !is_unseen(window.hwnd()));
     soon("to be seen", || on_screen(500, 350) == gray(140));
@@ -121,7 +105,8 @@ fn explorer_may_start_anew() {
     while bar().is_none_or(|bar| bar == old) {
         // Mostly Windows does that by itself.
         if !asked && since.elapsed() > Duration::from_secs(8) {
-            let _ = Command::new("cmd").args(["/c", "start", "explorer"]).status();
+            let start = ["/c", "start", "explorer"];
+            let _ = Command::new("cmd").args(start).status();
             asked = true;
         }
         assert!(since.elapsed() < Duration::from_secs(40), "no taskbar");
@@ -139,40 +124,4 @@ fn explorer_may_start_anew() {
     assert_eq!(all, [at]);
     away.come_back(id(&window), Return::OnTop);
     soon("back", || widgets().is_empty() && !is_unseen(window.hwnd()));
-}
-
-/// Without Yoink: what comes back at the second time?
-#[test]
-#[ignore = "opens windows"]
-fn show_desktop_alone() {
-    if !is_for_tests() {
-        return;
-    }
-    let here = usual(Painted::new(40, 40, 200, 150));
-    here.show(200);
-    // SAFETY: a window of a class that Windows has.
-    let plain = unsafe {
-        CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Usual"), windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW | WS_VISIBLE, 300, 60, 300, 200, None, None, None, None)
-    }
-    .unwrap();
-    let pump = |ms: u64| {
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(ms) {
-            let mut msg = MSG::default();
-            // SAFETY: a live variable; the messages of this thread.
-            unsafe { while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(&mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool() { DispatchMessageW(&msg); } }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    };
-    pump(1000);
-    // SAFETY: plain queries.
-    let top = |x, y| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-    let tell = |when: &str| println!("ALONE {when}: popup {} | usual one {}", top(140, 110) == here.hwnd(), top(450, 160) == plain);
-    tell("before");
-    for round in 0..4u8 {
-        let ask = "(New-Object -ComObject Shell.Application).ToggleDesktop()";
-        let _ = Command::new("powershell").args(["-NoProfile", "-Command", ask]).status();
-        pump(2000);
-        tell(&format!("toggled {round}"));
-    }
 }
