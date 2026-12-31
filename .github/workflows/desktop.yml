@@ -1,0 +1,45 @@
+name: Desktop
+
+# Pictures of windows, with Windows' own capture. That needs a real desktop with
+# real windows on it, so the ordinary tests leave it out.
+
+on:
+  pull_request:
+    paths:
+      - "crates/yoink-platform-windows/src/showing/**"
+      - ".github/workflows/desktop.yml"
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  desktop:
+    name: Windows on a desktop
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Pictures of windows
+        shell: bash
+        env:
+          # Without it those tests are content with the other way.
+          YOINK_TEST_CAPTURE: 1
+        # The PCs of GitHub have no encoder for films.
+        run: >
+          cargo test --release -p yoink-platform-windows --lib --
+          --ignored --test-threads=1 --nocapture
+          --skip a_window_becomes_a_film
+          showing::tests::a_window_ showing::tests::every_ showing::tests::the_last_
+          showing::tests::a_new_ showing::tests::a_covered_ showing::tests::a_minimised_
+          showing::tests::a_closed_ showing::tests::many_ showing::tests::a_lost_
+          showing::tests::a_dialog_ showing::tests::a_menu_

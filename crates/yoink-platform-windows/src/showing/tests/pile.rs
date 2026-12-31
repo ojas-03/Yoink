@@ -204,7 +204,9 @@ fn it_stays_where_it_was_put() {
     // To the upper edge: all of them stay on the screen.
     go(from, (900, work.top + 20));
     assert_eq!(still(4)[3].top, work.top);
-    let to = (work.left + 70, 500);
+    // Low enough for all of them to fit above each other there.
+    let high = closed[0].bottom - closed[0].top;
+    let to = (work.left + 70, work.top + 5 * high);
     go((900, work.top + 20), to);
     let there = still(4);
     assert!(there.iter().all(|at| at.left == work.left));

@@ -248,9 +248,10 @@ impl Painted {
         self
     }
 
-    /// Those of programs have no such style, and only they count as covers.
+    /// Those of programs have no such styles. Only they count as covers, and some
+    /// versions of Windows capture no others.
     fn no_tool(self) -> Self {
-        let style = (WS_EX_TOPMOST | WS_EX_NOACTIVATE).0 as isize;
+        let style = WS_EX_TOPMOST.0 as isize;
         // SAFETY: our own window.
         unsafe { SetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE, style) };
         self
@@ -294,16 +295,25 @@ fn wait_for(view: &mut dyn WindowView, picture: &mut Picture, wanted: u8) -> Dur
     panic!("{wanted} never came, the last was {}", shade(picture));
 }
 
+/// Windows' own capture of it, where that works. It has to where that is asked for.
+fn captured(window: &Painted) -> Option<Captured> {
+    let view = Captured::new(window.hwnd(), None);
+    if let Err(gone) = &view {
+        assert!(std::env::var_os("YOINK_TEST_CAPTURE").is_none(), "{gone}");
+        println!("not with Windows' own capture here: {gone}");
+    }
+    view.ok()
+}
+
 /// Runs `test` with every way to get pictures that works here.
 fn each(test: impl Fn(&Painted, &mut dyn WindowView)) {
     // As Yoink has it: every pixel counts, whatever the scaling.
     // SAFETY: a plain setting of this process; fails when it is made already.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     for old in [false, true] {
-        let window = Painted::open((200, 150), (400, 300), old);
-        match Captured::new(window.hwnd(), None) {
-            Ok(mut view) => test(&window, &mut view),
-            Err(gone) => println!("not with Windows' own capture here: {gone}"),
+        let window = Painted::open((200, 150), (400, 300), old).no_tool();
+        if let Some(mut view) = captured(&window) {
+            test(&window, &mut view);
         }
         println!("the other way, old: {old}");
         let window = Painted::open((200, 150), (400, 300), old);
@@ -371,6 +381,51 @@ fn the_last_change_is_never_lost() {
         }
         assert_eq!(view.next(&mut picture).unwrap(), Look::Same);
         assert!(start.elapsed() < PATIENCE * 6);
+    });
+}
+
+/// They share one graphics card, and nobody gets the picture of another.
+#[test]
+#[ignore = "opens windows"]
+fn many_at_the_same_time_get_their_own_pictures() {
+    const WINDOWS: u8 = 6;
+    const SHADES: u8 = 40;
+    // SAFETY: a plain setting of this process; fails when it is made already.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let work = |n: u8| {
+        let (column, row) = (i32::from(n % 3), i32::from(n / 3));
+        let window = Painted::new(20 + column * 300, 20 + row * 250, 260, 200).no_tool();
+        let mut view = view(window.hwnd()).unwrap();
+        let (mut picture, mut took) = (blank(), Vec::new());
+        // Each has shades of its own.
+        let mine = 1 + n * SHADES..1 + (n + 1) * SHADES;
+        for wanted in (0..5).flat_map(|_| mine.clone()) {
+            window.show(wanted);
+            let start = Instant::now();
+            loop {
+                if view.next(&mut picture).unwrap() == Look::New {
+                    let seen = shade(&picture);
+                    // Before its first colour it was black.
+                    assert!(seen == 0 || mine.contains(&seen), "{n} got {seen}");
+                    if seen == wanted {
+                        break;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(2), "{n}: no {wanted}");
+            }
+            took.push(start.elapsed());
+        }
+        took.sort();
+        println!(
+            "{n}: median {:?}, longest {:?}",
+            took[took.len() / 2],
+            took.last()
+        );
+    };
+    std::thread::scope(|scope| {
+        for n in 0..WINDOWS {
+            scope.spawn(move || work(n));
+        }
     });
 }
 
@@ -679,19 +734,16 @@ fn a_lost_graphics_card_costs_nothing() {
     wait_fields(|| seen.picture(hwnd), &second);
     drop(seen);
 
-    let window = Painted::new(200, 150, 400, 300);
-    match Captured::new(window.hwnd(), None) {
-        Ok(mut view) => {
-            let mut picture = blank();
-            for shade in [30, 60, 90] {
-                window.show(shade);
-                wait_for(&mut view, &mut picture, shade);
-                view.lose_card();
-                // Also when the window looks the same as before.
-                wait_for(&mut view, &mut picture, shade);
-            }
+    let window = Painted::new(200, 150, 400, 300).no_tool();
+    if let Some(mut view) = captured(&window) {
+        let mut picture = blank();
+        for shade in [30, 60, 90] {
+            window.show(shade);
+            wait_for(&mut view, &mut picture, shade);
+            view.lose_card();
+            // Also when the window looks the same as before.
+            wait_for(&mut view, &mut picture, shade);
         }
-        Err(gone) => println!("not with Windows' own capture here: {gone}"),
     }
 }
 
@@ -1125,6 +1177,10 @@ fn what_is_done_over_the_picture_is_told() {
         while let Ok(event) = events.try_recv() {
             match event {
                 ShownEvent::Input(ShownId(7), ShownInput::Event(event)) => all.push(event),
+                // Over there that is a movement as well.
+                ShownEvent::Input(ShownId(7), ShownInput::Beside(PxPoint { x, y })) => {
+                    all.push(InputEvent::MouseMove { x, y });
+                }
                 ShownEvent::Input(_, ShownInput::Focus | ShownInput::Release) => {}
                 other => panic!("{other:?}"),
             }
@@ -1322,7 +1378,7 @@ fn a_film_is_on_the_screen() {
     let seen = Seen::new("Film");
     assert!(seen.shown.shows_films());
     for (width, height) in [(640, 400), (641, 401), (1001, 600), (300, 503)] {
-        let mut maker = Maker::new(Card::new().unwrap(), (width, height)).unwrap();
+        let mut maker = Maker::new(Card::get().unwrap(), (width, height)).unwrap();
         let exact = fields(width, height, 0);
         seen.shown.paint(&exact, &all_of(&exact));
         let hwnd = seen.wait();
@@ -1348,7 +1404,7 @@ fn a_film_is_on_the_screen() {
 #[ignore = "opens windows"]
 fn a_film_can_begin_anew() {
     let seen = Seen::new("Anew");
-    let mut maker = Maker::new(Card::new().unwrap(), (500, 300)).unwrap();
+    let mut maker = Maker::new(Card::get().unwrap(), (500, 300)).unwrap();
     let mut film = |n: u8, anew: bool| {
         let next = fields(500, 300, n);
         maker.look_at(&next).unwrap();

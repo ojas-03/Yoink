@@ -41,7 +41,7 @@ unsafe impl Send for Surface {}
 impl Surface {
     /// For pictures of this size in `hwnd`.
     pub fn new(hwnd: HWND, size: (u32, u32)) -> Result<Self> {
-        let card = Card::new()?;
+        let card = Card::get()?;
         let about = DXGI_SWAP_CHAIN_DESC1 {
             Width: size.0,
             Height: size.1,
