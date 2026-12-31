@@ -295,9 +295,14 @@ fn wait_for(view: &mut dyn WindowView, picture: &mut Picture, wanted: u8) -> Dur
     panic!("{wanted} never came, the last was {}", shade(picture));
 }
 
-/// Whether this is a desktop on which Windows' own capture has to work.
-fn must_capture() -> bool {
-    std::env::var_os("YOINK_TEST_CAPTURE").is_some()
+/// Windows' own capture of it, where that works. It has to where that is asked for.
+fn captured(window: &Painted) -> Option<Captured> {
+    let view = Captured::new(window.hwnd(), None);
+    if let Err(gone) = &view {
+        assert!(std::env::var_os("YOINK_TEST_CAPTURE").is_none(), "{gone}");
+        println!("not with Windows' own capture here: {gone}");
+    }
+    view.ok()
 }
 
 /// Runs `test` with every way to get pictures that works here.
@@ -307,15 +312,8 @@ fn each(test: impl Fn(&Painted, &mut dyn WindowView)) {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     for old in [false, true] {
         let window = Painted::open((200, 150), (400, 300), old).no_tool();
-        match Captured::new(window.hwnd(), None) {
-            Ok(mut view) => test(&window, &mut view),
-            Err(gone) => {
-                assert!(
-                    !must_capture(),
-                    "Windows' own capture does not work: {gone}"
-                );
-                println!("not with Windows' own capture here: {gone}");
-            }
+        if let Some(mut view) = captured(&window) {
+            test(&window, &mut view);
         }
         println!("the other way, old: {old}");
         let window = Painted::open((200, 150), (400, 300), old);
@@ -736,19 +734,16 @@ fn a_lost_graphics_card_costs_nothing() {
     wait_fields(|| seen.picture(hwnd), &second);
     drop(seen);
 
-    let window = Painted::new(200, 150, 400, 300);
-    match Captured::new(window.hwnd(), None) {
-        Ok(mut view) => {
-            let mut picture = blank();
-            for shade in [30, 60, 90] {
-                window.show(shade);
-                wait_for(&mut view, &mut picture, shade);
-                view.lose_card();
-                // Also when the window looks the same as before.
-                wait_for(&mut view, &mut picture, shade);
-            }
+    let window = Painted::new(200, 150, 400, 300).no_tool();
+    if let Some(mut view) = captured(&window) {
+        let mut picture = blank();
+        for shade in [30, 60, 90] {
+            window.show(shade);
+            wait_for(&mut view, &mut picture, shade);
+            view.lose_card();
+            // Also when the window looks the same as before.
+            wait_for(&mut view, &mut picture, shade);
         }
-        Err(gone) => println!("not with Windows' own capture here: {gone}"),
     }
 }
 
