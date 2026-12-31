@@ -374,6 +374,51 @@ fn the_last_change_is_never_lost() {
     });
 }
 
+/// They share one graphics card, and nobody gets the picture of another.
+#[test]
+#[ignore = "opens windows"]
+fn many_at_the_same_time_get_their_own_pictures() {
+    const WINDOWS: u8 = 6;
+    const SHADES: u8 = 40;
+    // SAFETY: a plain setting of this process; fails when it is made already.
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+    let work = |n: u8| {
+        let (column, row) = (i32::from(n % 3), i32::from(n / 3));
+        let window = Painted::new(20 + column * 300, 20 + row * 250, 260, 200);
+        let mut view = view(window.hwnd()).unwrap();
+        let (mut picture, mut took) = (blank(), Vec::new());
+        // Each has shades of its own.
+        let mine = 1 + n * SHADES..1 + (n + 1) * SHADES;
+        for wanted in (0..5).flat_map(|_| mine.clone()) {
+            window.show(wanted);
+            let start = Instant::now();
+            loop {
+                if view.next(&mut picture).unwrap() == Look::New {
+                    let seen = shade(&picture);
+                    // Before its first colour it was black.
+                    assert!(seen == 0 || mine.contains(&seen), "{n} got {seen}");
+                    if seen == wanted {
+                        break;
+                    }
+                }
+                assert!(start.elapsed() < Duration::from_secs(2), "{n}: no {wanted}");
+            }
+            took.push(start.elapsed());
+        }
+        took.sort();
+        println!(
+            "{n}: median {:?}, longest {:?}",
+            took[took.len() / 2],
+            took.last()
+        );
+    };
+    std::thread::scope(|scope| {
+        for n in 0..WINDOWS {
+            scope.spawn(move || work(n));
+        }
+    });
+}
+
 #[test]
 #[ignore = "opens windows"]
 fn a_new_size_is_followed() {
@@ -1125,6 +1170,10 @@ fn what_is_done_over_the_picture_is_told() {
         while let Ok(event) = events.try_recv() {
             match event {
                 ShownEvent::Input(ShownId(7), ShownInput::Event(event)) => all.push(event),
+                // Over there that is a movement as well.
+                ShownEvent::Input(ShownId(7), ShownInput::Beside(PxPoint { x, y })) => {
+                    all.push(InputEvent::MouseMove { x, y });
+                }
                 ShownEvent::Input(_, ShownInput::Focus | ShownInput::Release) => {}
                 other => panic!("{other:?}"),
             }
