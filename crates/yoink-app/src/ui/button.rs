@@ -1,4 +1,4 @@
-//! Buttons: a labelled one in several weights, and a round one with only an icon.
+//! Buttons: a labelled one in several weights, and one with only an icon.
 //!
 //! Keyboard: a button is a tab stop; Enter ([`Confirm`]) and Space
 //! ([`Activate`]) press it, exactly like a click. A disabled button is not
@@ -9,13 +9,13 @@
 use std::rc::Rc;
 
 use gpui::{
-    AccessibleAction, App, Context, Div, ElementId, FocusHandle, IntoElement, Render, RenderOnce,
-    Role, SharedString, Stateful, Window, div, prelude::*,
+    AccessibleAction, AnyView, App, Context, Div, ElementId, FocusHandle, IntoElement, Render,
+    RenderOnce, Role, SharedString, Stateful, Window, div, prelude::*,
 };
 
-use super::assets::Icon;
+use super::icon::Icon;
 use super::keys::{Activate, Confirm, PRESSABLE_CONTEXT};
-use super::theme::{self, Typeset, color, faded, space};
+use super::theme::{self, Ink, Typeset, color, space};
 
 /// A shared handler: buttons register it for the mouse, Enter and Space.
 pub type Handler<T> = Rc<dyn Fn(&T, &mut Window, &mut App)>;
@@ -26,24 +26,15 @@ pub const NOT_NOW: &str = "Not available right now";
 /// How much a [`Button`] stands out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ButtonVariant {
-    /// The main action of a page, a card or a dialog.
+    /// Most of them.
     #[default]
-    Primary,
-    /// Any other action.
-    Secondary,
-    /// Something that is worth a second colour.
-    Tonal,
-    /// What cannot simply be undone, such as "Close room".
+    Standard,
+    /// The one that somebody most likely wants, at most once in sight.
+    Accent,
+    /// Only its words, until the mouse is over it.
+    Subtle,
+    /// What cannot simply be undone.
     Danger,
-}
-
-/// How large it is.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Size {
-    #[default]
-    Normal,
-    Small,
-    Tiny,
 }
 
 /// A push button. Build it in `render`, e.g.
@@ -54,27 +45,21 @@ pub struct Button {
     label: SharedString,
     icon: Option<Icon>,
     variant: ButtonVariant,
-    size: Size,
-    fills: bool,
     disabled: bool,
-    dimmed: bool,
     focus: Option<FocusHandle>,
     on_press: Option<Handler<()>>,
 }
 
 impl Button {
-    /// A primary button. `id` must be unique among its siblings and stable
+    /// A standard button. `id` must be unique among its siblings and stable
     /// across frames (GPUI keeps the button's focus state under it).
     pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Self {
         Self {
             id: id.into(),
             label: label.into(),
             icon: None,
-            variant: ButtonVariant::Primary,
-            size: Size::Normal,
-            fills: false,
+            variant: ButtonVariant::Standard,
             disabled: false,
-            dimmed: false,
             focus: None,
             on_press: None,
         }
@@ -92,34 +77,9 @@ impl Button {
         self
     }
 
-    /// With smaller text, for a card at the side.
-    pub fn small(mut self) -> Self {
-        self.size = Size::Small;
-        self
-    }
-
-    /// As low as the line it stands in.
-    pub fn tiny(mut self) -> Self {
-        self.size = Size::Tiny;
-        self
-    }
-
-    /// As wide as there is room, shared with others like it.
-    pub fn fills(mut self) -> Self {
-        self.fills = true;
-        self
-    }
-
     /// A disabled button is dimmed, not a tab stop and ignores input.
     pub fn disabled(mut self, disabled: bool) -> Self {
         self.disabled = disabled;
-        self
-    }
-
-    /// A dimmed button looks disabled but can be pressed, to say why it
-    /// cannot do its job right now.
-    pub fn dimmed(mut self, dimmed: bool) -> Self {
-        self.dimmed = dimmed;
         self
     }
 
@@ -151,7 +111,7 @@ pub fn pressable(
     };
     let base = base
         .key_context(PRESSABLE_CONTEXT)
-        .cursor_pointer()
+        .cursor_default()
         .focus_visible(theme::focus_ring);
     let Some(handler) = on_press else {
         return base;
@@ -171,74 +131,56 @@ pub fn pressable(
 impl RenderOnce for Button {
     fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
         let (ground, ink) = match self.variant {
-            ButtonVariant::Primary => (theme::PRIMARY, theme::ON_PRIMARY),
-            ButtonVariant::Secondary => (theme::SURFACE_HIGH, theme::ON_SURFACE),
-            ButtonVariant::Tonal => (theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER),
-            ButtonVariant::Danger => (theme::ERROR_CONTAINER, theme::ON_ERROR_CONTAINER),
+            ButtonVariant::Standard => (color(Ink::Control), Ink::Text),
+            ButtonVariant::Accent => (color(Ink::Accent), Ink::OnAccent),
+            ButtonVariant::Subtle => (gpui::transparent_black(), Ink::Text),
+            ButtonVariant::Danger => (color(Ink::Control), Ink::Bad),
         };
-        let secondary = self.variant == ButtonVariant::Secondary;
-        let (high, wide, icon) = match self.size {
-            Size::Normal if self.variant == ButtonVariant::Primary => (38.0, theme::LG, 16.0),
-            Size::Normal => (38.0, theme::MD, 16.0),
-            Size::Small => (34.0, theme::MD, 14.0),
-            Size::Tiny => (26.0, 12.0, 14.0),
+        let edge = match self.variant {
+            ButtonVariant::Standard | ButtonVariant::Danger => color(Ink::Edge),
+            ButtonVariant::Accent | ButtonVariant::Subtle => ground,
         };
         let base = div()
             .id(self.id)
             .role(Role::Button)
             .aria_label(self.label.clone())
             .flex()
+            .flex_none()
             .items_center()
             .justify_center()
             .gap(space(theme::SM))
-            .h(space(high))
-            .px(space(wide))
-            .rounded(space(theme::RADIUS_MD))
+            .h(space(32.0))
+            .px(space(11.0))
+            .rounded(space(theme::RADIUS))
             .border_1()
-            .border_color(color(if secondary {
-                theme::OUTLINE_VARIANT
-            } else {
-                ground
-            }))
-            .bg(color(ground))
+            .border_color(edge)
+            .bg(ground)
             .text_color(color(ink))
-            .whitespace_nowrap();
-        let base = match self.size {
-            Size::Normal => base.label_lg(),
-            Size::Small | Size::Tiny => base.label_md(),
-        };
-        let base = if self.fills {
-            base.flex_1().min_w_0()
-        } else {
-            base.flex_none()
-        };
-        let base = base
-            .children(self.icon.map(|drawn| drawn.draw(icon, ink)))
+            .body()
+            .whitespace_nowrap()
+            .children(self.icon.map(|icon| icon.draw(16.0, ink)))
             .child(self.label);
         if self.disabled {
             // GPUI cannot say that in any other way.
             let base = base.aria_description(NOT_NOW);
-            return base.opacity(0.45).cursor_not_allowed();
+            return base.opacity(0.4).cursor_default();
         }
-        let base = base.when(self.dimmed, |base| base.opacity(0.45));
-        let base = base.hover(move |style| {
-            if secondary {
-                style.bg(color(theme::SURFACE_HIGHEST))
-            } else {
-                style.bg(faded(ground, 0.9))
-            }
-        });
+        let below = if self.variant == ButtonVariant::Accent {
+            ground.opacity(0.9)
+        } else {
+            color(Ink::ControlHover)
+        };
+        let base = base.hover(move |style| style.bg(below));
         pressable(base, self.focus.as_ref(), self.on_press)
     }
 }
 
-/// A round button with an icon. What it does is said when the mouse rests on it.
+/// A square button with an icon. What it does is said when the mouse rests on it.
 #[derive(IntoElement)]
 pub struct IconButton {
     id: ElementId,
     icon: Icon,
     label: &'static str,
-    side: f32,
     on_press: Option<Handler<()>>,
 }
 
@@ -248,15 +190,8 @@ impl IconButton {
             id: id.into(),
             icon,
             label,
-            side: 40.0,
             on_press: None,
         }
-    }
-
-    /// So wide and high.
-    pub fn side(mut self, side: f32) -> Self {
-        self.side = side;
-        self
     }
 
     /// See [`Button::on_press`].
@@ -277,34 +212,37 @@ impl RenderOnce for IconButton {
             .flex_none()
             .items_center()
             .justify_center()
-            .size(space(self.side))
-            .rounded_full()
+            .size(space(32.0))
+            .rounded(space(theme::RADIUS))
             .border_1()
             .border_color(gpui::transparent_black())
-            .bg(color(theme::SURFACE_HIGHEST))
-            .hover(|style| style.bg(color(theme::SURFACE_BRIGHT)))
-            .tooltip(move |_, cx| cx.new(|_| Tip(label)).into())
-            .child(self.icon.draw(self.side * 0.45, theme::ON_SURFACE));
+            .hover(|style| style.bg(color(Ink::ControlHover)))
+            .tooltip(move |_, cx| tip(label.into(), cx))
+            .child(self.icon.draw(14.0, Ink::Text));
         pressable(base, None, self.on_press)
     }
 }
 
 /// What the mouse finds out about something when it rests there.
-struct Tip(&'static str);
+pub fn tip(text: SharedString, cx: &mut App) -> AnyView {
+    cx.new(|_| Tip(text)).into()
+}
+
+struct Tip(SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .label_sm()
-            .max_w(space(280.0))
-            .px(space(10.0))
+            .small()
+            .max_w(space(320.0))
+            .px(space(9.0))
             .py(space(6.0))
-            .rounded(space(theme::RADIUS_SM))
+            .rounded(space(theme::RADIUS))
             .border_1()
-            .border_color(theme::hairline())
-            .bg(color(theme::SURFACE_BRIGHT))
-            .text_color(color(theme::ON_SURFACE))
-            .shadow(theme::floating_shadow())
-            .child(self.0)
+            .border_color(color(Ink::Edge))
+            .bg(color(Ink::Card))
+            .text_color(color(Ink::Text))
+            .shadow(theme::floating())
+            .child(self.0.clone())
     }
 }

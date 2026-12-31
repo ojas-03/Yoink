@@ -14,9 +14,9 @@ use yoink_platform_windows::{WindowPlace, fit_own_window, take_no_drops};
 use yoink_ui_model::{CopyRow, copy_window_rows};
 
 use crate::app::YoinkView;
-use crate::ui::parts::{column, line, note, progress, said};
-use crate::ui::theme::{self, Typeset, color, space};
-use crate::ui::{Button, ButtonVariant, keys};
+use crate::ui::parts::{column, line, progress, said, small};
+use crate::ui::theme::{self, Ink, Typeset, color, space};
+use crate::ui::{Button, keys};
 
 /// The window's title, which also finds it.
 const TITLE: &str = "Copying files";
@@ -31,31 +31,27 @@ fn copy_row(row: &CopyRow, core: &CoreHandle) -> Div {
     let (core, id) = (core.clone(), row.id);
     let button = if row.running {
         Button::new(("cancel-copy", id as usize), "Cancel")
-            .variant(ButtonVariant::Secondary)
             .on_press(move |_, _, _| core.send(Command::CancelTransfer(id)))
     } else {
         Button::new(("dismiss-copy", id as usize), "OK")
-            .variant(ButtonVariant::Secondary)
             .on_press(move |_, _, _| core.send(Command::DismissTransfer(id)))
     };
     let ink = if row.trouble {
-        theme::WARNING
+        Ink::Warning
     } else {
-        theme::ON_SURFACE_VARIANT
+        Ink::Quiet
     };
-    let title = div().label_lg().truncate().child(said(row.title.clone()));
+    let title = div().heading().truncate().child(said(row.title.clone()));
     let text = column(theme::XS)
         .flex_1()
         .min_w_0()
         .child(title)
-        .children(row.file.clone().map(|file| note(file).truncate()))
+        .children(row.file.clone().map(|file| small(file).truncate()))
         .when(row.running, |text| text.child(progress(row.fraction)))
-        .child(note(row.detail.clone()).text_color(color(ink)));
+        .child(small(row.detail.clone()).text_color(color(ink)));
     line(theme::MD)
         .child(text)
-        .when(row.running || row.trouble, |line| {
-            line.child(button.small())
-        })
+        .when(row.running || row.trouble, |line| line.child(button))
 }
 
 /// The copy window's view.
@@ -103,7 +99,7 @@ impl Render for CopyWindow {
                 .h(space(ROW_HEIGHT))
                 .px(space(theme::LG))
                 .when(n > 0, |line| {
-                    line.border_t_1().border_color(theme::hairline())
+                    line.border_t_1().border_color(color(Ink::Line))
                 });
             list = list.child(line);
         }
@@ -111,8 +107,9 @@ impl Render for CopyWindow {
             div()
                 .track_focus(&self.focus_handle)
                 .size_full()
-                .bg(color(theme::SURFACE_LOW))
-                .text_color(color(theme::ON_SURFACE)),
+                .bg(color(Ink::Ground))
+                .body()
+                .text_color(color(Ink::Text)),
         )
         .child(list)
     }
@@ -202,6 +199,7 @@ impl YoinkView {
                 tracing::warn!(%error, "cannot open the copy window");
             }
             fit(count, WindowPlace::Corner);
+            theme::dress(TITLE);
             if let Err(error) = take_no_drops(TITLE) {
                 tracing::warn!(%error, "files can be dropped on the copy window");
             }

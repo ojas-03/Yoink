@@ -12,47 +12,28 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, ElementId, IntoElement, RenderOnce, Role,
-    SharedString, Toggled, Window, div, prelude::*,
+    Animation, AnimationExt, App, ElementId, IntoElement, RenderOnce, Role, SharedString, Toggled,
+    Window, div, prelude::*,
 };
 
 use super::button::{Handler, NOT_NOW, pressable};
-use super::theme::{self, Typeset, color, space};
+use super::parts::row;
+use super::theme::{self, Ink, Typeset, color, space};
 
 /// The track and the thumb, and how far that is from the left when it is off.
-const TRACK: (f32, f32) = (48.0, 28.0);
-const THUMB: f32 = 20.0;
-const SMALL_TRACK: (f32, f32) = (44.0, 24.0);
-const SMALL_THUMB: f32 = 16.0;
+const TRACK: (f32, f32) = (40.0, 20.0);
+const THUMB: f32 = 12.0;
 const AWAY: f32 = 4.0;
 const FLIP: Duration = Duration::from_millis(120);
 
-/// How the label looks.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum Label {
-    /// One of several in a card.
-    #[default]
-    Plain,
-    /// The title of a setting.
-    Title,
-    /// In a bar.
-    Strong,
-    /// In the header.
-    Quiet,
-}
-
-/// An on/off switch. Build it in `render`, e.g.
+/// An on/off switch, as a row of a card: its label on the left, and on the right in words
+/// and as a switch how it is. Build it in `render`, e.g.
 /// `Toggle::new("pause", "Pause sharing", self.paused).on_toggle(cx.listener(|this, on: &bool, _, cx| ..))`.
 #[derive(IntoElement)]
 pub struct Toggle {
     id: ElementId,
     label: SharedString,
     text: Option<SharedString>,
-    look: Label,
-    /// The switch comes before the label, with this between them and what follows.
-    first: bool,
-    after: Option<AnyElement>,
-    small: bool,
     on: bool,
     disabled: bool,
     on_toggle: Option<Handler<bool>>,
@@ -65,38 +46,15 @@ impl Toggle {
             id: id.into(),
             label: label.into(),
             text: None,
-            look: Label::Plain,
-            first: false,
-            after: None,
-            small: false,
             on,
             disabled: false,
             on_toggle: None,
         }
     }
 
-    /// The label is the title of a setting, and `text` explains that.
+    /// Below the label, `text` explains it.
     pub fn explained(mut self, text: impl Into<SharedString>) -> Self {
-        (self.look, self.text) = (Label::Title, Some(text.into()));
-        self
-    }
-
-    /// In a bar: the switch, the label, and then `after`.
-    pub fn leading(mut self, after: impl IntoElement) -> Self {
-        (self.look, self.first) = (Label::Strong, true);
-        self.after = Some(after.into_any_element());
-        self
-    }
-
-    /// With a quiet label close to it, for the header.
-    pub fn quiet(mut self) -> Self {
-        self.look = Label::Quiet;
-        self
-    }
-
-    /// A smaller switch.
-    pub fn small(mut self) -> Self {
-        self.small = true;
+        self.text = Some(text.into());
         self
     }
 
@@ -114,12 +72,7 @@ impl Toggle {
 
     /// The switch itself. Its thumb only moves when it has just been flipped.
     fn switch(&self, window: &mut Window, cx: &mut App) -> impl IntoElement + use<> {
-        let on = self.on;
-        let ((wide, high), thumb) = if self.small {
-            (SMALL_TRACK, SMALL_THUMB)
-        } else {
-            (TRACK, THUMB)
-        };
+        let (on, (wide, high), thumb) = (self.on, TRACK, THUMB);
         let key = ElementId::from((self.id.clone(), "flips"));
         let seen = window.use_keyed_state(key, cx, |_, _| (on, 0usize));
         let flips = seen.update(cx, |(was, flips), _| {
@@ -130,11 +83,7 @@ impl Toggle {
         });
         let far = wide - thumb - AWAY;
         let (from, to) = if on { (AWAY, far) } else { (far, AWAY) };
-        let ink = if on {
-            theme::ON_PRIMARY
-        } else {
-            theme::ON_SURFACE_VARIANT
-        };
+        let ink = if on { Ink::OnAccent } else { Ink::Quiet };
         // The border takes one pixel of the room inside.
         let place = |at: f32| space(at - 1.0);
         let knob = div()
@@ -161,84 +110,52 @@ impl Toggle {
             .h(space(high))
             .rounded_full()
             .border_1()
-            .border_color(color(if on { theme::PRIMARY } else { theme::OUTLINE }))
-            .bg(color(if on {
-                theme::PRIMARY
-            } else {
-                theme::SURFACE_HIGHEST
-            }))
+            .border_color(color(if on { Ink::Accent } else { Ink::Faint }))
+            .when(on, |track| track.bg(color(Ink::Accent)))
             .child(knob)
     }
 }
 
 impl RenderOnce for Toggle {
-    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let (on, look, first) = (self.on, self.look, self.first);
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let on = self.on;
         let switch = self.switch(window, cx);
-        let label = div().text_color(color(match look {
-            Label::Quiet => theme::ON_SURFACE_VARIANT,
-            _ => theme::ON_SURFACE,
-        }));
-        let label = match look {
-            Label::Plain => label.body_md(),
-            Label::Title => label.title_md(),
-            Label::Strong => label.label_lg(),
-            Label::Quiet => label.label_md(),
-        };
-        let about = self.text.clone();
-        let base = div()
-            .id(self.id.clone())
-            .role(Role::Switch)
-            .aria_label(self.label.clone())
-            .aria_toggled(Toggled::from(on))
-            .when_some(about, |base, about| base.aria_description(about));
-        let label = label.child(self.label);
-        let explained = self.text.is_some();
         let words = div()
             .flex()
             .flex_col()
-            .gap(space(theme::XS))
+            .flex_1()
             .min_w_0()
-            .child(label)
-            .children(self.text.map(|text| {
-                div()
-                    .body_md()
-                    .text_color(color(theme::ON_SURFACE_VARIANT))
-                    .child(text)
-            }));
-        let words = if first || look == Label::Quiet {
-            words.flex_none()
-        } else {
-            words.flex_1()
-        };
-        let base = base
-            .flex()
-            .gap(space(match look {
-                Label::Quiet => theme::SM,
-                _ => theme::MD,
-            }))
-            .rounded(space(theme::RADIUS_MD))
+            .child(self.label.clone())
+            .children(
+                self.text
+                    .clone()
+                    .map(|text| div().small().text_color(color(Ink::Quiet)).child(text)),
+            );
+        let state = div()
+            .flex_none()
+            .text_color(color(Ink::Quiet))
+            .child(if on { "On" } else { "Off" });
+        let base = row()
+            .id(self.id.clone())
+            .role(Role::Switch)
+            .aria_label(self.label)
+            .aria_toggled(Toggled::from(on))
+            .when_some(self.text, |base, text| base.aria_description(text))
+            .rounded(space(theme::RADIUS_CARD))
             .border_1()
-            .border_color(gpui::transparent_black());
-        let base = if explained {
-            base.items_start()
-        } else {
-            base.items_center()
-        };
-        let base = if first {
-            let after = self.after.take();
-            base.child(switch).child(words).children(after)
-        } else {
-            base.child(words).child(switch)
-        };
+            .border_color(gpui::transparent_black())
+            .child(words)
+            .child(state)
+            .child(switch);
         if self.disabled {
             let base = base.aria_description(NOT_NOW);
-            return base.opacity(0.45).cursor_not_allowed();
+            return base.opacity(0.4).cursor_default();
         }
         let flip = self.on_toggle.map(|handler| {
             let press: Handler<()> = Rc::new(move |_, window, cx| handler(&!on, window, cx));
             press
         });
+        let base = base.hover(|style| style.bg(color(Ink::CardHover)));
         pressable(base, None, flip)
     }
 }

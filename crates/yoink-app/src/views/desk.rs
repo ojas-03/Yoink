@@ -1,866 +1,473 @@
-//! The desk (spec §1.10): the room's PCs in a row, as cards with their displays, and
-//! between two of them the bridge that the cursor crosses.
+//! The desk: the screens of all PCs side by side, as large to each other as they are to the
+//! eye, like in Windows' own display settings. One of them is chosen; the page says more
+//! about that one below.
 //!
-//! The host drags the cards into the order they have on the real desk, and says at a
-//! bridge which sides and displays it joins. That stays in the
-//! [`LinearEditor`](yoink_ui_model::LinearEditor)'s draft until it is saved. Everybody
-//! else sees what the room has.
-//!
-//! The whole desk takes a drop. GPUI tells every element with a drag listener about every
-//! pointer move, not only the one below it, so each card reports where it is and the gap
-//! follows from all of them.
+//! Whoever may change the order drags a PC to where it stands, and the others make room at
+//! once. A dialog says at which edge the cursor crosses, for desks that are not in a row.
+//! All of that is up to the [`Desk`](yoink_ui_model::Desk).
 
 use gpui::{
-    AnyElement, Context, Div, DragMoveEvent, IntoElement, Pixels, Role, SharedString, Stateful,
-    Window, canvas, div, fill, point, prelude::*, px, size,
+    AnyElement, Context, Div, DragMoveEvent, IntoElement, Pixels, Role, SharedString, Window,
+    canvas, div, prelude::*, px,
 };
-use yoink_core::Command;
 use yoink_ui_model::{
-    CursorHere, EditorOutput, EndView, LinearView, MonitorView, PairEnd, PairView, PcViewModel,
-    PermissionKind, PermissionToggle, SLOT_COUNT, SaveState, Side, SlotChoice, SlotView, Tone,
-    WorkspaceViewModel,
+    CursorHere, DeskPc, DeskView, EndView, MonitorView, PairEnd, PcViewModel, PcsViewModel, PeerId,
+    Side,
 };
 
 use crate::app::YoinkView;
-use crate::state::{DeskPopup, DropSpot};
-use crate::ui::button::pressable;
-use crate::ui::parts::{
-    apart, chip, code, column, dot, hint, line, note, said, tone_chip, trouble,
-};
-use crate::ui::theme::{self, Typeset, color, faded, space};
+use crate::state::{Dialog, Held};
+use crate::ui::button::{pressable, tip};
+use crate::ui::parts::{column, line, quiet, said, small};
+use crate::ui::theme::{self, Ink, Typeset, color, space};
 use crate::ui::{Button, ButtonVariant, Icon, Modal};
 
-/// A card is not narrower than this. With more of them the desk scrolls.
-const NARROWEST_CARD: f32 = 196.0;
-/// One PC alone does not fill the desk.
-const WIDEST_CARD: f32 = 380.0;
-/// How high several displays are drawn at most.
-const DISPLAYS_HIGH: f32 = 76.0;
-/// The light along an edge that the cursor crosses.
-const EDGE: f32 = 3.0;
+/// How high the desk is, and what the highest screen takes of that.
+const DESK_HIGH: f32 = 216.0;
+const SCREENS_HIGH: f32 = 140.0;
+/// Between two PCs, and beside the first and the last one.
+const GAP: f32 = 4.0;
+const ASIDE: f32 = 24.0;
+/// There has to be room for a name.
+const SMALLEST: (f32, f32) = (112.0, 64.0);
 
-/// The space before the first card and after the last one.
-const OUTER_JOINT: f32 = 8.0;
-
-/// The space for a bridge, with so many PCs on the desk.
-fn joint_width(shown: usize) -> f32 {
-    if shown < 3 { 116.0 } else { 92.0 }
+/// Which place of the row is dragged, and to which.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Moving {
+    from: usize,
+    to: usize,
 }
 
-/// The drag payload a card carries: its place and its PC's name.
+/// What follows the mouse meanwhile.
 #[derive(Clone)]
-struct CardDrag {
-    index: usize,
+struct Dragged {
+    from: usize,
     name: SharedString,
+    size: (f32, f32),
 }
 
-/// What follows the cursor during a drag.
-struct CardGhost {
-    name: SharedString,
-}
-
-impl Render for CardGhost {
-    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        line(theme::SM)
-            .title_lg()
-            .px(space(theme::LG))
-            .py(space(theme::MD))
-            .rounded(space(theme::RADIUS_XL))
-            .border_1()
-            .border_color(color(theme::PRIMARY))
-            .bg(color(theme::SURFACE_HIGHEST))
-            .text_color(color(theme::ON_SURFACE))
-            .shadow(theme::active_shadow())
-            .opacity(0.92)
-            .child(Icon::Computer.draw(18.0, theme::PRIMARY))
+impl Render for Dragged {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .w(space(self.size.0))
+            .h(space(self.size.1))
+            .rounded(space(theme::RADIUS_CARD))
+            .bg(color(Ink::ScreenHover))
+            .text_color(color(Ink::Text))
+            .heading()
+            .shadow(theme::floating())
+            .opacity(0.9)
             .child(self.name.clone())
     }
 }
 
-/// A small point every 24 pixels, over everything there is room for.
-fn dot_grid() -> impl IntoElement {
-    const EVERY: f32 = 24.0;
-    let paint = |bounds: gpui::Bounds<Pixels>, (), window: &mut Window, _: &mut gpui::App| {
-        let (across, down) = (
-            bounds.size.width / px(EVERY),
-            bounds.size.height / px(EVERY),
-        );
-        for row in 0..down.ceil() as usize {
-            for col in 0..across.ceil() as usize {
-                let half = EVERY / 2.0;
-                let at = point(px(col as f32 * EVERY + half), px(row as f32 * EVERY + half));
-                let area = gpui::Bounds::new(bounds.origin + at, size(px(1.5), px(1.5)));
-                window.paint_quad(fill(area, faded(theme::PRIMARY, 0.14)));
-            }
-        }
+/// How large each PC is drawn on a desk that is `wide`.
+fn sizes(pcs: &[DeskPc], wide: f32) -> Vec<(f32, f32)> {
+    let gaps = GAP * pcs.len().saturating_sub(1) as f32 + 2.0 * ASIDE;
+    let all: f32 = pcs.iter().map(|pc| pc.size.0).sum();
+    let highest = pcs.iter().map(|pc| pc.size.1).fold(1.0, f32::max);
+    let scale = (SCREENS_HIGH / highest).min((wide - gaps) / all.max(1.0));
+    let size = |pc: &DeskPc| {
+        let (w, h) = (pc.size.0 * scale, pc.size.1 * scale);
+        (w.max(SMALLEST.0), h.max(SMALLEST.1))
     };
-    canvas(|_, _, _| (), paint).absolute().size_full()
+    pcs.iter().map(size).collect()
+}
+
+/// To which place the PC at `from` goes with the mouse at `x`, from the left end of the
+/// desk. It counts where the others stood before: they would not come to rest otherwise.
+fn place_at(sizes: &[(f32, f32)], wide: f32, from: usize, x: f32) -> usize {
+    let row: f32 = sizes.iter().map(|size| size.0 + GAP).sum::<f32>() - GAP;
+    let mut left = (wide - row) / 2.0;
+    let mut place = 0;
+    for (i, size) in sizes.iter().enumerate() {
+        if i != from && left + size.0 / 2.0 < x {
+            place += 1;
+        }
+        left += size.0 + GAP;
+    }
+    place
 }
 
 impl YoinkView {
-    /// `NeedsRepaint` redraws; `ApplyLayout` becomes the host-only
-    /// `ReplaceLayout` command (a stale base comes back as a notice).
-    fn apply_editor_outputs(&mut self, outputs: Vec<EditorOutput>, cx: &mut Context<Self>) {
-        for output in outputs {
-            // Whatever the message was about may be fixed now.
-            self.snackbar = None;
-            match output {
-                EditorOutput::NeedsRepaint => cx.notify(),
-                EditorOutput::ApplyLayout {
-                    base_revision,
-                    layout,
-                } => {
-                    self.core.send(Command::ReplaceLayout {
-                        base_revision,
-                        layout,
-                    });
-                }
-            }
-        }
-    }
-
-    /// What there is to do about the arrangement. "Save layout" stays pressable while
-    /// something is in the way: pressing it says what.
-    pub(super) fn desk_buttons(&self, view: &LinearView, cx: &mut Context<Self>) -> Div {
-        let buttons = line(theme::SM).flex_none();
-        if !view.editable {
-            let is_shared = view.devices.len() > 1;
-            return buttons.when(is_shared, |line| {
-                line.child(note("Only the host can change this"))
-            });
-        }
-        buttons
-            .child(
-                Button::new("layout-discard", "Discard")
-                    .variant(ButtonVariant::Secondary)
-                    .disabled(!view.edited)
-                    .on_press(cx.listener(|this, _: &(), _, cx| {
-                        let outputs = this.linear.discard();
-                        this.apply_editor_outputs(outputs, cx);
-                    })),
-            )
-            .child(
-                Button::new("layout-save", "Save layout")
-                    .disabled(view.save == SaveState::UpToDate)
-                    .dimmed(matches!(view.save, SaveState::Blocked(_)))
-                    .on_press(cx.listener(|this, _: &(), _, cx| {
-                        if let SaveState::Blocked(why) = this.linear.view().save {
-                            this.show_snackbar(why, cx);
-                            return;
-                        }
-                        let outputs = this.linear.publish();
-                        this.apply_editor_outputs(outputs, cx);
-                    })),
-            )
-    }
-
-    /// The desk with `below` at its lower end.
+    /// The desk, so wide.
     pub(super) fn render_desk(
         &mut self,
-        view: &LinearView,
-        vm: &WorkspaceViewModel,
-        below: AnyElement,
-        room: f32,
+        view: &DeskView,
+        vm: &PcsViewModel,
+        chosen: PeerId,
+        wide: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        // A drag that ended outside the desk leaves no drop.
+        // A drag that ended outside the desk moves nothing.
         if !cx.has_active_drag() {
-            self.linear_insert_at = None;
+            self.moving = None;
         }
+        let sizes = sizes(&view.pcs, wide);
+        let mut order: Vec<usize> = (0..view.pcs.len()).collect();
+        if let Some(Moving { from, to }) = self.moving.filter(|moving| moving.from < order.len()) {
+            let moved = order.remove(from);
+            order.insert(to.min(order.len()), moved);
+        }
+        let row = order.into_iter().filter_map(|place| {
+            let pc = view.pcs.get(place)?;
+            let about = vm.pc(pc.device)?;
+            let is_chosen = about.device == chosen;
+            Some(self.desk_pc(place, pc, about, sizes[place], is_chosen, view.editable, cx))
+        });
+        let row: Vec<AnyElement> = row.collect();
         let desk = div()
             .id("desk")
-            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(space(GAP))
+            .h(space(DESK_HIGH))
             .overflow_hidden()
-            .rounded(space(theme::RADIUS_XL))
+            .rounded(space(theme::RADIUS_LARGE))
             .border_1()
-            .border_color(theme::hairline())
-            .bg(color(theme::SURFACE))
-            .child(dot_grid());
-        let desk = if view.editable {
-            desk.can_drop(|value, _, _| value.is::<CardDrag>())
-                .on_drop(cx.listener(|this, drag: &CardDrag, _window, cx| {
-                    if let Some(gap) = this.linear_insert_at.take() {
-                        let out = this.linear.move_slot(drag.index, gap);
-                        this.apply_editor_outputs(out, cx);
-                    }
+            .border_color(color(Ink::Line))
+            .bg(color(Ink::Inset))
+            .children(row);
+        if !view.editable {
+            return desk.into_any_element();
+        }
+        desk.on_drag_move(
+            cx.listener(move |this, event: &DragMoveEvent<Dragged>, _, cx| {
+                let from = event.drag(cx).from;
+                let x = f32::from(event.event.position.x - event.bounds.left());
+                let to = place_at(&sizes, event.bounds.size.width.into(), from, x);
+                let moving = Some(Moving { from, to });
+                if this.moving != moving {
+                    this.moving = moving;
                     cx.notify();
-                }))
-        } else {
-            desk
-        };
-        let row = self.desk_row(view, vm, room, cx);
-        desk.child(
-            column(theme::LG)
-                .relative()
-                .p(space(theme::LG))
-                .child(row)
-                .child(below),
+                }
+            }),
         )
+        .on_drop(cx.listener(|this, _: &Dragged, _, cx| {
+            if let Some(Moving { from, to }) = this.moving.take() {
+                this.desk.move_to(from, to);
+                this.send_desk();
+            }
+            cx.notify();
+        }))
         .into_any_element()
     }
 
-    /// The PCs, with what joins them before, between and after them.
-    fn desk_row(
+    /// One PC on it: its screens, its name, and the mouse if that is there.
+    #[allow(clippy::too_many_arguments)]
+    fn desk_pc(
         &self,
-        view: &LinearView,
-        vm: &WorkspaceViewModel,
-        room: f32,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let occupied = view.slots.iter().rposition(|slot| slot.device.is_some());
-        let shown = view
-            .devices
-            .len()
-            .max(occupied.map_or(0, |last| last + 1))
-            .min(SLOT_COUNT);
-        let row = div().flex().w_full().justify_center().items_stretch();
-        // Without a room there is only this PC.
-        if shown == 0 {
-            let card = vm.pcs.first().map(|pc| self.alone(pc));
-            return row.children(card).into_any_element();
-        }
-        // Whatever scrolls cuts off the light around the cards, so it only does when it must.
-        let joints = (shown - 1) as f32 * joint_width(shown) + 2.0 * OUTER_JOINT;
-        let needed = shown as f32 * NARROWEST_CARD + joints;
-        let mut row = row
-            .id("desk-row")
-            .when(needed > room, |row| row.overflow_x_scroll().justify_start());
-        for slot in view.slots.iter().take(shown) {
-            let pc = slot.device.and_then(|device| vm.pc(device));
-            row = row
-                .child(self.desk_joint(view, vm, slot.index, shown, cx))
-                .child(self.desk_card(slot, pc, shown, view.editable, cx));
-        }
-        row.child(self.desk_joint(view, vm, shown, shown, cx))
-            .into_any_element()
-    }
-
-    /// The space at gap `gap` of the row: the bridge between two PCs, or the marker
-    /// where a dragged card would land.
-    fn desk_joint(
-        &self,
-        view: &LinearView,
-        vm: &WorkspaceViewModel,
-        gap: usize,
-        shown: usize,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let inner = gap > 0 && gap < shown;
-        let wide = if inner {
-            joint_width(shown)
-        } else {
-            OUTER_JOINT
-        };
-        let joint = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .w(space(wide));
-        if self.linear_insert_at == Some(gap) {
-            let marker = div()
-                .w(space(4.0))
-                .h_full()
-                .rounded_full()
-                .bg(color(theme::PRIMARY))
-                .shadow(theme::glow(theme::SYNCING));
-            return joint.child(marker);
-        }
-        let pair = view.pairs.iter().find(|pair| pair.pair + 1 == gap);
-        joint.children(pair.map(|pair| self.bridge(view, vm, pair, cx)))
-    }
-
-    /// Where the cursor crosses between two PCs, how that stands and how long it takes.
-    fn bridge(
-        &self,
-        view: &LinearView,
-        vm: &WorkspaceViewModel,
-        pair: &PairView,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let blocked = pair.left.warning.is_some() || pair.right.warning.is_some();
-        let (label, hex) = match (blocked, pair.active) {
-            (true, _) => ("Blocked", theme::ERROR),
-            (false, true) => ("Bridge", theme::ONLINE),
-            (false, false) if view.editable => ("Not saved", theme::WARNING),
-            (false, false) => ("Not joined", theme::IDLE),
-        };
-        let works = pair.active && !blocked;
-        // The time is known to each of the others, but not between two of them.
-        let ends = [pair.pair, pair.pair + 1].map(|index| view.slots.get(index)?.device);
-        let pcs = ends.map(|device| device.and_then(|device| vm.pc(device)));
-        let with_this = pcs.iter().flatten().any(|pc| pc.is_self);
-        let trip = pcs
-            .into_iter()
-            .flatten()
-            .find_map(|pc| pc.round_trip.clone());
-        let bar = div()
-            .w_full()
-            .h(space(4.0))
-            .rounded_full()
-            .bg(color(if works { theme::PRIMARY } else { hex }))
-            .when(works, |bar| bar.shadow(theme::glow(theme::SYNCING)));
-        let pill = chip(theme::SURFACE_HIGH, theme::ON_SURFACE)
-            .px(space(10.0))
-            .child(Icon::Bridge.draw(14.0, hex))
-            .child(label);
-        let bridge = column(theme::SM)
-            .id(("bridge", pair.pair))
-            .items_center()
-            .w_full()
-            .p(space(theme::XS))
-            .rounded(space(theme::RADIUS_MD))
-            .border_1()
-            .border_color(gpui::transparent_black())
-            .role(if view.editable {
-                Role::Button
-            } else {
-                Role::Label
-            })
-            .aria_label(format!(
-                "{label} between {} and {}",
-                pair.left.name, pair.right.name
-            ))
-            .child(pill)
-            .child(bar)
-            .children(trip.filter(|_| with_this).map(code));
-        if !view.editable {
-            return bridge.into_any_element();
-        }
-        let popup = DeskPopup::Bridge(pair.pair);
-        let open = cx.listener(move |this, _: &(), window, cx| {
-            this.open_desk_popup(popup, window, cx);
-        });
-        let bridge = bridge.hover(|style| style.bg(faded(theme::PRIMARY, 0.08)));
-        pressable(bridge, None, Some(std::rc::Rc::new(open))).into_any_element()
-    }
-
-    /// This PC while it is in no room.
-    fn alone(&self, pc: &PcViewModel) -> Div {
-        let bar = display_bar(Icon::Display, "Waiting for a room", false);
-        card_frame(pc)
-            .w_full()
-            .max_w(space(WIDEST_CARD))
-            .child(card_head(pc))
-            .child(display_box(pc).child(bar))
-            .child(code(pc.id.clone()))
-    }
-
-    /// One PC: its name, its display with whoever's cursor is there, and what may go
-    /// there. The host drags it, or presses it (Enter, Space) to put another PC here.
-    fn desk_card(
-        &self,
-        slot: &SlotView,
-        pc: Option<&PcViewModel>,
-        shown: usize,
+        place: usize,
+        pc: &DeskPc,
+        about: &PcViewModel,
+        size: (f32, f32),
+        chosen: bool,
         editable: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let index = slot.index;
-        let Some(pc) = pc else {
-            return self.empty_place(index, editable, cx);
+        let device = about.device;
+        let moves = self.moving.is_some_and(|moving| moving.from == place);
+        let gets_files = self.held == Some(Held::For(device));
+        let below = match (about.is_self, &about.round_trip) {
+            (false, Some(time)) => time.clone(),
+            _ => about.state.to_owned(),
         };
-        let dragged = cx.has_active_drag() && self.linear_dragging == Some(index);
-        let over = self.drop_over == Some(DropSpot::Pc(pc.device));
-        let bar = match (pc.takes_files, slot.monitors.len()) {
-            (_, 2..) => displays_drawn(&slot.monitors).into_any_element(),
-            (true, _) if over => display_bar(Icon::Drop, "Let go to send", true)
-                .bg(faded(theme::PRIMARY, 0.18))
-                .into_any_element(),
-            (true, _) => display_bar(Icon::Drop, "Ready for drop", true).into_any_element(),
-            (false, _) => display_bar(Icon::Display, "Primary display", false).into_any_element(),
+        let label = |on: Div| {
+            let name = div()
+                .heading()
+                .max_w_full()
+                .truncate()
+                .child(pc.name.clone());
+            let below = div()
+                .small()
+                .max_w_full()
+                .truncate()
+                .text_color(color(Ink::Quiet))
+                .child(below.clone());
+            on.flex_col().px(space(theme::SM)).child(name).child(below)
         };
-        let shown_there = display_box(pc)
-            .children(edge_lights(&slot.monitors))
-            .child(bar);
-        let foot = apart(theme::SM)
-            .child(code(pc.id.clone()))
-            .child(if pc.is_self {
-                note(slot.edges.clone()).truncate()
-            } else {
-                allowed(&pc.toggles)
+        let edge = if chosen || gets_files {
+            color(Ink::Accent)
+        } else {
+            gpui::transparent_black()
+        };
+        // Until it has said what screens it has, there is one.
+        let screens: Vec<Div> = if pc.monitors.is_empty() {
+            vec![label(screen(chosen, edge).size_full())]
+        } else {
+            let several = pc.monitors.len() > 1;
+            let screens = pc.monitors.iter().map(|monitor| {
+                let face = screen(chosen, edge).size_full();
+                let face = if monitor.is_main {
+                    label(face)
+                } else {
+                    face.small().child(monitor.number.to_string())
+                };
+                at_its_place(monitor, several).child(face)
             });
-        let card = card_frame(pc)
-            .id(("desk-card", index))
-            .flex_1()
-            .min_w(space(NARROWEST_CARD))
-            .max_w(space(WIDEST_CARD))
-            .when(over, |card| card.border_color(color(theme::PRIMARY)))
-            .when(dragged, |card| card.opacity(0.4))
-            .child(self.drop_spot(DropSpot::Pc(pc.device)))
-            .child(card_head(pc))
-            .child(shown_there)
-            .child(foot);
-        if !editable || shown < 2 {
-            return card.into_any_element();
-        }
-        self.movable(card, index, shown, pc.name.clone(), cx)
-            .into_any_element()
-    }
-
-    /// Lets the host drag a card, or press it.
-    fn movable(
-        &self,
-        card: Stateful<Div>,
-        index: usize,
-        shown: usize,
-        name: String,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let open = cx.listener(move |this, _: &(), window, cx| {
-            this.open_desk_popup(DeskPopup::Place(index), window, cx);
+            screens.collect()
+        };
+        let cursor = about.cursors.first().map(|whose| {
+            let (ink, text) = match whose {
+                CursorHere::Mine => (Ink::Text, "Your mouse is here".to_owned()),
+                CursorHere::From(name) => (Ink::Accent, format!("{name}'s mouse is here")),
+            };
+            div()
+                .id(("cursor", place))
+                .absolute()
+                .right(space(10.0))
+                .bottom(space(9.0))
+                .child(Icon::Cursor.draw(14.0, ink))
+                .tooltip(move |_, cx| tip(text.clone().into(), cx))
         });
-        let moved = cx.listener(move |this, event: &DragMoveEvent<CardDrag>, _window, cx| {
-            let center = f32::from(event.bounds.center().x);
-            let pointer = f32::from(event.event.position.x);
-            let from = event.drag(cx).index;
-            this.on_card_drag(index, shown, (center, pointer), from, cx);
+        let choose = cx.listener(move |this, _: &(), _, cx| {
+            this.chosen = Some(device);
+            cx.notify();
         });
-        let card = card
-            .role(Role::Button)
-            .aria_label(format!("{name}, place {}", index + 1));
-        pressable(card, None, Some(std::rc::Rc::new(open)))
-            .hover(|style| style.border_color(faded(theme::PRIMARY, 0.55)))
-            .on_drag_move(moved)
-            .on_drag(
-                CardDrag {
-                    index,
-                    name: name.into(),
-                },
-                |drag, _offset, _window, cx| {
-                    let name = drag.name.clone();
-                    cx.new(|_| CardGhost { name })
-                },
-            )
-    }
-
-    /// A place where no PC stands.
-    fn empty_place(&self, index: usize, editable: bool, cx: &mut Context<Self>) -> AnyElement {
-        let place = column(theme::SM)
-            .id(("desk-card", index))
-            .flex_1()
-            .min_w(space(NARROWEST_CARD))
-            .max_w(space(WIDEST_CARD))
-            .items_center()
-            .justify_center()
-            .p(space(theme::LG))
-            .rounded(space(theme::RADIUS_XL))
+        let tile = div()
+            .id(("pc", place))
+            .role(Role::Tab)
+            .aria_label(format!("{}, {}", about.name, about.state))
+            .aria_selected(chosen)
+            .relative()
+            .flex_none()
+            .w(space(size.0))
+            .h(space(size.1))
             .border_1()
-            .border_dashed()
-            .border_color(color(theme::OUTLINE_VARIANT))
-            .child(note("Nobody stands here"));
+            .border_color(gpui::transparent_black())
+            .rounded(space(theme::RADIUS_CARD))
+            .when(!pc.online && !pc.is_self, |tile| tile.opacity(0.5))
+            .when(moves, |tile| tile.opacity(0.35))
+            .children(screens)
+            .children(cursor)
+            .when(about.takes_files, |tile| tile.child(self.drop_spot(device)));
+        let tile = pressable(tile, None, Some(std::rc::Rc::new(choose)));
         if !editable {
-            return place.into_any_element();
+            return tile.into_any_element();
         }
-        let open = cx.listener(move |this, _: &(), window, cx| {
-            this.open_desk_popup(DeskPopup::Place(index), window, cx);
-        });
-        let place = place.child(note("Choose a PC").text_color(color(theme::PRIMARY)));
-        pressable(place, None, Some(std::rc::Rc::new(open))).into_any_element()
+        let name = SharedString::from(pc.name.clone());
+        let dragged = Dragged {
+            from: place,
+            name,
+            size,
+        };
+        tile.on_drag(dragged, |dragged, _, _, cx| {
+            let dragged = dragged.clone();
+            cx.new(|_| dragged)
+        })
+        .into_any_element()
     }
 
-    /// Card `index` of `shown` stands around `center` while the card from
-    /// place `from` is dragged to `pointer`: the marker goes to the gap
-    /// between the cards left and right of the pointer. Next to where it
-    /// came from there is nothing to mark.
-    fn on_card_drag(
+    /// Reports where something is that files can be dropped on.
+    fn drop_spot(&self, on: PeerId) -> impl IntoElement + use<> {
+        let spots = std::rc::Rc::clone(&self.drop_spots);
+        let note = move |bounds: gpui::Bounds<Pixels>, _: &mut _, _: &mut _| {
+            spots.borrow_mut().push((on, bounds));
+        };
+        canvas(note, |_, (), _, _| {})
+            .absolute()
+            .inset_0()
+            .size_full()
+    }
+
+    /// Where the cursor crosses between this place of the row and the next one.
+    pub(super) fn crossing_dialog(
+        &self,
+        view: &DeskView,
+        pair: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<Modal> {
+        let way = view.crossings.iter().find(|way| way.pair == pair)?;
+        let about = "For PCs that don't stand in a row, or have several screens. Files and windows cross at the same place.";
+        let body = column(theme::LG)
+            .child(quiet(about))
+            .child(self.crossing_end(pair, PairEnd::Left, &way.left, cx))
+            .child(self.crossing_end(pair, PairEnd::Right, &way.right, cx));
+        Some(self.page_dialog("Where the cursor crosses", cx).child(body))
+    }
+
+    /// One edge of that: the side, and the screen if there are several.
+    fn crossing_end(
+        &self,
+        pair: usize,
+        end: PairEnd,
+        view: &EndView,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let at = pair * 2 + end as usize;
+        let sides = [
+            (Side::Left, "Left"),
+            (Side::Right, "Right"),
+            (Side::Top, "Top"),
+            (Side::Bottom, "Bottom"),
+        ];
+        let sides = sides.into_iter().enumerate().map(|(i, (side, name))| {
+            choice(("side", at * 4 + i), name, view.side == side).on_press(cx.listener(
+                move |this, _: &(), _, cx| {
+                    this.desk.set_side(pair, end, side);
+                    this.send_desk();
+                    cx.notify();
+                },
+            ))
+        });
+        let sides = line(theme::SM)
+            .flex_wrap()
+            .children(sides.collect::<Vec<_>>());
+        let screens = view
+            .monitors
+            .iter()
+            .enumerate()
+            .map(|(i, (monitor, name))| {
+                let (monitor, is) = (monitor.clone(), view.monitor == *monitor);
+                choice(("screen", at * 16 + i), name.clone(), is).on_press(cx.listener(
+                    move |this, _: &(), _, cx| {
+                        this.desk.set_monitor(pair, end, monitor.clone());
+                        this.send_desk();
+                        cx.notify();
+                    },
+                ))
+            });
+        let screens: Vec<Button> = screens.collect();
+        let title = div()
+            .heading()
+            .child(said(format!("Edge of {}", view.name)));
+        let end = column(theme::SM).child(title).child(sides);
+        if screens.is_empty() {
+            return end;
+        }
+        end.child(small("On which of its screens"))
+            .child(line(theme::SM).flex_wrap().children(screens))
+    }
+
+    /// A dialog that the user has opened on this page, with a button that closes it.
+    pub(super) fn page_dialog(&self, title: &'static str, cx: &mut Context<Self>) -> Modal {
+        Modal::new("page-dialog", title, &self.modal_focus)
+            .button(
+                Button::new("dialog-done", "Done").on_press(
+                    cx.listener(|this, _: &(), window, cx| this.close_dialog(window, cx)),
+                ),
+            )
+            .on_cancel(cx.listener(|this, _: &(), window, cx| this.close_dialog(window, cx)))
+    }
+
+    /// Opens one of them and moves the focus into it.
+    pub(super) fn open_dialog(
         &mut self,
-        index: usize,
-        shown: usize,
-        (center, pointer): (f32, f32),
-        from: usize,
+        dialog: Dialog,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.card_centers[index] = center;
-        let gap = self.card_centers[..shown]
-            .iter()
-            .filter(|center| **center < pointer)
-            .count();
-        let gap = (gap != from && gap != from + 1).then_some(gap);
-        // Every card is asked in turn; only the last one has them all.
-        if index + 1 == shown && (self.linear_insert_at, self.linear_dragging) != (gap, Some(from))
-        {
-            self.linear_insert_at = gap;
-            self.linear_dragging = Some(from);
-            cx.notify();
-        }
-    }
-
-    /// Opens something over the desk and moves the focus into it.
-    fn open_desk_popup(&mut self, popup: DeskPopup, window: &mut Window, cx: &mut Context<Self>) {
-        self.desk_popup = Some(popup);
+        self.dialog = Some(dialog);
         let focus = self.modal_focus.clone();
         window.focus(&focus, cx);
         cx.notify();
     }
 
-    /// Closes it and hands the focus back to the page.
-    fn close_desk_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.desk_popup = None;
+    fn close_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dialog = None;
         let focus = self.focus_handle.clone();
         window.focus(&focus, cx);
         cx.notify();
     }
+}
 
-    /// What is open over the desk. It closes when what it is about is gone.
-    pub(crate) fn render_desk_popup(&mut self, cx: &mut Context<Self>) -> Option<Modal> {
-        let popup = self.desk_popup?;
-        let view = self.linear.view();
-        let modal = match popup {
-            _ if !view.editable => None,
-            DeskPopup::Place(index) => self.place_popup(&view, index, cx),
-            DeskPopup::Bridge(pair) => self.bridge_popup(&view, pair, cx),
-        };
-        if modal.is_none() {
-            self.desk_popup = None;
-        }
-        modal
-    }
+/// The face of a screen.
+fn screen(chosen: bool, edge: gpui::Hsla) -> Div {
+    let ground = if chosen {
+        Ink::ScreenHover
+    } else {
+        Ink::Screen
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(space(theme::RADIUS_CARD))
+        .border_2()
+        .border_color(edge)
+        .bg(color(ground))
+        .hover(|style| style.bg(color(Ink::ScreenHover)))
+}
 
-    /// Which PC stands at a place.
-    fn place_popup(
-        &self,
-        view: &LinearView,
-        index: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<Modal> {
-        let here = view.slots.get(index)?.device;
-        let pick = |id: (&'static str, usize), label: String, choice: SlotChoice, now: bool| {
-            choice_button(id, label, now).on_press(cx.listener(move |this, _: &(), window, cx| {
-                let out = this.linear.set_slot(index, choice);
-                this.apply_editor_outputs(out, cx);
-                this.close_desk_popup(window, cx);
-            }))
-        };
-        let mut list = column(theme::SM);
-        for (i, row) in view.devices.iter().enumerate() {
-            let notes = [
-                (row.is_self, " · this PC"),
-                (row.is_host, " · host"),
-                (!row.online, " · offline"),
-            ];
-            let notes = notes.into_iter().filter(|(applies, _)| *applies);
-            let label = notes.fold(row.name.clone(), |label, (_, note)| label + note);
-            let choice = SlotChoice::Device(row.device);
-            list = list.child(pick(("place", i), label, choice, here == Some(row.device)));
-        }
-        let nobody = "Leave this place empty".to_owned();
-        list = list.child(pick(
-            ("place-empty", 0),
-            nobody,
-            SlotChoice::Empty,
-            here.is_none(),
-        ));
-        let title = format!("Place {} on the desk", index + 1);
-        Some(self.desk_modal(title, "Cancel", cx).child(list))
-    }
-
-    /// Where the cursor crosses between two PCs.
-    fn bridge_popup(
-        &self,
-        view: &LinearView,
-        pair: usize,
-        cx: &mut Context<Self>,
-    ) -> Option<Modal> {
-        let bridge = view.pairs.iter().find(|p| p.pair == pair)?;
-        let modal = self
-            .desk_modal("Where the cursor crosses".to_owned(), "Done", cx)
-            .width(560.0)
-            .child(self.bridge_end(pair, PairEnd::Left, &bridge.left, cx))
-            .child(self.bridge_end(pair, PairEnd::Right, &bridge.right, cx));
-        Some(modal.child(note(
-            "It counts once you press \"Save layout\" on the page.",
-        )))
-    }
-
-    /// One end of a bridge: the side and the display, and what is wrong with them.
-    fn bridge_end(&self, pair: usize, end: PairEnd, view: &EndView, cx: &mut Context<Self>) -> Div {
-        let at = pair * 2 + end as usize;
-        let mut sides = line(theme::SM).flex_wrap();
-        for (i, side) in [Side::Left, Side::Right, Side::Top, Side::Bottom]
-            .into_iter()
-            .enumerate()
-        {
-            let button = choice_button(("side", at * 4 + i), side_name(side), view.side == side);
-            sides = sides.child(button.on_press(cx.listener(move |this, _: &(), _, cx| {
-                let out = this.linear.set_end_side(pair, end, side);
-                this.apply_editor_outputs(out, cx);
-            })));
-        }
-        let mut displays = line(theme::SM).flex_wrap();
-        for (i, (monitor, label)) in view.monitors.iter().enumerate() {
-            let chosen = view.monitor.as_ref() == Some(monitor);
-            let monitor = monitor.clone();
-            let button = choice_button(("display", at * 16 + i), label.clone(), chosen);
-            displays = displays.child(button.on_press(cx.listener(move |this, _: &(), _, cx| {
-                let out = this.linear.set_end_monitor(pair, end, monitor.clone());
-                this.apply_editor_outputs(out, cx);
-            })));
-        }
-        let what = match end {
-            PairEnd::Left => format!("The cursor leaves {} on this side", view.name),
-            PairEnd::Right => format!("and comes in to {} from this side", view.name),
-        };
-        column(theme::SM)
-            .p(space(theme::MD))
-            .rounded(space(theme::RADIUS_LG))
-            .bg(color(theme::SURFACE_HIGH))
-            .child(div().label_lg().child(said(what)))
-            .child(sides)
-            .when(!view.monitors.is_empty(), |end| {
-                end.child(note("On which of its displays")).child(displays)
-            })
-            .children(view.warning.clone().map(trouble))
-    }
-
-    /// A dialog over the desk with one button that closes it.
-    fn desk_modal(&self, title: String, close: &'static str, cx: &mut Context<Self>) -> Modal {
-        Modal::new("desk-popup", title, &self.modal_focus)
-            .button(
-                Button::new("desk-popup-close", close)
-                    .variant(ButtonVariant::Secondary)
-                    .on_press(cx.listener(|this, _: &(), window, cx| {
-                        this.close_desk_popup(window, cx);
-                    })),
-            )
-            .on_cancel(cx.listener(|this, _: &(), window, cx| {
-                this.close_desk_popup(window, cx);
-            }))
-    }
+/// Several of them stand as they do on the desk, a little apart.
+fn at_its_place(monitor: &MonitorView, several: bool) -> Div {
+    div()
+        .absolute()
+        .left(gpui::relative(monitor.x))
+        .top(gpui::relative(monitor.y))
+        .w(gpui::relative(monitor.w))
+        .h(gpui::relative(monitor.h))
+        .when(several, |screen| screen.p(px(1.0)))
 }
 
 /// One of several things to choose; the one that is chosen stands out.
-fn choice_button(
-    id: (&'static str, usize),
-    label: impl Into<SharedString>,
-    chosen: bool,
-) -> Button {
-    Button::new(id, label).small().variant(if chosen {
-        ButtonVariant::Primary
+fn choice(id: (&'static str, usize), label: impl Into<SharedString>, chosen: bool) -> Button {
+    Button::new(id, label).variant(if chosen {
+        ButtonVariant::Accent
     } else {
-        ButtonVariant::Secondary
+        ButtonVariant::Standard
     })
 }
 
-/// The card of a PC. This one is lit.
-fn card_frame(pc: &PcViewModel) -> Div {
-    column(theme::MD)
-        .relative()
-        .p(space(20.0))
-        .rounded(space(theme::RADIUS_XL))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(color(theme::SURFACE_HIGH))
-        .shadow(if pc.is_self {
-            theme::active_shadow()
-        } else {
-            theme::card_shadow()
-        })
-}
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-/// A PC's name and what it is.
-fn card_head(pc: &PcViewModel) -> Div {
-    let name = line(theme::SM)
-        .max_w_full()
-        .min_w_0()
-        .child(dot(12.0, pc.tone))
-        .child(div().title_lg().truncate().child(said(pc.name.clone())));
-    let state = if pc.is_self {
-        chip(theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER)
-    } else {
-        tone_chip(pc.tone).when(pc.tone == Tone::Good, |state| {
-            state.child(Icon::Connected.draw(14.0, theme::ON_SECONDARY_CONTAINER))
-        })
-    };
-    apart(theme::SM)
-        .flex_wrap()
-        .child(name)
-        .child(state.child(said(pc.state)))
-}
+    use super::*;
 
-/// The display of a PC: how large it is, and whose cursor is there or where the PC is.
-fn display_box(pc: &PcViewModel) -> Div {
-    let mut there = line(theme::SM).flex_wrap().justify_end();
-    for cursor in &pc.cursors {
-        let (text, hex) = match cursor {
-            CursorHere::Mine => ("Cursor here".to_owned(), theme::ONLINE),
-            CursorHere::From(name) => (format!("{name}'s cursor"), theme::PRIMARY),
-        };
-        let cursor = line(theme::XS)
-            .label_md()
-            .text_color(color(hex))
-            .child(Icon::Cursor.draw(14.0, hex))
-            .child(said(text));
-        there = there.child(cursor);
-    }
-    if pc.cursors.is_empty() {
-        there = there.children(pc.address.clone().map(code));
-    }
-    let head = apart(theme::SM)
-        .flex_wrap()
-        .child(code(pc.displays.clone()))
-        .child(there);
-    column(theme::MD)
-        .relative()
-        .justify_between()
-        .flex_1()
-        .min_h(space(116.0))
-        .p(space(theme::MD))
-        .rounded(space(theme::RADIUS_LG))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(color(theme::SURFACE_CONTAINER))
-        .child(head)
-}
-
-/// What fills the only display of a PC.
-fn display_bar(icon: Icon, text: &'static str, for_drops: bool) -> Div {
-    let ink = if for_drops {
-        theme::ON_SURFACE
-    } else {
-        theme::ON_SURFACE_VARIANT
-    };
-    let hex = if for_drops { theme::PRIMARY } else { ink };
-    let bar = line(theme::SM)
-        .label_md()
-        .h(space(48.0))
-        .px(space(12.0))
-        .rounded(space(theme::RADIUS_MD))
-        .border_1()
-        .bg(color(theme::SURFACE_HIGHEST))
-        .text_color(color(ink))
-        .child(icon.draw(16.0, hex))
-        .child(div().truncate().child(said(text)));
-    if for_drops {
-        bar.justify_center()
-            .border_dashed()
-            .border_color(faded(theme::PRIMARY, 0.45))
-    } else {
-        bar.border_color(theme::hairline())
-    }
-}
-
-/// Light along the edges of the only display that the cursor crosses, red where
-/// something is in the way.
-fn edge_lights(monitors: &[MonitorView]) -> Vec<Div> {
-    let [only] = monitors else {
-        return Vec::new();
-    };
-    let lights = only.used.iter().map(|(side, works)| {
-        let hex = if *works { theme::SYNCING } else { theme::ERROR };
-        edge_light(*side, theme::RADIUS_LG, hex)
-    });
-    lights.collect()
-}
-
-/// One of them, on the edge of what it is put into, short of its round corners.
-fn edge_light(side: Side, corner: f32, hex: u32) -> Div {
-    let light = div()
-        .absolute()
-        .rounded_full()
-        .bg(color(hex))
-        .shadow(theme::glow(hex));
-    let (out, corner) = (space(-1.0), space(corner));
-    match side {
-        Side::Left | Side::Right => {
-            let light = light.top(corner).bottom(corner).w(space(EDGE));
-            if side == Side::Left {
-                light.left(out)
-            } else {
-                light.right(out)
-            }
-        }
-        Side::Top | Side::Bottom => {
-            let light = light.left(corner).right(corner).h(space(EDGE));
-            if side == Side::Top {
-                light.top(out)
-            } else {
-                light.bottom(out)
-            }
+    fn pc(n: u8, size: (f32, f32)) -> DeskPc {
+        DeskPc {
+            device: yoink_ui_model::DeviceId([n; 32]),
+            name: String::new(),
+            online: true,
+            is_self: n == 1,
+            monitors: Vec::new(),
+            size,
         }
     }
-}
 
-/// Several displays as they stand beside each other, numbered, each with its lights.
-fn displays_drawn(monitors: &[MonitorView]) -> Div {
-    let frame = div().flex().justify_center().w_full();
-    let Some(first) = monitors.first() else {
-        return frame;
-    };
-    let shape = first.box_px.0 as f32 / (first.box_px.1 as f32).max(1.0);
-    let mut all = div()
-        .relative()
-        .h(space(DISPLAYS_HIGH))
-        .w(space(DISPLAYS_HIGH * shape))
-        .max_w_full();
-    for monitor in monitors {
-        let display = div()
-            .absolute()
-            .left(gpui::relative(monitor.x))
-            .top(gpui::relative(monitor.y))
-            .w(gpui::relative(monitor.w))
-            .h(gpui::relative(monitor.h))
-            .p(space(1.0));
-        let face = div()
-            .relative()
-            .flex()
-            .items_center()
-            .justify_center()
-            .size_full()
-            .label_md()
-            .rounded(space(theme::RADIUS_SM))
-            .border_1()
-            .border_color(color(theme::OUTLINE_VARIANT))
-            .bg(color(if monitor.primary {
-                theme::SURFACE_HIGHEST
-            } else {
-                theme::SURFACE_HIGH
-            }))
-            .text_color(color(theme::ON_SURFACE_VARIANT))
-            .child(monitor.number.to_string());
-        let lights = monitor.used.iter().map(|(side, works)| {
-            let hex = if *works { theme::SYNCING } else { theme::ERROR };
-            edge_light(*side, theme::RADIUS_SM, hex)
-        });
-        all = all.child(display.child(face.children(lights)));
-    }
-    frame.child(all)
-}
-
-/// What may go between this PC and another one.
-pub(super) fn allowed(toggles: &[PermissionToggle]) -> Div {
-    let icons = toggles.iter().map(|toggle| {
-        let icon = match toggle.kind {
-            PermissionKind::Control => Icon::Mouse,
-            PermissionKind::Clipboard => Icon::Clipboard,
-            PermissionKind::Files => Icon::Files,
-            PermissionKind::Windows => Icon::Window,
+    /// The owner's two PCs, at 150 % and at 114 %; many; and one with very large screens.
+    #[test]
+    fn screens_are_as_large_as_they_are_to_each_other() {
+        let two = [pc(1, (1_706.0, 1_066.0)), pc(2, (1_684.0, 947.0))];
+        let [a, b] = sizes(&two, 1_000.0)[..] else {
+            panic!("two sizes");
         };
-        icon.draw(
-            16.0,
-            if toggle.enabled {
-                theme::PRIMARY
-            } else {
-                theme::OUTLINE_VARIANT
-            },
-        )
-    });
-    line(6.0).flex_none().children(icons)
-}
-
-/// A side's name.
-fn side_name(side: Side) -> &'static str {
-    match side {
-        Side::Left => "Left",
-        Side::Right => "Right",
-        Side::Top => "Top",
-        Side::Bottom => "Bottom",
+        assert_eq!(a.1, SCREENS_HIGH);
+        assert!((a.0 / b.0 - 1_706.0 / 1_684.0).abs() < 0.001);
+        assert!((b.1 / a.1 - 947.0 / 1_066.0).abs() < 0.001);
+        // All of them fit, and each has room for its name.
+        let many: Vec<_> = (1..=5).map(|n| pc(n, (3_840.0, 1_080.0))).collect();
+        for wide in [1_000.0, 632.0] {
+            let all = sizes(&many, wide);
+            let row: f32 = all.iter().map(|size| size.0 + GAP).sum();
+            assert!(row <= wide, "{row} of {wide}");
+            assert!(all.iter().all(|s| s.0 >= SMALLEST.0 && s.1 >= SMALLEST.1));
+        }
     }
-}
 
-/// What to do when there is nobody else on the desk yet.
-pub(super) fn desk_hint(view: &LinearView, vm: &WorkspaceViewModel) -> Option<Div> {
-    // Without a room, the card for that says what to do.
-    let text = view.empty_hint.clone().filter(|_| vm.room.is_some());
-    text.map(hint)
+    /// A PC goes to where the mouse is, and stays there while the others make room.
+    #[test]
+    fn a_pc_goes_to_where_the_mouse_is() {
+        // On a desk of 1000 they begin at 345, 449 and 553, and end at 655.
+        let all = [(100.0, 80.0); 3];
+        for (from, x, to) in [
+            (0, 395.0, 0),
+            (0, 498.0, 0),
+            (0, 500.0, 1),
+            (0, 604.0, 2),
+            (0, 5_000.0, 2),
+            (2, 603.0, 2),
+            (2, 498.0, 1),
+            (2, 394.0, 0),
+            (2, -50.0, 0),
+            (1, 499.0, 1),
+        ] {
+            assert_eq!(place_at(&all, 1_000.0, from, x), to, "{from} at {x}");
+        }
+    }
 }

@@ -51,38 +51,68 @@ fn view(s: &Snapshot) -> PcsViewModel {
     PcsViewModel::from_snapshot(s, NOW)
 }
 
-fn header(s: &Snapshot) -> (String, Tone) {
-    let header = HeaderViewModel::from_snapshot(s);
-    (header.state, header.tone)
-}
-
 #[test]
 fn the_header_says_how_it_stands() {
-    let says = |s: &Snapshot, text: &str, tone| {
-        assert_eq!(header(s), (text.to_owned(), tone));
+    let says = |s: &Snapshot, text: &str, tone, action| {
+        let header = HeaderViewModel::from_snapshot(s);
+        assert_eq!((header.state.as_str(), header.tone), (text, tone));
+        assert_eq!((header.action, header.keys), (action, None));
     };
+    let pause = Some(HeaderAction::Pause);
     let mut s = snapshot();
-    says(&s, "Not connected", Tone::Quiet);
+    says(&s, "Not connected", Tone::Quiet, None);
     assert_eq!(view(&s).looking_for, None);
     s.looking_for = Some("Desk".to_owned());
-    says(&s, "Looking for your PCs…", Tone::Busy);
+    says(&s, "Looking for your PCs…", Tone::Busy, None);
     assert!(view(&s).looking_for.unwrap().contains("“Desk”"));
     s.room = RoomState::Joining;
-    says(&s, "Connecting…", Tone::Busy);
+    says(&s, "Connecting…", Tone::Busy, None);
     s = hosting();
-    says(&s, "Connected to Laptop", Tone::Good);
+    says(&s, "Connected to Laptop", Tone::Good, pause);
     s.roster[0].online = false;
-    says(&s, "No other PC here yet", Tone::Quiet);
-    s.settings.sharing_paused = true;
-    says(&s, "Sharing paused", Tone::Warning);
-    assert!(HeaderViewModel::from_snapshot(&s).paused);
-    s.settings.sharing_paused = false;
+    says(&s, "No other PC here yet", Tone::Quiet, pause);
     s.roster[0].online = true;
     s.roster.push(member(3, "Tablet", false, true));
     s.room = RoomState::Joined;
-    says(&s, "Connected to 2 PCs", Tone::Good);
+    says(&s, "Connected to 2 PCs", Tone::Good, pause);
     s.room = RoomState::Reconnecting;
-    says(&s, "Connection lost, trying again…", Tone::Warning);
+    says(&s, "Connection lost, trying again…", Tone::Warning, pause);
+    // Whoever has paused it needs the way out of that everywhere.
+    let resume = Some(HeaderAction::Resume);
+    s.settings.sharing_paused = true;
+    says(&s, "Sharing is paused", Tone::Warning, resume);
+    s.room = RoomState::Idle;
+    says(&s, "Sharing is paused", Tone::Warning, resume);
+}
+
+/// Who is where with the mouse comes before that, with the keys that end it, as they are
+/// set.
+#[test]
+fn the_header_says_whose_mouse_is_where() {
+    let mut s = hosting();
+    let says = |s: &Snapshot, text: &str, action, keys: &str| {
+        let header = HeaderViewModel::from_snapshot(s);
+        assert_eq!((header.state.as_str(), header.action), (text, Some(action)));
+        assert_eq!(header.keys.as_deref(), Some(keys));
+    };
+    s.cursor_locked = true;
+    let locked = "The cursor stays on this PC";
+    says(&s, locked, HeaderAction::LetGo, "Ctrl+Alt+L");
+    s.settings.panic_hotkey = yoink_core::Hotkey::parse("ctrl+f12").unwrap();
+    s.control = ControlState::Controlling(device(2));
+    let away = "Your mouse is on Laptop";
+    says(&s, away, HeaderAction::TakeBack, "Ctrl+F12");
+    let visited = "Laptop is using this PC";
+    s.control = ControlState::ControlledBy(device(2));
+    says(&s, visited, HeaderAction::TakeBack, "Ctrl+F12");
+    s.control = ControlState::Mutual {
+        controlling: device(2),
+        controlled_by: device(2),
+    };
+    says(&s, visited, HeaderAction::TakeBack, "Ctrl+F12");
+    // It does not matter while there is nobody else.
+    (s.room, s.control) = (RoomState::Idle, ControlState::Local);
+    assert_eq!(HeaderViewModel::from_snapshot(&s).action, None);
 }
 
 /// This PC comes first, wherever it is in the room's own list.
@@ -117,6 +147,25 @@ fn each_pc_says_what_it_is() {
     assert!(!gone.takes_files && !gone.can_show_window && gone.can_remove);
 }
 
+/// Its switches show what it may do, and give what is to be sent when one is flipped.
+#[test]
+fn what_another_pc_may_do() {
+    let mut s = hosting();
+    let narrowed = DevicePermissions {
+        allow_clipboard: false,
+        ..DevicePermissions::default()
+    };
+    s.settings.per_device.insert(device(2), narrowed);
+    let pcs = view(&s).pcs;
+    let laptop = &pcs[1];
+    let off: Vec<_> = laptop.toggles.iter().filter(|t| !t.enabled).collect();
+    assert_eq!((off.len(), off[0].kind), (1, PermissionKind::Clipboard));
+    let all = PermissionKind::Clipboard.with(&laptop.permissions, true);
+    assert_eq!(all, DevicePermissions::default());
+    let less = PermissionKind::Control.with(&laptop.permissions, false);
+    assert!(!less.allow_control && less.allow_files);
+}
+
 #[test]
 fn a_cursor_is_where_it_is() {
     let mut s = hosting();
@@ -126,7 +175,6 @@ fn a_cursor_is_where_it_is() {
     };
     let from = || CursorHere::From("Laptop".to_owned());
     assert_eq!(on(&s), (vec![CursorHere::Mine], vec![]));
-    assert_eq!(view(&s).now, None);
     s.control = ControlState::Controlling(device(2));
     assert_eq!(on(&s), (vec![], vec![CursorHere::Mine]));
     s.control = ControlState::ControlledBy(device(2));
@@ -155,31 +203,6 @@ fn twins_are_told_apart() {
     );
     let visitor = CursorHere::From("laptop (#05050505)".to_owned());
     assert_eq!(pcs[0].cursors, [CursorHere::Mine, visitor]);
-}
-
-/// What is so right now, and which keys end it, as they are set.
-#[test]
-fn what_is_so_now_and_what_ends_it() {
-    let mut s = hosting();
-    let says = |s: &Snapshot, text: &str, undo| {
-        let text = text.to_owned();
-        assert_eq!(view(s).now, Some(Now { text, undo }));
-    };
-    s.cursor_locked = true;
-    let locked = "The cursor stays on this PC. ctrl+alt+l lets it go again.";
-    says(&s, locked, Undo::LetGo);
-    s.settings.panic_hotkey = yoink_core::Hotkey::parse("ctrl+f12").unwrap();
-    s.control = ControlState::Controlling(device(2));
-    let away = "Your mouse and keyboard are on Laptop. ctrl+f12 brings them back.";
-    says(&s, away, Undo::TakeBack);
-    let visited = "Laptop is using this PC's mouse and keyboard.";
-    s.control = ControlState::ControlledBy(device(2));
-    says(&s, visited, Undo::TakeBack);
-    s.control = ControlState::Mutual {
-        controlling: device(2),
-        controlled_by: device(2),
-    };
-    says(&s, visited, Undo::TakeBack);
 }
 
 #[test]

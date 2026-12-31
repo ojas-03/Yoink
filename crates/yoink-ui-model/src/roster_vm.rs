@@ -75,9 +75,13 @@ pub fn notice_banners(s: &Snapshot) -> Vec<NoticeBanner> {
 }
 
 /// Whether the user sees that anyway: he has just moved a PC on the desk, and there it is.
+/// If that came too late, it is sent again by itself.
 fn goes_without_saying(notice: &Notice) -> bool {
-    let everybody = |missing: &Vec<String>| missing.is_empty();
-    matches!(notice, Notice::LayoutSynced { unconfirmed, .. } if everybody(unconfirmed))
+    match notice {
+        Notice::LayoutSynced { unconfirmed, .. } => unconfirmed.is_empty(),
+        Notice::LayoutUpdateRejected => true,
+        _ => false,
+    }
 }
 
 /// How much attention a notice needs.
@@ -318,14 +322,13 @@ pub fn render_notice_text(notice: &Notice) -> String {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::HashSet;
 
-    use yoink_core::{DevicePermissions, RoomState, TrustedPeer};
+    use yoink_core::RoomState;
     use yoink_proto::MAX_NAME_CHARS;
 
     use super::*;
-    use crate::settings_vm::{PermissionKind, SettingsViewModel};
-    use crate::test_support::{cert, device, member, snapshot};
+    use crate::test_support::{device, member, snapshot};
 
     /// One value of every notice variant. The exhaustive match in
     /// `variant_number` fails to compile when a variant is added.
@@ -706,79 +709,15 @@ mod tests {
             total: 1 + unconfirmed.len(),
             unconfirmed: unconfirmed.iter().map(|&name| name.to_owned()).collect(),
         };
-        s.notices = vec![synced(&[]), synced(&["Laptop"])];
+        let late = Notice::LayoutUpdateRejected;
+        s.notices = vec![synced(&[]), late, synced(&["Laptop"])];
         let banners = notice_banners(&s);
         let [only] = &banners[..] else {
             panic!("{banners:?}");
         };
-        assert_eq!(only.index, 1);
+        assert_eq!(only.index, 2);
         let text = "The new order counts. Laptop gets it as soon as it is back.";
         assert_eq!(only.text, text);
-    }
-
-    #[test]
-    fn settings_view_model_lists_trusted_devices_with_default_permissions_on() {
-        let mut s = snapshot();
-        s.settings.sharing_paused = true;
-        s.settings.close_to_tray = false;
-        s.trusted_peers = vec![
-            TrustedPeer {
-                device_id: device(4),
-                cert_fp: cert(0x44),
-                name: "Laptop".to_owned(),
-                paired_unix_secs: 0,
-                remember_for_rooms: true,
-            },
-            TrustedPeer {
-                device_id: device(5),
-                cert_fp: cert(0x55),
-                name: "Tablet".to_owned(),
-                paired_unix_secs: 0,
-                remember_for_rooms: true,
-            },
-        ];
-        let narrowed = DevicePermissions {
-            allow_clipboard: false,
-            ..DevicePermissions::default()
-        };
-        s.settings.per_device = BTreeMap::from([(device(5), narrowed.clone())]);
-
-        let vm = SettingsViewModel::from_snapshot(&s);
-        assert_eq!(vm.device_name, "Desk PC");
-        assert!(vm.sharing_paused);
-        assert!(!vm.close_to_tray);
-        assert_eq!(vm.trusted_devices.len(), 2);
-
-        let laptop = &vm.trusted_devices[0];
-        assert_eq!(laptop.device_id, device(4));
-        assert_eq!(laptop.name, "Laptop");
-        assert_eq!(laptop.fp_prefix, "44444444");
-        assert_eq!(laptop.permissions, DevicePermissions::default());
-        assert_eq!(laptop.toggles.len(), 4);
-        assert!(laptop.toggles.iter().all(|t| t.enabled));
-        let labels: HashSet<&str> = laptop.toggles.iter().map(|t| t.label).collect();
-        assert_eq!(labels.len(), 4);
-        assert!(!laptop.remove_label.is_empty());
-
-        let tablet = &vm.trusted_devices[1];
-        assert_eq!(tablet.permissions, narrowed);
-        let clipboard = tablet
-            .toggles
-            .iter()
-            .find(|t| t.kind == PermissionKind::Clipboard)
-            .unwrap();
-        assert!(!clipboard.enabled);
-
-        // Flipping a toggle gives the permissions to send back.
-        assert_eq!(
-            PermissionKind::Clipboard.with(&tablet.permissions, true),
-            DevicePermissions::default()
-        );
-        assert!(
-            !PermissionKind::Control
-                .with(&tablet.permissions, false)
-                .allow_control
-        );
     }
 
     /// P4-T5: the too-large notice names the peer and the cap in human

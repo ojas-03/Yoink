@@ -19,36 +19,22 @@ use yoink_ui_model::{ActiveModal, HotkeyField, PeerId, prompts_for_pairing_code}
 /// see "room closed" at once) before quitting anyway.
 pub const QUIT_LEAVE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The page the main window shows. The user chooses it in the header.
+/// The page the main window shows. The user chooses it at the top.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Page {
-    /// The PCs on the desk, the room, and what goes from one to another.
+    /// The PCs: how to connect them, and where they stand.
     #[default]
-    Workspace,
-    /// Rooms to create and to join.
-    Rooms,
+    Pcs,
     /// The settings.
     Settings,
 }
 
 impl Page {
-    /// All of them, in the order the header shows them.
-    pub const ALL: [Self; 3] = [Self::Workspace, Self::Rooms, Self::Settings];
-
-    /// The page to be on after the room has gone from `before` to `now`: whoever has just
-    /// made or joined a room wants to see what is in it.
-    pub fn after(self, before: RoomState, now: RoomState) -> Self {
-        use RoomState::{Hosting, Idle, Joined, Joining};
-        let entered = matches!(before, Idle | Joining) && matches!(now, Hosting | Joined);
-        if entered && self == Self::Rooms {
-            Self::Workspace
-        } else {
-            self
-        }
-    }
+    /// All of them, in the order they have at the top.
+    pub const ALL: [Self; 2] = [Self::Pcs, Self::Settings];
 }
 
-/// A button that says for a moment that it has done something.
+/// What says for a moment that it is done.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Done {
     /// The pairing code is on the clipboard.
@@ -269,25 +255,25 @@ impl ModalKey {
     }
 }
 
-/// Where files can be dropped for another PC.
+/// Files are held over the window with the mouse.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DropSpot {
-    /// On the card of that one.
-    Pc(PeerId),
-    /// In the place for that.
-    Zone,
+pub enum Held {
+    /// They go to this PC if they are let go now.
+    For(PeerId),
+    /// It has to be said first to which one.
+    Undecided,
 }
 
-/// Where those are on the page: whatever is drawn there reports it.
-pub type DropSpots = Rc<RefCell<Vec<(DropSpot, Bounds<Pixels>)>>>;
+/// Where the PCs that take files stand on the page: whatever is drawn there reports it.
+pub type DropSpots = Rc<RefCell<Vec<(PeerId, Bounds<Pixels>)>>>;
 
-/// What is open over the desk, if anything.
+/// A dialog that the user has opened on the page of the PCs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DeskPopup {
-    /// Which PC stands at a place.
-    Place(usize),
-    /// Where the cursor crosses between the PC at this place and the next one.
-    Bridge(usize),
+pub enum Dialog {
+    /// How to connect one more.
+    AddPc,
+    /// Where the cursor crosses between this one of the row and the next.
+    Crossing(usize),
 }
 
 /// What the tray menu reflects, so the root view tells the tray only
@@ -358,27 +344,6 @@ mod tests {
 
     fn address_on(port: u16) -> RoomTarget {
         RoomTarget::Address(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port))
-    }
-
-    /// Whoever makes or joins a room sees it. Nobody is taken away from another page, and
-    /// not when only the host changes.
-    #[test]
-    fn a_new_room_is_shown() {
-        use RoomState::{Hosting, Idle, Joined, Joining, Reconnecting};
-        for (before, now) in [(Idle, Hosting), (Joining, Joined), (Joining, Hosting)] {
-            assert_eq!(Page::Rooms.after(before, now), Page::Workspace);
-            assert_eq!(Page::Settings.after(before, now), Page::Settings);
-        }
-        for (before, now) in [
-            (Idle, Joining),
-            (Joining, Idle),
-            (Hosting, Idle),
-            (Reconnecting, Joined),
-            (Joined, Hosting),
-            (Joined, Joined),
-        ] {
-            assert_eq!(Page::Rooms.after(before, now), Page::Rooms);
-        }
     }
 
     #[test]

@@ -1,12 +1,12 @@
-//! The small things that pages are made of: cards, chips, dots, hints.
+//! The small things that pages are made of: rows on cards, texts, dots, bars.
 
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
 
-use gpui::{Div, ElementId, SharedString, Text, div, prelude::*};
+use gpui::{AnyElement, Div, ElementId, SharedString, Text, div, prelude::*};
 use yoink_ui_model::Tone;
 
-use super::assets::Icon;
-use super::theme::{self, Typeset, color, faded, space};
+use super::icon::Icon;
+use super::theme::{self, Ink, Typeset, color, space};
 
 /// Text that a screen reader finds too. The same words twice in one place are read once.
 pub fn said(text: impl Into<SharedString>) -> Text {
@@ -26,133 +26,84 @@ pub fn line(gap: f32) -> Div {
     div().flex().items_center().gap(space(gap))
 }
 
-/// A line with one thing at each end.
-pub fn apart(gap: f32) -> Div {
-    line(gap).justify_between()
-}
-
-/// A card on the page.
-pub fn card() -> Div {
-    column(theme::MD)
-        .p(space(theme::LG))
-        .rounded(space(theme::RADIUS_XL))
-        .border_1()
-        .border_color(theme::hairline())
-        .bg(color(theme::SURFACE_CONTAINER))
-        .shadow(theme::card_shadow())
-}
-
-/// What stands at the top of a card: an icon in this colour, and its name.
-pub fn heading(icon: Icon, hex: u32, title: impl Into<SharedString>) -> Div {
-    line(theme::SM).min_w_0().child(icon.draw(18.0, hex)).child(
+/// Rows on a card, with a line between each two.
+pub fn card(rows: impl IntoIterator<Item = AnyElement>) -> Div {
+    let rows = rows.into_iter().enumerate().map(|(n, row)| {
         div()
-            .title_lg()
-            .min_w_0()
-            .truncate()
-            .text_color(color(theme::ON_SURFACE))
-            .child(said(title)),
-    )
+            .when(n > 0, |row| row.border_t_1().border_color(color(Ink::Line)))
+            .child(row)
+    });
+    div()
+        .flex()
+        .flex_col()
+        .rounded(space(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(color(Ink::Line))
+        .bg(color(Ink::Card))
+        .children(rows)
 }
 
-/// A box in a card.
-pub fn inset() -> Div {
-    div()
-        .p(space(theme::MD))
-        .rounded(space(theme::RADIUS_LG))
-        .bg(color(theme::SURFACE_HIGH))
+/// One of them.
+pub fn row() -> Div {
+    line(theme::MD)
+        .min_h(space(52.0))
+        .px(space(theme::MD))
+        .py(space(10.0))
+}
+
+/// A heading and the card below it.
+pub fn section(title: impl Into<SharedString>, card: Div) -> Div {
+    column(theme::SM).child(heading(title)).child(card)
+}
+
+/// What stands above some rows.
+pub fn heading(title: impl Into<SharedString>) -> Div {
+    div().heading().truncate().child(said(title))
 }
 
 /// Text that explains.
-pub fn hint(text: impl Into<SharedString>) -> Div {
-    div()
-        .body_md()
-        .text_color(color(theme::ON_SURFACE_VARIANT))
-        .child(said(text))
+pub fn quiet(text: impl Into<SharedString>) -> Div {
+    div().text_color(color(Ink::Quiet)).child(said(text))
 }
 
 /// The same, smaller.
-pub fn note(text: impl Into<SharedString>) -> Div {
-    div()
-        .label_sm()
-        .text_color(color(theme::ON_SURFACE_VARIANT))
-        .child(said(text))
+pub fn small(text: impl Into<SharedString>) -> Div {
+    quiet(text).small()
 }
 
-/// An id, an address or something else to be read letter by letter.
-pub fn code(text: impl Into<SharedString>) -> Div {
-    div()
-        .mono_sm()
-        .flex_none()
-        .text_color(color(theme::ON_SURFACE_VARIANT))
-        .child(said(text))
-}
-
-/// Why something did not work, below it.
+/// Why something did not work.
 pub fn trouble(text: impl Into<SharedString>) -> Div {
-    div()
-        .label_sm()
-        .text_color(color(theme::ERROR))
-        .child(said(text))
-}
-
-/// The line between two things in a card.
-pub fn divider() -> Div {
-    div()
-        .h(space(1.0))
-        .flex_none()
-        .bg(faded(theme::OUTLINE_VARIANT, 0.35))
+    div().small().text_color(color(Ink::Bad)).child(said(text))
 }
 
 /// The colour of a tone.
-pub fn tone_color(tone: Tone) -> u32 {
+fn tone_ink(tone: Tone) -> Ink {
     match tone {
-        Tone::Good => theme::ONLINE,
-        Tone::Busy => theme::SYNCING,
-        Tone::Warning => theme::WARNING,
-        Tone::Quiet => theme::IDLE,
+        Tone::Good => Ink::Good,
+        Tone::Busy => Ink::Accent,
+        Tone::Warning => Ink::Warning,
+        Tone::Quiet => Ink::Faint,
     }
 }
 
-/// A light that shows how something stands. Only what is going on glows.
-pub fn dot(size: f32, tone: Tone) -> Div {
-    let hex = tone_color(tone);
-    let dot = div()
+/// How something stands, at a glance.
+pub fn dot(tone: Tone) -> Div {
+    div()
         .flex_none()
-        .size(space(size))
+        .size(space(8.0))
         .rounded_full()
-        .bg(color(hex));
-    dot.when(tone != Tone::Quiet, |dot| dot.shadow(theme::glow(hex)))
-}
-
-/// A label on a ground of its own colour.
-pub fn chip(ground: u32, ink: u32) -> Div {
-    line(theme::XS)
-        .label_md()
-        .flex_none()
-        .px(space(theme::SM))
-        .py(space(theme::XS))
-        .rounded_full()
-        .bg(color(ground))
-        .text_color(color(ink))
-}
-
-/// The ground and the ink of a chip that says how something stands.
-pub fn tone_chip(tone: Tone) -> Div {
-    match tone {
-        Tone::Good => chip(theme::SECONDARY_CONTAINER, theme::ON_SECONDARY_CONTAINER),
-        Tone::Busy => chip(theme::PRIMARY_CONTAINER, theme::ON_PRIMARY_CONTAINER),
-        Tone::Warning => chip(theme::SURFACE_HIGHEST, theme::WARNING),
-        Tone::Quiet => chip(theme::SURFACE_HIGHEST, theme::ON_SURFACE_VARIANT),
-    }
+        .bg(color(tone_ink(tone)))
 }
 
 /// A combination of keys.
 pub fn keys(text: impl Into<SharedString>) -> Div {
-    code(text)
-        .px(space(theme::SM))
-        .py(space(theme::XS))
-        .rounded(space(theme::RADIUS_SM))
-        .bg(color(theme::SURFACE_HIGHEST))
+    small(text)
+        .flex_none()
+        .px(space(7.0))
+        .py(space(1.0))
+        .rounded(space(theme::RADIUS))
+        .border_1()
+        .border_color(color(Ink::Edge))
 }
 
 /// How far something is, from 0 to 1.
@@ -161,25 +112,59 @@ pub fn progress(part: f32) -> Div {
         .h_full()
         .w(gpui::relative(part.clamp(0.0, 1.0)))
         .rounded_full()
-        .bg(color(theme::PRIMARY));
+        .bg(color(Ink::Accent));
     div()
-        .h(space(4.0))
+        .h(space(3.0))
         .w_full()
         .rounded_full()
-        .bg(color(theme::SURFACE_HIGHEST))
+        .bg(color(Ink::Edge))
         .child(done)
 }
 
 /// A title over a line that says more, both cut off where the room ends.
 pub fn two_lines(title: impl Into<SharedString>, below: impl Into<SharedString>) -> Div {
-    let title = div()
-        .label_md()
-        .truncate()
-        .text_color(color(theme::ON_SURFACE))
-        .child(said(title));
-    column(2.0)
+    column(0.0)
         .flex_1()
         .min_w_0()
-        .child(title)
-        .child(note(below).truncate())
+        .child(div().truncate().child(said(title)))
+        .child(small(below).truncate())
+}
+
+/// A setting: its name, and what it means below that. Both wrap.
+pub fn setting(title: impl Into<SharedString>, about: impl Into<SharedString>) -> Div {
+    column(0.0)
+        .flex_1()
+        .min_w_0()
+        .child(div().child(said(title)))
+        .child(small(about))
+}
+
+/// How much a [`bar`] matters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Weight {
+    /// Good to know.
+    Plain,
+    Warning,
+    Bad,
+}
+
+/// A bar over the page that says something, with room for a button at its end.
+pub fn bar(weight: Weight, text: impl Into<SharedString>) -> Div {
+    let (ground, icon, ink) = match weight {
+        Weight::Plain => (Ink::Card, Icon::Info, Ink::Accent),
+        Weight::Warning => (Ink::WarningGround, Icon::Warning, Ink::Warning),
+        Weight::Bad => (Ink::BadGround, Icon::Error, Ink::Bad),
+    };
+    line(theme::MD)
+        .min_h(space(48.0))
+        .pl(space(theme::MD))
+        .pr(space(theme::SM))
+        .py(space(7.0))
+        .rounded(space(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(color(Ink::Line))
+        .bg(color(ground))
+        .child(icon.draw(16.0, ink))
+        // Without the zero minimum a long text runs past the end instead of wrapping.
+        .child(div().flex_1().min_w_0().child(said(text)))
 }

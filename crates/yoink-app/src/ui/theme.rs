@@ -1,111 +1,205 @@
-//! The look that everything shares, after the owner's design: colours by their names there
-//! (dark), corners, spaces, type and shadows. Sizes are pixels at 100 %.
+//! The look that everything shares: a part of Windows, in its greys, with its accent
+//! colour and its fonts, light or dark as the user has it. Nothing glows. Sizes are pixels
+//! at 100 %.
 
-use gpui::{BoxShadow, FontWeight, Hsla, Pixels, StyleRefinement, Styled, point, px, rgb, rgba};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-pub const PRIMARY: u32 = 0x94AAFF;
-pub const ON_PRIMARY: u32 = 0x00257B;
-pub const PRIMARY_CONTAINER: u32 = 0x809BFF;
-pub const ON_PRIMARY_CONTAINER: u32 = 0x001B60;
-pub const SECONDARY: u32 = 0x5FFBD6;
-pub const SECONDARY_CONTAINER: u32 = 0x006B58;
-pub const ON_SECONDARY_CONTAINER: u32 = 0xDEFFF3;
-pub const TERTIARY: u32 = 0xFF9066;
-pub const ERROR: u32 = 0xFF6E84;
-pub const ERROR_CONTAINER: u32 = 0xA70138;
-pub const ON_ERROR_CONTAINER: u32 = 0xFFB2B9;
-/// The ground of a page.
-pub const SURFACE: u32 = 0x090E1B;
-/// Cards lie on that, and what is in them on the next ones.
-pub const SURFACE_LOW: u32 = 0x0E1321;
-pub const SURFACE_CONTAINER: u32 = 0x141929;
-pub const SURFACE_HIGH: u32 = 0x1A1F31;
-pub const SURFACE_HIGHEST: u32 = 0x1F2538;
-pub const SURFACE_BRIGHT: u32 = 0x252B40;
-pub const ON_SURFACE: u32 = 0xE2E4F8;
-/// Hints and whatever is less important.
-pub const ON_SURFACE_VARIANT: u32 = 0xA7AABC;
-pub const OUTLINE: u32 = 0x717586;
-pub const OUTLINE_VARIANT: u32 = 0x434757;
+use gpui::{
+    App, BoxShadow, FontWeight, Hsla, Pixels, StyleRefinement, Styled, point, px, rgb, rgba,
+};
+use yoink_platform_windows::{accent_color, dress_own_window};
 
-/// How something stands.
-pub const ONLINE: u32 = 0x00E5B0;
-pub const SYNCING: u32 = 0x6789FF;
-pub const WARNING: u32 = 0xFF8C5F;
-pub const IDLE: u32 = 0x8C90A2;
+/// A colour by what it is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ink {
+    /// The ground of a page, and of the title bar.
+    Ground,
+    /// What lies deeper than that: the desk, a code.
+    Inset,
+    /// What lies on it: rows, dialogs.
+    Card,
+    /// The same below the mouse.
+    CardHover,
+    /// What there is to read.
+    Text,
+    /// What explains that.
+    Quiet,
+    /// What hardly matters, and the outline of a switch that is off.
+    Faint,
+    /// Between two rows, and around a card.
+    Line,
+    /// Around something to press or to type in.
+    Edge,
+    /// A button or a field, and the same below the mouse.
+    Control,
+    ControlHover,
+    /// A screen on the desk, and the same below the mouse or when it is chosen.
+    Screen,
+    ScreenHover,
+    /// What is on, chosen, or the one main button; and what is written on it.
+    Accent,
+    OnAccent,
+    /// It works.
+    Good,
+    /// The user should know; and the ground of a bar that says so.
+    Warning,
+    WarningGround,
+    /// It has failed, or cannot be undone; and the ground of a bar that says so.
+    Bad,
+    BadGround,
+    /// Behind a dialog.
+    Scrim,
+}
 
-/// Behind a dialog.
-const SCRIM: u32 = 0x0509_12B8;
+/// Whether the user wants light programs.
+static LIGHT: AtomicBool = AtomicBool::new(false);
+/// His accent colour, as it is to be used on that ground.
+static ACCENT: AtomicU32 = AtomicU32::new(0x4CC2FF);
 
-pub const RADIUS_SM: f32 = 6.0;
-pub const RADIUS_MD: f32 = 12.0;
-pub const RADIUS_LG: f32 = 16.0;
-pub const RADIUS_XL: f32 = 20.0;
-pub const RADIUS_2XL: f32 = 28.0;
+/// What Windows takes when nobody has chosen another one, on dark and on light.
+const ACCENTS: [u32; 2] = [0x4CC2FF, 0x005FB8];
+
+fn choose(light: bool, accent: Option<u32>) {
+    LIGHT.store(light, Ordering::Relaxed);
+    let accent = accent.unwrap_or(ACCENTS[usize::from(light)]);
+    ACCENT.store(accent, Ordering::Relaxed);
+}
+
+/// How bright a colour is to the eye, from 0 to 1.
+fn brightness(hex: u32) -> f32 {
+    let [_, r, g, b] = hex.to_be_bytes().map(|part| f32::from(part) / 255.0);
+    0.299 * r + 0.587 * g + 0.114 * b
+}
+
+/// The colour as `0xRRGGBBAA`.
+fn hex(ink: Ink) -> u32 {
+    let light = LIGHT.load(Ordering::Relaxed);
+    let accent = ACCENT.load(Ordering::Relaxed);
+    let pick = |dark: u32, bright: u32| if light { bright } else { dark };
+    match ink {
+        Ink::Ground => pick(0x202020FF, 0xF3F3F3FF),
+        Ink::Inset => pick(0x1A1A1AFF, 0xE9E9E9FF),
+        Ink::Card => pick(0x2B2B2BFF, 0xFBFBFBFF),
+        Ink::CardHover => pick(0x323232FF, 0xF6F6F6FF),
+        Ink::Text => pick(0xFFFFFFFF, 0x1B1B1BFF),
+        Ink::Quiet => pick(0xC8C8C8FF, 0x5A5A5AFF),
+        Ink::Faint => pick(0x9A9A9AFF, 0x767676FF),
+        Ink::Line => pick(0xFFFFFF12, 0x00000012),
+        Ink::Edge => pick(0xFFFFFF1F, 0x00000029),
+        Ink::Control => pick(0x373737FF, 0xFFFFFFFF),
+        Ink::ControlHover => pick(0x3D3D3DFF, 0xF6F6F6FF),
+        Ink::Screen => pick(0x434343FF, 0xD2D2D2FF),
+        Ink::ScreenHover => pick(0x4F4F4FFF, 0xC6C6C6FF),
+        Ink::Accent => accent << 8 | 0xFF,
+        // Whatever the user has chosen has to be readable.
+        Ink::OnAccent if brightness(accent) > 0.5 => 0x000000FF,
+        Ink::OnAccent => 0xFFFFFFFF,
+        Ink::Good => pick(0x6CCB5FFF, 0x0F7B0FFF),
+        Ink::Warning => pick(0xFCE100FF, 0x9D5D00FF),
+        Ink::WarningGround => pick(0x433519FF, 0xFFF4CEFF),
+        Ink::Bad => pick(0xFF99A4FF, 0xC42B1CFF),
+        Ink::BadGround => pick(0x442726FF, 0xFDE7E9FF),
+        Ink::Scrim => pick(0x00000073, 0x0000004D),
+    }
+}
+
+pub fn color(ink: Ink) -> Hsla {
+    rgba(hex(ink)).into()
+}
+
+/// Gives the title bar of the window with this title the colour of what is below it.
+pub fn dress(title: &str) {
+    let light = LIGHT.load(Ordering::Relaxed);
+    if let Err(error) = dress_own_window(title, hex(Ink::Ground) >> 8, light) {
+        tracing::warn!(%error, "the title bar has another colour");
+    }
+}
+
+/// Everything looks as the user has it in Windows' settings, from the next frame on. Gives
+/// whether that is something new.
+pub fn follow_windows(light: bool) -> bool {
+    let before = (
+        LIGHT.load(Ordering::Relaxed),
+        ACCENT.load(Ordering::Relaxed),
+    );
+    choose(light, accent_color(light));
+    before != (light, ACCENT.load(Ordering::Relaxed))
+}
+
+/// Of a button or a field.
+pub const RADIUS: f32 = 4.0;
+/// Of a card.
+pub const RADIUS_CARD: f32 = 6.0;
+/// Of the desk and of a dialog.
+pub const RADIUS_LARGE: f32 = 8.0;
 
 pub const XS: f32 = 4.0;
 pub const SM: f32 = 8.0;
 pub const MD: f32 = 16.0;
 pub const LG: f32 = 24.0;
 
-const DISPLAY: &str = "Alata";
-const SANS: &str = "Instrument Sans";
-const MONO: &str = "Source Code Pro";
-
-/// One of the colours above.
-pub fn color(hex: u32) -> Hsla {
-    rgb(hex).into()
-}
-
-/// The same with so much of it, from 0 to 1.
-pub fn faded(hex: u32, part: f32) -> Hsla {
-    color(hex).opacity(part)
-}
-
-pub fn scrim() -> Hsla {
-    rgba(SCRIM).into()
-}
-
-/// The hairline around cards.
-pub fn hairline() -> Hsla {
-    faded(OUTLINE_VARIANT, 0.25)
-}
-
 pub fn space(size: f32) -> Pixels {
     px(size)
 }
 
-/// Text in one of the styles of the design. GPUI has no letter spacing.
+/// The names of Windows' fonts: for text, for headings, and for icons.
+struct Fonts {
+    text: &'static str,
+    heading: &'static str,
+    icons: &'static str,
+}
+
+static FONTS: OnceLock<Fonts> = OnceLock::new();
+
+/// Looks which of them this version of Windows has. Windows 10 has the older ones.
+pub fn find_fonts(cx: &App) {
+    let all = cx.text_system().all_font_names();
+    let first = |names: [&'static str; 2]| {
+        let there = |name: &&str| all.iter().any(|font| font == name);
+        names.into_iter().find(there).unwrap_or(names[1])
+    };
+    let _ = FONTS.set(Fonts {
+        text: first(["Segoe UI Variable Text", "Segoe UI"]),
+        heading: first(["Segoe UI Variable Display", "Segoe UI"]),
+        icons: first(["Segoe Fluent Icons", "Segoe MDL2 Assets"]),
+    });
+}
+
+fn fonts() -> &'static Fonts {
+    FONTS.get_or_init(|| Fonts {
+        text: "Segoe UI",
+        heading: "Segoe UI",
+        icons: "Segoe MDL2 Assets",
+    })
+}
+
+/// The font that icons are letters of.
+pub fn icon_font() -> &'static str {
+    fonts().icons
+}
+
+/// Text in one of the few styles there are.
 pub trait Typeset: Styled + Sized {
-    fn headline_lg(self) -> Self {
-        typeset(self, DISPLAY, (28.0, 36.0), FontWeight::NORMAL)
+    /// What a page or a dialog is.
+    fn title(self) -> Self {
+        typeset(self, fonts().heading, (20.0, 28.0), FontWeight::SEMIBOLD)
     }
-    fn headline_md(self) -> Self {
-        typeset(self, DISPLAY, (22.0, 28.0), FontWeight::NORMAL)
+    /// What stands above some rows.
+    fn heading(self) -> Self {
+        typeset(self, fonts().text, (14.0, 20.0), FontWeight::SEMIBOLD)
     }
-    fn title_lg(self) -> Self {
-        typeset(self, SANS, (18.0, 24.0), FontWeight::SEMIBOLD)
+    /// Everything else.
+    fn body(self) -> Self {
+        typeset(self, fonts().text, (14.0, 20.0), FontWeight::NORMAL)
     }
-    fn title_md(self) -> Self {
-        typeset(self, SANS, (16.0, 22.0), FontWeight::SEMIBOLD)
+    /// What explains something, below it.
+    fn small(self) -> Self {
+        typeset(self, fonts().text, (12.0, 16.0), FontWeight::NORMAL)
     }
-    fn body_md(self) -> Self {
-        typeset(self, SANS, (14.0, 20.0), FontWeight::NORMAL)
-    }
-    fn label_lg(self) -> Self {
-        typeset(self, SANS, (14.0, 20.0), FontWeight::SEMIBOLD)
-    }
-    fn label_md(self) -> Self {
-        typeset(self, SANS, (12.0, 16.0), FontWeight::SEMIBOLD)
-    }
-    fn label_sm(self) -> Self {
-        typeset(self, SANS, (12.0, 16.0), FontWeight::MEDIUM)
-    }
-    fn mono_lg(self) -> Self {
-        typeset(self, MONO, (24.0, 32.0), FontWeight::SEMIBOLD)
-    }
-    fn mono_sm(self) -> Self {
-        typeset(self, MONO, (12.0, 16.0), FontWeight::MEDIUM)
+    /// Digits that somebody types in on another PC.
+    fn digits(self) -> Self {
+        typeset(self, fonts().heading, (30.0, 36.0), FontWeight::SEMIBOLD)
     }
 }
 
@@ -133,43 +227,50 @@ fn shadow(color: Hsla, y: f32, blur: f32, spread: f32) -> BoxShadow {
     }
 }
 
-/// Below a card.
-pub fn card_shadow() -> Vec<BoxShadow> {
-    vec![
-        shadow(faded(0, 0.65), 20.0, 44.0, -12.0),
-        shadow(faded(0, 0.4), 4.0, 16.0, -4.0),
-    ]
-}
-
-/// Around the card of this PC.
-pub fn active_shadow() -> Vec<BoxShadow> {
-    vec![
-        shadow(faded(0, 0.75), 24.0, 52.0, -12.0),
-        shadow(faded(PRIMARY, 0.35), 0.0, 0.0, 1.0),
-        shadow(faded(SYNCING, 0.32), 0.0, 32.0, -8.0),
-    ]
-}
-
-/// Below something that floats, such as a message.
-pub fn floating_shadow() -> Vec<BoxShadow> {
-    vec![shadow(faded(0, 0.6), 8.0, 28.0, -4.0)]
-}
-
-/// Light around something in its own colour.
-pub fn glow(hex: u32) -> Vec<BoxShadow> {
-    vec![shadow(faded(hex, 0.65), 0.0, 12.0, 2.0)]
+/// Below what floats over the page: a dialog, a message. Nothing else has one.
+pub fn floating() -> Vec<BoxShadow> {
+    let black = Hsla::from(rgb(0));
+    let strong = if LIGHT.load(Ordering::Relaxed) {
+        0.18
+    } else {
+        0.36
+    };
+    vec![shadow(black.opacity(strong), 8.0, 24.0, 0.0)]
 }
 
 /// What has the keyboard, once somebody uses that. Every control has a border of one pixel
 /// at least, so nothing moves.
 pub fn focus_ring(style: StyleRefinement) -> StyleRefinement {
+    let ink = color(Ink::Text);
     style
-        .border_color(color(TERTIARY))
-        .shadow(vec![shadow(faded(TERTIARY, 0.6), 0.0, 0.0, 1.0)])
+        .border_color(ink)
+        .shadow(vec![shadow(ink, 0.0, 0.0, 1.0)])
 }
 
 /// For what changes its state: fast at first.
 pub fn state_change(t: f32) -> f32 {
-    // cubic-bezier(.2, 0, 0, 1), near enough.
     1.0 - (1.0 - t).powi(3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Letters on the accent colour have to be readable, whatever the user has chosen: the
+    /// default ones, yellow, and a dark red.
+    #[test]
+    fn what_is_written_on_the_accent_can_be_read() {
+        for (accent, black) in [
+            (0x4CC2FF, true),
+            (0x005FB8, false),
+            (0xFFD800, true),
+            (0x7A0010, false),
+        ] {
+            choose(false, Some(accent));
+            let wanted = if black { 0x000000FF } else { 0xFFFFFFFF };
+            assert_eq!(hex(Ink::OnAccent), wanted, "{accent:06x}");
+        }
+        choose(false, None);
+        assert_eq!(hex(Ink::Accent), 0x4CC2FFFF);
+    }
 }

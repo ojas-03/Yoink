@@ -1,5 +1,5 @@
 //! What stands at the top of the window, and what the page of the PCs says: how they hold
-//! together, each of them, what is so right now, and what goes from one to another.
+//! together, each of them, and what goes from one to another.
 
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
@@ -13,7 +13,7 @@ use yoink_proto::{DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId};
 use crate::display_name;
 use crate::rooms_vm::format_pairing_code;
 use crate::roster_vm::{member_display_name, peer_name};
-use crate::settings_vm::{PermissionKind, PermissionToggle};
+use crate::settings_vm::{PermissionKind, PermissionToggle, hotkey_text};
 use crate::windows_vm::shared_window_rows;
 
 /// So many of the latest things are shown.
@@ -32,51 +32,109 @@ pub enum Tone {
     Quiet,
 }
 
-/// What stands at the top of every page.
+/// What stands at the top of every page: the one thing that matters most right now, and
+/// what the user may want to do about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderViewModel {
     /// `"Connected to DELTAX"`.
     pub state: String,
     /// How that is meant.
     pub tone: Tone,
-    /// Nothing leaves this PC.
-    pub paused: bool,
+    /// What the button beside it does.
+    pub action: Option<HeaderAction>,
+    /// The keys that do the same. Whoever uses another PC cannot get at the button.
+    pub keys: Option<String>,
+}
+
+/// What can be done right at the top.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeaderAction {
+    /// Nothing leaves this PC, and nothing gets in.
+    Pause,
+    /// The end of that.
+    Resume,
+    /// The mouse and the keyboard come back to this PC.
+    TakeBack,
+    /// The cursor may leave this PC again.
+    LetGo,
+}
+
+impl HeaderAction {
+    /// What stands on the button.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pause => "Pause sharing",
+            Self::Resume => "Resume sharing",
+            Self::TakeBack => "Take back",
+            Self::LetGo => "Let it go",
+        }
+    }
 }
 
 impl HeaderViewModel {
     /// Builds it from a snapshot.
     pub fn from_snapshot(s: &Snapshot) -> Self {
-        let paused = s.settings.sharing_paused;
-        let (state, tone) = match s.room {
-            RoomState::Idle if s.looking_for.is_some() => ("Looking for your PCs…", Tone::Busy),
-            RoomState::Idle => ("Not connected", Tone::Quiet),
-            RoomState::Joining => ("Connecting…", Tone::Busy),
-            RoomState::Reconnecting => ("Connection lost, trying again…", Tone::Warning),
-            RoomState::Hosting | RoomState::Joined if paused => ("Sharing paused", Tone::Warning),
-            RoomState::Hosting | RoomState::Joined => {
-                let there = s.roster.iter().filter(|m| m.online && !is_self(s, m));
-                let there: Vec<&MemberInfo> = there.collect();
-                let (state, tone) = match there[..] {
-                    [] => ("No other PC here yet".to_owned(), Tone::Quiet),
-                    [only] => {
-                        let name = member_display_name(only);
-                        (format!("Connected to {name}"), Tone::Good)
-                    }
-                    _ => (format!("Connected to {} PCs", there.len()), Tone::Good),
-                };
-                return Self {
-                    state,
-                    tone,
-                    paused,
-                };
+        let on_the_way = matches!(s.room, RoomState::Idle | RoomState::Joining);
+        let (state, tone, action) = match s.control {
+            _ if s.settings.sharing_paused => {
+                let state = "Sharing is paused".to_owned();
+                (state, Tone::Warning, Some(HeaderAction::Resume))
+            }
+            // If somebody is here, that comes first.
+            ControlState::ControlledBy(by)
+            | ControlState::Mutual {
+                controlled_by: by, ..
+            } => {
+                let state = format!("{} is using this PC", peer_name(s, by));
+                (state, Tone::Busy, Some(HeaderAction::TakeBack))
+            }
+            ControlState::Controlling(on) => {
+                let state = format!("Your mouse is on {}", peer_name(s, on));
+                (state, Tone::Busy, Some(HeaderAction::TakeBack))
+            }
+            _ if s.cursor_locked && !on_the_way => {
+                let state = "The cursor stays on this PC".to_owned();
+                (state, Tone::Warning, Some(HeaderAction::LetGo))
+            }
+            _ => {
+                let (state, tone) = how_connected(s);
+                (state, tone, (!on_the_way).then_some(HeaderAction::Pause))
             }
         };
+        let keys = match action {
+            Some(HeaderAction::TakeBack) => Some(s.settings.panic_hotkey),
+            Some(HeaderAction::LetGo) => Some(s.settings.lock_cursor_hotkey),
+            _ => None,
+        };
         Self {
-            state: state.to_owned(),
+            state,
             tone,
-            paused,
+            action,
+            keys: keys.map(hotkey_text),
         }
     }
+}
+
+fn how_connected(s: &Snapshot) -> (String, Tone) {
+    let (state, tone) = match s.room {
+        RoomState::Idle if s.looking_for.is_some() => ("Looking for your PCs…", Tone::Busy),
+        RoomState::Idle => ("Not connected", Tone::Quiet),
+        RoomState::Joining => ("Connecting…", Tone::Busy),
+        RoomState::Reconnecting => ("Connection lost, trying again…", Tone::Warning),
+        RoomState::Hosting | RoomState::Joined => {
+            let there = s.roster.iter().filter(|m| m.online && !is_self(s, m));
+            let there: Vec<&MemberInfo> = there.collect();
+            return match there[..] {
+                [] => ("No other PC here yet".to_owned(), Tone::Quiet),
+                [only] => {
+                    let name = member_display_name(only);
+                    (format!("Connected to {name}"), Tone::Good)
+                }
+                _ => (format!("Connected to {} PCs", there.len()), Tone::Good),
+            };
+        }
+    };
+    (state.to_owned(), tone)
 }
 
 /// Whose cursor is on a PC.
@@ -105,6 +163,8 @@ pub struct PcViewModel {
     pub tone: Tone,
     /// `"Connected, 6 ms · 2560 × 1600"`.
     pub about: String,
+    /// How long it takes there and back, while it is there: `"6 ms"`.
+    pub round_trip: Option<String>,
     /// Whose cursors are there now.
     pub cursors: Vec<CursorHere>,
     /// Files that are dropped on it go there.
@@ -141,34 +201,6 @@ impl std::fmt::Debug for Connection {
             .field("about", &self.about)
             .field("has_code", &self.code.is_some())
             .finish_non_exhaustive()
-    }
-}
-
-/// Something that is so right now and that the user may want to end.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Now {
-    /// What.
-    pub text: String,
-    /// What the button does about it.
-    pub undo: Undo,
-}
-
-/// What ends a [`Now`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Undo {
-    /// The mouse and the keyboard come back to this PC.
-    TakeBack,
-    /// The cursor may leave this PC again.
-    LetGo,
-}
-
-impl Undo {
-    /// What stands on the button.
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::TakeBack => "Take back",
-            Self::LetGo => "Let it go",
-        }
     }
 }
 
@@ -223,10 +255,8 @@ pub struct PcsViewModel {
     pub drop_target: Option<DeviceId>,
     /// The cursor stays on this PC.
     pub cursor_locked: bool,
-    /// The keys for that.
+    /// The keys for that: `"Ctrl+Alt+L"`.
     pub lock_hotkey: String,
-    /// Who uses which mouse right now, or that the cursor stays here.
-    pub now: Option<Now>,
 }
 
 impl PcsViewModel {
@@ -249,8 +279,7 @@ impl PcsViewModel {
             activity: activity(s, unix_secs),
             drop_target,
             cursor_locked: s.cursor_locked,
-            lock_hotkey: s.settings.lock_cursor_hotkey.to_string(),
-            now: now(s),
+            lock_hotkey: hotkey_text(s.settings.lock_cursor_hotkey),
             pcs,
         }
     }
@@ -285,9 +314,10 @@ fn pc(s: &Snapshot, member: &MemberInfo) -> PcViewModel {
     let displays = member.monitors.iter();
     let displays = displays.map(|m| (m.rect.width(), m.rect.height()));
     let displays = displays_text(&displays.collect::<Vec<_>>());
-    let far = s.round_trips.get(&device).filter(|_| there);
-    let about = match far {
-        Some(time) => format!("{state}, {} · {displays}", time_text(*time)),
+    let round_trip = s.round_trips.get(&device).filter(|_| there);
+    let round_trip = round_trip.map(|time| time_text(*time));
+    let about = match &round_trip {
+        Some(time) => format!("{state}, {time} · {displays}"),
         None if member.online || is_self => format!("{state} · {displays}"),
         None => state.to_owned(),
     };
@@ -299,6 +329,7 @@ fn pc(s: &Snapshot, member: &MemberInfo) -> PcViewModel {
         state,
         tone,
         about,
+        round_trip,
         cursors: cursors_on(s, device, is_self),
         takes_files: there
             && !s.settings.sharing_paused
@@ -321,6 +352,7 @@ fn alone(s: &Snapshot) -> PcViewModel {
         state: "This PC",
         tone: Tone::Good,
         about: "This PC".to_owned(),
+        round_trip: None,
         cursors: vec![CursorHere::Mine],
         takes_files: false,
         toggles: Vec::new(),
@@ -328,33 +360,6 @@ fn alone(s: &Snapshot) -> PcViewModel {
         can_show_window: false,
         can_remove: false,
     }
-}
-
-/// Who is where with the mouse. If somebody is here, that comes first.
-fn now(s: &Snapshot) -> Option<Now> {
-    let panic = &s.settings.panic_hotkey;
-    let (text, undo) = match s.control {
-        ControlState::ControlledBy(by)
-        | ControlState::Mutual {
-            controlled_by: by, ..
-        } => {
-            let who = peer_name(s, by);
-            let text = format!("{who} is using this PC's mouse and keyboard.");
-            (text, Undo::TakeBack)
-        }
-        ControlState::Controlling(on) => {
-            let on = peer_name(s, on);
-            let text = format!("Your mouse and keyboard are on {on}. {panic} brings them back.");
-            (text, Undo::TakeBack)
-        }
-        ControlState::Local | ControlState::Entering(_) if s.cursor_locked => {
-            let keys = &s.settings.lock_cursor_hotkey;
-            let text = format!("The cursor stays on this PC. {keys} lets it go again.");
-            (text, Undo::LetGo)
-        }
-        ControlState::Local | ControlState::Entering(_) => return None,
-    };
-    Some(Now { text, undo })
 }
 
 /// Our own cursor is on this PC or on the one we control. Of the others we only know who

@@ -14,17 +14,12 @@
 //!   and keyboard control and hotkeys, paired devices and their
 //!   permissions).
 //! - [`update_vm`]: new versions of Yoink, on the settings page.
-//! - [`editor_vm`]: the topology editor model — a pure state machine over
-//!   a `yoink_layout::Layout` draft (nodes, viewport, hit testing,
-//!   dragging, snapping).
-//! - [`linear_editor`]: the screen layout page — up to five PCs in a
-//!   row.
+//! - [`desk_vm`]: the PCs in a row, as they stand on the desk.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
 pub mod copies_vm;
-pub mod editor_vm;
-pub mod linear_editor;
+pub mod desk_vm;
 pub mod pcs_vm;
 pub mod rooms_vm;
 pub mod roster_vm;
@@ -33,19 +28,13 @@ pub mod update_vm;
 pub mod windows_vm;
 
 pub use copies_vm::{CopyRow, copy_window_rows, is_copying};
-pub use editor_vm::{
-    BUTTON_BIT_LEFT, BUTTON_BIT_MIDDLE, DiagramRect, EditorInput, EditorKey, EditorMember,
-    EditorModel, EditorOutput, EditorState, EditorView, HandleView, LinkPreview, LinkView,
-    NODE_SCALE, NodeView, PointerButton, SNAP_DISTANCE, Selection, Vec2, ZOOM_MAX, ZOOM_MIN,
-    layout_error_text,
-};
-pub use linear_editor::{
-    DeviceRow, EndView, LinearEditor, LinearView, MonitorView, PairEnd, PairView, SLOT_COUNT,
-    SaveState, SlotChoice, SlotView,
+pub use desk_vm::{
+    Crossing, Desk, DeskMember, DeskPc, DeskState, DeskView, EndView, LayoutChange, MonitorView,
+    PairEnd,
 };
 pub use pcs_vm::{
-    Activity, ActivityKind, ActivityState, Connection, CursorHere, HeaderViewModel, Now,
-    PcViewModel, PcsViewModel, Tone, Undo,
+    Activity, ActivityKind, ActivityState, Connection, CursorHere, HeaderAction, HeaderViewModel,
+    PcViewModel, PcsViewModel, Tone,
 };
 pub use rooms_vm::{
     ActiveModal, ConnectViewModel, JOIN_CONSENT_WARNING, NearPc, active_modal_from_snapshot,
@@ -53,7 +42,7 @@ pub use rooms_vm::{
 };
 pub use roster_vm::{NoticeBanner, Severity, notice_banners, notice_severity, render_notice_text};
 pub use settings_vm::{
-    HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
+    HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow, hotkey_text,
 };
 pub use update_vm::{UpdateAction, UpdateViewModel};
 pub use windows_vm::{
@@ -61,9 +50,7 @@ pub use windows_vm::{
 };
 // `yoink-app` must not name `yoink-layout` (or `yoink-proto`): the types
 // that go through its hands come from here.
-pub use yoink_layout::{
-    DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId, Side,
-};
+pub use yoink_layout::{DeviceId, MonitorId, Side};
 pub use yoink_proto::DeviceId as PeerId;
 
 /// The name of this crate, for smoke tests and diagnostics.

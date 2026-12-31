@@ -1,14 +1,13 @@
-//! The dialogs, chosen by `yoink_ui_model::active_modal_from_snapshot`:
-//! the pairing-code prompt, the host's join approval and the identity
-//! reset prompt; and the question whether to quit in the middle of a copy.
-//! Each is rendered as the last child of the full-size root so it covers
-//! the page.
+//! The dialogs, chosen by `yoink_ui_model::active_modal_from_snapshot`: the pairing-code
+//! prompt, letting another PC in and the identity reset prompt; the question whether to quit
+//! in the middle of a copy; and the list of windows for another PC. Each is rendered as the
+//! last child of the full-size root so it covers the page.
 //!
-//! Keyboard: Tab stays inside the dialog. Escape cancels the code prompt
-//! and denies a join request. Enter presses the focused button, submits
-//! the code field, or (code prompt only) submits the code from anywhere
-//! else in the dialog. The approval dialog opens with "Deny" focused so a
-//! stray Enter never lets anyone in, and the quit dialog with "Don't quit".
+//! Keyboard: Tab stays inside the dialog. Escape cancels the code prompt and refuses the
+//! other PC. Enter presses the focused button, submits the code field, or (code prompt only)
+//! submits the code from anywhere else in the dialog. The question whether to let a PC in
+//! opens with "Don't allow" focused so a stray Enter never lets anyone in, and the quit
+//! dialog with "Don't quit".
 
 use gpui::{AnyElement, Context, IntoElement, div, prelude::*};
 use yoink_core::Command;
@@ -16,16 +15,15 @@ use yoink_ui_model::{ActiveModal, JOIN_CONSENT_WARNING};
 
 use crate::app::YoinkView;
 use crate::state::lockout_text;
-use crate::ui::parts::{column, hint, inset, line, note, said, trouble};
-use crate::ui::theme::{self, Typeset, space};
+use crate::ui::parts::{card, column, quiet, row, said, small, trouble};
+use crate::ui::theme::space;
 use crate::ui::{Button, ButtonVariant, Modal};
 
 /// The list of windows is not higher than this. More of them scroll.
-const CHOICES_HEIGHT: f32 = 320.0;
+const CHOICES_HIGH: f32 = 340.0;
 
 impl YoinkView {
-    /// Renders `modal`; `locked` is whether a pairing lockout is counting
-    /// down.
+    /// Renders `modal`; `locked` is whether a pairing lockout is counting down.
     pub(crate) fn render_modal(
         &mut self,
         modal: ActiveModal,
@@ -44,20 +42,21 @@ impl YoinkView {
                     // A typing mistake first, then the engine's verdict.
                     self.code_error.clone().or(error)
                 };
-                Modal::new("pairing-code", "Enter the pairing code", &self.modal_focus)
-                    .child(said(format!(
-                        "{target_label} needs the 6-digit code shown on the host's screen."
-                    )))
-                    .child(hint(JOIN_CONSENT_WARNING))
+                let where_it_is = format!(
+                    "{target_label} shows 6 digits under “Add a PC”. They are needed only this once."
+                );
+                Modal::new("pairing-code", "Type its code", &self.modal_focus)
+                    .child(quiet(where_it_is))
                     .when(!locked, |modal| modal.child(self.code_input.clone()))
                     .when_some(message, |modal, message| modal.child(trouble(message)))
+                    .child(small(JOIN_CONSENT_WARNING))
                     .button(
                         Button::new("code-cancel", "Cancel")
-                            .variant(ButtonVariant::Secondary)
                             .on_press(cx.listener(|this, _: &(), _, cx| this.cancel_code(cx))),
                     )
                     .button(
-                        Button::new("code-join", "Join")
+                        Button::new("code-connect", "Connect")
+                            .variant(ButtonVariant::Accent)
                             .disabled(locked)
                             .on_press(cx.listener(|this, _: &(), _, cx| this.submit_code(cx))),
                     )
@@ -67,12 +66,12 @@ impl YoinkView {
             }
             ActiveModal::ApproveJoinRequest {
                 device_id,
-                device_name,
                 fp_prefix,
                 consent_text,
+                ..
             } => {
-                // `DeviceId` cannot be named here (no `yoink-proto`
-                // dependency), so each answer is built by this macro.
+                // `DeviceId` cannot be named here (no `yoink-proto` dependency), so each
+                // answer is built by this macro.
                 macro_rules! answer {
                     ($allow:expr, $remember:expr) => {
                         cx.listener(move |this: &mut Self, _: &(), _, cx| {
@@ -85,24 +84,23 @@ impl YoinkView {
                         })
                     };
                 }
-                Modal::new("join-request", "Join request", &self.modal_focus)
-                    .child(div().title_lg().child(said(device_name)))
+                let check = format!(
+                    "Its number is #{fp_prefix}. Yoink shows the same one there if it really is that PC."
+                );
+                Modal::new("join-request", "Let this PC in?", &self.modal_focus)
                     .child(said(consent_text))
-                    .child(hint(format!(
-                        "Its device ID is #{fp_prefix}. Check that it matches the ID shown on that PC."
-                    )))
+                    .child(small(check))
                     .button(
-                        Button::new("join-deny", "Deny")
-                            .variant(ButtonVariant::Secondary)
+                        Button::new("join-deny", "Don't allow")
                             .track_focus(&self.deny_focus)
                             .on_press(answer!(false, false)),
                     )
+                    .button(Button::new("join-once", "Only now").on_press(answer!(true, false)))
                     .button(
-                        Button::new("join-allow-remember", "Allow and remember")
-                            .variant(ButtonVariant::Secondary)
+                        Button::new("join-allow", "Allow")
+                            .variant(ButtonVariant::Accent)
                             .on_press(answer!(true, true)),
                     )
-                    .button(Button::new("join-allow", "Allow").on_press(answer!(true, false)))
                     .on_cancel(answer!(false, false))
                     .into_any_element()
             }
@@ -116,16 +114,13 @@ impl YoinkView {
                     };
                 }
                 let title = "Files are still being copied";
+                let what = "If Yoink quits now, the copy stops and files will be missing.";
+                let or = "Leave this open and Yoink quits by itself when the copy is done.";
                 Modal::new("quit", title, &self.modal_focus)
-                    .child(said(
-                        "If Yoink quits now, the copy stops and files will be missing.",
-                    ))
-                    .child(hint(
-                        "Leave this open and Yoink quits by itself when the copy is done.",
-                    ))
+                    .child(said(what))
+                    .child(quiet(or))
                     .button(
                         Button::new("quit-stay", "Don't quit")
-                            .variant(ButtonVariant::Secondary)
                             .track_focus(&self.stay_focus)
                             .on_press(stay!()),
                     )
@@ -142,61 +137,59 @@ impl YoinkView {
                 note: about,
                 choices,
             } => {
-                let mut list = column(theme::SM)
-                    .id("window-choices")
-                    .max_h(space(CHOICES_HEIGHT))
-                    .overflow_y_scroll();
-                if choices.is_empty() {
-                    list = list.child(hint("There is no window open on this PC."));
-                }
-                for (index, choice) in choices.into_iter().enumerate() {
+                let rows = choices.into_iter().enumerate().map(|(index, choice)| {
                     let window = choice.window;
-                    let title = div().label_lg().flex_1().min_w_0().truncate();
-                    let choose = cx.listener(move |this: &mut Self, _: &(), _, cx| {
-                        this.picked_window(Some(window), cx)
+                    let send = cx.listener(move |this: &mut Self, _: &(), _, cx| {
+                        this.picked_window(Some(window), cx);
                     });
-                    let row = line(theme::MD).child(title.child(said(choice.title)));
+                    let title = div().flex_1().min_w_0().truncate();
+                    let row = row().child(title.child(said(choice.title)));
                     let row = match choice.why_not {
-                        Some(why) => row.child(note(why)),
-                        None => row.child(
-                            Button::new(("choose-window", index), "Show")
-                                .small()
-                                .on_press(choose),
-                        ),
+                        Some(why) => row.child(small(why).flex_none()),
+                        None => {
+                            row.child(Button::new(("choose-window", index), "Send").on_press(send))
+                        }
                     };
-                    list = list.child(inset().flex_none().p(space(12.0)).child(row));
+                    row.into_any_element()
+                });
+                let mut rows: Vec<AnyElement> = rows.collect();
+                if rows.is_empty() {
+                    let none = "There is no window open on this PC.";
+                    rows.push(row().child(quiet(none)).into_any_element());
                 }
-                Modal::new(
-                    "pick-window",
-                    format!("Show a window on {name}"),
-                    &self.modal_focus,
-                )
-                .width(540.0)
-                .child(hint(about))
-                .child(list)
-                .button(
-                    Button::new("pick-window-cancel", "Cancel")
-                        .variant(ButtonVariant::Secondary)
-                        .on_press(cx.listener(|this, _: &(), _, cx| this.picked_window(None, cx))),
-                )
-                .on_cancel(cx.listener(|this, _: &(), _, cx| this.picked_window(None, cx)))
-                .into_any_element()
+                let list = column(0.0)
+                    .id("window-choices")
+                    .max_h(space(CHOICES_HIGH))
+                    .overflow_y_scroll()
+                    .child(card(rows).flex_none());
+                let title = format!("Send a window to {name}");
+                Modal::new("pick-window", title, &self.modal_focus)
+                    .width(520.0)
+                    .child(quiet(about))
+                    .child(list)
+                    .button(
+                        Button::new("pick-window-cancel", "Cancel").on_press(
+                            cx.listener(|this, _: &(), _, cx| this.picked_window(None, cx)),
+                        ),
+                    )
+                    .on_cancel(cx.listener(|this, _: &(), _, cx| this.picked_window(None, cx)))
+                    .into_any_element()
             }
-            ActiveModal::ConfirmCorruptIdentityReset { explanation } => Modal::new(
-                "identity-reset",
-                "This PC's identity needs a reset",
-                &self.modal_focus,
-            )
-            .child(said(explanation))
-            .button(
-                Button::new("identity-reset-confirm", "Create new identity")
-                    .track_focus(&self.reset_focus)
-                    .on_press(cx.listener(|this, _: &(), _, cx| {
-                        this.core.send(Command::ConfirmResetIdentity);
-                        cx.notify();
-                    })),
-            )
-            .into_any_element(),
+            ActiveModal::ConfirmCorruptIdentityReset { explanation } => {
+                let title = "This PC needs a new identity";
+                Modal::new("identity-reset", title, &self.modal_focus)
+                    .child(said(explanation))
+                    .button(
+                        Button::new("identity-reset-confirm", "Make a new one")
+                            .variant(ButtonVariant::Accent)
+                            .track_focus(&self.reset_focus)
+                            .on_press(cx.listener(|this, _: &(), _, cx| {
+                                this.core.send(Command::ConfirmResetIdentity);
+                                cx.notify();
+                            })),
+                    )
+                    .into_any_element()
+            }
         }
     }
 }

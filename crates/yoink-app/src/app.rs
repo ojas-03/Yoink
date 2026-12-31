@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, AsyncApp, Bounds, Context, Entity, FocusHandle, IntoElement, PathPromptOptions, Pixels,
-    SharedString, Subscription, Task, TitlebarOptions, Window, WindowBounds, WindowHandle,
-    WindowOptions, div, point, prelude::*, px, size,
+    SharedString, Subscription, Task, TitlebarOptions, Window, WindowAppearance, WindowBounds,
+    WindowHandle, WindowOptions, div, point, prelude::*, px, size,
 };
 use yoink_core::{
     Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot, UpdateState,
@@ -45,26 +45,26 @@ use yoink_core::{
 };
 use yoink_platform_windows::{
     Asked, FileDrop, SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace,
-    dress_own_window, fit_own_window, show_own_window, take_drops, yield_foreground,
+    fit_own_window, show_own_window, take_drops, yield_foreground,
 };
 use yoink_ui_model::{
-    ActiveModal, EditorModel, HomeViewModel, HotkeyField, LinearEditor, PeerId, SLOT_COUNT,
-    WindowPicker, WorkspaceViewModel, active_modal_from_snapshot, copy_window_rows, is_copying,
+    ActiveModal, ConnectViewModel, Desk, DeskState, HotkeyField, LayoutChange, PcsViewModel,
+    PeerId, WindowPicker, active_modal_from_snapshot, copy_window_rows, hotkey_text, is_copying,
     validate_pairing_code, window_targets,
 };
 
 use crate::change;
 use crate::profile::Launch;
 use crate::state::{
-    CodePrompt, DeskPopup, Done, DropSpot, DropSpots, Ended, ModalKey, Page, QUIT_LEAVE_TIMEOUT,
-    QuitFlow, QuitStep, TrayMenu, default_room_name, lockout_remaining,
-    pairing_notice_indices_desc,
+    CodePrompt, Dialog, Done, DropSpots, Ended, Held, ModalKey, Page, QUIT_LEAVE_TIMEOUT, QuitFlow,
+    QuitStep, TrayMenu, default_room_name, lockout_remaining, pairing_notice_indices_desc,
 };
 use crate::ui::keys::Cancel;
-use crate::ui::theme::{self, Typeset, color, space};
+use crate::ui::theme::{self, Ink, Typeset, color, space};
 use crate::ui::{self, CharFilter, TextInput, TextInputEvent};
-use crate::views::WIDEST;
+use crate::views::desk::Moving;
 use crate::views::transfers::Copies;
+use crate::views::undecided;
 
 /// Longest name the engine keeps (`yoink_proto::MAX_NAME_CHARS`).
 const MAX_NAME_CHARS: usize = 64;
@@ -79,9 +79,9 @@ const DONE_TIME: Duration = Duration::from_millis(1_200);
 /// How often the page is drawn anew without a reason: it says how long ago things were.
 const REDRAW: Duration = Duration::from_secs(20);
 /// The window's size to start with, unless the screen is smaller.
-const WINDOW_SIZE: (f32, f32) = (1320.0, 880.0);
+const WINDOW_SIZE: (f32, f32) = (1100.0, 760.0);
 /// It cannot be made smaller than this: the text would break after each letter.
-const SMALLEST_WINDOW: (f32, f32) = (800.0, 480.0);
+const SMALLEST_WINDOW: (f32, f32) = (680.0, 480.0);
 /// Longest hotkey field input; `ctrl+alt+shift+win+scrolllock` fits.
 const MAX_HOTKEY_CHARS: usize = 40;
 
@@ -93,10 +93,11 @@ pub fn run(core: CoreHandle, instance: SingleInstance, launch: &Launch) -> anyho
     let ended = Rc::new(Cell::new(Ended::Quit));
     let (asked_tx, asked_rx) = async_channel::unbounded::<Asked>();
     let (view_ended, questions) = (ended.clone(), asked_rx.clone());
-    let app = gpui_platform::application().with_assets(ui::assets::Assets);
+    let app = gpui_platform::application();
     app.run(move |cx: &mut App| {
         ui::keys::bind_keys(cx);
-        ui::assets::add_fonts(cx);
+        theme::find_fonts(cx);
+        theme::follow_windows(is_light(cx.window_appearance()));
         let (tray_tx, tray_rx) = async_channel::unbounded::<TrayEvent>();
         let tray = match TrayIcon::spawn(&title, &title, by_windows, tray_tx) {
             Ok(tray) => Some(tray),
@@ -170,9 +171,7 @@ pub fn run(core: CoreHandle, instance: SingleInstance, launch: &Launch) -> anyho
                 tracing::warn!(%error, "no files can be dropped on the main window");
             }
             drop(drop_tx);
-            if let Err(error) = dress_own_window(&title, theme::SURFACE) {
-                tracing::warn!(%error, "the title bar has another colour");
-            }
+            theme::dress(&title);
             cx.spawn(async move |cx| {
                 while let Ok(event) = drop_rx.recv().await {
                     let told = window.update(cx, |view, _, cx| view.on_file_drop(event, cx));
@@ -311,8 +310,8 @@ enum FocusKey {
 pub(crate) struct YoinkView {
     /// Handle into the running engine.
     pub(crate) core: CoreHandle,
-    /// The window title, used to hide and show the window.
-    _title: String,
+    /// The window title, which finds the window.
+    title: String,
     /// The tray icon; `None` if the shell refused it.
     pub(crate) tray: Option<TrayIcon>,
     /// The window is hidden to the tray.
@@ -324,33 +323,25 @@ pub(crate) struct YoinkView {
     /// Root focus: keeps the root on the key dispatch path before anything
     /// else has focus, so Tab reaches the traversal handlers.
     pub(crate) focus_handle: FocusHandle,
-    /// The row of PCs on the desk, which the host arranges.
-    pub(crate) linear: LinearEditor,
-    /// What is open over the desk.
-    pub(crate) desk_popup: Option<DeskPopup>,
+    /// The PCs in the order they stand in.
+    pub(crate) desk: Desk,
+    /// The one that the page says more about; the first other one if nothing was chosen.
+    pub(crate) chosen: Option<PeerId>,
+    /// A PC is being dragged to another place on the desk.
+    pub(crate) moving: Option<Moving>,
+    /// The dialog that the user has opened on the page of the PCs.
+    pub(crate) dialog: Option<Dialog>,
     /// Where files could be dropped, as of the last time the page was drawn.
     pub(crate) drop_spots: DropSpots,
-    /// Files are being dragged over this one.
-    pub(crate) drop_over: Option<DropSpot>,
+    /// Files are being held over the window.
+    pub(crate) held: Option<Held>,
     /// The PC a window is to be shown on, and the windows there were when the
     /// user asked for that.
     window_picker: Option<WindowPicker>,
-    /// Where a dragged card would land: the gap before this slot
-    /// (0..=SLOT_COUNT). `None` when it would not move.
-    pub(crate) linear_insert_at: Option<usize>,
-    /// The slot a card is being dragged from.
-    pub(crate) linear_dragging: Option<usize>,
-    /// Where the cards stand (window x of their centers), as of the last
-    /// pointer move of a drag.
-    pub(crate) card_centers: [f32; SLOT_COUNT],
     /// The message at the bottom of the window, if any.
     pub(crate) snackbar: Option<Snackbar>,
     /// The button that has just done something, until it says so no more.
     done: Option<(Done, Task<()>)>,
-    /// The paired devices take less room on the settings page.
-    pub(crate) compact: bool,
-    /// The room state of the last snapshot.
-    room: RoomState,
     /// Marks the extent of the open dialog for its Tab trap.
     pub(crate) modal_focus: FocusHandle,
     /// The "Deny" button of the join approval dialog (focused first).
@@ -359,11 +350,9 @@ pub(crate) struct YoinkView {
     pub(crate) reset_focus: FocusHandle,
     /// The quit dialog's "Don't quit" button.
     pub(crate) stay_focus: FocusHandle,
-    /// Home: name of a new room.
-    pub(crate) room_name_input: Entity<TextInput>,
-    /// The user typed in the room name; stop filling in the default.
-    room_name_edited: bool,
-    /// Home: "join by address" field.
+    /// The field for an address is there.
+    pub(crate) by_address: bool,
+    /// The address of a PC that is not in the list.
     pub(crate) address_input: Entity<TextInput>,
     /// Why the typed address was refused.
     pub(crate) address_error: Option<String>,
@@ -444,55 +433,28 @@ impl YoinkView {
                 .unwrap_or(true)
         });
 
-        let device_name = core.snapshot().settings.device_name.clone();
-        let room_name_input = cx.new(|cx| {
-            let mut input = TextInput::new(
-                cx,
-                "Room name",
-                "Room name",
-                MAX_NAME_CHARS,
-                CharFilter::Any,
-            );
-            input.set_text(&default_room_name(&device_name), cx);
-            input
-        });
         let address_input = cx.new(|cx| {
             TextInput::new(
                 cx,
-                "Host's IP address",
-                "192.168.1.20 or 192.168.1.20:47800",
+                "Address of the other PC",
+                "192.168.1.20",
                 MAX_ADDRESS_CHARS,
                 CharFilter::AsciiGraphic,
             )
         });
-        let code_input = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                "Pairing code",
-                "6-digit code",
-                CODE_DIGITS,
-                CharFilter::Digits,
-            )
-        });
-        let device_name_input = cx.new(|cx| {
-            TextInput::new(
-                cx,
-                "Device name",
-                "Device name",
-                MAX_NAME_CHARS,
-                CharFilter::Any,
-            )
-        });
+        let code_input =
+            cx.new(|cx| TextInput::new(cx, "Code", "6 digits", CODE_DIGITS, CharFilter::Digits));
+        let device_name_input = cx
+            .new(|cx| TextInput::new(cx, "Name", "Computer name", MAX_NAME_CHARS, CharFilter::Any));
         let hotkey_input = |field: HotkeyField, placeholder: Hotkey, cx: &mut Context<Self>| {
             cx.new(|cx| {
                 TextInput::new(
                     cx,
                     field.label(),
-                    placeholder.to_string(),
+                    hotkey_text(placeholder),
                     MAX_HOTKEY_CHARS,
-                    CharFilter::AsciiGraphic,
+                    CharFilter::Any,
                 )
-                .mono()
             })
         };
         let panic_hotkey_input = hotkey_input(HotkeyField::Panic, Hotkey::DEFAULT_PANIC, cx);
@@ -501,13 +463,6 @@ impl YoinkView {
         let window_hotkey_input =
             hotkey_input(HotkeyField::SendWindow, Hotkey::DEFAULT_SEND_WINDOW, cx);
         let subscriptions = vec![
-            cx.subscribe(
-                &room_name_input,
-                |this, _, event: &TextInputEvent, cx| match event {
-                    TextInputEvent::Changed => this.room_name_edited = true,
-                    TextInputEvent::Submitted => this.create_room(cx),
-                },
-            ),
             cx.subscribe(
                 &address_input,
                 |this, _, event: &TextInputEvent, cx| match event {
@@ -535,6 +490,23 @@ impl YoinkView {
                     this.save_device_name(cx);
                 }
             }),
+            Self::on_left(&device_name_input, window, cx, Self::save_device_name),
+            Self::on_left(&panic_hotkey_input, window, cx, |this, cx| {
+                this.save_hotkey(HotkeyField::Panic, cx);
+            }),
+            Self::on_left(&lock_hotkey_input, window, cx, |this, cx| {
+                this.save_hotkey(HotkeyField::LockCursor, cx);
+            }),
+            Self::on_left(&window_hotkey_input, window, cx, |this, cx| {
+                this.save_hotkey(HotkeyField::SendWindow, cx);
+            }),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                this.follow_windows(window, cx);
+            }),
+            // The accent colour has no news of its own.
+            cx.observe_window_activation(window, |this, window, cx| {
+                this.follow_windows(window, cx);
+            }),
             Self::subscribe_hotkey(&panic_hotkey_input, HotkeyField::Panic, cx),
             Self::subscribe_hotkey(&lock_hotkey_input, HotkeyField::LockCursor, cx),
             Self::subscribe_hotkey(&window_hotkey_input, HotkeyField::SendWindow, cx),
@@ -555,39 +527,28 @@ impl YoinkView {
                 }
             }
         });
-        let snapshot = core.snapshot();
-        let room = snapshot.room;
         let mut view = Self {
             core,
-            _title: title,
+            title,
             tray,
             hidden: false,
             never_shown: None,
-            // Without a room there is nothing on the desk yet.
-            page: if room == RoomState::Idle && snapshot.looking_for.is_none() {
-                Page::Rooms
-            } else {
-                Page::Workspace
-            },
+            page: Page::default(),
             focus_handle,
-            linear: LinearEditor::new(),
-            desk_popup: None,
+            desk: Desk::default(),
+            chosen: None,
+            moving: None,
+            dialog: None,
             drop_spots: DropSpots::default(),
-            drop_over: None,
+            held: None,
             window_picker: None,
-            linear_insert_at: None,
-            linear_dragging: None,
-            card_centers: [0.0; SLOT_COUNT],
             snackbar: None,
             done: None,
-            compact: false,
-            room,
             modal_focus: cx.focus_handle(),
             deny_focus: cx.focus_handle(),
             reset_focus: cx.focus_handle(),
             stay_focus: cx.focus_handle(),
-            room_name_input,
-            room_name_edited: false,
+            by_address: false,
             address_input,
             address_error: None,
             code_input,
@@ -628,6 +589,8 @@ impl YoinkView {
                         if let Notice::PairingLockedOut { seconds } = notice {
                             self.start_lockout(seconds, cx);
                         }
+                    } else if notice == Notice::LayoutUpdateRejected {
+                        self.desk.refused();
                     }
                 }
                 Event::JoinRequested { name, .. } => {
@@ -637,8 +600,8 @@ impl YoinkView {
                     let unseen = self.hidden || !window.is_window_active();
                     if let Some(tray) = self.tray.as_ref().filter(|_| unseen) {
                         tray.show_balloon(
-                            "Join request",
-                            &format!("{name} wants to join your room"),
+                            &format!("{name} wants to connect"),
+                            "Open Yoink to let it in.",
                         );
                     }
                 }
@@ -646,28 +609,19 @@ impl YoinkView {
         }
         self.sync_with_snapshot(cx);
         self.update_copy_window(cx);
+        let name = self.device_name_input.read(cx).focus_handle();
+        if !name.is_focused(window) {
+            self.show_device_name(cx);
+        }
         cx.notify();
     }
 
-    /// Follows the latest snapshot: ends a finished join attempt, finishes
-    /// a pending quit, keeps the tray, the editor model and the default
-    /// room name current.
+    /// Follows the latest snapshot: ends a finished attempt to connect, finishes a pending
+    /// quit, and keeps the tray and the desk current.
     fn sync_with_snapshot(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.core.snapshot();
-        let editor_state = EditorModel::state_from_snapshot(&snapshot);
-        // A refused publish puts the draft back into "unsent work".
-        let layout_rejected = snapshot
-            .notices
-            .iter()
-            .any(|n| matches!(n, Notice::LayoutUpdateRejected));
-        if self.linear.publish_pending() && layout_rejected {
-            self.linear.note_publish_rejected();
-        }
-        // What the host has changed stays in the draft until it is saved. Whoever is not the
-        // host sees what the room has.
-        self.linear.sync(&editor_state);
-        self.page = self.page.after(self.room, snapshot.room);
-        self.room = snapshot.room;
+        self.desk.sync(&DeskState::from_snapshot(&snapshot));
+        self.send_desk();
         if self.code_prompt.on_room_state(snapshot.room) {
             self.dismiss_pairing_notices();
             self.lockout = None;
@@ -699,12 +653,27 @@ impl YoinkView {
             }
             self.tray_menu = Some(menu);
         }
-        if !self.room_name_edited {
-            let name = default_room_name(&snapshot.settings.device_name);
-            if self.room_name_input.read(cx).text() != name {
-                self.room_name_input
-                    .update(cx, |input, cx| input.set_text(&name, cx));
-            }
+    }
+
+    /// The room gets what is new on the desk.
+    pub(crate) fn send_desk(&mut self) {
+        if let Some(change) = self.desk.send() {
+            let LayoutChange {
+                base_revision,
+                layout,
+            } = change;
+            self.core.send(Command::ReplaceLayout {
+                base_revision,
+                layout,
+            });
+        }
+    }
+
+    /// Windows has got another look, or may have.
+    fn follow_windows(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if theme::follow_windows(is_light(window.appearance())) {
+            theme::dress(&self.title);
+            cx.refresh_windows();
         }
     }
 
@@ -832,36 +801,64 @@ impl YoinkView {
 
     /// Opens a page.
     pub(crate) fn open_page(&mut self, page: Page, cx: &mut Context<Self>) {
-        self.desk_popup = None;
+        self.dialog = None;
         if page == Page::Settings && self.page != Page::Settings {
-            let settings = self.core.snapshot().settings.clone();
-            self.device_name_input
-                .update(cx, |input, cx| input.set_text(&settings.device_name, cx));
-            for field in HotkeyField::ALL {
-                let text = field.current(&settings).to_string();
-                self.hotkey_input(field)
-                    .update(cx, |input, cx| input.set_text(&text, cx));
-            }
-            self.hotkey_errors = Default::default();
+            self.show_settings(cx);
         }
         self.page = page;
         cx.notify();
     }
 
-    /// Home: "Create room", or Enter in the room name.
-    pub(crate) fn create_room(&mut self, cx: &mut Context<Self>) {
-        let typed = self.room_name_input.read(cx).text().trim().to_owned();
-        let name = if typed.is_empty() {
-            default_room_name(&self.core.snapshot().settings.device_name)
+    /// The fields of the settings show what is saved.
+    fn show_settings(&mut self, cx: &mut Context<Self>) {
+        self.show_device_name(cx);
+        let settings = self.core.snapshot().settings.clone();
+        for field in HotkeyField::ALL {
+            let text = hotkey_text(field.current(&settings));
+            self.hotkey_input(field)
+                .update(cx, |input, cx| input.set_text(&text, cx));
+        }
+        self.hotkey_errors = Default::default();
+    }
+
+    fn show_device_name(&self, cx: &mut Context<Self>) {
+        let name = self.core.snapshot().settings.device_name.clone();
+        if self.device_name_input.read(cx).text() != name {
+            self.device_name_input
+                .update(cx, |input, cx| input.set_text(&name, cx));
+        }
+    }
+
+    /// Escape: what was typed and not saved is forgotten; without that it goes back to the
+    /// first page. A dialog has its own.
+    fn on_escape(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let is_dialog = self.active_modal(&self.core.snapshot()).is_some();
+        if self.page == Page::Pcs || is_dialog {
+            return;
+        }
+        let has_focus =
+            |field: &Entity<TextInput>| field.read(cx).focus_handle().is_focused(window);
+        let is_typing = has_focus(&self.device_name_input)
+            || HotkeyField::ALL
+                .into_iter()
+                .any(|field| has_focus(self.hotkey_input(field)));
+        if is_typing {
+            self.show_settings(cx);
+            window.focus(&self.focus_handle, cx);
         } else {
-            typed
-        };
+            self.open_page(Page::Pcs, cx);
+        }
+    }
+
+    /// "Start here": the other PCs find this one from now on.
+    pub(crate) fn create_room(&mut self, cx: &mut Context<Self>) {
+        let name = default_room_name(&self.core.snapshot().settings.device_name);
         self.core.send(Command::CreateRoom { name });
         cx.notify();
     }
 
-    /// Home: a Join button on a discovered or saved room, or a valid
-    /// typed address. `label` is what the user saw for the room.
+    /// "Connect": to a PC on the network, or at a valid address. `label` is what the user
+    /// saw for it.
     pub(crate) fn start_join(&mut self, target: RoomTarget, label: String, cx: &mut Context<Self>) {
         self.code_prompt.started_join(target.clone(), label);
         self.code_error = None;
@@ -870,9 +867,9 @@ impl YoinkView {
         cx.notify();
     }
 
-    /// Home: "Join" next to the address field, or Enter in it.
+    /// "Connect" next to the address, or Enter in it.
     pub(crate) fn join_by_address(&mut self, cx: &mut Context<Self>) {
-        let parsed = HomeViewModel::validate_join_address(self.address_input.read(cx).text());
+        let parsed = ConnectViewModel::validate_join_address(self.address_input.read(cx).text());
         match parsed {
             Ok(addr) => {
                 self.address_error = None;
@@ -885,7 +882,7 @@ impl YoinkView {
         }
     }
 
-    /// Pairing dialog: "Join", or Enter.
+    /// The dialog for the code: "Connect", or Enter.
     pub(crate) fn submit_code(&mut self, cx: &mut Context<Self>) {
         if self.lockout_seconds_left() > 0 {
             return;
@@ -911,7 +908,7 @@ impl YoinkView {
         cx.notify();
     }
 
-    /// Pairing dialog: "Cancel", or Escape.
+    /// The dialog for the code: "Cancel", or Escape.
     pub(crate) fn cancel_code(&mut self, cx: &mut Context<Self>) {
         self.code_prompt.cancel();
         self.code_error = None;
@@ -922,25 +919,37 @@ impl YoinkView {
         cx.notify();
     }
 
-    /// Room screen: "Leave room", or "Cancel" while joining.
+    /// "Disconnect", or "Cancel" while it is only just connecting.
     pub(crate) fn leave_room(&mut self, cx: &mut Context<Self>) {
         self.code_prompt.cancel();
         self.core.send(Command::LeaveRoom);
         cx.notify();
     }
 
-    /// Room screen: "Close room for everyone" (the host only; members
-    /// get no such button).
+    /// "Disconnect all".
     pub(crate) fn close_room(&mut self, cx: &mut Context<Self>) {
         self.core.send(Command::CloseRoom);
         cx.notify();
     }
 
-    /// Settings: "Save" next to the device name, or Enter in it.
+    /// What was typed counts as soon as the field is left.
+    fn on_left(
+        input: &Entity<TextInput>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        save: fn(&mut Self, &mut Context<Self>),
+    ) -> Subscription {
+        let field = input.read(cx).focus_handle();
+        cx.on_blur(&field, window, move |this, _, cx| save(this, cx))
+    }
+
+    /// Settings: Enter in the name of this PC, or it was left.
     pub(crate) fn save_device_name(&mut self, cx: &mut Context<Self>) {
         let name = self.device_name_input.read(cx).text().to_owned();
-        self.core.send(Command::UpdateDeviceName { name });
-        self.mark_done(Done::NameSaved, cx);
+        if name != self.core.snapshot().settings.device_name {
+            self.core.send(Command::UpdateDeviceName { name });
+            self.mark_done(Done::NameSaved, cx);
+        }
     }
 
     /// Settings: a hotkey field's text input.
@@ -976,19 +985,22 @@ impl YoinkView {
         )
     }
 
-    /// Settings: "Save" next to a hotkey field, or Enter in it. Text that
-    /// does not make a usable hotkey shows an error and is not sent.
+    /// Settings: Enter in the keys for something, or they were left. Text that does not make
+    /// usable ones shows an error and is not sent.
     pub(crate) fn save_hotkey(&mut self, field: HotkeyField, cx: &mut Context<Self>) {
         let text = self.hotkey_input(field).read(cx).text().to_owned();
-        match field.parse(&text, &self.core.snapshot().settings) {
+        let settings = self.core.snapshot().settings.clone();
+        match field.parse(&text, &settings) {
             Ok(hotkey) => {
                 *self.hotkey_error(field) = None;
-                self.core.send(field.command(hotkey));
-                // Shows the canonical spelling of what was saved.
-                let canonical = hotkey.to_string();
+                // As they stand on the keys.
+                let text = hotkey_text(hotkey);
                 self.hotkey_input(field)
-                    .update(cx, |input, cx| input.set_text(&canonical, cx));
-                self.mark_done(Done::HotkeySaved(field), cx);
+                    .update(cx, |input, cx| input.set_text(&text, cx));
+                if hotkey != field.current(&settings) {
+                    self.core.send(field.command(hotkey));
+                    self.mark_done(Done::HotkeySaved(field), cx);
+                }
             }
             Err(message) => *self.hotkey_error(field) = Some(message),
         }
@@ -1011,36 +1023,27 @@ impl YoinkView {
         if snapshot.visitor_has_mouse {
             return;
         }
-        let vm = WorkspaceViewModel::from_snapshot(&snapshot, 0);
+        let vm = PcsViewModel::from_snapshot(&snapshot, 0);
         // Where only one PC can be meant, it does not matter where they are dropped.
-        let spot = |at: (f32, f32)| {
+        let target = |at: (f32, f32)| {
             let at = point(px(at.0), px(at.1));
             let spots = self.drop_spots.borrow();
             let below = spots.iter().find(|(_, bounds)| bounds.contains(&at));
-            let below = below.map(|(spot, _)| *spot).filter(|spot| match spot {
-                DropSpot::Pc(on) => vm.pcs.iter().any(|pc| pc.device == *on && pc.takes_files),
-                DropSpot::Zone => vm.zone_target.is_some(),
-            });
-            below.or(vm.zone_target.map(|_| DropSpot::Zone))
+            below.map(|(pc, _)| *pc).or(vm.drop_target)
         };
-        let over = match event {
-            FileDrop::Over(at) => spot(at),
+        let held = match event {
+            FileDrop::Over(at) => Some(target(at).map_or(Held::Undecided, Held::For)),
             FileDrop::Gone => None,
             FileDrop::Dropped(files, at) => {
-                let to = match spot(at) {
-                    Some(DropSpot::Pc(on)) => Some(on),
-                    Some(DropSpot::Zone) => vm.zone_target,
-                    None => None,
-                };
-                match to {
+                match target(at) {
                     Some(to) => self.send_files(to, files),
-                    None => self.show_snackbar(vm.zone, cx),
+                    None => self.show_snackbar(undecided(&vm), cx),
                 }
                 None
             }
         };
-        if self.drop_over != over {
-            self.drop_over = over;
+        if self.held != held {
+            self.held = held;
             cx.notify();
         }
     }
@@ -1065,7 +1068,7 @@ impl YoinkView {
         self.core.send(Command::SendFiles { to, paths });
     }
 
-    /// "Show a window" on the card of another PC.
+    /// "Send a window" to another PC.
     pub(crate) fn pick_window(&mut self, on: PeerId, cx: &mut Context<Self>) {
         self.window_picker = Some(WindowPicker::new(on, WinWindowCatalog.list()));
         cx.notify();
@@ -1075,7 +1078,7 @@ impl YoinkView {
     fn pick_window_for(&mut self, name: &str, cx: &mut Context<Self>) {
         let targets = window_targets(&self.core.snapshot());
         if let Some((on, _)) = targets.into_iter().find(|(_, there)| there == name) {
-            self.open_page(Page::Workspace, cx);
+            self.open_page(Page::Pcs, cx);
             self.pick_window(on, cx);
         }
     }
@@ -1124,7 +1127,7 @@ impl Render for YoinkView {
         // A dialog that comes from elsewhere takes the place of ours, which could not be
         // reached below it.
         if modal.is_some() {
-            self.desk_popup = None;
+            self.dialog = None;
         }
         self.update_focus(
             match &modal {
@@ -1134,12 +1137,11 @@ impl Render for YoinkView {
             window,
             cx,
         );
-        let width = f32::from(window.viewport_size().width);
+        let wide = f32::from(window.viewport_size().width) - 2.0 * theme::LG;
         self.drop_spots.borrow_mut().clear();
         let page = match self.page {
-            Page::Workspace => self.render_workspace(&snapshot, width, cx),
-            Page::Rooms => self.render_rooms(&snapshot, width, cx),
-            Page::Settings => self.render_settings(&snapshot, width, cx),
+            Page::Pcs => self.render_pcs(&snapshot, wide, cx),
+            Page::Settings => self.render_settings(&snapshot, cx),
         };
         let root = ui::keys::with_focus_traversal(
             div()
@@ -1148,24 +1150,16 @@ impl Render for YoinkView {
                 .flex()
                 .flex_col()
                 .size_full()
-                .bg(color(theme::SURFACE))
-                .body_md()
-                .text_color(color(theme::ON_SURFACE)),
+                .bg(color(Ink::Ground))
+                .body()
+                .text_color(color(Ink::Text)),
         )
-        .on_action(cx.listener(|this, _: &Cancel, _, cx| {
-            // Escape leaves a page only when no dialog is open; dialogs
-            // without a cancel action must not switch the page behind them.
-            let dialog_open = this.active_modal(&this.core.snapshot()).is_some();
-            if this.page != Page::Workspace && !dialog_open {
-                this.open_page(Page::Workspace, cx);
-            }
-        }))
-        .child(self.render_header(&snapshot, width, cx))
+        .on_action(cx.listener(|this, _: &Cancel, window, cx| this.on_escape(window, cx)))
+        .child(self.render_header(&snapshot, cx))
         .child(
             div()
                 .id(match self.page {
-                    Page::Workspace => "workspace",
-                    Page::Rooms => "rooms",
+                    Page::Pcs => "pcs",
                     Page::Settings => "settings",
                 })
                 .flex_1()
@@ -1173,20 +1167,24 @@ impl Render for YoinkView {
                 .overflow_y_scroll()
                 .child(
                     div()
-                        .w_full()
-                        .max_w(space(WIDEST))
-                        .mx_auto()
                         .px(space(theme::LG))
-                        .pt(space(theme::SM))
+                        .pt(space(20.0))
                         .pb(space(theme::LG))
                         .child(page),
                 ),
         )
         .children(self.render_messages(&snapshot, cx));
-        let popup = self.render_desk_popup(cx);
+        let dialog = self.render_dialog(cx);
         match modal {
             Some(modal) => root.child(self.render_modal(modal, locked, cx)),
-            None => root.children(popup),
+            None => root.children(dialog),
         }
     }
+}
+
+fn is_light(appearance: WindowAppearance) -> bool {
+    matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    )
 }

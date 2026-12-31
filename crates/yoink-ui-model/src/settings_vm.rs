@@ -10,6 +10,16 @@ use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId};
 
 use crate::display_name;
 
+/// Keys as they stand on them: `"Ctrl+Alt+L"`. [`Hotkey::parse`] reads that too.
+pub fn hotkey_text(hotkey: Hotkey) -> String {
+    let text = hotkey.to_string();
+    let keys = text.split('+').map(|key| {
+        let (first, rest) = key.split_at_checked(1).unwrap_or((key, ""));
+        first.to_uppercase() + rest
+    });
+    keys.collect::<Vec<_>>().join("+")
+}
+
 /// The label of the action that forgets a paired device.
 const REMOVE_TRUSTED_DEVICE_LABEL: &str = "Forget this PC";
 
@@ -115,10 +125,10 @@ impl HotkeyField {
     /// and differ from the other hotkeys; the engine enforces the same.
     pub fn parse(self, text: &str, settings: &Settings) -> Result<Hotkey, String> {
         let hotkey = Hotkey::parse(text)
-            .ok_or_else(|| "Press or type keys such as ctrl+alt+shift+h.".to_owned())?;
+            .ok_or_else(|| "Press or type keys such as Ctrl+Alt+H.".to_owned())?;
         if !hotkey.is_usable() {
             return Err(
-                "Use ctrl, alt or win plus one ordinary key, such as ctrl+alt+shift+h.".to_owned(),
+                "Use Ctrl, Alt or Win with one ordinary key, such as Ctrl+Alt+H.".to_owned(),
             );
         }
         let taken = |field: &Self| *field != self && field.current(settings) == hotkey;
@@ -155,18 +165,12 @@ pub struct PermissionToggle {
 /// One paired device.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedDeviceRow {
-    /// The device, for [`yoink_core::Command::UpdateDevicePermissions`]
-    /// and [`yoink_core::Command::RemoveTrustedDevice`].
+    /// The device, for [`yoink_core::Command::RemoveTrustedDevice`].
     pub device_id: DeviceId,
     /// Its display name.
     pub name: String,
     /// Its certificate fingerprint prefix.
     pub fp_prefix: String,
-    /// What it may do; everything unless the user narrowed it (owner
-    /// decision, spec 4.6).
-    pub permissions: DevicePermissions,
-    /// One switch per [`PermissionKind::ALL`], in that order.
-    pub toggles: Vec<PermissionToggle>,
     /// It is in the room with this one now.
     pub online: bool,
     /// The label of the action that forgets the device.
@@ -180,22 +184,12 @@ pub struct SettingsViewModel {
     pub device_name: String,
     /// Who sees which name, for the text under the name field.
     pub device_name_note: String,
-    /// Nothing leaves this PC while set.
-    pub sharing_paused: bool,
-    /// Closing the window hides Yoink to the tray.
-    pub close_to_tray: bool,
     /// The global switch (I9): paired devices may control this PC only
     /// while on, whatever their own permission says.
     pub allow_control: bool,
     /// Where the topology mini-map sits while a peer controls this PC
     /// (phase-3b §P3b-B).
     pub minimap_placement: MapPlacement,
-    /// The take-back-control hotkey as `ctrl+alt+shift+h`.
-    pub panic_hotkey: String,
-    /// The lock-cursor hotkey as `ctrl+alt+l`.
-    pub lock_cursor_hotkey: String,
-    /// The send-window hotkey as `ctrl+alt+w`.
-    pub send_window_hotkey: String,
     /// Input capture and injection are unavailable in this (Remote
     /// Desktop) session.
     pub remote_session: bool,
@@ -233,33 +227,15 @@ impl SettingsViewModel {
         let trusted_devices = s
             .trusted_peers
             .iter()
-            .map(|peer| {
-                let permissions = s
-                    .settings
-                    .per_device
-                    .get(&peer.device_id)
-                    .cloned()
-                    .unwrap_or_default();
-                let toggles = PermissionKind::ALL
+            .map(|peer| TrustedDeviceRow {
+                device_id: peer.device_id,
+                name: display_name(&peer.name, DEFAULT_DEVICE_NAME),
+                fp_prefix: peer.cert_fp.prefix_hex(),
+                online: s
+                    .roster
                     .iter()
-                    .map(|&kind| PermissionToggle {
-                        kind,
-                        label: kind.label(),
-                        enabled: kind.is_allowed(&permissions),
-                    })
-                    .collect();
-                TrustedDeviceRow {
-                    device_id: peer.device_id,
-                    name: display_name(&peer.name, DEFAULT_DEVICE_NAME),
-                    fp_prefix: peer.cert_fp.prefix_hex(),
-                    permissions,
-                    toggles,
-                    online: s
-                        .roster
-                        .iter()
-                        .any(|m| m.device_id == peer.device_id && m.online),
-                    remove_label: REMOVE_TRUSTED_DEVICE_LABEL,
-                }
+                    .any(|m| m.device_id == peer.device_id && m.online),
+                remove_label: REMOVE_TRUSTED_DEVICE_LABEL,
             })
             .collect();
         let device_name = display_name(&s.settings.device_name, DEFAULT_DEVICE_NAME);
@@ -285,13 +261,8 @@ impl SettingsViewModel {
         Self {
             device_name,
             device_name_note,
-            sharing_paused: s.settings.sharing_paused,
-            close_to_tray: s.settings.close_to_tray,
             allow_control: s.settings.allow_control,
             minimap_placement: s.settings.minimap_placement,
-            panic_hotkey: s.settings.panic_hotkey.to_string(),
-            lock_cursor_hotkey: s.settings.lock_cursor_hotkey.to_string(),
-            send_window_hotkey: s.settings.send_window_hotkey.to_string(),
             remote_session: s.remote_session,
             clipboard_sharing_on: s.settings.clipboard_sharing,
             windows_leave: s.settings.windows_leave,
@@ -307,8 +278,10 @@ impl SettingsViewModel {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use yoink_core::TrustedPeer;
+
     use super::*;
-    use crate::test_support::{cert, device, snapshot};
+    use crate::test_support::{cert, device, member, snapshot};
 
     /// A room keeps the name a PC joined with. The page used to claim
     /// that the others see the new one right away.
@@ -356,13 +329,55 @@ mod tests {
     }
 
     #[test]
+    fn it_lists_the_pcs_that_need_no_code() {
+        let mut s = snapshot();
+        assert_eq!(SettingsViewModel::from_snapshot(&s).trusted_devices, []);
+        let peer = |n, name: &str| TrustedPeer {
+            device_id: device(n),
+            cert_fp: cert(n),
+            name: name.to_owned(),
+            paired_unix_secs: 0,
+            remember_for_rooms: true,
+        };
+        s.trusted_peers = vec![peer(4, "Laptop"), peer(5, "Tablet")];
+        s.roster = vec![member(4, "Laptop", false, true)];
+        let known = SettingsViewModel::from_snapshot(&s).trusted_devices;
+        let known: Vec<_> = known
+            .iter()
+            .map(|pc| {
+                (
+                    pc.device_id,
+                    pc.name.as_str(),
+                    pc.fp_prefix.as_str(),
+                    pc.online,
+                )
+            })
+            .collect();
+        let laptop = (device(4), "Laptop", "04040404", true);
+        let tablet = (device(5), "Tablet", "05050505", false);
+        assert_eq!(known, [laptop, tablet]);
+    }
+
+    /// As they stand on the keys, and it can be typed in again just like that.
+    #[test]
+    fn keys_as_they_stand_on_them() {
+        for (text, shown) in [
+            ("ctrl+alt+shift+h", "Ctrl+Alt+Shift+H"),
+            ("win+f3", "Win+F3"),
+            ("ctrl+pageup", "Ctrl+Pageup"),
+        ] {
+            let hotkey = Hotkey::parse(text).unwrap();
+            assert_eq!(hotkey_text(hotkey), shown);
+            assert_eq!(Hotkey::parse(shown), Some(hotkey));
+        }
+    }
+
+    #[test]
     fn allow_control_toggle_and_hotkey_fields() {
         let mut s = snapshot();
         let vm = SettingsViewModel::from_snapshot(&s);
         assert!(vm.allow_control);
         assert_eq!(vm.minimap_placement, MapPlacement::TopCentre);
-        assert_eq!(vm.panic_hotkey, "ctrl+alt+shift+h");
-        assert_eq!(vm.lock_cursor_hotkey, "ctrl+alt+l");
         assert!(!vm.remote_session);
 
         s.settings.allow_control = false;
@@ -408,7 +423,7 @@ mod tests {
         );
 
         // Invalid text gets a message and no hotkey.
-        let unknown = "Press or type keys such as ctrl+alt+shift+h.";
+        let unknown = "Press or type keys such as Ctrl+Alt+H.";
         for bad in ["", "ctrl+alt", "ctrl+banana", "ctrl+a+b", "hello"] {
             assert_eq!(
                 HotkeyField::Panic.parse(bad, &s.settings).unwrap_err(),
@@ -421,7 +436,7 @@ mod tests {
                 HotkeyField::LockCursor
                     .parse(bare, &s.settings)
                     .unwrap_err()
-                    .contains("ctrl, alt or win"),
+                    .contains("Ctrl, Alt or Win"),
                 "{bare:?}"
             );
         }

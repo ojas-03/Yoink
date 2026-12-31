@@ -28,7 +28,7 @@ use super::keys::{
     Backspace, Confirm, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectEnd,
     SelectHome, SelectLeft, SelectRight, TEXT_INPUT_CONTEXT,
 };
-use super::theme::{self, Typeset, color, faded, space};
+use super::theme::{self, Ink, Typeset, color, space};
 
 /// Which characters a field accepts. Rejected characters are dropped from
 /// typed and pasted text.
@@ -368,8 +368,6 @@ pub struct TextInput {
     /// Horizontal scroll so the caret stays visible in long text.
     scroll_x: Pixels,
     is_selecting: bool,
-    /// Each character is as wide as the next.
-    mono: bool,
     /// What it is for, for a screen reader.
     name: &'static str,
 }
@@ -395,15 +393,8 @@ impl TextInput {
             last_bounds: None,
             scroll_x: px(0.0),
             is_selecting: false,
-            mono: false,
             name,
         }
-    }
-
-    /// For something to be read letter by letter.
-    pub fn mono(mut self) -> Self {
-        self.mono = true;
-        self
     }
 
     /// The current text.
@@ -734,8 +725,8 @@ impl Render for TextInput {
             .flex()
             .items_center()
             .w_full()
-            .h(space(38.0))
-            .px(space(theme::MD))
+            .h(space(32.0))
+            .px(space(10.0))
             .overflow_hidden()
             .key_context(TEXT_INPUT_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -759,20 +750,12 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .rounded(space(theme::RADIUS_MD))
+            .rounded(space(theme::RADIUS))
             .border_1()
-            .border_color(color(if focused {
-                theme::PRIMARY
-            } else {
-                theme::OUTLINE_VARIANT
-            }))
-            .bg(color(theme::SURFACE_HIGH))
-            .text_color(color(theme::ON_SURFACE));
-        let field = if self.mono {
-            field.mono_sm()
-        } else {
-            field.body_md()
-        };
+            .border_color(color(if focused { Ink::Accent } else { Ink::Faint }))
+            .bg(color(if focused { Ink::Inset } else { Ink::Control }))
+            .text_color(color(Ink::Text))
+            .body();
         field.child(TextElement { input: cx.entity() })
     }
 }
@@ -834,7 +817,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), color(theme::ON_SURFACE_VARIANT))
+            (input.placeholder.clone(), color(Ink::Faint))
         } else {
             (content.clone(), style.color)
         };
@@ -903,7 +886,7 @@ impl Element for TextElement {
                         point(left + caret_x, bounds.top()),
                         size(px(2.0), bounds.size.height),
                     ),
-                    color(theme::PRIMARY),
+                    color(Ink::Text),
                 )),
             )
         } else {
@@ -913,7 +896,7 @@ impl Element for TextElement {
                         point(left + line.x_for_index(selection.start), bounds.top()),
                         point(left + line.x_for_index(selection.end), bounds.bottom()),
                     ),
-                    faded(theme::PRIMARY, 0.35),
+                    color(Ink::Accent).opacity(0.4),
                 )),
                 None,
             )

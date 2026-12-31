@@ -13,6 +13,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
+use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
@@ -116,14 +117,15 @@ pub fn take_no_drops(title: &str) -> Result<bool, WindowError> {
 }
 
 /// Gives the title bar of every top-level window of this thread titled exactly `title`
-/// this colour (`0xRRGGBB`), with light letters on it. Windows 10 only makes it dark.
+/// this colour (`0xRRGGBB`), with dark letters on it if it is `light`. Windows 10 only
+/// makes it light or dark.
 ///
 /// Returns `Ok(true)` if at least one window was found, `Ok(false)` if none.
-pub fn dress_own_window(title: &str, ground: u32) -> Result<bool, WindowError> {
+pub fn dress_own_window(title: &str, ground: u32, light: bool) -> Result<bool, WindowError> {
     let windows = find_own_windows(title)?;
     let [_, red, green, blue] = ground.to_be_bytes();
     let ground = COLORREF(u32::from_be_bytes([0, blue, green, red]));
-    let (dark, bytes) = (TRUE, size_of::<u32>() as u32);
+    let (dark, bytes) = (BOOL::from(!light), size_of::<u32>() as u32);
     for &hwnd in &windows {
         // SAFETY: as in `hide_own_window`; the values are live locals of the sizes that
         // are said. What this Windows does not know gives an error and changes nothing.
@@ -134,6 +136,18 @@ pub fn dress_own_window(title: &str, ground: u32) -> Result<bool, WindowError> {
         }
     }
     Ok(!windows.is_empty())
+}
+
+/// The accent colour that the user has chosen in Windows' settings, as `0xRRGGBB`, in the
+/// shade that programs use on a light or a dark ground. `None` if Windows does not say.
+pub fn accent_color(light: bool) -> Option<u32> {
+    let shade = if light {
+        UIColorType::AccentDark1
+    } else {
+        UIColorType::AccentLight2
+    };
+    let color = UISettings::new().ok()?.GetColorValue(shade).ok()?;
+    Some(u32::from_be_bytes([0, color.R, color.G, color.B]))
 }
 
 /// Where [`fit_own_window`] puts a window.

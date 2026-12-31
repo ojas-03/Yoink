@@ -1,0 +1,466 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use yoink_layout::PxRect;
+
+use super::*;
+
+fn device(n: u8) -> DeviceId {
+    DeviceId([n; 32])
+}
+
+fn id(name: &str) -> MonitorId {
+    MonitorId(name.to_owned())
+}
+
+fn monitor(name: &str, left: i32, top: i32, right: i32, bottom: i32) -> Monitor {
+    Monitor {
+        id: id(name),
+        rect: PxRect {
+            left,
+            top,
+            right,
+            bottom,
+        },
+        scale_percent: 100,
+        primary: left == 0 && top == 0,
+    }
+}
+
+fn member(n: u8, monitors: Vec<Monitor>) -> DeskMember {
+    DeskMember {
+        device: device(n),
+        name: format!("PC {n}"),
+        online: true,
+        monitors,
+    }
+}
+
+/// PCs with one screen `m` of 1000 x 800 each.
+fn plain(all: &[u8]) -> Vec<DeskMember> {
+    let screen = || vec![monitor("m", 0, 0, 1_000, 800)];
+    all.iter().map(|&n| member(n, screen())).collect()
+}
+
+/// A room hosted by PC 1, on which this is.
+fn state(layout: Layout, members: Vec<DeskMember>) -> DeskState {
+    DeskState {
+        this_device: device(1),
+        host: device(1),
+        editable: true,
+        layout,
+        members,
+    }
+}
+
+/// The PCs from left to right without a way between them, as the room has it when they
+/// have only just come.
+fn placing(all: &[u8]) -> Layout {
+    let place = |(i, n): (usize, &u8)| {
+        let x = i as f32 * 40.0;
+        (device(*n), DiagramPoint { x, y: 0.0 })
+    };
+    Layout {
+        revision: 3,
+        links: Vec::new(),
+        positions: all.iter().enumerate().map(place).collect(),
+    }
+}
+
+/// The desk of the host with these PCs in the given order.
+fn desk(members: Vec<DeskMember>) -> Desk {
+    let order: Vec<u8> = members.iter().map(|m| m.device.0[0]).collect();
+    let mut desk = Desk::default();
+    desk.sync(&state(placing(&order), members));
+    desk
+}
+
+/// What is sent now arrives in the room, and comes back from there.
+fn sent(desk: &mut Desk) -> Layout {
+    let change = desk.send().expect("something to send");
+    assert_eq!(change.layout.revision, change.base_revision + 1);
+    desk.sync(&state(change.layout.clone(), desk.members.clone()));
+    assert_eq!(desk.send(), None, "nothing is sent twice");
+    change.layout
+}
+
+fn row(desk: &Desk) -> Vec<u8> {
+    desk.order.iter().map(|device| device.0[0]).collect()
+}
+
+/// The edges between `a` and `b`, in that order.
+fn between(layout: &Layout, a: u8, b: u8) -> ((MonitorId, Side), (MonitorId, Side)) {
+    let edge = |end: &EdgeRef| {
+        assert_eq!(end.span, Span::FULL);
+        (end.monitor.clone(), end.side)
+    };
+    let ends = |link: &Link| {
+        [
+            (link.a.device, edge(&link.a)),
+            (link.b.device, edge(&link.b)),
+        ]
+    };
+    for link in &layout.links {
+        match ends(link) {
+            [(x, first), (y, second)] if (x, y) == (device(a), device(b)) => {
+                return (first, second);
+            }
+            [(x, first), (y, second)] if (x, y) == (device(b), device(a)) => {
+                return (second, first);
+            }
+            _ => {}
+        }
+    }
+    panic!("no way between {a} and {b}: {:?}", layout.links)
+}
+
+fn sides(layout: &Layout, a: u8, b: u8) -> (Side, Side) {
+    let (first, second) = between(layout, a, b);
+    (first.1, second.1)
+}
+
+const USUAL: (Side, Side) = (Side::Right, Side::Left);
+
+/// Nobody has to save or confirm anything: neighbours are joined where they touch.
+#[test]
+fn neighbours_are_joined_by_themselves() {
+    let mut desk = desk(plain(&[2, 1, 3]));
+    assert!(desk.view().crossings.iter().all(|way| !way.active));
+    let layout = sent(&mut desk);
+    assert_eq!(layout.links.len(), 2);
+    assert_eq!(sides(&layout, 2, 1), USUAL);
+    assert_eq!(sides(&layout, 1, 3), USUAL);
+    let view = desk.view();
+    assert!(view.crossings.iter().all(|way| way.active));
+    let about = "Between the right edge of PC 2 and the left edge of PC 1";
+    assert_eq!(view.crossings[0].about, about);
+}
+
+/// The owner's desk: an external screen on the side where the others stand. However it
+/// stands, the cursor leaves at its outer edge. (Up to alpha build 21 it was a strip of the
+/// main screen above or below the external one, and the cursor could not leave.)
+#[test]
+fn the_cursor_leaves_at_the_outermost_screen() {
+    for external in [
+        monitor("ext", -1_920, 0, 0, 1_080),
+        monitor("ext", -1_920, 200, 0, 1_400),
+        monitor("ext", -2_560, 160, 0, 1_600),
+        monitor("ext", -2_560, 0, 0, 1_600),
+    ] {
+        let host = vec![monitor("main", 0, 0, 2_560, 1_600), external];
+        let mut members = plain(&[3, 2]);
+        members.push(member(1, host));
+        let layout = sent(&mut desk(members));
+        let ext = (id("ext"), Side::Left);
+        assert_eq!(between(&layout, 2, 1), ((id("m"), Side::Right), ext));
+    }
+    // Anywhere else it is nobody's business: the main screen's own edge is free.
+    for external in [
+        monitor("ext", 2_560, 0, 4_480, 1_080),
+        monitor("ext", 0, -1_080, 1_920, 0),
+        monitor("ext", -1_920, -1_080, 0, 0),
+    ] {
+        let host = vec![monitor("main", 0, 0, 2_560, 1_600), external];
+        let mut members = plain(&[2]);
+        members.push(member(1, host));
+        let layout = sent(&mut desk(members));
+        assert_eq!(between(&layout, 2, 1).1, (id("main"), Side::Left));
+    }
+}
+
+/// A laptop is put into its dock and taken out of it again.
+#[test]
+fn a_screen_that_comes_or_goes_moves_the_way() {
+    let mut desk = desk(plain(&[2, 1]));
+    let mut layout = sent(&mut desk);
+    assert_eq!(between(&layout, 2, 1).1, (id("m"), Side::Left));
+    let mut docked = plain(&[2, 1]);
+    docked[1].monitors.push(monitor("ext", -900, 0, 0, 800));
+    desk.sync(&state(layout, docked));
+    layout = sent(&mut desk);
+    assert_eq!(between(&layout, 2, 1).1, (id("ext"), Side::Left));
+    desk.sync(&state(layout, plain(&[2, 1])));
+    layout = sent(&mut desk);
+    assert_eq!(between(&layout, 2, 1).1, (id("m"), Side::Left));
+}
+
+/// Until it has said something about its screens there is no way to a PC, and one that it
+/// had stays.
+#[test]
+fn a_pc_without_screens_is_left_alone() {
+    let mut desk = desk(vec![plain(&[1]).remove(0), member(2, Vec::new())]);
+    assert_eq!(desk.send(), None);
+    assert!(desk.view().crossings.is_empty());
+    desk.sync(&state(placing(&[1, 2]), plain(&[1, 2])));
+    let layout = sent(&mut desk);
+    let gone = vec![plain(&[1]).remove(0), member(2, Vec::new())];
+    desk.sync(&state(layout.clone(), gone));
+    assert_eq!(desk.send(), None);
+    // Nor does it get lost when something else changes.
+    let mut three = plain(&[1, 2, 3]);
+    three[1].monitors.clear();
+    desk.sync(&state(layout, three));
+    desk.move_to(2, 0);
+    assert_eq!(sides(&desk.send().unwrap().layout, 1, 2), USUAL);
+}
+
+#[test]
+fn a_pc_goes_where_it_is_put() {
+    for (from, to, expected) in [
+        (0, 1, [2, 1, 3, 4]),
+        (0, 3, [2, 3, 4, 1]),
+        (3, 0, [4, 1, 2, 3]),
+        (2, 1, [1, 3, 2, 4]),
+        (1, 1, [1, 2, 3, 4]),
+        (4, 0, [1, 2, 3, 4]),
+        (0, 9, [2, 3, 4, 1]),
+    ] {
+        let mut desk = desk(plain(&[1, 2, 3, 4]));
+        let before = sent(&mut desk);
+        desk.move_to(from, to);
+        assert_eq!(row(&desk), expected, "{from} to {to}");
+        if expected == [1, 2, 3, 4] {
+            assert_eq!(desk.send(), None);
+            continue;
+        }
+        let layout = sent(&mut desk);
+        assert_eq!(row(&desk), expected);
+        assert_ne!(layout.links, before.links);
+        for pair in expected.windows(2) {
+            assert_eq!(sides(&layout, pair[0], pair[1]), USUAL);
+        }
+    }
+}
+
+/// Two PCs that stay neighbours keep the edges that were chosen for them.
+#[test]
+fn a_pair_keeps_its_edges_wherever_it_goes() {
+    let mut desk = desk(plain(&[1, 2, 3]));
+    desk.set_side(0, PairEnd::Left, Side::Top);
+    desk.set_side(0, PairEnd::Right, Side::Bottom);
+    let chosen = (Side::Top, Side::Bottom);
+    assert_eq!(sides(&sent(&mut desk), 1, 2), chosen);
+    desk.move_to(2, 0);
+    let layout = sent(&mut desk);
+    assert_eq!(row(&desk), [3, 1, 2]);
+    assert_eq!(sides(&layout, 1, 2), chosen);
+    assert_eq!(sides(&layout, 3, 1), USUAL);
+    let about = "Between the upper edge of PC 1 and the lower edge of PC 2";
+    assert_eq!(desk.view().crossings[1].about, about);
+}
+
+/// No edge leads to two PCs. Whoever chooses one that is in use gets it, and the other
+/// neighbour gets the one that has become free.
+#[test]
+fn an_edge_in_use_is_exchanged() {
+    let mut desk = desk(plain(&[1, 2, 3]));
+    sent(&mut desk);
+    desk.set_side(0, PairEnd::Right, Side::Right);
+    let layout = sent(&mut desk);
+    assert_eq!(sides(&layout, 1, 2), (Side::Right, Side::Right));
+    assert_eq!(sides(&layout, 2, 3), (Side::Left, Side::Left));
+    desk.set_side(1, PairEnd::Left, Side::Right);
+    let layout = sent(&mut desk);
+    assert_eq!(sides(&layout, 1, 2), USUAL);
+    assert_eq!(sides(&layout, 2, 3), USUAL);
+    // Also where a room says so of old.
+    let mut layout = layout;
+    layout.links[1].a.side = Side::Left;
+    layout.revision += 1;
+    desk.sync(&state(layout, plain(&[1, 2, 3])));
+    assert_eq!(sides(&sent(&mut desk), 2, 3), USUAL);
+}
+
+/// Only edges that work are offered, so there is nothing to choose wrongly.
+#[test]
+fn any_free_edge_can_be_chosen() {
+    let two = vec![
+        monitor("m", 0, 0, 1_000, 800),
+        monitor("ext", 1_000, 0, 2_000, 800),
+    ];
+    let mut desk = desk(vec![plain(&[1]).remove(0), member(2, two)]);
+    let offered = |desk: &Desk| {
+        let end = desk.view().crossings.remove(0).right;
+        (end.monitor, end.monitors)
+    };
+    assert_eq!(offered(&desk), (id("m"), Vec::new()));
+    desk.set_side(0, PairEnd::Right, Side::Top);
+    let both = vec![
+        (id("m"), "Screen 1".to_owned()),
+        (id("ext"), "Screen 2".to_owned()),
+    ];
+    assert_eq!(offered(&desk), (id("m"), both.clone()));
+    desk.set_monitor(0, PairEnd::Right, id("ext"));
+    assert_eq!(offered(&desk), (id("ext"), both));
+    let layout = sent(&mut desk);
+    assert_eq!(between(&layout, 1, 2).1, (id("ext"), Side::Top));
+    // It is read as it was written.
+    let mut other = Desk::default();
+    other.sync(&state(layout, desk.members.clone()));
+    assert_eq!(other.send(), None);
+    assert_eq!(other.view(), desk.view());
+}
+
+/// A PC that comes back finds its place, and until then its neighbours are joined.
+#[test]
+fn a_pc_that_leaves_keeps_its_place() {
+    let mut desk = desk(plain(&[1, 2, 3]));
+    let layout = sent(&mut desk);
+    desk.sync(&state(layout, plain(&[1, 3])));
+    let layout = sent(&mut desk);
+    assert_eq!((layout.links.len(), sides(&layout, 1, 3)), (1, USUAL));
+    desk.sync(&state(layout, plain(&[1, 2, 3])));
+    assert_eq!(row(&desk), [1, 2, 3]);
+    let layout = sent(&mut desk);
+    assert_eq!((sides(&layout, 1, 2), sides(&layout, 2, 3)), (USUAL, USUAL));
+    assert_eq!(layout.links.len(), 2);
+    // The last one has no neighbour on its other side: nothing changes when it goes.
+    desk.sync(&state(layout.clone(), plain(&[1, 2])));
+    assert_eq!(desk.send(), None);
+    // There is room for five places in all, and those who are here come first.
+    let mut layout = layout;
+    for n in 4..=9 {
+        let x = f32::from(n) * STEP;
+        layout
+            .positions
+            .insert(device(n), DiagramPoint { x, y: 0.0 });
+    }
+    desk.sync(&state(layout, plain(&[1, 2, 9])));
+    desk.move_to(2, 0);
+    let places = desk.send().unwrap().layout.positions;
+    assert_eq!(places.len(), MAX_ROOM_DEVICES);
+    assert!([1, 2, 9].iter().all(|n| places.contains_key(&device(*n))));
+}
+
+/// Several changes one right after the other, and what the room said before it had them.
+#[test]
+fn an_old_answer_changes_nothing() {
+    let mut desk = desk(plain(&[1, 2, 3]));
+    let before = sent(&mut desk);
+    desk.move_to(0, 2);
+    let first = desk.send().unwrap();
+    desk.move_to(0, 1);
+    let second = desk.send().unwrap();
+    assert_eq!(second.base_revision, first.layout.revision);
+    for old in [before, first.layout] {
+        desk.sync(&state(old, plain(&[1, 2, 3])));
+        assert_eq!((row(&desk), desk.send()), (vec![3, 2, 1], None));
+    }
+    desk.sync(&state(second.layout, plain(&[1, 2, 3])));
+    assert_eq!((row(&desk), desk.send()), (vec![3, 2, 1], None));
+}
+
+/// Somebody has come at the same moment, so the room refuses the change: it is sent again
+/// on top of what is there now.
+#[test]
+fn a_change_that_was_too_late_is_sent_again() {
+    let mut desk = desk(plain(&[1, 2]));
+    let mut layout = sent(&mut desk);
+    desk.move_to(0, 1);
+    assert!(desk.send().is_some());
+    layout.revision += 1;
+    let place = DiagramPoint { x: 900.0, y: 0.0 };
+    layout.positions.insert(device(3), place);
+    desk.refused();
+    desk.sync(&state(layout.clone(), plain(&[1, 2, 3])));
+    assert_eq!(row(&desk), [2, 1, 3]);
+    let again = desk.send().unwrap();
+    assert_eq!(again.base_revision, layout.revision);
+    assert_eq!(sides(&again.layout, 1, 3), USUAL);
+    // If the room never takes it, it stays as it is there.
+    let mut tries = 1;
+    loop {
+        desk.refused();
+        desk.sync(&state(layout.clone(), plain(&[1, 2, 3])));
+        if desk.send().is_none() {
+            break;
+        }
+        tries += 1;
+        assert!(tries < 20);
+    }
+    assert_eq!(row(&desk), [1, 2, 3]);
+}
+
+/// Whoever may not change it sees what the room has, also after having left another one
+/// in which he had just changed something.
+#[test]
+fn others_follow_the_room() {
+    let mut desk = desk(plain(&[1, 2]));
+    let mut follows = state(placing(&[1, 2]), plain(&[1, 2]));
+    sent(&mut desk);
+    desk.move_to(0, 1);
+    desk.send();
+    follows.editable = false;
+    follows.host = device(2);
+    desk.sync(&follows);
+    assert_eq!(row(&desk), [1, 2]);
+    desk.move_to(0, 1);
+    desk.set_side(0, PairEnd::Left, Side::Top);
+    assert_eq!((row(&desk), desk.send()), (vec![1, 2], None));
+    assert_eq!(desk.view().host.as_deref(), Some("PC 2"));
+    follows.layout = placing(&[2, 1]);
+    desk.sync(&follows);
+    assert_eq!(row(&desk), [2, 1]);
+}
+
+/// From the old editor: ways between PCs that are no neighbours go, the others keep their
+/// number.
+#[test]
+fn ways_that_the_row_cannot_show_are_replaced() {
+    let end = |n: u8, side| EdgeRef {
+        device: device(n),
+        monitor: id("m"),
+        side,
+        span: Span::FULL,
+    };
+    let link = |n, a, b| Link {
+        id: LinkId(n),
+        a,
+        b,
+        direction: Direction::Both,
+    };
+    let mut layout = placing(&[2, 1, 3]);
+    layout.links = vec![
+        link(9, end(3, Side::Top), end(1, Side::Bottom)),
+        link(5, end(3, Side::Left), end(2, Side::Right)),
+    ];
+    let mut desk = Desk::default();
+    desk.sync(&state(layout, plain(&[1, 2, 3])));
+    assert_eq!(row(&desk), [2, 1, 3]);
+    let layout = sent(&mut desk);
+    assert_eq!(layout.links.len(), 2);
+    assert_eq!(sides(&layout, 1, 3), (Side::Bottom, Side::Top));
+    assert!(layout.links.iter().any(|link| link.id == LinkId(9)));
+}
+
+/// Screens are drawn as they stand and as large as they are to the eye.
+#[test]
+fn screens_to_scale() {
+    let two = vec![
+        monitor("m", 0, 0, 1_000, 800),
+        monitor("ext", -1_000, 200, 0, 1_000),
+    ];
+    let mut members = vec![plain(&[1]).remove(0), member(2, two)];
+    members[0].monitors[0].scale_percent = 200;
+    members[0].online = false;
+    let desk = desk(members);
+    let [this, other] = &desk.view().pcs[..] else {
+        panic!("two PCs");
+    };
+    assert!(this.is_self && !this.online && !other.is_self);
+    assert_eq!(
+        (this.size, other.size),
+        ((500.0, 400.0), (2_000.0, 1_000.0))
+    );
+    let [main, ext] = &other.monitors[..] else {
+        panic!("two screens");
+    };
+    assert_eq!((main.x, main.y, main.w, main.h), (0.5, 0.0, 0.5, 0.8));
+    assert_eq!((ext.x, ext.y, ext.w, ext.h), (0.0, 0.2, 0.5, 0.8));
+    assert_eq!((main.number, main.is_main), (1, true));
+    assert_eq!((ext.number, ext.is_main), (2, false));
+    assert_eq!(
+        (&main.used[..], &ext.used[..]),
+        (&[][..], &[Side::Left][..])
+    );
+    assert_eq!(this.monitors[0].used, [Side::Right]);
+}

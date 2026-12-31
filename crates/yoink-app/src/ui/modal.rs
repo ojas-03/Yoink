@@ -19,7 +19,8 @@ use gpui::{
 
 use super::button::{Button, Handler};
 use super::keys::{Cancel, Confirm, FocusNext, FocusPrev, MODAL_CONTEXT};
-use super::theme::{self, Typeset, color, space};
+use super::parts::{column, line};
+use super::theme::{self, Ink, Typeset, color, space};
 
 /// Upper bound on focus hops while searching for the next tab stop inside
 /// the dialog. Far more than any screen has.
@@ -131,43 +132,38 @@ impl RenderOnce for Modal {
         if let Some(handler) = self.on_confirm {
             dialog = dialog.on_action(move |_: &Confirm, window, cx| handler(&(), window, cx));
         }
+        let body = column(theme::MD)
+            .p(space(theme::LG))
+            .child(div().title().child(self.title))
+            .children(self.body);
+        let foot = line(theme::SM)
+            .justify_end()
+            .px(space(theme::LG))
+            .py(space(theme::MD))
+            .border_t_1()
+            .border_color(color(Ink::Line))
+            .bg(color(Ink::Ground))
+            .rounded_b(space(theme::RADIUS_LARGE))
+            .children(self.buttons);
         let dialog = dialog
             .flex()
             .flex_col()
-            .gap(space(theme::MD))
             .w(space(self.width))
-            .p(space(theme::LG))
-            .rounded(space(theme::RADIUS_XL))
+            .rounded(space(theme::RADIUS_LARGE))
             .border_1()
-            .border_color(theme::hairline())
-            .bg(color(theme::SURFACE_CONTAINER))
-            .text_color(color(theme::ON_SURFACE))
-            .shadow(theme::card_shadow())
-            .child(div().headline_md().child(self.title))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(space(theme::MD))
-                    .body_md()
-                    .children(self.body),
-            )
-            .when(!self.buttons.is_empty(), |dialog| {
-                dialog.child(
-                    div()
-                        .flex()
-                        .justify_end()
-                        .gap(space(theme::SM))
-                        .children(self.buttons),
-                )
-            });
+            .border_color(color(Ink::Edge))
+            .bg(color(Ink::Card))
+            .text_color(color(Ink::Text))
+            .shadow(theme::floating())
+            .child(body)
+            .child(foot);
         div()
             .absolute()
             .inset_0()
             .flex()
             .items_center()
             .justify_center()
-            .bg(theme::scrim())
+            .bg(color(Ink::Scrim))
             .occlude()
             .child(dialog)
     }
