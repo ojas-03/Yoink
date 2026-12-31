@@ -64,6 +64,7 @@ pub use room::{
     RECONNECT_GIVE_UP_MS, RoomAction, RoomAdvert, RoomMachine,
 };
 pub use succession::{Succession, next_host, rank_order};
+pub use update::{UPDATE_KEY, UpdateError, UpdateState, Updates, Version};
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-core";

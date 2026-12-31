@@ -14,6 +14,8 @@
 //! - **Quit.** Leaves the room first and waits (at most
 //!   [`QUIT_LEAVE_TIMEOUT`]) for an idle snapshot, so members see "room
 //!   closed" at once instead of a dropped connection.
+//! - **New version.** Once it is loaded, Yoink quits for it as it always does,
+//!   and `main` changes over ([`crate::change`]).
 //! - **Single instance.** A second launch signals the watcher thread,
 //!   which un-hides and focuses this window. An installer asks it to quit
 //!   the same way.
@@ -26,7 +28,9 @@
 //! messages to the window synchronously and GPUI's handlers would find the
 //! app already borrowed.
 
+use std::cell::Cell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -36,8 +40,8 @@ use gpui::{
     WindowOptions, div, point, prelude::*, px, size,
 };
 use yoink_core::{
-    Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot,
-    WindowCatalog as _, WindowId,
+    Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot, UpdateState,
+    Version, WindowCatalog as _, WindowId,
 };
 use yoink_platform_windows::{
     Asked, FileDrop, SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace,
@@ -49,9 +53,12 @@ use yoink_ui_model::{
     validate_pairing_code, window_targets,
 };
 
+use crate::change;
+use crate::profile::Launch;
 use crate::state::{
-    CodePrompt, DeskPopup, Done, DropSpot, DropSpots, ModalKey, Page, QUIT_LEAVE_TIMEOUT, QuitFlow,
-    QuitStep, TrayMenu, default_room_name, lockout_remaining, pairing_notice_indices_desc,
+    CodePrompt, DeskPopup, Done, DropSpot, DropSpots, Ended, ModalKey, Page, QUIT_LEAVE_TIMEOUT,
+    QuitFlow, QuitStep, TrayMenu, default_room_name, lockout_remaining,
+    pairing_notice_indices_desc,
 };
 use crate::ui::keys::Cancel;
 use crate::ui::theme::{self, Typeset, color, space};
@@ -78,14 +85,14 @@ const SMALLEST_WINDOW: (f32, f32) = (800.0, 480.0);
 /// Longest hotkey field input; `ctrl+alt+shift+win+scrolllock` fits.
 const MAX_HOTKEY_CHARS: usize = 40;
 
-/// Starts the GPUI application and blocks until it exits. `title` names
-/// the window and the tray icon. If Windows has started Yoink there is only that icon.
-pub fn run(
-    core: CoreHandle,
-    instance: SingleInstance,
-    title: String,
-    by_windows: bool,
-) -> anyhow::Result<()> {
+/// Starts the GPUI application and blocks until it exits, and says why it does. If
+/// Windows has started Yoink there is only the tray icon at first.
+pub fn run(core: CoreHandle, instance: SingleInstance, launch: &Launch) -> anyhow::Result<Ended> {
+    let (title, by_windows) = (launch.window_title.clone(), launch.by_windows);
+    let updated = launch.updated;
+    let ended = Rc::new(Cell::new(Ended::Quit));
+    let (asked_tx, asked_rx) = async_channel::unbounded::<Asked>();
+    let (view_ended, questions) = (ended.clone(), asked_rx.clone());
     let app = gpui_platform::application().with_assets(ui::assets::Assets);
     app.run(move |cx: &mut App| {
         ui::keys::bind_keys(cx);
@@ -127,6 +134,7 @@ pub fn run(
             move |window, cx| {
                 cx.new(|cx| {
                     let mut view = YoinkView::new(core, view_title, tray, window, cx);
+                    view.ended = view_ended;
                     view.hidden = hidden;
                     view.never_shown = hidden.then_some(contents);
                     view
@@ -137,7 +145,6 @@ pub fn run(
         // the process. It only sends on a channel: `App` and windows are
         // touched exclusively by the foreground tasks below. Requests made
         // before the window exists wait in the channel.
-        let (asked_tx, asked_rx) = async_channel::unbounded::<Asked>();
         let watcher = thread::Builder::new()
             .name("yoink-focus-watch".into())
             .spawn(move || {
@@ -175,6 +182,11 @@ pub fn run(
                 }
             })
             .detach();
+            if updated {
+                change::say_here();
+                let text = format!("This is Yoink {} now.", Version::this());
+                let _ = window.update(cx, |view, _, cx| view.show_snackbar(text, cx));
+            }
             let tray_title = title.clone();
             cx.spawn(async move |cx| {
                 while let Ok(event) = tray_rx.recv().await {
@@ -199,7 +211,9 @@ pub fn run(
             cx.activate(true);
         }
     });
-    Ok(())
+    // The watcher ends at the next question, and lets go of the name.
+    questions.close();
+    Ok(ended.get())
 }
 
 /// Handles one tray event. Returns `false` once the window is gone.
@@ -233,7 +247,7 @@ fn on_tray_event(
             .is_ok(),
         TrayEvent::Quit => {
             let asks = window.update(cx, |view, _, cx| {
-                view.begin_quit(cx);
+                view.begin_quit(Ended::Quit, cx);
                 view.quit.is_asking()
             });
             match asks {
@@ -377,6 +391,10 @@ pub(crate) struct YoinkView {
     pub(crate) copies: Copies,
     /// The quit sequence.
     pub(crate) quit: QuitFlow,
+    /// Why it quits, for whoever has started this.
+    ended: Rc<Cell<Ended>>,
+    /// A new version is loaded, and Yoink has tried to restart for it.
+    update_ready: bool,
     /// Quits anyway if leaving the room takes too long.
     quit_timer: Option<Task<()>>,
     /// The menu state last sent to the tray.
@@ -583,6 +601,8 @@ impl YoinkView {
             hotkey_errors: Default::default(),
             copies: Copies::default(),
             quit: QuitFlow::default(),
+            ended: Rc::default(),
+            update_ready: false,
             quit_timer: None,
             tray_menu: None,
             focus_key: None,
@@ -663,6 +683,10 @@ impl YoinkView {
                 self.quit.stay();
             }
         }
+        let ready = matches!(snapshot.update, UpdateState::Ready(_));
+        if ready && !std::mem::replace(&mut self.update_ready, ready) {
+            self.begin_quit(Ended::ForUpdate, cx);
+        }
         let paused = snapshot.settings.sharing_paused;
         let others = window_targets(&snapshot).into_iter().map(|(_, name)| name);
         let menu = TrayMenu::new(snapshot.room, paused, others.collect());
@@ -725,13 +749,16 @@ impl YoinkView {
         if self.core.snapshot().visitor_has_mouse {
             tracing::info!("a visitor cannot close Yoink");
         } else {
-            self.begin_quit(cx);
+            self.begin_quit(Ended::Quit, cx);
         }
         false
     }
 
-    /// Starts the quit flow (window close, or tray "Quit").
-    pub(crate) fn begin_quit(&mut self, cx: &mut Context<Self>) {
+    /// Starts the quit flow (window close, tray "Quit", or a new version).
+    pub(crate) fn begin_quit(&mut self, why: Ended, cx: &mut Context<Self>) {
+        if !self.quit.is_quitting() {
+            self.ended.set(why);
+        }
         self.quit(is_copying(&self.core.snapshot()), cx);
     }
 

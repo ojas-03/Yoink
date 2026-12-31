@@ -39,6 +39,8 @@ use yoink_proto::{
     MotionDatagram, RoomId, WireErrorCode, decode_motion, encode_motion,
 };
 
+use crate::update::UpdateState;
+
 /// Pairing connections the host serves at once; more are closed at once.
 /// Two lets a second device pair while a first is slow, and bounds how
 /// many attempts (each using up a code) a flood of connections can hold.
@@ -200,6 +202,8 @@ pub(super) enum NetEvent {
         /// How it should be.
         wanted: Option<bool>,
     },
+    /// What is known about a newer version by now.
+    Update(UpdateState),
     /// The endpoint accepted a connection (either ALPN).
     Incoming(PeerConnection),
     /// The redialer to the host connected.

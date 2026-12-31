@@ -1,18 +1,22 @@
 //! The settings page: this PC, sharing, starting with Windows, mouse and keyboard with
-//! their hotkeys, clipboard and windows; and beside that the paired devices with what
+//! their hotkeys, clipboard and windows, updates; and beside that the paired devices with what
 //! each may do, also in a compact form.
 
 use gpui::{AnyElement, Context, Div, IntoElement, div, prelude::*};
 use yoink_core::{Command, MapPlacement, Snapshot};
-use yoink_ui_model::{HotkeyField, PermissionKind, SettingsViewModel, Tone, TrustedDeviceRow};
+use yoink_ui_model::{
+    HotkeyField, PermissionKind, SettingsViewModel, Tone, TrustedDeviceRow, UpdateAction,
+    UpdateViewModel,
+};
 
 use super::desk::allowed;
 use super::rooms::field;
 use super::{columns, nothing, page_title};
 use crate::app::YoinkView;
-use crate::state::{Done, Page};
+use crate::state::{Done, Ended, Page};
 use crate::ui::parts::{
-    apart, card, code, column, divider, dot, heading, hint, inset, line, note, said, trouble,
+    apart, card, code, column, divider, dot, heading, hint, inset, line, note, progress, said,
+    trouble,
 };
 use crate::ui::theme::{self, Typeset, color, space};
 use crate::ui::{Button, ButtonVariant, Icon, IconButton, Toggle};
@@ -64,7 +68,8 @@ impl YoinkView {
             .child(sharing_card(&vm, cx))
             .child(start_card(&vm, cx))
             .child(self.input_card(&vm, cx))
-            .child(clipboard_card(&vm, cx));
+            .child(clipboard_card(&vm, cx))
+            .child(update_card(snapshot, cx));
         let right = if self.compact {
             self.paired_compact(&vm, cx)
         } else {
@@ -345,6 +350,42 @@ fn start_card(vm: &SettingsViewModel, cx: &mut Context<YoinkView>) -> Div {
         .child(start.disabled(vm.start_blocked.is_some()))
         .child(divider())
         .child(open.disabled(!vm.starts_with_windows))
+}
+
+/// New versions. It asks for them only when somebody presses the button.
+fn update_card(snapshot: &Snapshot, cx: &mut Context<YoinkView>) -> Div {
+    let vm = UpdateViewModel::from_snapshot(snapshot);
+    let text = if vm.failed {
+        trouble(vm.text)
+    } else {
+        hint(vm.text)
+    };
+    let button = vm.action.map(|(label, action)| {
+        let press = cx.listener(move |this: &mut YoinkView, _: &(), _, cx| match action {
+            UpdateAction::Look => this.core.send(Command::LookForUpdate),
+            UpdateAction::Load => this.core.send(Command::LoadUpdate),
+            UpdateAction::Restart => this.begin_quit(Ended::ForUpdate, cx),
+        });
+        let variant = match action {
+            UpdateAction::Look => ButtonVariant::Secondary,
+            UpdateAction::Load | UpdateAction::Restart => ButtonVariant::Primary,
+        };
+        Button::new("update", label)
+            .variant(variant)
+            .on_press(press)
+    });
+    card()
+        .child(
+            apart(theme::MD)
+                .child(heading(Icon::Update, theme::PRIMARY, "Updates"))
+                .child(code(vm.version)),
+        )
+        .child(
+            apart(theme::MD)
+                .child(text.flex_1().min_w_0())
+                .children(button.map(|button| div().flex_none().child(button))),
+        )
+        .children(vm.progress.map(progress))
 }
 
 fn clipboard_card(vm: &SettingsViewModel, cx: &mut Context<YoinkView>) -> Div {

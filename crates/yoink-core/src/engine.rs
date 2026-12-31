@@ -24,6 +24,7 @@ mod mesh;
 mod net;
 mod rooms;
 mod sent;
+mod update;
 mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -322,6 +323,7 @@ struct Engine {
     absences: away::Absences,
     /// Whether Windows starts Yoink, and has done so now.
     start: autostart::Start,
+    update: update::Update,
     /// The task writing `InputHeartbeat` beats while capture runs
     /// (I1, §1.2); `None` until capture starts or without input devices.
     heartbeat_task: Option<JoinHandle<()>>,
@@ -472,6 +474,7 @@ impl Engine {
             rights,
             autostart,
             by_windows,
+            updates,
             input,
         } = config;
         let mut notices = Vec::new();
@@ -603,6 +606,7 @@ impl Engine {
             hands: hands::Hands::default(),
             absences: away::Absences::default(),
             start: autostart::Start::new(autostart, by_windows),
+            update: update::Update::new(updates),
             heartbeat_task: None,
             cursor_pos: yoink_layout::PxPoint::default(),
             map: None,
@@ -798,6 +802,8 @@ impl Engine {
                 self.drive_control(|machine| machine.on_sharing_paused(paused));
             }
             Command::SetStartWithWindows(on) => self.start_with_windows(on),
+            Command::LookForUpdate => self.look_for_update(),
+            Command::LoadUpdate => self.load_update(),
             Command::SetOpenAfterStart(on) => {
                 if on {
                     self.allowed_by_hand();
@@ -1094,6 +1100,7 @@ impl Engine {
             },
         };
         self.view.identity_corrupted = self.identity_corrupted;
+        self.view.update = self.update.state.clone();
         self.view.trusted_peers = self
             .trust
             .as_ref()
@@ -1195,6 +1202,8 @@ fn command_kind(command: &Command) -> &'static str {
         Command::SetSharingPaused(_) => "SetSharingPaused",
         Command::SetAllowControl(_) => "SetAllowControl",
         Command::SetStartWithWindows(_) => "SetStartWithWindows",
+        Command::LookForUpdate => "LookForUpdate",
+        Command::LoadUpdate => "LoadUpdate",
         Command::SetOpenAfterStart(_) => "SetOpenAfterStart",
         Command::SetPanicHotkey(_) => "SetPanicHotkey",
         Command::SetLockCursorHotkey(_) => "SetLockCursorHotkey",
@@ -1358,6 +1367,7 @@ mod tests {
             rights: Arc::new(yoink_platform::OwnRights),
             autostart: None,
             by_windows: false,
+            updates: None,
             input: None,
         }
     }
@@ -4786,6 +4796,7 @@ mod tests {
     mod pull;
     mod sent;
     mod two_hands;
+    mod update;
     mod windows;
     mod yoink_itself;
 

@@ -132,6 +132,16 @@ impl CodePrompt {
     }
 }
 
+/// Why Yoink has ended.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ended {
+    /// The user has quit it.
+    #[default]
+    Quit,
+    /// A new version is to take its place.
+    ForUpdate,
+}
+
 /// What to do after the user asked to quit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum QuitStep {

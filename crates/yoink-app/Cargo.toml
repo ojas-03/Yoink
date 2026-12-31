@@ -11,6 +11,11 @@ description = "The GPUI binary for Yoink."
 [lints]
 workspace = true
 
+[features]
+# Only for tests: takes updates from YOINK_TEST_RELEASES, signed with the key in the file
+# YOINK_TEST_KEY, wherever it lies. No release is built with it.
+update-test = []
+
 [dependencies]
 anyhow.workspace = true
 async-channel.workspace = true

@@ -6473,6 +6473,8 @@ dependencies = [
  "minisign",
  "ring",
  "thiserror",
+ "yoink-core",
+ "yoink-testkit",
  "zip",
 ]
 
@@ -6529,7 +6531,6 @@ name = "yoink-core"
 version = "0.4.0-alpha.1"
 dependencies = [
  "async-channel",
- "minisign",
  "minisign-verify",
  "proptest",
  "rand 0.9.5",
@@ -6635,6 +6636,7 @@ name = "yoink-testkit"
 version = "0.4.0-alpha.1"
 dependencies = [
  "async-channel",
+ "minisign",
  "yoink-core",
  "yoink-layout",
  "yoink-media",

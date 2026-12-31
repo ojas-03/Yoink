@@ -1,79 +1,27 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
-use std::sync::Mutex;
-
-use minisign::{KeyAlgorithm, KeyPair};
+use yoink_testkit::{FakeKey, FakeReleases};
 
 use super::*;
 
 /// What the signature says of the version that is offered here.
 const RIGHT: &str = "yoink 1.1.0 windows-x64";
 
-/// A key as the owner has one.
-fn key() -> KeyPair {
-    KeyPair::generate_unencrypted_keypair(KeyAlgorithm::Ed25519).unwrap()
-}
-
-fn public(key: &KeyPair) -> String {
-    key.pk.to_box().unwrap().into_string()
-}
-
 fn version(text: &str) -> Version {
     text.parse().unwrap()
 }
 
-/// A server with one release, and what it was asked for.
-#[derive(Default)]
-struct Server {
-    signature: Option<String>,
-    program: Vec<u8>,
-    gone: bool,
-    asked: Mutex<Vec<String>>,
+/// A server whose newest release is `program`, signed by `key` with this comment.
+fn server(key: &FakeKey, program: &[u8], comment: &str) -> FakeReleases {
+    let releases = FakeReleases::default();
+    releases.publish(program, key.sign(program, comment));
+    releases
 }
 
-impl Server {
-    /// `program`, signed by `key` with this comment.
-    fn with(key: &KeyPair, program: &[u8], comment: &str) -> Self {
-        let signature = minisign::sign(None, &key.sk, program, Some(comment), None);
-        Self {
-            signature: Some(signature.unwrap().into_string()),
-            program: program.to_vec(),
-            ..Self::default()
-        }
-    }
-}
-
-impl Releases for Server {
-    fn get(
-        &self,
-        of: Option<&str>,
-        name: &str,
-        limit: u64,
-        progress: &mut dyn FnMut(u64, Option<u64>),
-    ) -> Result<Vec<u8>, GetError> {
-        let of = of.unwrap_or("newest");
-        self.asked.lock().unwrap().push(format!("{of} {name}"));
-        if self.gone {
-            return Err(GetError::Unreachable);
-        }
-        let file = match name {
-            SIGNATURE => self
-                .signature
-                .clone()
-                .ok_or(GetError::Missing)?
-                .into_bytes(),
-            PROGRAM => self.program.clone(),
-            name => panic!("{name}"),
-        };
-        let all = file.len() as u64;
-        if all > limit {
-            return Err(GetError::TooLarge);
-        }
-        progress(all / 4, Some(all));
-        progress(all, Some(all));
-        Ok(file)
-    }
+/// Loads 1.1.0 without looking at how far it is.
+fn load_it(releases: &dyn Releases, key: &str, place: &Place) -> Result<(), UpdateError> {
+    let go_on = &mut |_| ControlFlow::Continue(());
+    load(releases, key, &version("1.1.0"), &place.0, go_on)
 }
 
 /// A file that is not there yet, in a folder of its own.
@@ -134,80 +82,85 @@ fn versions_have_an_order() {
 
 #[test]
 fn only_a_newer_version_is_an_update() {
-    let server = Server::with(&key(), b"new", RIGHT);
+    let server = server(&FakeKey::default(), b"new", RIGHT);
     let looked = |now: &str| look(&server, &version(now)).unwrap();
     assert_eq!(looked("1.0.0"), Some(version("1.1.0")));
     assert_eq!(looked("1.1.0-alpha.3"), Some(version("1.1.0")));
     assert_eq!(looked("1.1.0"), None);
     assert_eq!(looked("1.2.0"), None);
     // Looking only asks for the few bytes that say it.
-    let asked = server.asked.lock().unwrap();
-    let few = |asked: &String| asked == "newest yoink-app.exe.minisig";
-    assert!(asked.iter().all(few));
+    assert_eq!(server.asked(), ["newest yoink-app.exe.minisig"; 4]);
 }
 
 /// Without a release there is nothing newer. Without internet nobody knows.
 #[test]
 fn no_release_is_no_update() {
-    let mut server = Server::default();
+    let server = FakeReleases::default();
     assert_eq!(look(&server, &version("1.0.0")), Ok(None));
-    server.gone = true;
+    server.go_offline();
     let none = look(&server, &version("1.0.0"));
     assert_eq!(none, Err(UpdateError::Unreachable));
 }
 
 #[test]
 fn what_we_have_signed_is_put_in_its_place() {
-    let (key, place) = (key(), Place::new("good"));
-    let server = Server::with(&key, b"the new program", RIGHT);
+    let (key, place) = (FakeKey::default(), Place::new("good"));
+    let server = server(&key, b"the new program", RIGHT);
     let mut heard = Vec::new();
-    let mut hear = |part| heard.push(part);
-    let done = load(
-        &server,
-        &public(&key),
-        &version("1.1.0"),
-        &place.0,
-        &mut hear,
-    );
+    let hear = &mut |part| {
+        heard.push(part);
+        ControlFlow::Continue(())
+    };
+    let new = version("1.1.0");
+    let done = load(&server, &key.public(), &new, &place.0, hear);
     assert_eq!(done, Ok(()));
     assert_eq!(fs::read(&place.0).unwrap(), b"the new program");
     assert_eq!(heard.last(), Some(&1.0));
     assert!(heard[0] < 0.3);
     // Exactly the version that was shown, even if there is a newer one by now.
-    let asked = server.asked.lock().unwrap();
+    let asked = server.asked();
     assert!(asked.iter().all(|asked| asked.starts_with("1.1.0 ")));
 }
 
 /// Nothing is written unless all of it is right.
 #[test]
 fn a_wrong_signature_changes_nothing() {
-    let (ours, theirs, place) = (key(), key(), Place::new("wrong"));
-    let refused = |server: Server, key: &str| {
-        let done = load(&server, key, &version("1.1.0"), &place.0, &mut |_| ());
-        assert_eq!(done, Err(UpdateError::NotOurs));
+    let (ours, place) = (FakeKey::default(), Place::new("wrong"));
+    let refused = |server: FakeReleases, key: &str| {
+        assert_eq!(load_it(&server, key, &place), Err(UpdateError::NotOurs));
         assert!(!place.0.exists());
     };
-    let key = public(&ours);
-    refused(Server::with(&theirs, b"evil", RIGHT), &key);
+    let key = ours.public();
+    refused(server(&FakeKey::default(), b"evil", RIGHT), &key);
     // Another program than the one that was signed, and half of one.
-    let mut other = Server::with(&ours, b"the new program", RIGHT);
-    other.program = b"the new progrom".to_vec();
-    refused(other, &key);
-    let mut half = Server::with(&ours, b"the new program", RIGHT);
-    half.program.truncate(7);
-    refused(half, &key);
+    for program in [&b"the new progrom"[..], b"the new"] {
+        let server = FakeReleases::default();
+        server.publish(program, ours.sign(b"the new program", RIGHT));
+        refused(server, &key);
+    }
     // An old version that is offered as the new one, as it is and with a changed text.
-    let old = || Server::with(&ours, b"old", "yoink 1.0.0 windows-x64");
-    refused(old(), &key);
-    let mut old = old();
-    old.signature = old.signature.map(|text| text.replace("1.0.0", "1.1.0"));
-    refused(old, &key);
+    let old = "yoink 1.0.0 windows-x64";
+    refused(server(&ours, b"old", old), &key);
+    let renamed = FakeReleases::default();
+    renamed.publish(b"old", ours.sign(b"old", old).replace("1.0.0", "1.1.0"));
+    refused(renamed, &key);
     // Something else that we have signed.
     for comment in ["yoink 1.1.0 linux-x64", "timestamp:1798727590"] {
-        refused(Server::with(&ours, b"new", comment), &key);
+        refused(server(&ours, b"new", comment), &key);
     }
     // One that has no key yet takes nothing.
-    refused(Server::with(&ours, b"new", RIGHT), "");
+    refused(server(&ours, b"new", RIGHT), "");
+}
+
+/// Whoever quits does not wait for the rest.
+#[test]
+fn loading_ends_when_nobody_wants_it_any_more() {
+    let (key, place) = (FakeKey::default(), Place::new("ended"));
+    let server = server(&key, b"new", RIGHT);
+    let stop = &mut |_| ControlFlow::Break(());
+    let done = load(&server, &key.public(), &version("1.1.0"), &place.0, stop);
+    assert_eq!(done, Err(UpdateError::Unreachable));
+    assert!(!place.0.exists());
 }
 
 #[test]
@@ -219,7 +172,7 @@ fn nothing_is_loaded_without_an_end() {
             _: Option<&str>,
             _: &str,
             limit: u64,
-            _: &mut dyn FnMut(u64, Option<u64>),
+            _: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
         ) -> Result<Vec<u8>, GetError> {
             assert!(limit <= 200 << 20);
             Err(GetError::TooLarge)
@@ -231,11 +184,10 @@ fn nothing_is_loaded_without_an_end() {
 
 #[test]
 fn a_disk_that_takes_nothing_is_said() {
-    let (key, place) = (key(), Place::new("disk"));
-    let server = Server::with(&key, b"new", RIGHT);
+    let (key, place) = (FakeKey::default(), Place::new("disk"));
+    let server = server(&key, b"new", RIGHT);
     fs::create_dir(&place.0).unwrap();
-    let new = version("1.1.0");
-    let done = load(&server, &public(&key), &new, &place.0, &mut |_| ());
+    let done = load_it(&server, &key.public(), &place);
     assert_eq!(done, Err(UpdateError::NotSaved));
 }
 

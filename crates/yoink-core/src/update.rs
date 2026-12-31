@@ -10,8 +10,10 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::ops::ControlFlow;
+use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 
 use minisign_verify::{PublicKey, Signature};
 use yoink_platform::{GetError, Releases};
@@ -103,6 +105,57 @@ impl PartialOrd for Version {
     }
 }
 
+/// Where an engine gets new versions from.
+#[derive(Clone)]
+pub struct Updates {
+    /// The releases.
+    pub releases: Arc<dyn Releases>,
+    /// The public key they are signed with, as minisign writes it.
+    pub key: String,
+    /// Where the new program is put. `None` for a copy that must not change itself:
+    /// others could put something else there.
+    pub place: Option<PathBuf>,
+    /// This one had already been changed for a newer one, which did not start.
+    pub failed: bool,
+}
+
+/// What is known about a newer version.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateState {
+    /// Nobody has asked yet.
+    #[default]
+    Unknown,
+    /// Asking.
+    Looking,
+    /// There is none.
+    Newest,
+    /// There is one.
+    Found {
+        /// This one.
+        version: Version,
+        /// This copy can change itself for it.
+        can_load: bool,
+    },
+    /// It is on its way.
+    Loading {
+        /// This one.
+        version: Version,
+        /// So much of it is there.
+        percent: u8,
+    },
+    /// It is there, and ours. Yoink has to start anew for it.
+    Ready(Version),
+    /// It did not work.
+    Failed(UpdateError),
+}
+
+impl UpdateState {
+    /// Something is under way, so nothing else begins.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, Self::Looking | Self::Loading { .. } | Self::Ready(_))
+    }
+}
+
 /// Why there is no update.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UpdateError {
@@ -131,7 +184,9 @@ fn signature(
     of: Option<&Version>,
 ) -> Result<Option<(Signature, Version)>, UpdateError> {
     let of = of.map(Version::to_string);
-    let text = match releases.get(of.as_deref(), SIGNATURE, SIGNATURE_LIMIT, &mut |_, _| ()) {
+    let text = match releases.get(of.as_deref(), SIGNATURE, SIGNATURE_LIMIT, &mut |_, _| {
+        ControlFlow::Continue(())
+    }) {
         Err(GetError::Missing) => return Ok(None),
         text => text?,
     };
@@ -159,13 +214,13 @@ pub fn look(releases: &dyn Releases, now: &Version) -> Result<Option<Version>, U
 }
 
 /// Loads `version` and puts it at `to`, once it is certain that it is ours. `progress`
-/// hears how much of it is there, from 0 to 1.
+/// hears how much of it is there, from 0 to 1, and may end it.
 pub fn load(
     releases: &dyn Releases,
     key: &str,
     version: &Version,
     to: &Path,
-    progress: &mut dyn FnMut(f32),
+    progress: &mut dyn FnMut(f32) -> ControlFlow<()>,
 ) -> Result<(), UpdateError> {
     let key = PublicKey::decode(key.trim()).map_err(|_| UpdateError::NotOurs)?;
     let (signature, says) = signature(releases, Some(version))?.ok_or(UpdateError::NotOurs)?;
@@ -174,7 +229,7 @@ pub fn load(
     }
     let part = &mut |done: u64, all: Option<u64>| {
         let all = all.filter(|all| *all > 0);
-        progress(all.map_or(0.0, |all| (done as f64 / all as f64).min(1.0) as f32));
+        progress(all.map_or(0.0, |all| (done as f64 / all as f64).min(1.0) as f32))
     };
     let of = version.to_string();
     let program = releases.get(Some(&of), PROGRAM, PROGRAM_LIMIT, part)?;

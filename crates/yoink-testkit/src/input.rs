@@ -972,6 +972,7 @@ mod tests {
             rights: Arc::new(yoink_platform::OwnRights),
             autostart: None,
             by_windows: false,
+            updates: None,
             input: Some(fake.bundle()),
         };
         assert!(config.input.is_some());

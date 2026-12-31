@@ -14,6 +14,7 @@
 //! - [`settings_vm`]: the settings screen (device name, sharing, mouse
 //!   and keyboard control and hotkeys, paired devices and their
 //!   permissions).
+//! - [`update_vm`]: new versions of Yoink, on the settings page.
 //! - [`editor_vm`]: the topology editor model — a pure state machine over
 //!   a `yoink_layout::Layout` draft (nodes, viewport, hit testing,
 //!   dragging, snapping).
@@ -28,6 +29,7 @@ pub mod linear_editor;
 pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
+pub mod update_vm;
 pub mod windows_vm;
 pub mod workspace_vm;
 
@@ -51,6 +53,7 @@ pub use roster_vm::{NoticeBanner, Severity, notice_banners, notice_severity, ren
 pub use settings_vm::{
     HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
 };
+pub use update_vm::{UpdateAction, UpdateViewModel};
 pub use windows_vm::{
     SharedWindowRow, WindowChoice, WindowPicker, shared_window_rows, window_targets,
 };

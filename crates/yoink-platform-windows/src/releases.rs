@@ -2,6 +2,7 @@
 //! of this PC and whom it trusts.
 
 use std::ffi::c_void;
+use std::ops::ControlFlow;
 use std::ptr;
 
 use windows::Win32::Networking::WinHttp::{
@@ -50,7 +51,7 @@ impl Releases for GitHubReleases {
         of: Option<&str>,
         name: &str,
         limit: u64,
-        progress: &mut dyn FnMut(u64, Option<u64>),
+        progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
     ) -> std::result::Result<Vec<u8>, GetError> {
         let release = match of {
             Some(version) => format!("download/v{version}"),
@@ -116,7 +117,7 @@ fn parts(url: &str) -> Result<(bool, HSTRING, u16, HSTRING)> {
 fn get(
     url: &str,
     limit: u64,
-    progress: &mut dyn FnMut(u64, Option<u64>),
+    progress: &mut dyn FnMut(u64, Option<u64>) -> ControlFlow<()>,
 ) -> Result<std::result::Result<Vec<u8>, GetError>> {
     let (safe, host, port, path) = parts(url)?;
     // SAFETY: live texts and buffers that say their sizes. Each handle lives longer than
@@ -159,7 +160,9 @@ fn get(
             if file.len() as u64 > limit {
                 return Ok(Err(GetError::TooLarge));
             }
-            progress(file.len() as u64, all);
+            if progress(file.len() as u64, all).is_break() {
+                return Ok(Err(GetError::Unreachable));
+            }
         }
         // Whoever hangs up in the middle has not said all.
         let whole = all.is_none_or(|all| all == file.len() as u64);
@@ -233,13 +236,18 @@ mod tests {
         let moved = answer("302 Found\r\nLocation: /elsewhere/x.exe", b"");
         let (releases, heard) = server(vec![moved, answer(&head, &file), answer(&head, &file)]);
         let mut steps = Vec::new();
-        let mut hear = |done, all| steps.push((done, all));
+        let mut hear = |done, all| {
+            steps.push((done, all));
+            ControlFlow::Continue(())
+        };
         let got = releases.get(None, "x.exe", 1 << 20, &mut hear);
         assert_eq!(got.as_ref(), Ok(&file));
         let all = file.len() as u64;
         assert_eq!(steps.last(), Some(&(all, Some(all))));
         assert!(steps.len() > 1 && steps.is_sorted());
-        let got = releases.get(Some("1.2.3"), "x.exe", 1 << 20, &mut |_, _| ());
+        let got = releases.get(Some("1.2.3"), "x.exe", 1 << 20, &mut |_, _| {
+            ControlFlow::Continue(())
+        });
         assert_eq!(got, Ok(file));
         let heard = heard.join().unwrap();
         let wanted = [
@@ -263,7 +271,7 @@ mod tests {
             half,
         ];
         let (releases, heard) = server(answers);
-        let get = || releases.get(None, "x", 1_000, &mut |_, _| ());
+        let get = || releases.get(None, "x", 1_000, &mut |_, _| ControlFlow::Continue(()));
         assert_eq!(get(), Err(GetError::Missing));
         assert_eq!(get(), Err(GetError::Unreachable));
         assert_eq!(get(), Err(GetError::TooLarge));

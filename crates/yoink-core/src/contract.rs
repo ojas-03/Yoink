@@ -24,6 +24,7 @@ use yoink_proto::{DeviceId, RoomId, WireErrorCode};
 use crate::files::TransferEnd;
 use crate::persistence::{DevicePermissions, SavedRoom};
 use crate::room::{MemberInfo, PendingJoin};
+use crate::update::{UpdateState, Updates};
 
 /// The UDP port the engine listens on by default. Fixed rather than
 /// random so "join by address" needs only an IP: the joiner assumes this
@@ -328,6 +329,8 @@ pub struct EngineConfig {
     pub autostart: Option<Arc<dyn Autostart>>,
     /// Windows has started it, so nobody may be here.
     pub by_windows: bool,
+    /// Where new versions come from. `None`: it never looks for any.
+    pub updates: Option<Updates>,
     /// The platform input stack (phase-3 §1.15): capture, injection,
     /// cursor presentation, session events
     /// and foreground state. `None` means no hooks are installed and no
@@ -351,6 +354,7 @@ impl EngineConfig {
             rights: Arc::new(OwnRights),
             autostart: None,
             by_windows: false,
+            updates: None,
             input: None,
         }
     }
@@ -501,6 +505,10 @@ pub enum Command {
     SetStartWithWindows(bool),
     /// Whether others may use this PC right after that. Persisted.
     SetOpenAfterStart(bool),
+    /// Asks for a newer version of Yoink. Nothing else ever does.
+    LookForUpdate,
+    /// Loads the one in [`UpdateState::Found`].
+    LoadUpdate,
     /// The panic hotkey (I2): the input thread restores local control
     /// the moment the combo is pressed, even if the engine is
     /// deadlocked. Persisted.
@@ -1037,6 +1045,8 @@ pub struct Snapshot {
     pub transfers: Vec<TransferInfo>,
     /// Windows of this PC on others, and of others here, oldest first.
     pub windows: Vec<SharedWindow>,
+    /// What is known about a newer version of Yoink.
+    pub update: UpdateState,
     /// Current settings.
     pub settings: Settings,
 }
@@ -1079,6 +1089,7 @@ impl fmt::Debug for Snapshot {
             .field("activity", &self.activity)
             .field("transfers", &self.transfers)
             .field("windows", &self.windows)
+            .field("update", &self.update)
             .field("settings", &self.settings)
             .finish()
     }
@@ -1277,6 +1288,7 @@ impl Snapshot {
             activity: Vec::new(),
             transfers: Vec::new(),
             windows: Vec::new(),
+            update: UpdateState::Unknown,
             settings: Settings {
                 device_name: name,
                 sharing_paused: false,
