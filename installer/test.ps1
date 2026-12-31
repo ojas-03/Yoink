@@ -117,6 +117,8 @@ Write-Host 'START WITH WINDOWS'
 Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 Check 'Yoink runs' { Start-Yoink }
 Check 'the settings open' { Use-Control 'Settings'; Wait-Until { Find-Control 'Start Yoink with Windows' } }
+# A failure would offer to try again.
+Check 'GitHub is asked for a newer version, and answers' { Use-Control 'Check for updates'; Wait-Until { (Find-Control 'Check again') -or (Find-Control 'Update and restart') } }
 Check 'the switch is off at first' { -not (Is-On 'Start Yoink with Windows') }
 Check 'it can be turned on' { Use-Control 'Start Yoink with Windows'; Wait-Until { Is-On 'Start Yoink with Windows' } }
 Take-Picture 'start-with-windows'
