@@ -15,6 +15,7 @@ use std::collections::VecDeque;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use tokio::sync::{mpsc, watch};
 use tokio::time::timeout;
@@ -937,6 +938,8 @@ impl Engine {
                     | ControlMessage::ClipboardGone { .. }) => {
                         self.on_clipboard_wire(peer, msg);
                     }
+                    ControlMessage::TakeFiles { id } => self.on_take_files(peer, id),
+                    ControlMessage::FilesRefused { id } => self.on_files_refused(peer, id),
                     msg => self.on_room_message(peer, msg),
                 }
             }
@@ -1579,6 +1582,29 @@ impl Engine {
         }
         self.check_sync_watch();
         self.expire_notices();
+        self.sent_files_tick();
+        self.look_at_round_trips();
+    }
+
+    /// How long it takes to each PC and back. It is never quite the same, and small
+    /// changes are not worth a new snapshot.
+    fn look_at_round_trips(&mut self) {
+        let members = self.room.iter().flat_map(|room| room.roster());
+        let now = members.filter_map(|member| {
+            let conn = self.links.get(&member.device_id)?;
+            let open = conn.close_reason().is_none();
+            open.then(|| (member.device_id, conn.rtt()))
+        });
+        let now: BTreeMap<DeviceId, Duration> = now.collect();
+        let shown = &self.view.round_trips;
+        let is_near = |(peer, rtt): (&DeviceId, &Duration)| {
+            let before = shown.get(peer);
+            before.is_some_and(|before| before.abs_diff(*rtt) <= *before / 5)
+        };
+        if now.len() != shown.len() || !now.iter().all(is_near) {
+            self.view.round_trips = now;
+            self.dirty = true;
+        }
     }
 
     /// Drives the Sync watch: drops gone members and reports the result

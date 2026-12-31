@@ -23,6 +23,7 @@ mod loan;
 mod mesh;
 mod net;
 mod rooms;
+mod sent;
 mod windows;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -309,6 +310,8 @@ struct Engine {
     clipboard_sync: clipboard::ClipboardSync,
     /// Copies of files, and those under way (phase 5).
     files: files::FileShare,
+    /// Files that are sent without anybody going there.
+    sent: sent::SentFiles,
     /// Files that cursors carry from PC to PC (phase 5b).
     drag: drag::DragShare,
     /// Windows that are shown on another PC (phase 6).
@@ -555,6 +558,7 @@ impl Engine {
                 // open fetch channels.
                 if devices.clipboard.is_some() {
                     caps |= Capabilities::CLIPBOARD.0 | Capabilities::FILES.0;
+                    caps |= Capabilities::SEND.0;
                     if devices.drags.is_some() {
                         caps |= Capabilities::DRAG.0;
                     }
@@ -593,6 +597,7 @@ impl Engine {
             control,
             clipboard_sync: clipboard::ClipboardSync::default(),
             files: files::FileShare::default(),
+            sent: sent::SentFiles::default(),
             drag: drag::DragShare::default(),
             windows: windows::WindowShare::default(),
             hands: hands::Hands::default(),
@@ -846,6 +851,9 @@ impl Engine {
             }
             // A runtime toggle: §1.10 suppresses edge crossings while
             // the cursor is locked.
+            Command::TakeBackControl => self.take_back_control(),
+            Command::SendActiveWindow => self.send_active_window(),
+            Command::SendFiles { to, paths } => self.send_files(to, paths),
             Command::SetCursorLocked(locked) => {
                 if self.view.cursor_locked != locked {
                     self.view.cursor_locked = locked;
@@ -1199,6 +1207,9 @@ fn command_kind(command: &Command) -> &'static str {
         Command::EndWindow(_) => "EndWindow",
         Command::DismissTransfer(_) => "DismissTransfer",
         Command::SetCursorLocked(_) => "SetCursorLocked",
+        Command::TakeBackControl => "TakeBackControl",
+        Command::SendActiveWindow => "SendActiveWindow",
+        Command::SendFiles { .. } => "SendFiles",
         Command::ConfirmResetIdentity => "ConfirmResetIdentity",
         Command::ReplaceLayout { .. } => "ReplaceLayout",
         #[cfg(any(test, feature = "test-hooks"))]
@@ -1264,6 +1275,8 @@ fn notice_kind(notice: &Notice) -> &'static str {
         Notice::ClipboardNotArrived { .. } => "ClipboardNotArrived",
         Notice::EdgeObstructed { .. } => "EdgeObstructed",
         Notice::WindowNotShown { .. } => "WindowNotShown",
+        Notice::FilesNotSent { .. } => "FilesNotSent",
+        Notice::FilesArrived { .. } => "FilesArrived",
     }
 }
 
@@ -4771,6 +4784,7 @@ mod tests {
     mod files;
     mod onward;
     mod pull;
+    mod sent;
     mod two_hands;
     mod windows;
     mod yoink_itself;

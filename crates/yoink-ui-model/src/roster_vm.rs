@@ -1,26 +1,12 @@
-//! The room screen (spec 3.7): the room's status, the host's pairing
-//! code, the members, who has the mouse and keyboard (phase-3 §1.15),
-//! and notices in plain English.
-
-use std::fmt;
+//! Notices in plain English, and what the other PCs are called.
 
 use yoink_core::{
-    ControlState, MemberInfo, Notice, RoomState, Snapshot, WindowTrouble, format_size,
+    ControlState, MemberInfo, Notice, SendTrouble, Snapshot, WindowTrouble, format_size,
 };
 use yoink_layout::Side;
-use yoink_proto::{DEFAULT_DEVICE_NAME, DEFAULT_ROOM_NAME, DeviceId, MAX_ROOM_DEVICES};
+use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId, MAX_ROOM_DEVICES};
 
 use crate::display_name;
-use crate::rooms_vm::format_pairing_code;
-
-/// Status text for the host's own row.
-const STATUS_HOST: &str = "Host";
-
-/// Status text for a connected member.
-const STATUS_ONLINE: &str = "Online";
-
-/// Status text for a member the host has lost touch with.
-const STATUS_OFFLINE: &str = "Offline — reconnecting";
 
 /// How much attention a notice needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,218 +35,6 @@ pub struct NoticeBanner {
     pub dismissable: bool,
 }
 
-/// One chip beside the room's status: who has the mouse and keyboard,
-/// or that the cursor is locked here.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ControlChip {
-    /// E.g. `"Controlled by Laptop"`.
-    pub text: String,
-    /// Highlight it: input is crossing between PCs right now.
-    pub accent: bool,
-}
-
-/// One device in the room.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MemberRow {
-    /// The device, for [`yoink_core::Command::RemoveMember`].
-    pub device_id: DeviceId,
-    /// The name, followed by `" (#<short id>)"` when another member has
-    /// the same name.
-    pub display_name: String,
-    /// The device hosts the room.
-    pub is_host: bool,
-    /// The device created the room and takes it back automatically when
-    /// it returns (host migration, ADR 0009); show an "original host"
-    /// badge.
-    pub is_original_host: bool,
-    /// The device is this PC.
-    pub is_self: bool,
-    /// The host has a connection to the device.
-    pub online: bool,
-    /// Show a "Remove" action: this PC hosts the room and the row is
-    /// another device.
-    pub can_remove: bool,
-    /// Show an action that opens the list of this PC's windows: the row is
-    /// another device, and it can be reached.
-    pub can_show_window: bool,
-    /// `"Host"`, `"Online"` or `"Offline — reconnecting"`.
-    pub status_text: String,
-}
-
-/// Everything the room screen shows. `Debug` hides the pairing code
-/// (invariant I6).
-#[derive(Clone, PartialEq, Eq)]
-pub struct RoomScreenViewModel {
-    /// The room lifecycle state.
-    pub state: RoomState,
-    /// The room's name.
-    pub room_title: String,
-    /// The state in plain words, different for every state.
-    pub status_badge: String,
-    /// The pairing code as `"123 456"`. Only while hosting.
-    pub pairing_code_display: Option<String>,
-    /// The devices in the room, in snapshot order.
-    pub members: Vec<MemberRow>,
-    /// Notices to show as banners, oldest first.
-    pub notice_banners: Vec<NoticeBanner>,
-    /// Show a "Leave room" action.
-    pub can_leave: bool,
-    /// Beside "Leave room", who takes over when the host leaves, e.g.
-    /// `"Laptop will host"`. `Some` only while this PC hosts with an
-    /// online migration successor (ADR 0009 §1.2); members get no hint.
-    pub leave_hint: Option<String>,
-    /// Show a "Close room for everyone" action: only this room's host
-    /// may end the room for all members (ADR 0009 §1.11).
-    pub can_close_room: bool,
-    /// Control-state chips, see [`control_chips`]. Empty while input is
-    /// local and the cursor is free.
-    pub control_chips: Vec<ControlChip>,
-    /// The hotkey that undoes the current state, in a sentence; `None`
-    /// when there is nothing to undo.
-    pub control_hint: Option<String>,
-    /// The cursor is locked to this PC (the "Keep the cursor on this PC"
-    /// switch).
-    pub cursor_locked: bool,
-    /// Recent clipboard shares, newest first (phase-4 P4-T5): the
-    /// "Recent shares" card. Format kinds and sizes only — never
-    /// content (invariant I6).
-    pub activity: Vec<ShareRow>,
-}
-
-/// One clipboard share in the room page's "Recent shares" list
-/// (phase-4 P4-T5). Carries no content: kinds, size, peer and age.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ShareRow {
-    /// `"→"` for a share we sent, `"←"` for one we received.
-    pub arrow: &'static str,
-    /// The session peer's display name.
-    pub peer_name: String,
-    /// Short labels for the advertised formats, e.g. `["text",
-    /// "image"]` — one badge per kind.
-    pub kinds: Vec<&'static str>,
-    /// The advertised total, e.g. `"4.0 KB"`.
-    pub size_text: String,
-    /// How long ago, e.g. `"just now"`, `"5 min ago"`.
-    pub ago_text: String,
-}
-
-impl fmt::Debug for RoomScreenViewModel {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RoomScreenViewModel")
-            .field("state", &self.state)
-            .field("room_title", &self.room_title)
-            .field("status_badge", &self.status_badge)
-            .field(
-                "pairing_code_display",
-                &self.pairing_code_display.as_ref().map(|_| "<redacted>"),
-            )
-            .field("members", &self.members)
-            .field("notice_banners", &self.notice_banners)
-            .field("can_leave", &self.can_leave)
-            .field("leave_hint", &self.leave_hint)
-            .field("can_close_room", &self.can_close_room)
-            .field("control_chips", &self.control_chips)
-            .field("control_hint", &self.control_hint)
-            .field("cursor_locked", &self.cursor_locked)
-            .field("activity", &self.activity)
-            .finish()
-    }
-}
-
-impl RoomScreenViewModel {
-    /// Builds the room screen from a snapshot.
-    pub fn from_snapshot(s: &Snapshot) -> Self {
-        let viewer_hosts = s.room == RoomState::Hosting;
-        let members = s
-            .roster
-            .iter()
-            .map(|member| {
-                let display_name = member_display_name(member);
-                let is_self = member.device_id == s.this_device.id;
-                // `online` describes the host's link to a device, so it
-                // says nothing about the host's own row.
-                let status_text = if member.is_host {
-                    STATUS_HOST
-                } else if member.online {
-                    STATUS_ONLINE
-                } else {
-                    STATUS_OFFLINE
-                };
-                MemberRow {
-                    device_id: member.device_id,
-                    display_name,
-                    is_host: member.is_host,
-                    is_original_host: s.original_host == Some(member.device_id),
-                    is_self,
-                    online: member.online,
-                    can_remove: viewer_hosts && !is_self,
-                    can_show_window: member.online && !is_self,
-                    status_text: status_text.to_owned(),
-                }
-            })
-            .collect();
-        let pairing_code_display = if viewer_hosts {
-            s.host_pairing_code
-                .as_ref()
-                .map(|code| format_pairing_code(code.expose_display()))
-        } else {
-            None
-        };
-        // The named successor is a roster member by construction; a
-        // missing entry means the hint cannot name anyone, so none is
-        // shown.
-        let leave_hint = if viewer_hosts {
-            s.next_host
-                .and_then(|next| s.roster.iter().find(|m| m.device_id == next))
-                .map(|m| format!("{} will host", display_name(&m.name, DEFAULT_DEVICE_NAME)))
-        } else {
-            None
-        };
-        Self {
-            state: s.room,
-            room_title: display_name(
-                s.active_room_name.as_deref().unwrap_or_default(),
-                DEFAULT_ROOM_NAME,
-            ),
-            status_badge: status_badge(s.room).to_owned(),
-            pairing_code_display,
-            members,
-            notice_banners: notice_banners(s),
-            can_leave: s.room != RoomState::Idle,
-            leave_hint,
-            can_close_room: viewer_hosts,
-            control_chips: control_chips(s),
-            control_hint: control_hint(s),
-            cursor_locked: s.cursor_locked,
-            activity: activity_rows(s),
-        }
-    }
-}
-
-/// The room page's "Recent shares" rows: every [`crate::ShareDirection`]
-/// mapped to its arrow, wire format ids to short labels (they are the
-/// protocol's stable kind ids), sizes to human units and `unix_secs` to
-/// relative age.
-fn activity_rows(s: &Snapshot) -> Vec<ShareRow> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    s.activity
-        .iter()
-        .map(|record| ShareRow {
-            arrow: match record.direction {
-                yoink_core::ShareDirection::Out => "→",
-                yoink_core::ShareDirection::In => "←",
-            },
-            peer_name: peer_name(s, record.peer),
-            kinds: record.formats.iter().map(|id| share_kind(*id)).collect(),
-            size_text: format_size(record.total_bytes),
-            ago_text: ago_text(now.saturating_sub(record.unix_secs)),
-        })
-        .collect()
-}
-
 /// The peer's name for something it took part in: the roster first, then
 /// paired devices — a peer that left meanwhile still gets its name.
 pub(crate) fn peer_name(s: &Snapshot, peer: DeviceId) -> String {
@@ -274,35 +48,9 @@ pub(crate) fn peer_name(s: &Snapshot, peer: DeviceId) -> String {
         .unwrap_or_else(|| DEFAULT_DEVICE_NAME.to_owned())
 }
 
-/// A clipboard wire format id as a short label (proto 1.5: 1 text,
-/// 2 HTML, 3 RTF, 4 and 5 image, 6 image files; proto 1.6: 7 files;
-/// anything newer shows as "data").
-fn share_kind(wire_id: u8) -> &'static str {
-    match wire_id {
-        1 => "text",
-        2 => "HTML",
-        3 => "RTF",
-        4..=6 => "image",
-        7 => "files",
-        _ => "data",
-    }
-}
-
-/// An age in seconds as a relative label: the activity list needn't be
-/// a clock.
-fn ago_text(secs: u64) -> String {
-    if secs < 60 {
-        "just now".to_owned()
-    } else if secs < 3_600 {
-        format!("{} min ago", secs / 60)
-    } else {
-        format!("{} h ago", secs / 3_600)
-    }
-}
-
 /// A member's name, followed by `" (#<short id>)"` when another member
 /// has the same name.
-fn member_display_name(member: &MemberInfo) -> String {
+pub(crate) fn member_display_name(member: &MemberInfo) -> String {
     let name = display_name(&member.name, DEFAULT_DEVICE_NAME);
     match &member.display_disambiguator {
         Some(short_id) => format!("{name} (#{short_id})"),
@@ -310,50 +58,9 @@ fn member_display_name(member: &MemberInfo) -> String {
     }
 }
 
-/// The roster name of `device`, as the member list shows it. A device
-/// missing from the roster gets the default device name.
-fn roster_name(s: &Snapshot, device: DeviceId) -> String {
-    s.roster
-        .iter()
-        .find(|m| m.device_id == device)
-        .map_or_else(|| DEFAULT_DEVICE_NAME.to_owned(), member_display_name)
-}
-
-/// The control-state chips: `"Connecting to <name>…"` while an enter
-/// waits for its answer, `"Controlling <name>"`, `"Controlled by
-/// <name>"` — both under mutual control (ADR 0013) — then `"Cursor
-/// locked"` when the cursor is pinned here.
-pub fn control_chips(s: &Snapshot) -> Vec<ControlChip> {
-    let mut chips = Vec::new();
-    match s.control {
-        ControlState::Local => {}
-        ControlState::Entering(d) => chips.push(format!("Connecting to {}…", roster_name(s, d))),
-        ControlState::Controlling(d) => chips.push(format!("Controlling {}", roster_name(s, d))),
-        ControlState::ControlledBy(d) => chips.push(format!("Controlled by {}", roster_name(s, d))),
-        ControlState::Mutual {
-            controlling,
-            controlled_by,
-        } => {
-            chips.push(format!("Controlling {}", roster_name(s, controlling)));
-            chips.push(format!("Controlled by {}", roster_name(s, controlled_by)));
-        }
-    }
-    let mut chips: Vec<ControlChip> = chips
-        .into_iter()
-        .map(|text| ControlChip { text, accent: true })
-        .collect();
-    if s.cursor_locked {
-        chips.push(ControlChip {
-            text: "Cursor locked".to_owned(),
-            accent: false,
-        });
-    }
-    chips
-}
-
 /// How to undo the current state: the take-back hotkey during a
 /// session, else the lock-cursor hotkey while locked.
-fn control_hint(s: &Snapshot) -> Option<String> {
+pub(crate) fn control_hint(s: &Snapshot) -> Option<String> {
     let panic = s.settings.panic_hotkey;
     match s.control {
         // Mutual too (ADR 0013): the panic ends every leg, local input
@@ -370,17 +77,6 @@ fn control_hint(s: &Snapshot) -> Option<String> {
                 s.settings.lock_cursor_hotkey
             )
         }),
-    }
-}
-
-/// The room state in plain words.
-fn status_badge(state: RoomState) -> &'static str {
-    match state {
-        RoomState::Idle => "Not in a room",
-        RoomState::Hosting => "Hosting",
-        RoomState::Joining => "Joining…",
-        RoomState::Joined => "Connected",
-        RoomState::Reconnecting => "Reconnecting…",
     }
 }
 
@@ -426,9 +122,11 @@ pub fn notice_severity(notice: &Notice) -> Severity {
         | Notice::ClipboardTooLarge { .. }
         | Notice::ClipboardNotArrived { .. }
         | Notice::WindowNotShown { .. }
+        | Notice::FilesNotSent { .. }
         | Notice::EdgeObstructed { .. } => Severity::Warning,
         Notice::AlreadyInRoom
         | Notice::OthersKeptOut
+        | Notice::FilesArrived { .. }
         | Notice::AuthenticationRequired
         | Notice::JoinDenied
         | Notice::JoinTimedOut
@@ -587,9 +285,46 @@ pub fn render_notice_text(notice: &Notice) -> String {
                 ),
             }
         }
+        Notice::FilesArrived {
+            peer_name,
+            name,
+            files,
+        } => {
+            let peer = display_name(peer_name, DEFAULT_DEVICE_NAME);
+            match files {
+                0 | 1 => {
+                    let name = display_name(name, "A file");
+                    format!("{name} from {peer} is in your Downloads folder.")
+                }
+                n => format!("{n} files from {peer} are in your Downloads folder."),
+            }
+        }
+        Notice::FilesNotSent { peer_name, why } => {
+            let name = display_name(peer_name, DEFAULT_DEVICE_NAME);
+            match why {
+                SendTrouble::NotAllowed => format!(
+                    "Files don't go to {name}, because that is switched off for it in the settings."
+                ),
+                SendTrouble::Paused => {
+                    "Sharing is paused on this PC, so no files leave it.".to_owned()
+                }
+                SendTrouble::Refused => format!(
+                    "{name} doesn't take files from this PC. Its user can allow that in the settings there."
+                ),
+                SendTrouble::Unreachable => {
+                    "Those files weren't sent, because that PC can't be reached.".to_owned()
+                }
+                SendTrouble::OldVersion => {
+                    format!("{name} needs a newer version of Yoink to get files this way.")
+                }
+                SendTrouble::NotReadable => {
+                    "Those files weren't sent: they can't be read, or there are too many.".to_owned()
+                }
+            }
+        }
         Notice::EdgeObstructed { peer_name, side } => format!(
             "Your cursor can't get to {} {}: another monitor of this PC is connected there. \
-             The host can change that on the Layout page.",
+             The host can change that on the Workspace page.",
             display_name(peer_name, DEFAULT_DEVICE_NAME),
             match side {
                 Side::Left => "on the left",
@@ -607,7 +342,7 @@ mod tests {
 
     use std::collections::{BTreeMap, HashSet};
 
-    use yoink_core::{DevicePermissions, PairingCode, TrustedPeer};
+    use yoink_core::{DevicePermissions, RoomState, TrustedPeer};
     use yoink_proto::MAX_NAME_CHARS;
 
     use super::*;
@@ -690,7 +425,28 @@ mod tests {
         ]
         .into_iter()
         .chain(every_window_trouble())
+        .chain(every_send_trouble())
+        .chain([1, 3].map(|files| Notice::FilesArrived {
+            peer_name: "Office PC".to_owned(),
+            name: "letter.pdf".to_owned(),
+            files,
+        }))
         .collect()
+    }
+
+    fn every_send_trouble() -> impl Iterator<Item = Notice> {
+        let all = [
+            SendTrouble::NotAllowed,
+            SendTrouble::Paused,
+            SendTrouble::Refused,
+            SendTrouble::Unreachable,
+            SendTrouble::OldVersion,
+            SendTrouble::NotReadable,
+        ];
+        all.into_iter().map(|why| Notice::FilesNotSent {
+            peer_name: "Office PC".to_owned(),
+            why,
+        })
     }
 
     fn every_window_trouble() -> impl Iterator<Item = Notice> {
@@ -753,6 +509,8 @@ mod tests {
             Notice::WindowNotShown { .. } => 36,
             Notice::OthersKeptOut => 37,
             Notice::StartNotChanged => 38,
+            Notice::FilesNotSent { .. } => 39,
+            Notice::FilesArrived { .. } => 40,
         }
     }
 
@@ -772,31 +530,10 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_member_names_display_short_id_suffix() {
-        let mut s = snapshot();
-        s.room = RoomState::Joined;
-        let mut a = member(4, "Laptop", false, true);
-        a.display_disambiguator = Some(device(4).short_hex());
-        let mut b = member(5, "laptop", false, true);
-        b.display_disambiguator = Some(device(5).short_hex());
-        s.roster = vec![member(2, "Office PC", true, true), a, b];
-
-        let names: Vec<String> = RoomScreenViewModel::from_snapshot(&s)
-            .members
-            .into_iter()
-            .map(|m| m.display_name)
-            .collect();
-        assert_eq!(
-            names,
-            ["Office PC", "Laptop (#04040404)", "laptop (#05050505)"]
-        );
-    }
-
-    #[test]
     fn every_notice_variant_renders_plain_english_text_without_secrets() {
         let notices = every_notice();
         let covered: HashSet<usize> = notices.iter().map(variant_number).collect();
-        assert_eq!(covered.len(), 39);
+        assert_eq!(covered.len(), 41);
 
         let mut texts = HashSet::new();
         for notice in &notices {
@@ -850,10 +587,6 @@ mod tests {
         assert_eq!(banners[1].index, 1);
         assert_eq!(banners[1].severity, Severity::Error);
         assert_eq!(banners[0].text, render_notice_text(&Notice::RoomFull));
-        assert_eq!(
-            RoomScreenViewModel::from_snapshot(&s).notice_banners,
-            banners
-        );
     }
 
     /// The engine's auto-dismiss classes and the banner severities are
@@ -868,165 +601,6 @@ mod tests {
             let error = notice_severity(&notice) == Severity::Error;
             assert_eq!(sticky, error, "{notice:?}");
         }
-    }
-
-    #[test]
-    fn host_sees_remove_actions_and_pairing_code_while_member_does_not() {
-        let mut host = snapshot();
-        host.room = RoomState::Hosting;
-        host.active_room_name = Some("Office".to_owned());
-        host.host_pairing_code = Some(PairingCode::parse("123456").unwrap());
-        host.roster = vec![
-            member(1, "Desk PC", true, true),
-            member(4, "Laptop", false, true),
-            member(5, "Tablet", false, false),
-        ];
-        let vm = RoomScreenViewModel::from_snapshot(&host);
-        assert_eq!(vm.room_title, "Office");
-        assert_eq!(vm.pairing_code_display.as_deref(), Some("123 456"));
-        assert!(vm.can_leave);
-        let rows: Vec<(bool, bool, &str)> = vm
-            .members
-            .iter()
-            .map(|m| (m.is_self, m.can_remove, m.status_text.as_str()))
-            .collect();
-        assert_eq!(
-            rows,
-            [
-                (true, false, "Host"),
-                (false, true, "Online"),
-                (false, true, "Offline — reconnecting"),
-            ]
-        );
-        let debug = format!("{vm:?}");
-        assert!(!debug.contains("123"), "{debug}");
-
-        let mut joined = snapshot();
-        joined.room = RoomState::Joined;
-        joined.active_room_name = Some("Office".to_owned());
-        // Never shown outside hosting, even if present.
-        joined.host_pairing_code = Some(PairingCode::parse("123456").unwrap());
-        joined.roster = vec![
-            member(2, "Office PC", true, true),
-            member(1, "Desk PC", false, true),
-            member(4, "Laptop", false, true),
-        ];
-        let vm = RoomScreenViewModel::from_snapshot(&joined);
-        assert_eq!(vm.pairing_code_display, None);
-        assert!(vm.members.iter().all(|m| !m.can_remove));
-        assert!(vm.members[1].is_self && !vm.members[0].is_self);
-        assert_eq!(vm.members[0].status_text, "Host");
-        assert!(vm.can_leave);
-
-        let idle = RoomScreenViewModel::from_snapshot(&snapshot());
-        assert!(!idle.can_leave);
-        assert!(idle.members.is_empty());
-    }
-
-    #[test]
-    fn control_chip_states_render() {
-        let mut s = snapshot();
-        s.room = RoomState::Joined;
-        let mut twin = member(5, "Laptop", false, true);
-        twin.display_disambiguator = Some(device(5).short_hex());
-        s.roster = vec![
-            member(2, "Office PC", true, true),
-            member(1, "Desk PC", false, true),
-            twin,
-        ];
-        let render = |s: &Snapshot| {
-            let vm = RoomScreenViewModel::from_snapshot(s);
-            let chips: Vec<(String, bool)> = vm
-                .control_chips
-                .into_iter()
-                .map(|c| (c.text, c.accent))
-                .collect();
-            (chips, vm.control_hint)
-        };
-        let chip = |text: &str, accent| (text.to_owned(), accent);
-
-        // Local and unlocked: nothing to show.
-        assert_eq!(render(&s), (vec![], None));
-
-        s.control = ControlState::Entering(device(2));
-        assert_eq!(
-            render(&s),
-            (vec![chip("Connecting to Office PC…", true)], None)
-        );
-
-        s.control = ControlState::Controlling(device(2));
-        assert_eq!(
-            render(&s),
-            (
-                vec![chip("Controlling Office PC", true)],
-                Some(
-                    "Press ctrl+alt+shift+h to bring the mouse and keyboard back to this PC."
-                        .to_owned()
-                )
-            )
-        );
-
-        // Names match the member list, disambiguator included.
-        s.control = ControlState::ControlledBy(device(5));
-        assert_eq!(
-            render(&s),
-            (
-                vec![chip("Controlled by Laptop (#05050505)", true)],
-                Some(
-                    "Press ctrl+alt+shift+h to take this PC's mouse and keyboard back.".to_owned()
-                )
-            )
-        );
-
-        // A device the roster cannot name falls back to the default.
-        s.control = ControlState::ControlledBy(device(9));
-        assert_eq!(render(&s).0, vec![chip("Controlled by Yoink device", true)]);
-
-        // ADR 0013: both directions at once show both chips.
-        s.control = ControlState::Mutual {
-            controlling: device(2),
-            controlled_by: device(5),
-        };
-        assert_eq!(
-            render(&s),
-            (
-                vec![
-                    chip("Controlling Office PC", true),
-                    chip("Controlled by Laptop (#05050505)", true)
-                ],
-                Some(
-                    "Press ctrl+alt+shift+h to take this PC's mouse and keyboard back.".to_owned()
-                )
-            )
-        );
-
-        // Locked while local: the lock chip and how to unlock.
-        s.control = ControlState::Local;
-        s.cursor_locked = true;
-        assert_eq!(
-            render(&s),
-            (
-                vec![chip("Cursor locked", false)],
-                Some("The cursor stays on this PC. Press ctrl+alt+l to unlock it.".to_owned())
-            )
-        );
-        assert!(RoomScreenViewModel::from_snapshot(&s).cursor_locked);
-
-        // Both: the session chip first, and its hint wins.
-        s.control = ControlState::Controlling(device(2));
-        let (chips, hint) = render(&s);
-        assert_eq!(
-            chips,
-            vec![
-                chip("Controlling Office PC", true),
-                chip("Cursor locked", false)
-            ]
-        );
-        assert!(hint.unwrap().contains("ctrl+alt+shift+h"));
-
-        // The hint follows the configured hotkeys.
-        s.settings.panic_hotkey = yoink_core::Hotkey::parse("ctrl+f12").unwrap();
-        assert!(render(&s).1.unwrap().starts_with("Press ctrl+f12 "));
     }
 
     #[test]
@@ -1136,86 +710,6 @@ mod tests {
     }
 
     #[test]
-    fn close_room_for_everyone_shown_to_host_only() {
-        let roster = || {
-            vec![
-                member(2, "Office PC", true, true),
-                member(1, "Desk PC", false, true),
-            ]
-        };
-        let mut host = snapshot();
-        host.room = RoomState::Hosting;
-        host.roster = vec![
-            member(1, "Desk PC", true, true),
-            member(2, "Laptop", false, true),
-        ];
-        let vm = RoomScreenViewModel::from_snapshot(&host);
-        assert!(vm.can_close_room);
-        assert!(vm.can_leave);
-
-        // Members — joined or reconnecting — get neither the close
-        // action nor the next-host leave hint, only "Leave room".
-        for state in [RoomState::Joined, RoomState::Reconnecting] {
-            let mut s = snapshot();
-            s.room = state;
-            s.roster = roster();
-            s.next_host = Some(device(1));
-            let vm = RoomScreenViewModel::from_snapshot(&s);
-            assert!(!vm.can_close_room, "{state:?}");
-            assert!(vm.leave_hint.is_none(), "{state:?}");
-            assert!(vm.can_leave, "{state:?}");
-        }
-    }
-
-    #[test]
-    fn leave_hint_names_next_host() {
-        let mut s = snapshot();
-        s.room = RoomState::Hosting;
-        s.roster = vec![
-            member(1, "Desk PC", true, true),
-            member(2, "Laptop", false, true),
-            member(3, "Tablet", false, false),
-        ];
-        s.next_host = Some(device(2));
-        let vm = RoomScreenViewModel::from_snapshot(&s);
-        assert_eq!(vm.leave_hint.as_deref(), Some("Laptop will host"));
-
-        // The hint names the original host when it is next in line.
-        s.roster.push(member(4, "Workshop", false, true));
-        s.original_host = Some(device(4));
-        s.next_host = Some(device(4));
-        let vm = RoomScreenViewModel::from_snapshot(&s);
-        assert_eq!(vm.leave_hint.as_deref(), Some("Workshop will host"));
-
-        // No online successor, or one the roster cannot name: no hint.
-        s.next_host = None;
-        assert_eq!(RoomScreenViewModel::from_snapshot(&s).leave_hint, None);
-        s.next_host = Some(device(9));
-        assert_eq!(RoomScreenViewModel::from_snapshot(&s).leave_hint, None);
-    }
-
-    #[test]
-    fn original_host_badge_marks_room_creator() {
-        let mut s = snapshot();
-        s.room = RoomState::Joined;
-        s.original_host = Some(device(3));
-        s.roster = vec![
-            member(2, "Office PC", true, true),
-            member(1, "Desk PC", false, true),
-            member(3, "Workshop", false, true),
-        ];
-        let vm = RoomScreenViewModel::from_snapshot(&s);
-        let flags: Vec<bool> = vm.members.iter().map(|m| m.is_original_host).collect();
-        assert_eq!(flags, [false, false, true]);
-
-        // Without a record (a host that does not speak migration, or
-        // one that has not sent it yet) nothing is badged.
-        s.original_host = None;
-        let vm = RoomScreenViewModel::from_snapshot(&s);
-        assert!(vm.members.iter().all(|m| !m.is_original_host));
-    }
-
-    #[test]
     fn settings_view_model_lists_trusted_devices_with_default_permissions_on() {
         let mut s = snapshot();
         s.settings.sharing_paused = true;
@@ -1278,77 +772,6 @@ mod tests {
                 .with(&tablet.permissions, false)
                 .allow_control
         );
-    }
-
-    /// P4-T5: the room page's "Recent shares" rows render direction,
-    /// peer (roster first, then paired devices), kind labels, size and
-    /// relative age — metadata only.
-    #[test]
-    fn activity_rows_show_direction_peer_kinds_size_and_age() {
-        use yoink_core::{ShareDirection, ShareRecord};
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
-        let mut s = snapshot();
-        s.room = RoomState::Joined;
-        s.roster = vec![
-            member(2, "Office PC", true, true),
-            member(4, "Laptop", false, true),
-        ];
-        s.trusted_peers = vec![TrustedPeer {
-            device_id: device(5),
-            cert_fp: cert(0x55),
-            name: "Tablet".to_owned(),
-            paired_unix_secs: 0,
-            remember_for_rooms: true,
-        }];
-        s.activity = vec![
-            ShareRecord {
-                direction: ShareDirection::Out,
-                peer: device(4),
-                formats: vec![1, 4],
-                total_bytes: 4_096,
-                unix_secs: now - 120,
-            },
-            // A peer that left still keeps its paired name.
-            ShareRecord {
-                direction: ShareDirection::In,
-                peer: device(5),
-                formats: vec![1],
-                total_bytes: 840,
-                unix_secs: now - 7_200,
-            },
-        ];
-
-        let rows = RoomScreenViewModel::from_snapshot(&s).activity;
-        assert_eq!(rows.len(), 2);
-
-        assert_eq!(rows[0].arrow, "→");
-        assert_eq!(rows[0].peer_name, "Laptop");
-        assert_eq!(rows[0].kinds, ["text", "image"]);
-        assert_eq!(rows[0].size_text, "4.0 KB");
-        assert_eq!(rows[0].ago_text, "2 min ago");
-
-        assert_eq!(rows[1].arrow, "←");
-        assert_eq!(rows[1].peer_name, "Tablet");
-        assert_eq!(rows[1].kinds, ["text"]);
-        assert_eq!(rows[1].size_text, "840 B");
-        assert_eq!(rows[1].ago_text, "2 h ago");
-
-        // A fresh record reads "just now".
-        s.activity = vec![ShareRecord {
-            direction: ShareDirection::In,
-            peer: device(4),
-            formats: vec![2],
-            total_bytes: 1_048_576 + 200_000,
-            unix_secs: now,
-        }];
-        let rows = RoomScreenViewModel::from_snapshot(&s).activity;
-        assert_eq!(rows[0].kinds, ["HTML"]);
-        assert_eq!(rows[0].size_text, "1.2 MB");
-        assert_eq!(rows[0].ago_text, "just now");
     }
 
     /// P4-T5: the too-large notice names the peer and the cap in human

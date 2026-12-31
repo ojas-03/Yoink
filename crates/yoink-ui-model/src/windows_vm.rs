@@ -1,11 +1,11 @@
-//! Windows that are shown on another PC, as the user sees them on the room page
+//! Windows that are shown on another PC, as the user sees them on the workspace page
 //! (phase 6): those that are, and the list to choose one from.
 
 use yoink_core::{Command, ShareDirection, SharedWindowState, Snapshot, WindowId, WindowInfo};
 use yoink_proto::{DeviceId, MAX_TITLE_CHARS, sanitize_name};
 
 use crate::rooms_vm::ActiveModal;
-use crate::roster_vm::{MemberRow, RoomScreenViewModel, peer_name};
+use crate::roster_vm::{member_display_name, peer_name};
 
 /// A window of one PC that is shown on another.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,12 +61,13 @@ pub struct WindowChoice {
     pub why_not: Option<&'static str>,
 }
 
-/// The PCs a window can be shown on, by their names on the room page: for the
-/// tray menu.
-pub fn window_targets(s: &Snapshot) -> Vec<String> {
-    let members = RoomScreenViewModel::from_snapshot(s).members.into_iter();
-    let there = members.filter(|m| m.can_show_window);
-    there.map(|m| m.display_name).collect()
+/// The PCs a window can be shown on, with their names: for the tray menu.
+pub fn window_targets(s: &Snapshot) -> Vec<(DeviceId, String)> {
+    let others = s.roster.iter().filter(|m| m.device_id != s.this_device.id);
+    let there = others.filter(|m| m.online);
+    there
+        .map(|m| (m.device_id, member_display_name(m)))
+        .collect()
 }
 
 /// The user wants to show a window of this PC on another one, and chooses it
@@ -78,19 +79,17 @@ pub struct WindowPicker {
 }
 
 impl WindowPicker {
-    /// For the PC in this row of the room page, with the windows that are open
-    /// now.
-    pub fn new(member: &MemberRow, open: Vec<WindowInfo>) -> Self {
-        let on = member.device_id;
+    /// For the PC `on`, with the windows that are open now.
+    pub fn new(on: DeviceId, open: Vec<WindowInfo>) -> Self {
         Self { on, open }
     }
 
     /// The list, as long as the other PC can be reached.
     pub fn modal(&self, s: &Snapshot) -> Option<ActiveModal> {
-        let mut members = RoomScreenViewModel::from_snapshot(s).members.into_iter();
-        let member = members.find(|m| m.device_id == self.on && m.can_show_window)?;
+        let mut targets = window_targets(s).into_iter();
+        let (_, name) = targets.find(|(device, _)| *device == self.on)?;
         Some(ActiveModal::PickWindow {
-            name: member.display_name,
+            name,
             note: if s.settings.windows_leave {
                 "It moves there, and a small widget stays here. The icon on that brings it back."
             } else {
@@ -217,13 +216,12 @@ mod tests {
         )]);
         s.room = RoomState::Hosting;
         s.roster.push(member(3, "Office PC", false, true));
-        let list = |s: &Snapshot, row: usize| {
-            let members = RoomScreenViewModel::from_snapshot(s).members;
-            let picker = WindowPicker::new(&members[row], open.to_vec());
+        let list = |s: &Snapshot, there: DeviceId| {
+            let picker = WindowPicker::new(there, open.to_vec());
             let Command::ShowWindow { window, on } = picker.command(WindowId(3)) else {
                 panic!("another command");
             };
-            assert_eq!((window, on), (WindowId(3), members[row].device_id));
+            assert_eq!((window, on), (WindowId(3), there));
             match picker.modal(s) {
                 Some(ActiveModal::PickWindow {
                     name,
@@ -236,7 +234,7 @@ mod tests {
                 other => panic!("{other:?}"),
             }
         };
-        let (name, there) = list(&s, 0);
+        let (name, there) = list(&s, device(2));
         assert_eq!(name, "Laptop");
         let ids: Vec<u64> = there.iter().map(|choice| choice.window.0).collect();
         assert_eq!(ids, [3, 4, 1, 2]);
@@ -246,15 +244,16 @@ mod tests {
         let wanted = [None, None, Some("Already shown there"), Some("Minimised")];
         assert_eq!(why, wanted);
         // On another PC it is not shown yet.
-        let (name, there) = list(&s, 1);
+        let (name, there) = list(&s, device(3));
         assert_eq!((name.as_str(), there[0].window), ("Office PC", WindowId(1)));
         assert_eq!(there[0].why_not, None);
-        assert_eq!(window_targets(&s), ["Laptop", "Office PC"]);
+        let laptop = (device(2), "Laptop".to_owned());
+        let office = (device(3), "Office PC".to_owned());
+        assert_eq!(window_targets(&s), [laptop, office.clone()]);
         // Nothing to choose for a PC that has gone.
-        let members = RoomScreenViewModel::from_snapshot(&s).members;
-        let picker = WindowPicker::new(&members[0], open.to_vec());
+        let picker = WindowPicker::new(device(2), open.to_vec());
         s.roster[0].online = false;
         assert_eq!(picker.modal(&s), None);
-        assert_eq!(window_targets(&s), ["Office PC"]);
+        assert_eq!(window_targets(&s), [office]);
     }
 }

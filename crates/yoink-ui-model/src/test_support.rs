@@ -36,6 +36,7 @@ pub(crate) fn snapshot() -> Snapshot {
         saved_rooms: Vec::new(),
         trusted_peers: Vec::new(),
         roster: Vec::new(),
+        round_trips: BTreeMap::new(),
         original_host: None,
         next_host: None,
         pending_joins: Vec::new(),

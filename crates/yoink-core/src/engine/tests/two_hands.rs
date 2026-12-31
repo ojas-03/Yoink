@@ -404,3 +404,34 @@ fn my_cursor_can_leave_meanwhile() {
     wait_is(|| done(&a).len(), &4);
     assert_eq!(calls(&a)[known..], [Lent(None)]);
 }
+
+/// The button for that does what the hotkey does: the visitor has to go, and my own
+/// cursor comes home.
+#[test]
+fn the_button_takes_control_back() {
+    let (a, b) = input_room();
+    start_session(&a, &b);
+    b.wait(|s| s.visitor_has_mouse);
+    b.send(Command::TakeBackControl);
+    b.wait(|s| s.control == ControlState::Local && !s.visitor_has_mouse);
+    a.wait(|s| s.control == ControlState::Local);
+    start_session(&a, &b);
+    a.send(Command::TakeBackControl);
+    a.wait(|s| s.control == ControlState::Local);
+    b.wait(|s| s.control == ControlState::Local);
+}
+
+/// Everybody in the room sees how long it takes to the others, as long as they are
+/// there.
+#[test]
+fn the_time_to_the_others_is_known() {
+    let (a, b) = input_room();
+    for (this, other) in [(&a, &b), (&b, &a)] {
+        let s = this.wait(|s| s.round_trips.len() == 1);
+        let time = s.round_trips.get(&other.id()).unwrap();
+        assert!(*time > Duration::ZERO && *time < Duration::from_secs(1));
+    }
+    b.send(Command::LeaveRoom);
+    a.wait(|s| s.round_trips.is_empty());
+    b.wait(|s| s.round_trips.is_empty());
+}

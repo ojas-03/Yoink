@@ -555,11 +555,28 @@ impl Engine {
             self.end_window(number);
             return self.publish_windows();
         }
-        match (to.or_else(|| self.window_target()), front) {
+        self.show_on(to.or_else(|| self.window_target()), front);
+    }
+
+    fn show_on(&mut self, peer: Option<DeviceId>, window: Option<WindowId>) {
+        match (peer, window) {
             (Some(peer), Some(window)) => self.show_window(window, peer),
             (None, _) => self.raise_trouble(None, WindowTrouble::NoOtherPc),
             (peer, None) => self.raise_trouble(peer, WindowTrouble::NothingInFront),
         }
+    }
+
+    /// The button for that in Yoink's own window. That is in front itself then, so it is
+    /// about the first one behind it.
+    pub(super) fn send_active_window(&mut self) {
+        let away = |window: WindowId| {
+            let mut all = self.windows.all.iter();
+            all.any(|w| matches!(w.side, Side::Ours(id) if id == window))
+        };
+        let open = self.catalog().map(|windows| windows.list());
+        let mut open = open.unwrap_or_default().into_iter();
+        let window = open.find(|w| !w.minimized && !away(w.id)).map(|w| w.id);
+        self.show_on(self.window_target(), window);
     }
 
     /// The PC the last window went to, or the next one to this PC, of those that

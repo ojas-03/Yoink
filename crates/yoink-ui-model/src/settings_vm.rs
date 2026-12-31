@@ -40,6 +40,16 @@ impl PermissionKind {
         }
     }
 
+    /// The same with fewer words, beside the PC it is about.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Control => "Control mouse & keyboard",
+            Self::Clipboard => "Share clipboard",
+            Self::Files => "Send files to this PC",
+            Self::Windows => "Show windows on each screen",
+        }
+    }
+
     /// Whether `perms` allows this.
     pub fn is_allowed(self, perms: &DevicePermissions) -> bool {
         match self {
@@ -171,6 +181,8 @@ pub struct TrustedDeviceRow {
     pub permissions: DevicePermissions,
     /// One switch per [`PermissionKind::ALL`], in that order.
     pub toggles: Vec<PermissionToggle>,
+    /// It is in the room with this one now.
+    pub online: bool,
     /// The label of the action that forgets the device.
     pub remove_label: &'static str,
 }
@@ -196,6 +208,8 @@ pub struct SettingsViewModel {
     pub panic_hotkey: String,
     /// The lock-cursor hotkey as `ctrl+alt+l`.
     pub lock_cursor_hotkey: String,
+    /// The send-window hotkey as `ctrl+alt+w`.
+    pub send_window_hotkey: String,
     /// Input capture and injection are unavailable in this (Remote
     /// Desktop) session.
     pub remote_session: bool,
@@ -254,6 +268,10 @@ impl SettingsViewModel {
                     fp_prefix: peer.cert_fp.prefix_hex(),
                     permissions,
                     toggles,
+                    online: s
+                        .roster
+                        .iter()
+                        .any(|m| m.device_id == peer.device_id && m.online),
                     remove_label: REMOVE_TRUSTED_DEVICE_LABEL,
                 }
             })
@@ -287,6 +305,7 @@ impl SettingsViewModel {
             minimap_placement: s.settings.minimap_placement,
             panic_hotkey: s.settings.panic_hotkey.to_string(),
             lock_cursor_hotkey: s.settings.lock_cursor_hotkey.to_string(),
+            send_window_hotkey: s.settings.send_window_hotkey.to_string(),
             remote_session: s.remote_session,
             clipboard_sharing_on: s.settings.clipboard_sharing,
             windows_leave: s.settings.windows_leave,

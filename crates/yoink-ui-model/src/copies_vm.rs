@@ -1,5 +1,5 @@
 //! Copies of files as the user sees them (phase-5 plan P5-T6): in the copy
-//! window of the PC they are pasted on, and on the room page.
+//! window of the PC they are pasted on.
 
 use yoink_core::{ShareDirection, Snapshot, TransferEnd, TransferInfo, TransferState, format_size};
 
@@ -38,11 +38,6 @@ pub fn copy_window_rows(s: &Snapshot) -> Vec<CopyRow> {
         TransferState::Ended(how) => in_trouble(t, how),
     });
     rows.map(|t| CopyRow::new(s, t)).collect()
-}
-
-/// The copies for the room page: all of them, both ways.
-pub fn room_copies(s: &Snapshot) -> Vec<CopyRow> {
-    s.transfers.iter().map(|t| CopyRow::new(s, t)).collect()
 }
 
 /// Whether files are on their way that would be missing if Yoink quit now,
@@ -239,7 +234,8 @@ mod tests {
     }
 
     fn row(transfer: TransferInfo) -> CopyRow {
-        room_copies(&with(vec![transfer])).remove(0)
+        let s = with(vec![transfer]);
+        CopyRow::new(&s, &s.transfers[0])
     }
 
     #[test]

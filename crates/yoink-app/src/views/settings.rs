@@ -1,276 +1,390 @@
-//! The settings page: device name, sharing pause, tray behaviour, mouse
-//! and keyboard control (the global switch and the two hotkeys), and the
-//! paired devices with what each may do.
+//! The settings page: this PC, sharing, starting with Windows, mouse and keyboard with
+//! their hotkeys, clipboard and windows; and beside that the paired devices with what
+//! each may do, also in a compact form.
 
 use gpui::{AnyElement, Context, Div, IntoElement, div, prelude::*};
 use yoink_core::{Command, MapPlacement, Snapshot};
-use yoink_ui_model::{HotkeyField, SettingsViewModel, TrustedDeviceRow};
+use yoink_ui_model::{HotkeyField, PermissionKind, SettingsViewModel, Tone, TrustedDeviceRow};
 
-use super::{card, error_text, field, muted, page_column, row_text};
+use super::desk::allowed;
+use super::rooms::field;
+use super::{columns, nothing, page_title};
 use crate::app::YoinkView;
-use crate::ui::theme::{self, color, space};
-use crate::ui::{Button, ButtonVariant, Toggle};
+use crate::state::{Done, Page};
+use crate::ui::parts::{
+    apart, card, code, column, divider, dot, heading, hint, inset, line, note, said, trouble,
+};
+use crate::ui::theme::{self, Typeset, color, space};
+use crate::ui::{Button, ButtonVariant, Icon, IconButton, Toggle};
+
+/// A switch of the settings. Flipping it sends what `command` makes of that.
+fn setting(
+    (id, label): (&'static str, &'static str),
+    on: bool,
+    text: &'static str,
+    command: fn(bool) -> Command,
+    cx: &mut Context<YoinkView>,
+) -> Toggle {
+    let flip = cx.listener(move |this: &mut YoinkView, on: &bool, _, cx| {
+        this.core.send(command(*on));
+        cx.notify();
+    });
+    Toggle::new(id, label, on).explained(text).on_toggle(flip)
+}
 
 impl YoinkView {
     /// Renders the settings page.
     pub(crate) fn render_settings(
         &mut self,
         snapshot: &Snapshot,
+        width: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let vm = SettingsViewModel::from_snapshot(snapshot);
-
-        let name = card("This PC")
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(space(theme::SPACE_2))
-                    .child(field("Device name", self.device_name_input.clone()).w(space(360.0)))
-                    .child(
-                        Button::new("save-device-name", "Save")
-                            .on_press(cx.listener(|this, _: &(), _, cx| this.save_device_name(cx))),
-                    ),
-            )
-            .child(muted(vm.device_name_note.clone()));
-
-        let sharing = card("Sharing")
-            .child(div().flex().child(
-                Toggle::new("pause-sharing", "Pause sharing", vm.sharing_paused).on_toggle(
-                    cx.listener(|this, on: &bool, _, cx| {
-                        this.core.send(Command::SetSharingPaused(*on));
-                        cx.notify();
-                    }),
-                ),
+        let (label, icon) = if self.compact {
+            ("Expand sidebar", Icon::PanelOpen)
+        } else {
+            ("Compact sidebar", Icon::PanelClose)
+        };
+        let compact = Button::new("compact", label)
+            .variant(ButtonVariant::Secondary)
+            .icon(icon)
+            .on_press(cx.listener(|this, _: &(), _, cx| this.flip_compact(cx)));
+        let back = Button::new("settings-back", "Back to workspace")
+            .variant(ButtonVariant::Secondary)
+            .icon(Icon::Back)
+            .on_press(cx.listener(|this, _: &(), _, cx| this.open_page(Page::Workspace, cx)));
+        let title = page_title(
+            "Settings",
+            "Configure device identity, global cursor hotkeys, clipboard behavior, and per-device permissions.",
+            line(theme::SM).flex_wrap().child(compact).child(back),
+        );
+        let left = column(theme::LG)
+            .child(self.this_pc_card(snapshot, &vm, cx))
+            .child(sharing_card(&vm, cx))
+            .child(start_card(&vm, cx))
+            .child(self.input_card(&vm, cx))
+            .child(clipboard_card(&vm, cx));
+        let right = if self.compact {
+            self.paired_compact(&vm, cx)
+        } else {
+            self.paired_card(&vm, cx)
+        };
+        column(theme::LG)
+            .child(title)
+            .child(columns(
+                width,
+                if self.compact { 9 } else { 7 },
+                left,
+                right,
             ))
-            .child(muted(
-                "While paused, nothing leaves this PC: no mouse, keyboard, clipboard or screens.",
-            ))
-            .child(muted(
-                "Closing the window quits Yoink; the tray icon offers the same controls while it runs.",
-            ));
-
-        let input = card("Mouse and keyboard")
-            .child(div().flex().child(
-                Toggle::new(
-                    "allow-control",
-                    "Let paired devices control this PC",
-                    vm.allow_control,
-                )
-                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                    this.core.send(Command::SetAllowControl(*on));
-                    cx.notify();
-                })),
-            ))
-            .child(muted(
-                "When off, no device can take over this PC's mouse and keyboard, even one allowed under Paired devices.",
-            ))
-            .when(vm.remote_session, |card| {
-                card.child(muted(
-                    "This PC is used through Remote Desktop, so mouse and keyboard sharing is off.",
-                ))
-            })
-            .child(div().flex().child(
-                Toggle::new(
-                    "minimap-placement",
-                    "Pin the room map to the left edge",
-                    vm.minimap_placement == MapPlacement::LeftMiddle,
-                )
-                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                    let placement = if *on {
-                        MapPlacement::LeftMiddle
-                    } else {
-                        MapPlacement::TopCentre
-                    };
-                    this.core.send(Command::SetMinimapPlacement(placement));
-                    cx.notify();
-                })),
-            ))
-            .child(muted(
-                "While your cursor is on another PC, a small map shows where it is. Dots stand for the PCs whose cursors are on this one. It sits at the top, or at the left edge if you pin it there.",
-            ))
-            .children(HotkeyField::ALL.map(|f| self.hotkey_field(f, cx)))
-            .child(muted(
-                "Type a combination such as ctrl+alt+shift+h, using ctrl, alt, shift or win plus one key.",
-            ));
-
-        let clipboard = card("Clipboard")
-            .child(div().flex().child(
-                Toggle::new(
-                    "clipboard-sharing",
-                    "Share my clipboard while I control another PC",
-                    vm.clipboard_sharing_on,
-                )
-                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                    this.core.send(Command::SetClipboardSharing(*on));
-                    cx.notify();
-                })),
-            ))
-            .child(muted(
-                "Text, pictures, files and folders you copy come along when your cursor goes to another PC, and back home with it. Large files move when you paste them.",
-            ));
-
-        let windows = card("Windows")
-            .child(div().flex().child(
-                Toggle::new(
-                    "windows-leave",
-                    "Move a window to the other PC when I send it there",
-                    vm.windows_leave,
-                )
-                .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                    this.core.send(Command::SetWindowsLeave(*on));
-                    cx.notify();
-                })),
-            ))
-            .child(muted(
-                "A small widget with a live picture stays here. Drag it where you like; it sticks to the edges of the screen. Point at it and click the icon to bring the window back. When off, a window can be seen on both PCs.",
-            ));
-
-        let start = card("When Windows starts")
-            .child(
-                div().flex().child(
-                    Toggle::new(
-                        "start-with-windows",
-                        "Start Yoink with Windows",
-                        vm.starts_with_windows,
-                    )
-                    .disabled(vm.start_blocked.is_some())
-                    .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                        this.core.send(Command::SetStartWithWindows(*on));
-                        cx.notify();
-                    })),
-                ),
-            )
-            .child(muted(vm.start_blocked.unwrap_or(
-                "Yoink is there after you sign in, without a window. You find it at its icon in the taskbar corner.",
-            )))
-            .child(
-                div().flex().child(
-                    Toggle::new(
-                        "open-after-start",
-                        "Let other PCs use this one right away",
-                        vm.open_after_start,
-                    )
-                    .disabled(!vm.starts_with_windows)
-                    .on_toggle(cx.listener(|this, on: &bool, _, cx| {
-                        this.core.send(Command::SetOpenAfterStart(*on));
-                        cx.notify();
-                    })),
-                ),
-            )
-            .child(muted(
-                "When off, no other cursor gets in after such a start until you turn on \"Let paired devices control this PC\" here.",
-            ));
-
-        let mut devices = card("Paired devices");
-        if vm.trusted_devices.is_empty() {
-            devices = devices.child(muted(
-                "No paired devices yet. Devices you allow and remember show up here.",
-            ));
-        }
-        for (index, device) in vm.trusted_devices.iter().enumerate() {
-            devices = devices.child(self.trusted_device(index, device, cx));
-        }
-
-        page_column()
-            .child(div().text_2xl().child("Settings"))
-            .child(name)
-            .child(sharing)
-            .child(start)
-            .child(input)
-            .child(clipboard)
-            .child(windows)
-            .child(devices)
             .into_any_element()
     }
 
-    /// One hotkey: its text field, a Save button, what it does and why
+    /// The paired devices take less room, or all they need.
+    fn flip_compact(&mut self, cx: &mut Context<Self>) {
+        self.compact = !self.compact;
+        cx.notify();
+    }
+
+    /// A button that saves a field, and says so for a moment.
+    fn save_button(&self, id: (&'static str, usize), what: Done) -> Button {
+        Button::new(id, if self.is_done(what) { "Saved" } else { "Save" })
+    }
+
+    fn this_pc_card(
+        &self,
+        snapshot: &Snapshot,
+        vm: &SettingsViewModel,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let id = format!("#{}", snapshot.this_device.fp_prefix);
+        let save = self
+            .save_button(("save-device-name", 0), Done::NameSaved)
+            .on_press(cx.listener(|this, _: &(), _, cx| this.save_device_name(cx)));
+        card()
+            .child(
+                apart(theme::MD)
+                    .child(heading(Icon::Computer, theme::PRIMARY, "This PC"))
+                    .child(code(id)),
+            )
+            .child(
+                line(theme::SM)
+                    .items_end()
+                    .child(field("Device name", self.device_name_input.clone()))
+                    .child(save),
+            )
+            .child(hint(vm.device_name_note.clone()))
+    }
+
+    fn input_card(&mut self, vm: &SettingsViewModel, cx: &mut Context<Self>) -> Div {
+        let control = setting(
+            ("allow-control", "Let paired devices control this PC"),
+            vm.allow_control,
+            "When off, no device can take over this PC's mouse and keyboard, even one allowed under Paired devices.",
+            Command::SetAllowControl,
+            cx,
+        );
+        let pin = |on| {
+            Command::SetMinimapPlacement(if on {
+                MapPlacement::LeftMiddle
+            } else {
+                MapPlacement::TopCentre
+            })
+        };
+        let map = setting(
+            ("minimap-placement", "Pin the room map to the left edge"),
+            vm.minimap_placement == MapPlacement::LeftMiddle,
+            "While your cursor is on another PC, a small map shows where it is. It sits at the top, or at the left edge if pinned.",
+            pin,
+            cx,
+        );
+        let remote = vm.remote_session.then(|| {
+            hint("This PC is used through Remote Desktop, so mouse and keyboard sharing is off.")
+                .text_color(color(theme::WARNING))
+        });
+        let hotkeys = HotkeyField::ALL.map(|hotkey| self.hotkey_field(hotkey, cx));
+        card()
+            .child(heading(
+                Icon::Keyboard,
+                theme::PRIMARY,
+                "Mouse and keyboard",
+            ))
+            .child(control)
+            .children(remote)
+            .child(divider())
+            .child(map)
+            .child(divider())
+            .children(hotkeys)
+    }
+
+    /// One hotkey: its field, a button that saves it, what it does, and why
     /// the last text was refused.
     fn hotkey_field(&mut self, hotkey: HotkeyField, cx: &mut Context<Self>) -> Div {
         let error = self.hotkey_error(hotkey).clone();
-        div()
-            .flex()
-            .flex_col()
-            .gap(space(theme::SPACE_1))
+        let save = self
+            .save_button(("save-hotkey", hotkey as usize), Done::HotkeySaved(hotkey))
+            .on_press(cx.listener(move |this, _: &(), _, cx| this.save_hotkey(hotkey, cx)));
+        column(6.0)
             .child(
-                div()
-                    .flex()
+                line(theme::SM)
                     .items_end()
-                    .gap(space(theme::SPACE_2))
-                    .child(field(hotkey.label(), self.hotkey_input(hotkey).clone()).w(space(360.0)))
-                    .child(
-                        Button::new(("save-hotkey", hotkey as usize), "Save").on_press(
-                            cx.listener(move |this, _: &(), _, cx| this.save_hotkey(hotkey, cx)),
-                        ),
-                    ),
+                    .child(field(hotkey.label(), self.hotkey_input(hotkey).clone()))
+                    .child(save),
             )
-            .child(muted(hotkey.hint()))
-            .when_some(error, |col, error| col.child(error_text(error)))
+            .child(note(hotkey.hint()))
+            .children(error.map(trouble))
     }
 
-    /// One paired device: its permissions and a Forget button.
-    fn trusted_device(
-        &self,
-        index: usize,
-        device: &TrustedDeviceRow,
-        cx: &mut Context<Self>,
-    ) -> Div {
+    /// The paired devices with everything about them.
+    fn paired_card(&self, vm: &SettingsViewModel, cx: &mut Context<Self>) -> Div {
+        let saved = code(format!("{} saved", vm.trusted_devices.len()))
+            .px(space(theme::SM))
+            .py(space(theme::XS))
+            .rounded_full()
+            .bg(color(theme::SURFACE_HIGH));
+        let smaller = IconButton::new("compact-here", Icon::Collapse, "Compact")
+            .side(32.0)
+            .on_press(cx.listener(|this, _: &(), _, cx| this.flip_compact(cx)));
+        let head = apart(theme::MD)
+            .child(heading(Icon::Paired, theme::PRIMARY, "Paired devices"))
+            .child(line(theme::SM).child(saved).child(smaller));
+        let devices = vm.trusted_devices.iter().enumerate();
+        let devices: Vec<Div> = devices.map(|(n, it)| self.paired(n, it, cx)).collect();
+        card()
+            .child(head)
+            .when(devices.is_empty(), |card| {
+                card.child(nothing(
+                    "None yet. Devices you allow and remember show up here.",
+                ))
+            })
+            .children(devices)
+    }
+
+    /// One of them: what it may do, and a button that forgets it.
+    fn paired(&self, n: usize, device: &TrustedDeviceRow, cx: &mut Context<Self>) -> Div {
         let device_id = device.device_id;
-        let mut toggles = div().flex().flex_col().gap(space(theme::SPACE_1));
-        for toggle in &device.toggles {
-            let kind = toggle.kind;
-            let current = device.permissions.clone();
-            toggles = toggles.child(
-                div().flex().child(
-                    Toggle::new(
-                        ("permission", index * 4 + permission_slot(kind)),
-                        toggle.label,
-                        toggle.enabled,
-                    )
-                    .on_toggle(cx.listener(move |this, on: &bool, _, cx| {
-                        this.core.send(Command::UpdateDevicePermissions {
-                            device: device_id,
-                            perms: kind.with(&current, *on),
-                        });
-                        cx.notify();
-                    })),
-                ),
-            );
-        }
-        div()
-            .flex()
-            .flex_col()
-            .gap(space(theme::SPACE_2))
-            .p(space(theme::SPACE_3))
-            .rounded(space(theme::RADIUS))
-            .bg(color(theme::BG))
+        let name = column(theme::XS)
+            .min_w_0()
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(space(theme::SPACE_3))
-                    .child(row_text(
-                        device.name.clone(),
-                        format!("Device ID #{}", device.fp_prefix),
-                    ))
-                    .child(
-                        Button::new(("forget-device", index), device.remove_label)
-                            .variant(ButtonVariant::Danger)
-                            .on_press(cx.listener(move |this, _: &(), _, cx| {
-                                this.core
-                                    .send(Command::RemoveTrustedDevice { device: device_id });
-                                cx.notify();
-                            })),
-                    ),
+                line(theme::SM)
+                    .child(dot(8.0, online(device)))
+                    .child(div().title_md().truncate().child(said(device.name.clone()))),
             )
-            .child(toggles)
+            .child(code(format!("Device ID #{}", device.fp_prefix)));
+        let forget = Button::new(("forget-device", n), device.remove_label)
+            .variant(ButtonVariant::Danger)
+            .tiny()
+            .on_press(cx.listener(move |this, _: &(), _, cx| {
+                this.core
+                    .send(Command::RemoveTrustedDevice { device: device_id });
+                cx.notify();
+            }));
+        let toggles = device.toggles.iter().enumerate().map(|(slot, toggle)| {
+            let (kind, before) = (toggle.kind, device.permissions.clone());
+            let id = ("permission", n * PermissionKind::ALL.len() + slot);
+            Toggle::new(id, toggle.label, toggle.enabled).on_toggle(cx.listener(
+                move |this: &mut Self, on: &bool, _, cx| {
+                    this.core.send(Command::UpdateDevicePermissions {
+                        device: device_id,
+                        perms: kind.with(&before, *on),
+                    });
+                    cx.notify();
+                },
+            ))
+        });
+        let toggles: Vec<Toggle> = toggles.collect();
+        inset().rounded(space(theme::RADIUS_XL)).child(
+            column(12.0)
+                .child(apart(theme::SM).flex_wrap().child(name).child(forget))
+                .child(divider())
+                .children(toggles),
+        )
+    }
+
+    /// The paired devices with one switch each for everything they may do, and the two
+    /// hotkeys that are needed most.
+    fn paired_compact(&self, vm: &SettingsViewModel, cx: &mut Context<Self>) -> Div {
+        let larger = IconButton::new("expand-here", Icon::Expand, "Show everything")
+            .side(32.0)
+            .on_press(cx.listener(|this, _: &(), _, cx| this.flip_compact(cx)));
+        let devices = vm.trusted_devices.iter().enumerate();
+        let devices: Vec<Div> = devices
+            .map(|(n, it)| self.paired_small(n, it, cx))
+            .collect();
+        let key = |what: &'static str, hotkey: String| {
+            apart(theme::SM)
+                .child(note(what))
+                .child(code(hotkey).text_color(color(theme::PRIMARY)))
+        };
+        let quick = inset().bg(color(theme::SURFACE_LOW)).child(
+            column(theme::SM)
+                .child(div().label_md().child(said("Quick hotkeys")))
+                .child(key("Lock", vm.lock_cursor_hotkey.clone()))
+                .child(key("Send", vm.send_window_hotkey.clone())),
+        );
+        card()
+            .child(
+                apart(theme::SM)
+                    .child(heading(Icon::Paired, theme::PRIMARY, "Paired"))
+                    .child(larger),
+            )
+            .children(devices)
+            .child(quick)
+    }
+
+    fn paired_small(&self, n: usize, device: &TrustedDeviceRow, cx: &mut Context<Self>) -> Div {
+        let (device_id, before) = (device.device_id, device.permissions.clone());
+        let any = device.toggles.iter().any(|toggle| toggle.enabled);
+        let all = Toggle::new(("permission-all", n), device.name.clone(), any)
+            .small()
+            .on_toggle(cx.listener(move |this, on: &bool, _, cx| {
+                let each = PermissionKind::ALL.iter();
+                let perms = each.fold(before.clone(), |perms, kind| kind.with(&perms, *on));
+                this.core.send(Command::UpdateDevicePermissions {
+                    device: device_id,
+                    perms,
+                });
+                cx.notify();
+            }));
+        inset().p(space(12.0)).child(
+            column(theme::XS).child(all).child(
+                line(theme::SM)
+                    .child(dot(8.0, online(device)))
+                    .child(code(format!("#{}", device.fp_prefix)).flex_1())
+                    .child(allowed(&device.toggles)),
+            ),
+        )
     }
 }
 
-/// A stable 0..4 slot per permission, for element ids.
-fn permission_slot(kind: yoink_ui_model::PermissionKind) -> usize {
-    yoink_ui_model::PermissionKind::ALL
-        .iter()
-        .position(|candidate| *candidate == kind)
-        .unwrap_or(0)
+/// Whether a paired device is in the room now, as a light.
+fn online(device: &TrustedDeviceRow) -> Tone {
+    if device.online {
+        Tone::Good
+    } else {
+        Tone::Quiet
+    }
+}
+
+fn sharing_card(vm: &SettingsViewModel, cx: &mut Context<YoinkView>) -> Div {
+    card()
+        .child(heading(Icon::Share, theme::SECONDARY, "Sharing"))
+        .child(setting(
+            ("pause-here", "Pause sharing"),
+            vm.sharing_paused,
+            "While paused, nothing leaves this PC: no mouse, keyboard, clipboard or screens. Closing the window quits Yoink; the tray icon offers the same controls while it runs.",
+            Command::SetSharingPaused,
+            cx,
+        ))
+}
+
+fn start_card(vm: &SettingsViewModel, cx: &mut Context<YoinkView>) -> Div {
+    let start = setting(
+        ("start-with-windows", "Start Yoink with Windows"),
+        vm.starts_with_windows,
+        vm.start_blocked.unwrap_or(
+            "Yoink is there after you sign in, without a window. You find it at its icon in the taskbar corner.",
+        ),
+        Command::SetStartWithWindows,
+        cx,
+    );
+    let open = setting(
+        ("open-after-start", "Let other PCs use this one right away"),
+        vm.open_after_start,
+        "When off, no other cursor gets in after such a start until you turn on \"Let paired devices control this PC\" here.",
+        Command::SetOpenAfterStart,
+        cx,
+    );
+    card()
+        .child(heading(
+            Icon::Power,
+            theme::SECONDARY,
+            "When Windows starts",
+        ))
+        .child(start.disabled(vm.start_blocked.is_some()))
+        .child(divider())
+        .child(open.disabled(!vm.starts_with_windows))
+}
+
+fn clipboard_card(vm: &SettingsViewModel, cx: &mut Context<YoinkView>) -> Div {
+    let clipboard = setting(
+        (
+            "clipboard-sharing",
+            "Share my clipboard while I control another PC",
+        ),
+        vm.clipboard_sharing_on,
+        "Text, pictures, files and folders you copy come along when your cursor goes to another PC, and back home with it. Large files move when you paste them.",
+        Command::SetClipboardSharing,
+        cx,
+    );
+    let windows = setting(
+        (
+            "windows-leave",
+            "Move a window to the other PC when I send it there",
+        ),
+        vm.windows_leave,
+        "When off, the window stays open here too, and both PCs can use it.",
+        Command::SetWindowsLeave,
+        cx,
+    );
+    let widget = inset()
+        .flex()
+        .gap(space(12.0))
+        .child(Icon::Window.draw(18.0, theme::TERTIARY))
+        .child(
+            hint("A small widget with a live picture stays on screen when a window is sent. Drag it to any edge; point at it and click the icon to bring the window back.")
+                .flex_1()
+                .min_w_0(),
+        );
+    card()
+        .child(heading(
+            Icon::Clipboard,
+            theme::SECONDARY,
+            "Clipboard & live window widget",
+        ))
+        .child(clipboard)
+        .child(divider())
+        .child(windows)
+        .child(widget)
 }

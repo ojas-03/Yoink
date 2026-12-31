@@ -13,17 +13,19 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, App, ElementId, FocusHandle, IntoElement, RenderOnce, SharedString, Window, div,
-    prelude::*,
+    AnyElement, App, ElementId, FocusHandle, IntoElement, RenderOnce, Role, SharedString, Window,
+    div, prelude::*,
 };
 
 use super::button::{Button, Handler};
 use super::keys::{Cancel, Confirm, FocusNext, FocusPrev, MODAL_CONTEXT};
-use super::theme::{self, color, color_alpha, space};
+use super::theme::{self, Typeset, color, space};
 
 /// Upper bound on focus hops while searching for the next tab stop inside
 /// the dialog. Far more than any screen has.
 const MAX_TAB_HOPS: usize = 256;
+/// How wide a dialog is, unless it says something else.
+const WIDTH: f32 = 440.0;
 
 /// A modal dialog. Build it in `render`, e.g.
 /// `Modal::new("join", "Join a room", &self.modal_focus).child(input).button(ok).on_cancel(..)`.
@@ -31,6 +33,7 @@ const MAX_TAB_HOPS: usize = 256;
 pub struct Modal {
     id: ElementId,
     title: SharedString,
+    width: f32,
     focus: FocusHandle,
     body: Vec<AnyElement>,
     buttons: Vec<AnyElement>,
@@ -50,12 +53,19 @@ impl Modal {
         Self {
             id: id.into(),
             title: title.into(),
+            width: WIDTH,
             focus: focus.clone(),
             body: Vec::new(),
             buttons: Vec::new(),
             on_cancel: None,
             on_confirm: None,
         }
+    }
+
+    /// So wide, for more than a few words.
+    pub fn width(mut self, width: f32) -> Self {
+        self.width = width;
+        self
     }
 
     /// Appends body content (stacked vertically).
@@ -107,6 +117,8 @@ impl RenderOnce for Modal {
         let prev_focus = self.focus.clone();
         let mut dialog = div()
             .id(self.id)
+            .role(Role::Dialog)
+            .aria_label(self.title.clone())
             .track_focus(&self.focus)
             .key_context(MODAL_CONTEXT)
             .on_action(move |_: &FocusNext, window, cx| focus_within(&next_focus, true, window, cx))
@@ -122,21 +134,22 @@ impl RenderOnce for Modal {
         let dialog = dialog
             .flex()
             .flex_col()
-            .gap(space(theme::SPACE_4))
-            .w(space(theme::DIALOG_WIDTH))
-            .p(space(theme::SPACE_6))
-            .rounded(space(theme::RADIUS * 2.0))
+            .gap(space(theme::MD))
+            .w(space(self.width))
+            .p(space(theme::LG))
+            .rounded(space(theme::RADIUS_XL))
             .border_1()
-            .border_color(color(theme::BORDER))
-            .bg(color(theme::SURFACE))
-            .text_color(color(theme::TEXT))
-            .child(div().text_lg().child(self.title))
+            .border_color(theme::hairline())
+            .bg(color(theme::SURFACE_CONTAINER))
+            .text_color(color(theme::ON_SURFACE))
+            .shadow(theme::card_shadow())
+            .child(div().headline_md().child(self.title))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(space(theme::SPACE_3))
-                    .text_sm()
+                    .gap(space(theme::MD))
+                    .body_md()
                     .children(self.body),
             )
             .when(!self.buttons.is_empty(), |dialog| {
@@ -144,7 +157,7 @@ impl RenderOnce for Modal {
                     div()
                         .flex()
                         .justify_end()
-                        .gap(space(theme::SPACE_2))
+                        .gap(space(theme::SM))
                         .children(self.buttons),
                 )
             });
@@ -154,7 +167,7 @@ impl RenderOnce for Modal {
             .flex()
             .items_center()
             .justify_center()
-            .bg(color_alpha(theme::SCRIM))
+            .bg(theme::scrim())
             .occlude()
             .child(dialog)
     }

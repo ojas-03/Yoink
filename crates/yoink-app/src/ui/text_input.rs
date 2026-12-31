@@ -19,7 +19,7 @@ use std::ops::Range;
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
     Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Role, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point,
     prelude::*, px, relative, size,
 };
@@ -28,7 +28,7 @@ use super::keys::{
     Backspace, Confirm, Copy, Cut, Delete, End, Home, Left, Paste, Right, SelectAll, SelectEnd,
     SelectHome, SelectLeft, SelectRight, TEXT_INPUT_CONTEXT,
 };
-use super::theme::{self, color, color_alpha, space};
+use super::theme::{self, Typeset, color, faded, space};
 
 /// Which characters a field accepts. Rejected characters are dropped from
 /// typed and pasted text.
@@ -368,15 +368,20 @@ pub struct TextInput {
     /// Horizontal scroll so the caret stays visible in long text.
     scroll_x: Pixels,
     is_selecting: bool,
+    /// Each character is as wide as the next.
+    mono: bool,
+    /// What it is for, for a screen reader.
+    name: &'static str,
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
 impl TextInput {
-    /// An empty field showing `placeholder`, holding at most `max_chars`
+    /// An empty field for `name`, showing `placeholder`, holding at most `max_chars`
     /// characters accepted by `filter`. It is a tab stop at tab index 0.
     pub fn new(
         cx: &mut Context<Self>,
+        name: &'static str,
         placeholder: impl Into<SharedString>,
         max_chars: usize,
         filter: CharFilter,
@@ -390,7 +395,15 @@ impl TextInput {
             last_bounds: None,
             scroll_x: px(0.0),
             is_selecting: false,
+            mono: false,
+            name,
         }
+    }
+
+    /// For something to be read letter by letter.
+    pub fn mono(mut self) -> Self {
+        self.mono = true;
+        self
     }
 
     /// The current text.
@@ -712,12 +725,17 @@ impl EntityInputHandler for TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus_handle.is_focused(window);
-        div()
+        let field = div()
+            .id("text-input")
+            .role(Role::TextInput)
+            .aria_label(self.name)
+            .aria_value(self.buffer.text().to_owned())
+            .aria_placeholder(self.placeholder.clone())
             .flex()
             .items_center()
             .w_full()
-            .h(space(theme::CONTROL_HEIGHT))
-            .px(space(theme::SPACE_2))
+            .h(space(38.0))
+            .px(space(theme::MD))
             .overflow_hidden()
             .key_context(TEXT_INPUT_CONTEXT)
             .track_focus(&self.focus_handle)
@@ -741,17 +759,21 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .rounded(space(theme::RADIUS))
-            .border_2()
+            .rounded(space(theme::RADIUS_MD))
+            .border_1()
             .border_color(color(if focused {
-                theme::FOCUS_RING
+                theme::PRIMARY
             } else {
-                theme::BORDER
+                theme::OUTLINE_VARIANT
             }))
-            .bg(color(theme::SURFACE))
-            .text_sm()
-            .text_color(color(theme::TEXT))
-            .child(TextElement { input: cx.entity() })
+            .bg(color(theme::SURFACE_HIGH))
+            .text_color(color(theme::ON_SURFACE));
+        let field = if self.mono {
+            field.mono_sm()
+        } else {
+            field.body_md()
+        };
+        field.child(TextElement { input: cx.entity() })
     }
 }
 
@@ -812,7 +834,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), color(theme::TEXT_MUTED).into())
+            (input.placeholder.clone(), color(theme::ON_SURFACE_VARIANT))
         } else {
             (content.clone(), style.color)
         };
@@ -881,7 +903,7 @@ impl Element for TextElement {
                         point(left + caret_x, bounds.top()),
                         size(px(2.0), bounds.size.height),
                     ),
-                    color(theme::TEXT),
+                    color(theme::PRIMARY),
                 )),
             )
         } else {
@@ -891,7 +913,7 @@ impl Element for TextElement {
                         point(left + line.x_for_index(selection.start), bounds.top()),
                         point(left + line.x_for_index(selection.end), bounds.bottom()),
                     ),
-                    color_alpha(theme::SELECTION),
+                    faded(theme::PRIMARY, 0.35),
                 )),
                 None,
             )

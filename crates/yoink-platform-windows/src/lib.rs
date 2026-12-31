@@ -21,7 +21,7 @@ pub use autostart::WinAutostart;
 pub use clipboard::WinClipboard;
 pub use displays::WinDisplays;
 pub use dpapi::DpapiSecretStore;
-pub use drag::WinFileDrags;
+pub use drag::{FileDrop, WinFileDrags, take_drops};
 pub use input::{
     WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputHeartbeat, WinInputInjector,
     WinSessionEvents, input_devices,
@@ -31,7 +31,8 @@ pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_in
 pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;
 pub use window::{
-    WindowError, WindowPlace, fit_own_window, hide_own_window, show_own_window, take_no_drops,
+    WindowError, WindowPlace, dress_own_window, fit_own_window, hide_own_window, show_own_window,
+    take_no_drops,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.

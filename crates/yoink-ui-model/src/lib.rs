@@ -2,15 +2,15 @@
 //! renderable state. Holds no business logic and has no GPUI dependency,
 //! so it can be tested without a window.
 //!
-//! - [`rooms_vm`]: the home screen (discovered and saved rooms, join by
+//! - [`rooms_vm`]: the rooms page (discovered and saved rooms, join by
 //!   address) and the modal dialogs (pairing code, join approval,
 //!   identity reset).
-//! - [`roster_vm`]: the room screen (status, pairing code, members, the
-//!   control-state chips) and plain-English notice text.
-//! - [`copies_vm`]: copies of files, in the copy window and on the room
-//!   screen.
-//! - [`windows_vm`]: windows that are shown on another PC, on the room
-//!   screen, and the list to choose one from.
+//! - [`roster_vm`]: notices in plain English.
+//! - [`copies_vm`]: copies of files, in the copy window.
+//! - [`windows_vm`]: windows that are shown on another PC, and the list to
+//!   choose one from.
+//! - [`workspace_vm`]: the header, and the workspace page but for the
+//!   arrangement of the PCs.
 //! - [`settings_vm`]: the settings screen (device name, sharing, mouse
 //!   and keyboard control and hotkeys, paired devices and their
 //!   permissions).
@@ -29,8 +29,9 @@ pub mod rooms_vm;
 pub mod roster_vm;
 pub mod settings_vm;
 pub mod windows_vm;
+pub mod workspace_vm;
 
-pub use copies_vm::{CopyRow, copy_window_rows, is_copying, room_copies};
+pub use copies_vm::{CopyRow, copy_window_rows, is_copying};
 pub use editor_vm::{
     BUTTON_BIT_LEFT, BUTTON_BIT_MIDDLE, DiagramRect, EditorInput, EditorKey, EditorMember,
     EditorModel, EditorOutput, EditorState, EditorView, HandleView, LinkPreview, LinkView,
@@ -42,25 +43,27 @@ pub use linear_editor::{
     SaveState, SlotChoice, SlotView,
 };
 pub use rooms_vm::{
-    ActiveModal, DiscoveredRoomRow, HomeViewModel, JOIN_CONSENT_WARNING, SavedRoomRow, ScreenKind,
+    ActiveModal, DiscoveredRoomRow, HomeViewModel, JOIN_CONSENT_WARNING, SavedRoomRow,
     active_modal_from_snapshot, format_pairing_code, prompts_for_pairing_code,
     validate_pairing_code,
 };
-// `yoink-app` must not name `yoink-layout` (or `yoink-proto`): the types
-// the editor's paint data exposes come through here.
-pub use roster_vm::{
-    ControlChip, MemberRow, NoticeBanner, RoomScreenViewModel, Severity, ShareRow, control_chips,
-    notice_banners, notice_severity, render_notice_text,
-};
+pub use roster_vm::{NoticeBanner, Severity, notice_banners, notice_severity, render_notice_text};
 pub use settings_vm::{
     HotkeyField, PermissionKind, PermissionToggle, SettingsViewModel, TrustedDeviceRow,
 };
 pub use windows_vm::{
     SharedWindowRow, WindowChoice, WindowPicker, shared_window_rows, window_targets,
 };
+pub use workspace_vm::{
+    CursorHere, Handoff, HandoffKind, HandoffState, HeaderViewModel, PcViewModel, RoomCard, Tone,
+    WorkspaceViewModel,
+};
+// `yoink-app` must not name `yoink-layout` (or `yoink-proto`): the types
+// that go through its hands come from here.
 pub use yoink_layout::{
     DeviceId, DiagramPoint, Direction, ErrorKind, LayoutError, MonitorId, Side,
 };
+pub use yoink_proto::DeviceId as PeerId;
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-ui-model";

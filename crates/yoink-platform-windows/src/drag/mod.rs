@@ -6,6 +6,7 @@
 
 mod carry;
 mod catch;
+mod drops;
 #[cfg(test)]
 mod tests;
 
@@ -15,11 +16,11 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use windows::Win32::Foundation::{ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HWND};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, FindWindowExW, GUITHREADINFO, GetGUIThreadInfo, GetPropW, GetSystemMetrics,
-    GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, RegisterClassW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-    SetPropW, SetWindowPos, WNDCLASSW, WNDPROC, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, FindWindowExW, GUITHREADINFO, GetClassNameW, GetGUIThreadInfo, GetPropW,
+    GetSystemMetrics, GetWindowThreadProcessId, HWND_MESSAGE, HWND_TOPMOST, RegisterClassW,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SetPropW, SetWindowPos, WNDCLASSW, WNDPROC, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{Error, PCWSTR, Result, w};
 use yoink_layout::PxPoint;
@@ -27,6 +28,7 @@ use yoink_platform::{ClipboardFiles, DragEvent, FileDrags, InputError};
 
 use carry::Carried;
 use catch::Catcher;
+pub use drops::{FileDrop, take_drops};
 
 /// Where the files that were taken last come from.
 struct Origin {
@@ -129,21 +131,35 @@ fn dragging_thread() -> Option<u32> {
         while let Ok(hwnd) =
             unsafe { FindWindowExW(parent, last, w!("CLIPBRDWNDCLASS"), PCWSTR::null()) }
         {
-            let mut info = GUITHREADINFO {
-                cbSize: size_of::<GUITHREADINFO>() as u32,
-                ..Default::default()
-            };
-            // SAFETY: as above; `info` is live and says its size.
-            let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
             // SAFETY: as above.
-            let known = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
-            if known && info.hwndCapture == hwnd {
+            let thread = unsafe { GetWindowThreadProcessId(hwnd, None) };
+            if has_capture(thread, hwnd) {
                 return Some(thread);
             }
             last = Some(hwnd);
         }
     }
     None
+}
+
+fn has_capture(thread: u32, hwnd: HWND) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: a plain query; `info` is live and says its size.
+    let known = unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok();
+    known && info.hwndCapture == hwnd
+}
+
+/// Whether this window, which has captured the mouse, is one that drags.
+fn drags(hwnd: HWND) -> bool {
+    let mut class = [0; 32];
+    // SAFETY: a plain query into a live local.
+    let length = unsafe { GetClassNameW(hwnd, &mut class) } as usize;
+    let name = PCWSTR(class.as_ptr());
+    // SAFETY: both end with a zero, `class` because there is more room than was used.
+    length > 0 && unsafe { name.as_wide() == w!("CLIPBRDWNDCLASS").as_wide() }
 }
 
 /// A hidden window of the calling thread that nobody ever sees, topmost, and

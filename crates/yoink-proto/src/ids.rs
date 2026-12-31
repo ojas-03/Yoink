@@ -39,8 +39,12 @@ impl ProtocolVersion {
     /// (phase 2), minor 2 host migration, minor 3 input sharing
     /// (phase 3), minor 4 floor control (phase 3b, ADR 0011), minor 5
     /// clipboard sharing (phase 4), minor 6 files (phase 5), minor 9 windows
-    /// that a cursor pulls along (phase 7); minor differences stay compatible.
-    pub const V1: Self = Self { major: 1, minor: 9 };
+    /// that a cursor pulls along (phase 7), minor 10 files that are sent (phase 8);
+    /// minor differences stay compatible.
+    pub const V1: Self = Self {
+        major: 1,
+        minor: 10,
+    };
 }
 
 /// A bit set of optional protocol features a device supports (spec 3.6).
@@ -88,6 +92,10 @@ impl Capabilities {
     /// `WindowMessage::Pulled`, `Minimize`, `Carry` and `GoOn`, and
     /// `WindowInput::Beside` may be sent to it, and only then.
     pub const PULL: Capabilities = Capabilities(0b1_0000_0000);
+
+    /// The device takes files into its Downloads folder (minor 10, phase 8): it may be
+    /// sent `TakeFiles`, and only then.
+    pub const SEND: Capabilities = Capabilities(0b10_0000_0000);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -472,7 +480,11 @@ mod tests {
         use crate::{Hello, WireDeviceInfo};
 
         // Clipboard sharing (phase 4) made minor 5, files (phase 5) minor 6.
-        assert_eq!(ProtocolVersion::V1, ProtocolVersion { major: 1, minor: 9 });
+        let now = ProtocolVersion {
+            major: 1,
+            minor: 10,
+        };
+        assert_eq!(ProtocolVersion::V1, now);
         assert_eq!(Capabilities::CLIPBOARD, Capabilities(0b1_0000));
         assert_eq!(Capabilities::FILES, Capabilities(0b10_0000));
         assert_eq!(Capabilities::DRAG, Capabilities(0b100_0000));

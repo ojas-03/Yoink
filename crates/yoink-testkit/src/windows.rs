@@ -178,7 +178,10 @@ impl WindowCatalog for FakeWindows {
             title: window.title.clone(),
             minimized: window.minimized,
         };
-        desk.open.iter().map(about).collect()
+        let mut open: Vec<_> = desk.open.iter().map(about).collect();
+        // The one in front is the first, as on a real screen.
+        open.sort_by_key(|window| Some(window.id) != desk.front);
+        open
     }
 
     fn info(&self, id: WindowId) -> Option<WindowInfo> {

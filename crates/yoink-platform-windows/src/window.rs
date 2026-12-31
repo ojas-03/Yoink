@@ -7,21 +7,21 @@
 //! `yoink-app` calls [`hide_own_window`] / [`show_own_window`] with its main
 //! window's title, and this module finds the window itself.
 //!
-//! Only top-level windows owned by the current process are considered, so
-//! another program's window with the same title is never touched.
-//!
-//! Call both functions on the thread that owns the window (for `yoink-app`,
-//! the GPUI main thread): `ShowWindow` on a window owned by another thread
-//! waits for that thread to process the request.
+//! Only top-level windows of the calling thread are considered (for `yoink-app`,
+//! the GPUI main thread): another program's window with the same title is never
+//! touched, nor are Yoink's own ones above all others, which have it too.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, TRUE};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::System::Ole::RevokeDragDrop;
-use windows::Win32::System::Threading::GetCurrentProcessId;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetWindowLongPtrW, GetWindowRect,
@@ -49,7 +49,7 @@ pub enum WindowError {
     },
 }
 
-/// Hides every top-level window of this process whose title is exactly
+/// Hides every top-level window of this thread whose title is exactly
 /// `title` (`ShowWindow(SW_HIDE)`). The window keeps running and can be
 /// shown again with [`show_own_window`].
 ///
@@ -66,7 +66,7 @@ pub fn hide_own_window(title: &str) -> Result<bool, WindowError> {
     Ok(!windows.is_empty())
 }
 
-/// Shows every top-level window of this process whose title is exactly
+/// Shows every top-level window of this thread whose title is exactly
 /// `title`, restoring it if it was minimised, and tries to bring it to the
 /// foreground. Bringing it forward is best effort: Windows may refuse if
 /// this process does not currently have the right to take focus.
@@ -91,7 +91,7 @@ pub fn show_own_window(title: &str) -> Result<bool, WindowError> {
     Ok(!windows.is_empty())
 }
 
-/// Takes the promise from every top-level window of this process titled
+/// Takes the promise from every top-level window of this thread titled
 /// exactly `title` that files can be dropped on it: GPUI makes it for each
 /// window. Yoink does nothing with them, and the cursor should say so.
 ///
@@ -102,6 +102,27 @@ pub fn take_no_drops(title: &str) -> Result<bool, WindowError> {
         // SAFETY: as in `hide_own_window`. One that has made no such promise
         // only gives an error, which changes nothing.
         let _ = unsafe { RevokeDragDrop(hwnd) };
+    }
+    Ok(!windows.is_empty())
+}
+
+/// Gives the title bar of every top-level window of this thread titled exactly `title`
+/// this colour (`0xRRGGBB`), with light letters on it. Windows 10 only makes it dark.
+///
+/// Returns `Ok(true)` if at least one window was found, `Ok(false)` if none.
+pub fn dress_own_window(title: &str, ground: u32) -> Result<bool, WindowError> {
+    let windows = find_own_windows(title)?;
+    let [_, red, green, blue] = ground.to_be_bytes();
+    let ground = COLORREF(u32::from_be_bytes([0, blue, green, red]));
+    let (dark, bytes) = (TRUE, size_of::<u32>() as u32);
+    for &hwnd in &windows {
+        // SAFETY: as in `hide_own_window`; the values are live locals of the sizes that
+        // are said. What this Windows does not know gives an error and changes nothing.
+        unsafe {
+            let (dark, ground) = ((&raw const dark).cast(), (&raw const ground).cast());
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark, bytes);
+            let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, ground, bytes);
+        }
     }
     Ok(!windows.is_empty())
 }
@@ -121,7 +142,7 @@ pub enum WindowPlace {
 /// The space between a window in the corner and the edges, at 96 dpi.
 const CORNER_MARGIN: f32 = 16.0;
 
-/// Gives every top-level window of this process titled exactly `title`
+/// Gives every top-level window of this thread titled exactly `title`
 /// room for contents of this width and height (at 96 dpi).
 ///
 /// Returns `Ok(true)` if at least one window was found, `Ok(false)` if none.
@@ -201,8 +222,8 @@ fn fit(hwnd: HWND, width: f32, height: f32, place: WindowPlace) -> Result<(), Wi
 
 /// State shared with [`enum_windows_proc`] for one `EnumWindows` pass.
 struct Search {
-    /// The current process id.
-    pid: u32,
+    /// The current thread's id. No other process has one with the same.
+    thread: u32,
     /// The wanted title in UTF-16, without a terminating NUL.
     title: Vec<u16>,
     /// Matching windows, in enumeration order.
@@ -210,14 +231,11 @@ struct Search {
 }
 
 impl Search {
-    /// Records `hwnd` if it belongs to this process and has the wanted
+    /// Records `hwnd` if it belongs to this thread and has the wanted
     /// title.
     fn visit(&mut self, hwnd: HWND) {
-        let mut pid = 0u32;
-        // SAFETY: `hwnd` comes from `EnumWindows`; `pid` is a live local the
-        // call writes the owning process id into.
-        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if pid != self.pid {
+        // SAFETY: `hwnd` comes from `EnumWindows`; nothing else is asked for.
+        if unsafe { GetWindowThreadProcessId(hwnd, None) } != self.thread {
             return;
         }
         // One spare slot beyond the title plus NUL, so a longer title is
@@ -238,14 +256,14 @@ impl Search {
     }
 }
 
-/// Lists the top-level windows of this process titled exactly `title`.
-fn find_own_windows(title: &str) -> Result<Vec<HWND>, WindowError> {
+/// Lists the top-level windows of this thread titled exactly `title`.
+pub(crate) fn find_own_windows(title: &str) -> Result<Vec<HWND>, WindowError> {
     if title.is_empty() {
         return Err(WindowError::EmptyTitle);
     }
     let mut search = Search {
-        // SAFETY: `GetCurrentProcessId` has no preconditions.
-        pid: unsafe { GetCurrentProcessId() },
+        // SAFETY: `GetCurrentThreadId` has no preconditions.
+        thread: unsafe { GetCurrentThreadId() },
         title: title.encode_utf16().collect(),
         found: Vec::new(),
     };
@@ -273,7 +291,7 @@ unsafe extern "system" fn enum_windows_proc(hwnd: HWND, lparam: LPARAM) -> BOOL 
 }
 
 /// Builds a [`WindowError::Os`] from a failed `windows` call.
-fn os_error(call: &'static str, error: &windows::core::Error) -> WindowError {
+pub(crate) fn os_error(call: &'static str, error: &windows::core::Error) -> WindowError {
     WindowError::Os {
         call,
         hresult: error.code().0 as u32,
@@ -281,7 +299,7 @@ fn os_error(call: &'static str, error: &windows::core::Error) -> WindowError {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use windows::Win32::Foundation::POINTL;
@@ -302,7 +320,7 @@ mod tests {
     use windows::core::{PCWSTR, w};
 
     /// A title unique to this test run, so parallel tests never collide.
-    fn unique_title(tag: &str) -> String {
+    pub(crate) fn unique_title(tag: &str) -> String {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -322,10 +340,10 @@ mod tests {
     }
 
     /// A hidden 1x1 tool window placed far off-screen, destroyed on drop.
-    struct TestWindow(HWND);
+    pub(crate) struct TestWindow(pub(crate) HWND);
 
     impl TestWindow {
-        fn create(title: &str) -> Self {
+        pub(crate) fn create(title: &str) -> Self {
             let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
             // SAFETY: standard class registration and window creation on
             // this thread; the class name and title outlive the calls. A
@@ -405,6 +423,27 @@ mod tests {
 
         drop(window);
         assert!(!hide_own_window(&title).unwrap());
+    }
+
+    /// Yoink's map above all windows has the title of the main window, and is not meant.
+    #[test]
+    fn a_window_of_another_thread_is_left_alone() {
+        let title = unique_title("Thread");
+        let ours = TestWindow::create(&title);
+        let theirs = title.clone();
+        let (made, wait) = std::sync::mpsc::channel();
+        let (over, end) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let window = TestWindow::create(&theirs);
+            made.send(window.0.0 as isize).unwrap();
+            let _ = end.recv();
+        });
+        let theirs = wait.recv().unwrap();
+        let found = find_own_windows(&title).unwrap();
+        assert_eq!(found, [ours.0]);
+        assert_ne!(ours.0.0 as isize, theirs);
+        drop(over);
+        other.join().unwrap();
     }
 
     #[test]
