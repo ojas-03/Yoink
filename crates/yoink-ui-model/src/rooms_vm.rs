@@ -274,6 +274,7 @@ mod tests {
     use std::net::{IpAddr, Ipv4Addr};
 
     use yoink_core::{PendingJoin, TrustedPeer};
+    use yoink_proto::RoomId;
 
     use super::*;
     use crate::test_support::{cert, device, snapshot};
@@ -466,7 +467,7 @@ mod tests {
             panic!("expected the identity reset");
         };
         assert!(explanation.contains("damaged"), "{explanation}");
-        assert!(explanation.contains("pair again"), "{explanation}");
+        assert!(explanation.contains("a code again"), "{explanation}");
     }
 
     #[test]

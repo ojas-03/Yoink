@@ -1,8 +1,6 @@
 //! Notices in plain English, and what the other PCs are called.
 
-use yoink_core::{
-    ControlState, MemberInfo, Notice, SendTrouble, Snapshot, WindowTrouble, format_size,
-};
+use yoink_core::{MemberInfo, Notice, SendTrouble, Snapshot, WindowTrouble, format_size};
 use yoink_layout::Side;
 use yoink_proto::{DEFAULT_DEVICE_NAME, DeviceId, MAX_ROOM_DEVICES};
 
@@ -66,6 +64,7 @@ pub fn notice_banners(s: &Snapshot) -> Vec<NoticeBanner> {
     s.notices
         .iter()
         .enumerate()
+        .filter(|(_, notice)| !goes_without_saying(notice))
         .map(|(index, notice)| NoticeBanner {
             index,
             text: render_notice_text(notice),
@@ -73,6 +72,12 @@ pub fn notice_banners(s: &Snapshot) -> Vec<NoticeBanner> {
             dismissable: notice.auto_dismiss_ms().is_none(),
         })
         .collect()
+}
+
+/// Whether the user sees that anyway: he has just moved a PC on the desk, and there it is.
+fn goes_without_saying(notice: &Notice) -> bool {
+    let everybody = |missing: &Vec<String>| missing.is_empty();
+    matches!(notice, Notice::LayoutSynced { unconfirmed, .. } if everybody(unconfirmed))
 }
 
 /// How much attention a notice needs.
@@ -167,23 +172,18 @@ pub fn render_notice_text(notice: &Notice) -> String {
             "Yoink couldn't see this PC's screens, so no cursor can come here. Check the display settings.".to_owned()
         }
         Notice::LayoutSynced {
-            confirmed,
-            total,
-            unconfirmed,
-        } => {
-            let device_word = |n: usize| if n == 1 { "device" } else { "devices" };
-            if *total == 0 {
+            total, unconfirmed, ..
+        } => match &unconfirmed[..] {
+            _ if *total == 0 => {
                 "The new order counts as soon as another PC is here.".to_owned()
-            } else if unconfirmed.is_empty() {
-                format!("Layout synced to {} {}.", total, device_word(*total))
-            } else {
-                let names = unconfirmed.join(", ");
-                format!(
-                    "Layout synced to {confirmed} of {total} {} — {names} didn't confirm and will pick it up when back online.",
-                    device_word(*total)
-                )
             }
-        }
+            [] => "The new order counts on all PCs.".to_owned(),
+            [one] => format!("The new order counts. {one} gets it as soon as it is back."),
+            all => format!(
+                "The new order counts. {} get it as soon as they are back.",
+                all.join(", ")
+            ),
+        },
         Notice::NowHosting => {
             "This PC keeps the others together now. New PCs connect to it.".to_owned()
         }
@@ -645,9 +645,8 @@ mod tests {
             "New PCs connect to this one again."
         );
 
-        // A member whose walk landed under a successor (not the
-        // original host): "now hosts the room". The variant decides the
-        // wording, so later roster state cannot rewrite it.
+        // A member whose walk landed under a successor (not the original host). The
+        // variant decides the wording, so later roster state cannot rewrite it.
         let mut s = snapshot();
         s.room = RoomState::Joined;
         s.original_host = Some(device(3));
@@ -659,21 +658,26 @@ mod tests {
         s.notices = vec![Notice::HostChanged {
             host_name: "Office PC".to_owned(),
         }];
-        assert_eq!(notice_banners(&s)[0].text, "Office PC now hosts the room.");
+        assert_eq!(
+            notice_banners(&s)[0].text,
+            "Office PC keeps the PCs together now. New PCs connect to it."
+        );
 
-        // The original host took the room back.
+        // The original host is back.
         s.roster[0].is_host = false;
         s.roster[2].is_host = true;
         s.notices = vec![Notice::HostReclaimed {
             host_name: "Workshop".to_owned(),
         }];
         let banners = notice_banners(&s);
-        assert_eq!(banners[0].text, "Workshop took the room back.");
+        assert_eq!(
+            banners[0].text,
+            "Workshop is back. New PCs connect to it again."
+        );
         assert_eq!(banners[0].severity, Severity::Info);
 
-        // A promotion banner still displayed when the original host
-        // reclaims keeps its wording — it is not rewritten to "took the
-        // room back".
+        // A promotion banner still displayed when the original host reclaims keeps its
+        // wording.
         s.notices = vec![
             Notice::HostChanged {
                 host_name: "Office PC".to_owned(),
@@ -683,8 +687,33 @@ mod tests {
             },
         ];
         let banners = notice_banners(&s);
-        assert_eq!(banners[0].text, "Office PC now hosts the room.");
-        assert_eq!(banners[1].text, "Workshop took the room back.");
+        assert_eq!(
+            banners[0].text,
+            "Office PC keeps the PCs together now. New PCs connect to it."
+        );
+        assert_eq!(
+            banners[1].text,
+            "Workshop is back. New PCs connect to it again."
+        );
+    }
+
+    /// Only what is missing is worth a word.
+    #[test]
+    fn a_new_order_that_everybody_has_is_not_announced() {
+        let mut s = snapshot();
+        let synced = |unconfirmed: &[&str]| Notice::LayoutSynced {
+            confirmed: 1,
+            total: 1 + unconfirmed.len(),
+            unconfirmed: unconfirmed.iter().map(|&name| name.to_owned()).collect(),
+        };
+        s.notices = vec![synced(&[]), synced(&["Laptop"])];
+        let banners = notice_banners(&s);
+        let [only] = &banners[..] else {
+            panic!("{banners:?}");
+        };
+        assert_eq!(only.index, 1);
+        let text = "The new order counts. Laptop gets it as soon as it is back.";
+        assert_eq!(only.text, text);
     }
 
     #[test]
