@@ -82,8 +82,8 @@ enum Order {
     Hide(isize, Told),
     /// With the window that had the keyboard before.
     Used(isize, Used, isize),
-    /// There is room for this size where it is shown.
-    Size(isize, (i32, i32)),
+    /// There is room for this size where it is shown, and whether that is all of it.
+    Size(isize, ((i32, i32), bool)),
     /// It goes to where it belongs, still out of sight.
     GoHome(isize, Told),
     GiveBack(isize, Return, Told),
@@ -164,10 +164,11 @@ impl Veil {
         self.tell(Order::Used(hwnd.0 as isize, how, front.0 as isize));
     }
 
-    /// Gives a window that is away this size, without the edges that nobody sees. Its
-    /// program may refuse. When it comes back it is as large as before.
-    pub fn resize(&self, hwnd: HWND, size: (i32, i32)) {
-        self.tell(Order::Size(hwnd.0 as isize, size));
+    /// Gives a window that is away this size, without the edges that nobody sees, and
+    /// maximises it if it has the whole screen there. Its program may refuse. When it
+    /// comes back it is as before.
+    pub fn resize(&self, hwnd: HWND, size: (i32, i32), whole: bool) {
+        self.tell(Order::Size(hwnd.0 as isize, (size, whole)));
     }
 
     /// Moves a window to where it was before it left, and says when that is done.
@@ -266,7 +267,7 @@ struct Away {
     /// How large that one was in the hand.
     pulled: Option<(i32, i32)>,
     /// The size that it is to have over there, and whether its program has heard of that.
-    wanted: Option<((i32, i32), bool)>,
+    wanted: Option<(((i32, i32), bool), bool)>,
     /// Since when it has the last one before that to do.
     resized: Option<Instant>,
     /// Hears what its program opens, and whether it is moved or minimised, for as long as
@@ -376,7 +377,7 @@ impl Away {
             return;
         }
         if let Some(home) = &mut self.home {
-            home.give(self.hwnd, size);
+            home.give(self.hwnd, size.0, size.1);
         }
         (self.wanted, self.resized) = (Some((size, true)), Some(Instant::now()));
     }

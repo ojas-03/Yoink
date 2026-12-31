@@ -116,6 +116,8 @@ pub struct WindowScale {
     pub dpi: u32,
     /// It can have another size.
     pub sizable: bool,
+    /// It is maximised.
+    pub whole: bool,
 }
 
 /// Why a window cannot be shown (any more).
@@ -210,9 +212,10 @@ pub trait AwayWindows: Send {
     fn set_used(&mut self, id: WindowId, how: Used);
 
     /// There is room for a picture of this size where it is now, so it gets that size,
-    /// still out of sight and at most as large as its own screen. Its program may refuse.
-    /// Once it is here again, it is as large as before.
-    fn resize(&mut self, id: WindowId, size: (u32, u32));
+    /// still out of sight and at most as large as its own screen. If that is the `whole`
+    /// screen there, it is maximised. Its program may refuse. Once it is here again, it is
+    /// as before.
+    fn resize(&mut self, id: WindowId, size: (u32, u32), whole: bool);
 
     /// It is here again, as it was before.
     fn come_back(&mut self, id: WindowId, how: Return);
@@ -310,9 +313,16 @@ pub enum ShownInput {
     /// The cursor is beside the picture, with a button held that went down in it.
     /// This is the nearest place in it.
     Beside(PxPoint),
-    /// There is room for a picture this wide and high: the program would do best to make
-    /// its window as large.
-    Size(u32, u32),
+    /// There is room for a picture of this size: the program would do best to make its
+    /// window as large, and to maximise it if this is the whole screen.
+    Size {
+        /// Pixels in a row.
+        width: u32,
+        /// Rows.
+        height: u32,
+        /// The window that shows it is maximised.
+        whole: bool,
+    },
 }
 
 impl fmt::Debug for ShownInput {
@@ -324,7 +334,11 @@ impl fmt::Debug for ShownInput {
             Self::Release => f.write_str("Release"),
             Self::Restore => f.write_str("Restore"),
             Self::Beside(at) => write!(f, "Beside({at:?})"),
-            Self::Size(width, height) => write!(f, "Size({width}x{height})"),
+            Self::Size {
+                width,
+                height,
+                whole,
+            } => write!(f, "Size({width}x{height}, whole: {whole})"),
         }
     }
 }
@@ -425,7 +439,8 @@ pub trait ShownWindow: Send + Sync {
     fn size(&self) -> Option<(u32, u32)>;
 
     /// How large things are in the pictures, and whether [`ShownInput::Size`] has any
-    /// effect. Without that they are shown as large as they are.
+    /// effect. Without that they are shown as large as they are. When the original is
+    /// maximised, or no longer, so is this one.
     fn set_scale(&self, scale: WindowScale);
 
     /// The window calls itself something else now.

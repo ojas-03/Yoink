@@ -21,9 +21,22 @@ fn away() -> (Device, Device, WindowId, Shown) {
 /// Waits until the only window that `device` shows was told this.
 #[track_caller]
 fn wait_scale(device: &Device, dpi: u32, sizable: bool) -> Shown {
-    let wanted = Some(WindowScale { dpi, sizable });
+    let whole = false;
+    let wanted = Some(WindowScale {
+        dpi,
+        sizable,
+        whole,
+    });
     let open = || device.input().stage.open_ones().into_iter();
     wait_for(|| open().find(|shown| shown.scale == wanted))
+}
+
+fn sized(width: u32, height: u32, whole: bool) -> ShownInput {
+    ShownInput::Size {
+        width,
+        height,
+        whole,
+    }
 }
 
 fn gone(device: &Device) -> Gone {
@@ -40,6 +53,9 @@ fn a_window_says_how_large_things_are_in_it() {
     wait_scale(&b, 96, true);
     a.input().windows.set_scale(96, false);
     wait_scale(&b, 96, false);
+    a.input().windows.set_whole(true);
+    let whole = |shown: &Shown| shown.scale.is_some_and(|scale| scale.whole);
+    wait_for(|| b.input().stage.open_ones().iter().any(whole).then_some(()));
 }
 
 /// It gets the size that there is room for, whoever uses it. Of several in a row only the
@@ -53,10 +69,12 @@ fn it_gets_the_size_there_is_room_for() {
         .enumerate()
     {
         for step in 0..=n as u32 {
-            let input = ShownInput::Size(size.0 + n as u32 - step, size.1);
-            b.input().stage.input(shown.id, input);
+            let width = size.0 + n as u32 - step;
+            b.input()
+                .stage
+                .input(shown.id, sized(width, size.1, n == 1));
         }
-        wait_for(|| (gone(&a).size == Some(size)).then_some(()));
+        wait_for(|| (gone(&a).size == Some((size, n == 1))).then_some(()));
     }
     // That is not using it.
     assert!(!gone(&a).used);
@@ -69,14 +87,14 @@ fn nobody_changes_what_is_not_his() {
     let (a, b, window, shown) = away();
     allow_control(&a, &b, false);
     wait_scale(&b, 144, false);
-    b.input().stage.input(shown.id, ShownInput::Size(500, 500));
+    b.input().stage.input(shown.id, sized(500, 500, false));
     let_it_settle();
     assert_eq!(gone(&a).size, None);
     allow_control(&a, &b, true);
     wait_scale(&b, 144, true);
     a.input().windows.set_scale(144, false);
     wait_scale(&b, 144, false);
-    b.input().stage.input(shown.id, ShownInput::Size(500, 500));
+    b.input().stage.input(shown.id, sized(500, 500, false));
     let_it_settle();
     assert_eq!(gone(&a).size, None);
     a.input().windows.set_scale(144, true);

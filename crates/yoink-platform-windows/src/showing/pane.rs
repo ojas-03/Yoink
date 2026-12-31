@@ -25,16 +25,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-    GetClientRect, GetCursorPos, GetMessageW, GetWindowLongPtrW, GetWindowRect, HTCAPTION,
-    HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW,
-    IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG, NCCALCSIZE_PARAMS,
-    PostQuitMessage, RegisterClassW, SET_WINDOW_POS_FLAGS, SM_CXPADDEDBORDER, SM_CYFRAME, SW_HIDE,
-    SW_MINIMIZE, SW_SHOWNA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
-    SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING,
-    WM_NCACTIVATE, WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN,
-    WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, HTCAPTION, HTCLIENT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HWND_MESSAGE, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IsIconic, IsZoomed, KillTimer, LoadCursorW, MINMAXINFO, MSG,
+    NCCALCSIZE_PARAMS, PostQuitMessage, RegisterClassW, SET_WINDOW_POS_FLAGS, SM_CXPADDEDBORDER,
+    SM_CYFRAME, SW_HIDE, SW_MINIMIZE, SW_SHOWMAXIMIZED, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_GETMINMAXINFO, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOVING, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT,
+    WM_SETFOCUS, WM_SIZE, WM_SIZING, WM_TIMER, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN,
     WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
@@ -44,6 +45,7 @@ use super::hold::is_free;
 use super::inhand::{self, Hand};
 use super::look::{self, Button, Face};
 use super::places::{self, Bar};
+use super::reach;
 use super::stage::{
     Life, Said, Shared, WM_BUSY, WM_END, WM_HOLD, WM_LET_GO, WM_NEWS, WM_OPEN, lock,
 };
@@ -216,8 +218,9 @@ pub struct Pane {
     /// How large its user wants pictures: so many times as large as things are on this
     /// screen. Those that do not fit are smaller, and tiny ones larger.
     zoom: f64,
-    /// The size that the other PC was told last, and when.
-    asked: Option<((u32, u32), Instant)>,
+    /// The size that the other PC was told last and whether that is the whole screen, and
+    /// when.
+    asked: Option<(((u32, u32), bool), Instant)>,
     /// It is told that in a moment.
     asks: bool,
     /// Its size is changed by us, and not by its user or Windows.
@@ -246,9 +249,9 @@ impl Pane {
 
     /// Whether it was told another size a moment ago that has not come yet.
     fn waits(&self) -> bool {
-        let new =
-            |(size, since): (_, Instant)| Some(size) != self.said.size && since.elapsed() < PATIENT;
-        self.asked.is_some_and(new)
+        self.asked.is_some_and(|((size, _), since)| {
+            Some(size) != self.said.size && since.elapsed() < PATIENT
+        })
     }
 
     /// The user does this in it. Nothing of that has any effect here.
@@ -440,7 +443,8 @@ fn news(hwnd: HWND) {
             return;
         }
         let _ = SetWindowTextW(hwnd, &HSTRING::from(titled));
-        let is_new = (now.size, now.scale) != (old.size, old.scale);
+        let scale = |said: &Said| said.scale.map(|scale| (scale.dpi, scale.sizable));
+        let is_new = (now.size, scale(&now)) != (old.size, scale(&old));
         if let Some(size) = now.size.filter(|_| is_new) {
             resize(hwnd, size, old.size.is_none(), shown);
         }
@@ -458,6 +462,11 @@ fn news(hwnd: HWND) {
     }
     if !shown && (now.size.is_some() || now.state != ShownState::Live) {
         show(hwnd);
+    }
+    let whole = |said: &Said| said.scale.is_some_and(|scale| scale.whole);
+    let visible = with(hwnd, |pane| pane.shown) == Some(true);
+    if visible && (whole(&now) != whole(&old) || !shown && whole(&now)) {
+        follow_zoom(hwnd, whole(&now));
     }
     repaint(hwnd);
 }
@@ -492,10 +501,12 @@ pub fn fit(hwnd: HWND) {
 /// There is room for a picture of this size: the other PC is told so, and the window waits
 /// for it. `false` when it was told already, and nothing came of it.
 fn ask(hwnd: HWND, size: (u32, u32)) -> bool {
+    // SAFETY: a plain query.
+    let whole = unsafe { IsZoomed(hwnd) }.as_bool();
     let known = with(hwnd, |pane| {
-        let known = pane.asked.is_some_and(|(asked, _)| asked == size);
+        let known = pane.asked.is_some_and(|(asked, _)| asked == (size, whole));
         if !known {
-            pane.asked = Some((size, Instant::now()));
+            pane.asked = Some(((size, whole), Instant::now()));
         }
         known
     });
@@ -516,8 +527,12 @@ fn ask(hwnd: HWND, size: (u32, u32)) -> bool {
 fn tell_size(hwnd: HWND) {
     with(hwnd, |pane| {
         pane.asks = false;
-        if let Some(((w, h), _)) = pane.asked {
-            pane.tell(ShownInput::Size(w, h));
+        if let Some((((width, height), whole), _)) = pane.asked {
+            pane.tell(ShownInput::Size {
+                width,
+                height,
+                whole,
+            });
         }
     });
 }
@@ -535,6 +550,32 @@ fn sized(hwnd: HWND) {
     let natural = with(hwnd, |pane| pane.natural(dpi)).unwrap_or(1.0);
     let (w, h) = places::times((room.0 as u32, room.1 as u32), 1.0 / natural);
     ask(hwnd, (w as u32, h as u32));
+}
+
+/// Its original was maximised over there, or is no longer: so is this one. While it was
+/// told a size itself a moment ago that does not count, or the two would never come to
+/// rest.
+fn follow_zoom(hwnd: HWND, whole: bool) {
+    let busy = |pane: &mut Pane| {
+        let asked = pane.asked.map(|(_, since)| since.elapsed());
+        !pane.is_sizable() || pane.hand.is_some() || asked.is_some_and(|since| since < PATIENT)
+    };
+    // SAFETY: plain queries.
+    let (now, front) = unsafe { (IsZoomed(hwnd).as_bool(), GetForegroundWindow()) };
+    if now == whole || with(hwnd, busy) != Some(false) {
+        return;
+    }
+    let how = if whole {
+        SW_SHOWMAXIMIZED
+    } else {
+        SW_SHOWNOACTIVATE
+    };
+    // SAFETY: a window of this thread.
+    let _ = unsafe { ShowWindow(hwnd, how) };
+    // Whatever fills the screen like this also takes the keyboard.
+    if front != hwnd {
+        reach::focus(front);
+    }
 }
 
 /// What was asked for a while ago has come or never will.

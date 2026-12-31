@@ -115,7 +115,26 @@ pub fn about(scale: WindowScale) -> WindowMessage {
     WindowMessage::About {
         dpi: scale.dpi.min(u16::MAX.into()) as u16,
         sizable: scale.sizable,
+        whole: scale.whole,
     }
+}
+
+/// And back.
+fn scale_of(msg: &WindowMessage) -> Option<WindowScale> {
+    let WindowMessage::About {
+        dpi,
+        sizable,
+        whole,
+    } = *msg
+    else {
+        return None;
+    };
+    let dpi = dpi.into();
+    Some(WindowScale {
+        dpi,
+        sizable,
+        whole,
+    })
 }
 
 /// Decides when a window is shown as a film: while much of it changes. Then an
@@ -524,11 +543,8 @@ pub async fn opened(rx: &mut WindowReceiver, scales: bool) -> Option<Opening> {
         return None;
     };
     let scale = if scales {
-        let Ok(Some(WindowMessage::About { dpi, sizable })) = rx.recv().await else {
-            return None;
-        };
-        let dpi = dpi.into();
-        Some(WindowScale { dpi, sizable })
+        let scale = rx.recv().await.ok().flatten();
+        Some(scale.as_ref().and_then(scale_of)?)
     } else {
         None
     };
@@ -584,9 +600,11 @@ pub async fn take_in(
                         WindowMessage::Visit { number } => News::Visit(number),
                         WindowMessage::Cursor { shape } => News::Cursor(shape),
                         WindowMessage::Access { access } => News::Access(access),
-                        WindowMessage::About { dpi, sizable } => {
-                            let dpi = dpi.into();
-                            News::Scale(WindowScale { dpi, sizable })
+                        about @ WindowMessage::About { .. } => {
+                            let Some(scale) = scale_of(&about) else {
+                                return ChannelEnd::Broken;
+                            };
+                            News::Scale(scale)
                         }
                         WindowMessage::Pulled => News::Pulled,
                         WindowMessage::Minimize => News::Minimize,

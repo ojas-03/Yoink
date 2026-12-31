@@ -340,8 +340,13 @@ impl Engine {
         if input == WindowInput::Release {
             return self.let_go_of(number);
         }
-        if let WindowInput::Size { width, height } = input {
-            return self.resize_window(number, (width, height));
+        if let WindowInput::Size {
+            width,
+            height,
+            whole,
+        } = input
+        {
+            return self.resize_window(number, (width, height), whole);
         }
         if self.may_use(number, peer) != WindowAccess::Free {
             return;
@@ -837,6 +842,8 @@ impl Engine {
     pub(super) fn look_at_hands(&mut self) {
         self.hands.waking = false;
         self.look_at_cursor();
+        // It may just have been maximised.
+        self.tell_scales();
         self.redo_kept();
         self.act_in_window();
     }

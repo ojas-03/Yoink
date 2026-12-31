@@ -7,7 +7,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
     GetWindow, GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsWindowVisible, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+    IsWindowVisible, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_MAXIMIZE,
     WS_THICKFRAME,
 };
 use yoink_layout::PxPoint;
@@ -65,6 +65,7 @@ impl WindowCatalog for WinWindowCatalog {
         is_open(hwnd).then(|| WindowScale {
             dpi: hold::dpi_of_screen(hwnd),
             sizable: style.contains(WS_THICKFRAME),
+            whole: style.contains(WS_MAXIMIZE),
         })
     }
 

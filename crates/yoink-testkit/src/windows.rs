@@ -160,7 +160,22 @@ impl FakeWindows {
     /// From now on their screen has this scaling, and they have edges that can be dragged,
     /// or not.
     pub fn set_scale(&self, dpi: u32, sizable: bool) {
-        self.change(|desk| desk.scale = Some(WindowScale { dpi, sizable }));
+        let whole = false;
+        let scale = WindowScale {
+            dpi,
+            sizable,
+            whole,
+        };
+        self.change(|desk| desk.scale = Some(scale));
+    }
+
+    /// From now on they are maximised, or no longer.
+    pub fn set_whole(&self, whole: bool) {
+        self.change(|desk| {
+            if let Some(scale) = &mut desk.scale {
+                scale.whole = whole;
+            }
+        });
     }
 
     /// How many pictures were taken of all windows.
@@ -231,6 +246,7 @@ impl WindowCatalog for FakeWindows {
         let usual = WindowScale {
             dpi: 96,
             sizable: true,
+            whole: false,
         };
         let there = desk.open.contains_key(&id);
         there.then(|| desk.scale.unwrap_or(usual))
@@ -744,8 +760,8 @@ pub struct Gone {
     pub used: bool,
     /// The mouse gets to it.
     pub mouse: bool,
-    /// The size that it was given last while it is there.
-    pub size: Option<(u32, u32)>,
+    /// The size that it was given last while it is there, and whether maximised.
+    pub size: Option<((u32, u32), bool)>,
 }
 
 #[derive(Debug, Default)]
@@ -871,8 +887,8 @@ impl AwayWindows for FakeAway {
         }
     }
 
-    fn resize(&mut self, id: WindowId, size: (u32, u32)) {
-        lock(&self.trips).set(id, |gone| gone.size = Some(size));
+    fn resize(&mut self, id: WindowId, size: (u32, u32), whole: bool) {
+        lock(&self.trips).set(id, |gone| gone.size = Some((size, whole)));
     }
 
     fn come_back(&mut self, id: WindowId, how: Return) {

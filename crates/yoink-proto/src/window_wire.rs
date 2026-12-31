@@ -103,6 +103,8 @@ pub enum WindowInput {
         width: u16,
         /// Rows.
         height: u16,
+        /// That is the whole screen: it is to be maximised.
+        whole: bool,
     },
 }
 
@@ -282,6 +284,8 @@ pub enum WindowMessage {
         dpi: u16,
         /// It takes the size that it is given with [`WindowInput::Size`].
         sizable: bool,
+        /// It is maximised, and so is the window that shows it.
+        whole: bool,
     },
 }
 
@@ -307,7 +311,7 @@ impl WindowMessage {
                 ..
             } => Err(CodecError::Invalid("key without scan code or vk")),
             Self::Input {
-                input: WindowInput::Size { width, height },
+                input: WindowInput::Size { width, height, .. },
                 ..
             } if *width == 0 || *height == 0 => Err(CodecError::Invalid("no such size")),
             Self::About { dpi, .. } if !DPI.contains(dpi) => {
@@ -386,10 +390,15 @@ impl fmt::Debug for WindowMessage {
             Self::Minimize => f.write_str("Minimize"),
             Self::Carry { what } => f.debug_struct("Carry").field("what", what).finish(),
             Self::GoOn { to, .. } => f.debug_struct("GoOn").field("to", to).finish(),
-            Self::About { dpi, sizable } => f
+            Self::About {
+                dpi,
+                sizable,
+                whole,
+            } => f
                 .debug_struct("About")
                 .field("dpi", dpi)
                 .field("sizable", sizable)
+                .field("whole", whole)
                 .finish(),
         }
     }
@@ -474,6 +483,7 @@ mod tests {
             WindowMessage::About {
                 dpi: 144,
                 sizable: true,
+                whole: true,
             },
             WindowMessage::Input {
                 by: WindowUser::Yours,
@@ -481,6 +491,7 @@ mod tests {
                 input: WindowInput::Size {
                     width: 1,
                     height: u16::MAX,
+                    whole: true,
                 },
             },
             WindowMessage::GoOn {
@@ -512,7 +523,11 @@ mod tests {
             let msg = WindowMessage::Input {
                 by: WindowUser::Mine,
                 focused: true,
-                input: WindowInput::Size { width, height },
+                input: WindowInput::Size {
+                    width,
+                    height,
+                    whole: false,
+                },
             };
             assert_eq!(encode_window(&msg).is_ok(), fine, "{width}x{height}");
         }
@@ -523,8 +538,11 @@ mod tests {
             (480, true),
             (u16::MAX, false),
         ] {
-            let sizable = true;
-            let msg = WindowMessage::About { dpi, sizable };
+            let msg = WindowMessage::About {
+                dpi,
+                sizable: true,
+                whole: false,
+            };
             assert_eq!(encode_window(&msg).is_ok(), fine, "{dpi}");
         }
     }

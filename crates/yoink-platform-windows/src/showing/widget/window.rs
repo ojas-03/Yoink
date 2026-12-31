@@ -522,8 +522,9 @@ pub fn follow(order: Order, tools: &Tools) {
                 repaint(hwnd);
             }
         }
-        Order::Size(source, (w, h)) => {
-            tools.veil.resize(HWND(source as _), (w as i32, h as i32));
+        Order::Size(source, (w, h), whole) => {
+            let size = (w as i32, h as i32);
+            tools.veil.resize(HWND(source as _), size, whole);
         }
         Order::ComeBack(source, how @ Return::InHand(_)) => come_back(source, how, tools),
         Order::ComeBack(source, how) => {

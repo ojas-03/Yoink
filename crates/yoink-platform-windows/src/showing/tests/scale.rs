@@ -25,21 +25,37 @@ fn times((w, h): (u32, u32), scale: f64) -> (i32, i32) {
     (side(w), side(h))
 }
 
+fn scale(dpi: u32, sizable: bool, whole: bool) -> WindowScale {
+    WindowScale {
+        dpi,
+        sizable,
+        whole,
+    }
+}
+
 /// A window here of a PC on which things are `larger` than here.
 fn seen(name: &str, larger: f64, sizable: bool) -> (Seen, f64) {
     let seen = Seen::new(name);
     let dpi = (here() * larger).round() as u32;
-    seen.shown.set_scale(WindowScale { dpi, sizable });
+    seen.shown.set_scale(scale(dpi, sizable, false));
     (seen, here() / f64::from(dpi))
 }
 
 /// The sizes that the other PC was told.
-fn told(seen: &Seen) -> Vec<(u32, u32)> {
+fn told(seen: &Seen) -> Vec<(u32, u32, bool)> {
     let events = seen.stage.events();
     let mut all = Vec::new();
     while let Ok(event) = events.try_recv() {
-        if let ShownEvent::Input(_, ShownInput::Size(w, h)) = event {
-            all.push((w, h));
+        let ShownEvent::Input(_, input) = event else {
+            continue;
+        };
+        if let ShownInput::Size {
+            width,
+            height,
+            whole,
+        } = input
+        {
+            all.push((width, height, whole));
         }
     }
     all
@@ -47,7 +63,7 @@ fn told(seen: &Seen) -> Vec<(u32, u32)> {
 
 /// Waits until it was told one, and nothing else after that.
 #[track_caller]
-fn wait_told(seen: &Seen) -> (u32, u32) {
+fn wait_told(seen: &Seen, whole: bool) -> (u32, u32) {
     let (start, mut last) = (Instant::now(), None);
     let mut since = Instant::now();
     while last.is_none() || since.elapsed() < Duration::from_millis(80) {
@@ -60,7 +76,9 @@ fn wait_told(seen: &Seen) -> (u32, u32) {
         }
         std::thread::sleep(Duration::from_millis(5));
     }
-    last.unwrap()
+    let (w, h, now) = last.unwrap();
+    assert_eq!(now, whole);
+    (w, h)
 }
 
 #[track_caller]
@@ -100,7 +118,7 @@ fn a_window_is_as_large_as_things_are_here() {
         wait_fields(|| seen.picture(hwnd), &next);
         // Its screen has another scaling from now on.
         let dpi = here() as u32;
-        seen.shown.set_scale(WindowScale { dpi, sizable });
+        seen.shown.set_scale(self::scale(dpi, sizable, false));
         wait_size(&seen, hwnd, (500, 440));
         wait_fields(|| seen.picture(hwnd), &next);
         assert_eq!(told(&seen), [], "it had room all the time");
@@ -121,7 +139,7 @@ fn one_that_is_too_large_gets_smaller() {
                 .paint(&Patch::whole(&fields(there.0, there.1, 0)))
         );
         let hwnd = seen.wait();
-        let (w, h) = wait_told(&seen);
+        let (w, h) = wait_told(&seen, false);
         assert!(times((w, h), scale).0 < screen.0, "{w}x{h}");
         assert_eq!(h, there.1, "it is only too wide");
         if takes {
@@ -181,7 +199,7 @@ fn an_edge_gives_it_another_size() {
         std::thread::sleep(Duration::from_millis(8));
     }
     let wanted = (before.0 + 240, before.1 - 120);
-    let (w, h) = wait_told(&seen);
+    let (w, h) = wait_told(&seen, false);
     let off = |a: (i32, i32), b: (i32, i32)| (a.0 - b.0).abs().max((a.1 - b.1).abs());
     assert!(off(times((w, h), scale), wanted) <= 1, "{w}x{h}");
     let next = fields(w, h, 5);
@@ -193,7 +211,7 @@ fn an_edge_gives_it_another_size() {
     hand(WM_ENTERSIZEMOVE);
     drag((wanted.0 + around.0 - 200, wanted.1 + around.1 - 100));
     hand(WM_EXITSIZEMOVE);
-    let small = wait_told(&seen);
+    let small = wait_told(&seen, false);
     assert!(small.0 < w && small.1 < h);
     let start = Instant::now();
     let whole = (wanted.0 + around.0, wanted.1 + around.1);
@@ -216,7 +234,7 @@ fn on_the_whole_screen_it_gets_all_of_it() {
     wait_size(&seen, hwnd, times((700, 500), scale));
     // SAFETY: our own window.
     let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
-    let (w, h) = wait_told(&seen);
+    let (w, h) = wait_told(&seen, true);
     let mut room = RECT::default();
     // SAFETY: a live variable.
     unsafe { GetClientRect(hwnd, &mut room) }.unwrap();
@@ -227,11 +245,43 @@ fn on_the_whole_screen_it_gets_all_of_it() {
     assert_eq!(size(seen.picture(hwnd)).0, room.right);
     // SAFETY: as above.
     let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
-    let (w, h) = wait_told(&seen);
+    let (w, h) = wait_told(&seen, false);
     assert!(w.abs_diff(700) <= 1 && h.abs_diff(500) <= 1, "{w}x{h}");
     assert!(seen.shown.paint(&Patch::whole(&picture)));
     wait_size(&seen, hwnd, times((700, 500), scale));
     wait_fields(|| seen.picture(hwnd), &picture);
+}
+
+/// Its original is maximised by its own button, and later no longer: so is this one.
+#[test]
+#[ignore = "opens windows"]
+fn it_is_maximised_when_its_original_is() {
+    let (seen, larger) = seen("Follows", 1.25, true);
+    let picture = fields(700, 500, 0);
+    assert!(seen.shown.paint(&Patch::whole(&picture)));
+    let hwnd = seen.wait();
+    let before = area_of(hwnd);
+    // SAFETY: a plain query.
+    let zoomed = || unsafe { IsZoomed(hwnd) }.as_bool();
+    let dpi = (here() * 1.25).round() as u32;
+    seen.shown.set_scale(scale(dpi, true, true));
+    soon("maximised", zoomed);
+    let (w, h) = wait_told(&seen, true);
+    let next = fields(w, h, 9);
+    assert!(seen.shown.paint(&Patch::whole(&next)));
+    wait_fields(|| seen.picture(hwnd), &next);
+    std::thread::sleep(Duration::from_secs(1));
+    seen.shown.set_scale(scale(dpi, true, false));
+    soon("no longer", || !zoomed());
+    wait_told(&seen, false);
+    assert!(seen.shown.paint(&Patch::whole(&picture)));
+    wait_size(&seen, hwnd, times((700, 500), larger));
+    soon("where it was", || area_of(hwnd) == before);
+    // One that cannot have another size stays as it is.
+    std::thread::sleep(Duration::from_secs(1));
+    seen.shown.set_scale(scale(dpi, false, true));
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(!zoomed());
 }
 
 fn frame_size(window: &Painted) -> (i32, i32) {
@@ -257,23 +307,29 @@ fn a_window_is_another_size_while_it_is_away() {
             let before = area_of(window.hwnd());
             // Before it has left it is not known where it belongs.
             away.leave(id(&window), "OTHER");
-            away.resize(id(&window), (520, 260));
+            away.resize(id(&window), (520, 260), false);
             wait_arrived(1);
             soon("the first size", || frame_size(&window) == (520, 260));
             for n in 1..30 {
-                away.resize(id(&window), (520 + n, 260 + n));
+                away.resize(id(&window), (520 + n, 260 + n), n % 2 == 0);
             }
             soon("the last size", || frame_size(&window) == (549, 289));
-            away.resize(id(&window), (20_000, 15_000));
+            // SAFETY: a plain query.
+            let is_zoomed = || unsafe { IsZoomed(window.hwnd()) }.as_bool();
+            assert!(!is_zoomed());
+            away.resize(id(&window), (700, 400), true);
+            soon("maximised", || {
+                is_zoomed() && frame_size(&window) == (700, 400)
+            });
+            away.resize(id(&window), (20_000, 15_000), true);
             soon("not more than all", || frame_size(&window) == screen);
             assert!(is_unseen(window.hwnd()));
-            away.resize(id(&window), (300, 200));
+            away.resize(id(&window), (300, 200), !zoomed);
             away.come_back(id(&window), how);
             soon("back", || widgets().is_empty());
             std::thread::sleep(Duration::from_millis(150));
             assert_eq!(area_of(window.hwnd()), before, "{how:?}, zoomed: {zoomed}");
-            // SAFETY: a plain query.
-            assert_eq!(unsafe { IsZoomed(window.hwnd()) }.as_bool(), zoomed);
+            assert_eq!(is_zoomed(), zoomed);
         }
     }
 }

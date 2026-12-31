@@ -781,7 +781,7 @@ impl Engine {
     }
 
     /// Says so where that has changed.
-    fn tell_scales(&mut self) {
+    pub(super) fn tell_scales(&mut self) {
         let mut all = std::mem::take(&mut self.windows.all);
         for window in &mut all {
             if let (Side::Ours(id, told @ Some(_)), Link::Up { out, .. }) =
@@ -796,14 +796,14 @@ impl Engine {
     }
 
     /// There is room for this size where window `number` is shown.
-    pub(super) fn resize_window(&mut self, number: u64, size: (u16, u16)) {
+    pub(super) fn resize_window(&mut self, number: u64, size: (u16, u16), whole: bool) {
         let Some((peer, window)) = self.shown_window(number) else {
             return;
         };
         let sizable = self.scale_of(window, peer).is_some_and(|s| s.sizable);
         let away = self.input.as_mut().and_then(|input| input.away.as_mut());
         if let Some(away) = away.filter(|_| sizable) {
-            away.resize(window, (size.0.into(), size.1.into()));
+            away.resize(window, (size.0.into(), size.1.into()), whole);
         }
     }
 }
@@ -835,7 +835,7 @@ impl Engine {
             ShownInput::Event(_)
             | ShownInput::Beside(_)
             | ShownInput::Restore
-            | ShownInput::Size(..) => {}
+            | ShownInput::Size { .. } => {}
         }
         let Some(input) = wire_input(input) else {
             return;
@@ -1158,11 +1158,16 @@ fn wire_input(input: ShownInput) -> Option<WindowInput> {
         ShownInput::Focus => return None,
         ShownInput::Release => WindowInput::Release,
         ShownInput::Restore => WindowInput::Restore,
-        ShownInput::Size(width, height) => {
+        ShownInput::Size {
+            width,
+            height,
+            whole,
+        } => {
             let side = |n: u32| n.clamp(1, u16::MAX.into()) as u16;
             WindowInput::Size {
                 width: side(width),
                 height: side(height),
+                whole,
             }
         }
         ShownInput::Beside(PxPoint { x, y }) => WindowInput::Beside {

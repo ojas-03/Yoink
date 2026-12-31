@@ -46,6 +46,23 @@ pub fn unzoom(hwnd: HWND) {
     }
 }
 
+/// Lets a window fill the screen, and come back from that to its place in `about`. The
+/// keyboard stays where it is.
+fn zoom(hwnd: HWND, about: &WINDOWPLACEMENT) {
+    // SAFETY: a plain query.
+    let front = unsafe { GetForegroundWindow() };
+    let about = WINDOWPLACEMENT {
+        showCmd: SW_SHOWMAXIMIZED.0 as u32,
+        ..*about
+    };
+    // SAFETY: a complete description that says its size. It waits for the program.
+    let _ = unsafe { SetWindowPlacement(hwnd, &about) };
+    // Whatever fills the screen like this also takes the keyboard.
+    if front != hwnd {
+        reach::focus(front);
+    }
+}
+
 fn put(hwnd: HWND, at: &RECT) {
     let (w, h) = (width(at), height(at));
     let flags = SWP_NOZORDER | SWP_NOACTIVATE;
@@ -109,20 +126,9 @@ impl Place {
             if is_zoomed(hwnd) && whole(hwnd) == Some(self.whole) {
                 return;
             }
-            // SAFETY: a plain query.
-            let front = unsafe { GetForegroundWindow() };
-            let about = WINDOWPLACEMENT {
-                showCmd: SW_SHOWMAXIMIZED.0 as u32,
-                ..self.about
-            };
-            // SAFETY: a complete description that says its size. It waits for the
-            // program.
-            let _ = unsafe { SetWindowPlacement(hwnd, &about) };
-            // Whatever fills the screen like this also takes the keyboard.
-            if front != hwnd {
-                reach::focus(front);
-            }
-            return;
+            // Without that it would keep another size.
+            unzoom(hwnd);
+            return zoom(hwnd, &self.about);
         }
         let to = if self.free {
             let way = hold::way_in(&self.seen, &hold::work_area(hwnd));
@@ -137,10 +143,14 @@ impl Place {
     }
 
     /// While it is away, a window is to be this large, without the edges that nobody sees,
-    /// but never larger than its screen: the mouse has to get everywhere. Does not wait
-    /// until it is.
-    pub fn give(&mut self, hwnd: HWND, (w, h): (i32, i32)) {
-        unzoom(hwnd);
+    /// but never larger than its screen: the mouse has to get everywhere. If it is to be
+    /// `zoomed`, it counts as maximised with that size. Does not wait until all that is so.
+    pub fn give(&mut self, hwnd: HWND, (w, h): (i32, i32), zoomed: bool) {
+        if !zoomed {
+            unzoom(hwnd);
+        } else if !is_zoomed(hwnd) {
+            zoom(hwnd, &self.about);
+        }
         let (Some(whole), Some(seen)) = (whole(hwnd), frame(hwnd)) else {
             return;
         };
