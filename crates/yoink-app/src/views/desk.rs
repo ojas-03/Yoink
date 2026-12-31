@@ -859,6 +859,8 @@ fn side_name(side: Side) -> &'static str {
 }
 
 /// What to do when there is nobody else on the desk yet.
-pub(super) fn desk_hint(view: &LinearView) -> Option<Div> {
-    view.empty_hint.clone().map(hint)
+pub(super) fn desk_hint(view: &LinearView, vm: &WorkspaceViewModel) -> Option<Div> {
+    // Without a room, the card for that says what to do.
+    let text = view.empty_hint.clone().filter(|_| vm.room.is_some());
+    text.map(hint)
 }

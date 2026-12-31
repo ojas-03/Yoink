@@ -164,8 +164,16 @@ fn a_room_that_was_lost_is_looked_for() {
     let b = Device::spawn_with_caps("member", Capabilities::LAYOUT);
     join_and_approve(&a, &b, true);
     b.wait(|s| s.saved_rooms.iter().any(|r| r.auto_rejoin));
-    let _a = a.off();
+    let a = a.off();
     b.wait(|s| s.room == RoomState::Reconnecting);
     b.clock.advance(Duration::from_secs(120));
-    b.wait(|s| s.room == RoomState::Idle && s.looking_for.as_deref() == Some("Desk"));
+    let s = b.wait(|s| s.room == RoomState::Idle && s.looking_for.as_deref() == Some("Desk"));
+    assert!(s.notices.contains(&Notice::DisconnectedTimeout));
+    let a = a.on();
+    a.clock.advance(LATER);
+    seen(&b, &a);
+    b.clock.advance(LATER);
+    let s = b.wait(|s| s.room == RoomState::Joined);
+    // That it was lost is no news any more.
+    assert!(!s.notices.contains(&Notice::DisconnectedTimeout));
 }

@@ -4,7 +4,7 @@
 use yoink_proto::RoomId;
 
 use super::Engine;
-use crate::contract::RoomState;
+use crate::contract::{Notice, RoomState};
 use crate::persistence::SavedRoom;
 
 /// How often it is tried.
@@ -46,6 +46,7 @@ impl Engine {
             to: Some(room),
             ..Back::default()
         };
+        self.withdraw(|notice| *notice == Notice::DisconnectedTimeout);
     }
 
     /// The next step on the way back, every second.

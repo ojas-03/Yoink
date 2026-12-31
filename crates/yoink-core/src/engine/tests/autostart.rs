@@ -56,6 +56,27 @@ fn started_by_windows_it_lets_nobody_in() {
     b.wait(|s| !s.settings.allow_control);
 }
 
+/// What is said after that stays as long as it should: each notice has its own time.
+#[test]
+fn a_notice_that_is_over_takes_no_other_with_it() {
+    let (_a, b) = alone();
+    let b = b.restart_as(|config| config.by_windows = true);
+    b.wait(|s| s.notices == [Notice::OthersKeptOut]);
+    b.clock.advance(Duration::from_secs(5));
+    // Nobody is there to be shown the code.
+    b.send(Command::JoinRoom {
+        target: RoomTarget::Address("127.0.0.1:9".parse().unwrap()),
+        code: None,
+    });
+    b.wait(|s| s.notices.len() == 2);
+    b.send(Command::SetAllowControl(true));
+    b.wait(|s| s.notices == [Notice::AuthenticationRequired]);
+    std::thread::sleep(Duration::from_millis(1_300));
+    assert_eq!(b.snap().notices, [Notice::AuthenticationRequired]);
+    b.clock.advance(Duration::from_secs(4));
+    b.wait(|s| s.notices.is_empty());
+}
+
 /// If its user wants that, others get in at once, each time from then on.
 #[test]
 fn it_lets_others_in_when_told_to() {

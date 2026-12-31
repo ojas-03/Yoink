@@ -177,7 +177,7 @@ pub fn render_notice_text(notice: &Notice) -> String {
         Notice::RemovedByHost => "The host removed this PC from the room. Ask the host if you want to join again.".to_owned(),
         Notice::RoomClosedByHost => "The host closed the room. Create or join another room to carry on.".to_owned(),
         Notice::ConnectionLostReconnecting => "Lost the connection to the room. Yoink is reconnecting, so there is nothing to do yet.".to_owned(),
-        Notice::DisconnectedTimeout => "Couldn't reconnect to the room, so this PC has left it. Check the network, then join again.".to_owned(),
+        Notice::DisconnectedTimeout => "The connection to the room is lost. Check the network, and join again if Yoink doesn't get back in by itself.".to_owned(),
         Notice::FirewallBlocked { peer_name } => format!(
             "Couldn't reach {}. Check that Windows Firewall allows Yoink on both PCs.",
             display_name(peer_name, DEFAULT_DEVICE_NAME)

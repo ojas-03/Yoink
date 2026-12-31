@@ -980,6 +980,12 @@ impl Engine {
     /// it as an event.
     fn raise(&mut self, notice: Notice) {
         tracing::info!(notice = notice_kind(&notice), "notice raised");
+        if matches!(
+            notice,
+            Notice::HostReclaimed { .. } | Notice::HostChanged { .. }
+        ) {
+            self.withdraw(|before| *before == Notice::NowHosting);
+        }
         let notices = &mut self.view.notices;
         // A control refusal still on screen for the same device says it
         // already; repeated attempts must not stack banners.
@@ -1003,6 +1009,16 @@ impl Engine {
         notices.push(notice.clone());
         self.notice_raised_ms.push(self.clock.now_ms());
         self.outbox.push(Event::Notice(notice));
+        self.dirty = true;
+    }
+
+    /// Takes back what is no longer true.
+    fn withdraw(&mut self, is_over: impl Fn(&Notice) -> bool) {
+        let notices = std::mem::take(&mut self.view.notices);
+        let times = std::mem::take(&mut self.notice_raised_ms);
+        let left = notices.into_iter().zip(times);
+        (self.view.notices, self.notice_raised_ms) =
+            left.filter(|(notice, _)| !is_over(notice)).unzip();
         self.dirty = true;
     }
 
@@ -7183,7 +7199,9 @@ mod tests {
         // The acting host is a member again; the other member sees the
         // original host hosting again (the roster is append-only, so it
         // sits at the tail).
-        b.wait(|s| s.room == RoomState::Joined);
+        let b_now = b.wait(|s| s.room == RoomState::Joined);
+        // It was the host for a moment only, and says so in one sentence.
+        assert!(!b_now.notices.contains(&Notice::NowHosting));
         c.wait(|s| {
             s.roster
                 .iter()

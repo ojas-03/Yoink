@@ -67,7 +67,7 @@ impl YoinkView {
             .child(self.desk_buttons(&view, cx));
         let zone = self.drop_zone(&vm, cx);
         let desk = self.render_desk(&view, &vm, zone, desk_width(width), cx);
-        let hints = [desk_hint(&view), vm.control_hint.clone().map(hint)];
+        let hints = [desk_hint(&view, &vm), vm.control_hint.clone().map(hint)];
         let left = column(theme::LG)
             .p(space(theme::LG))
             .rounded(space(theme::RADIUS_2XL))
