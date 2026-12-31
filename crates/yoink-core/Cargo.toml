@@ -31,11 +31,13 @@ tracing.workspace = true
 rand.workspace = true
 async-channel.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync", "time", "macros"] }
+minisign-verify = "0.3.2"
 
 [dev-dependencies]
 yoink-testkit = { path = "../yoink-testkit", version = "0.4.0-alpha.1" }
 tokio = { workspace = true, features = ["test-util"] }
 proptest.workspace = true
+minisign = "0.11.0"
 
 [target.'cfg(windows)'.dev-dependencies]
 yoink-platform-windows = { path = "../yoink-platform-windows", version = "0.4.0-alpha.1" }

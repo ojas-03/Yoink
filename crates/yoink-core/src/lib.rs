@@ -17,6 +17,7 @@ pub mod minimap;
 pub mod persistence;
 pub mod room;
 pub mod succession;
+pub mod update;
 mod windows;
 
 pub use contract::{
