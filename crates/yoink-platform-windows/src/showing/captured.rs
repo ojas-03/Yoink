@@ -123,7 +123,7 @@ impl Captured {
         let interop = windows::core::factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
         // SAFETY: a window that may be gone by now only gives an error.
         let item: GraphicsCaptureItem = unsafe { interop.CreateForWindow(hwnd) }?;
-        let card = card.map_or_else(Card::new, Ok)?;
+        let card = card.map_or_else(Card::get, Ok)?;
         // SAFETY: a live device.
         let device = unsafe { CreateDirect3D11DeviceFromDXGIDevice(&card.dxgi()?) }?;
         let device: IDirect3DDevice = device.cast()?;

@@ -1,4 +1,10 @@
 //! The graphics card, for pictures of windows on their way in and out.
+//!
+//! All windows share one: each has costs of its own, some 40 MB, however small the
+//! pictures are. It goes with the last window.
+
+use std::ops::Deref;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP};
@@ -13,19 +19,48 @@ use windows::core::{Error, Interface, Result};
 
 /// A graphics card, and the way to give it orders.
 #[derive(Clone)]
-pub struct Card {
+pub struct Card(Arc<Parts>);
+
+/// What it consists of.
+pub struct Parts {
     pub device: ID3D11Device,
     pub context: ID3D11DeviceContext,
 }
 
-// SAFETY: a device may be used on any thread. Its context takes orders from one
-// thread at a time, and whoever shares a card sees to that.
-unsafe impl Send for Card {}
+// SAFETY: a device may be used on any thread. Its context takes one order after the
+// other, as it is told to in `Card::make_one`. Nobody relies on what an earlier order has
+// set: there are only copies, and conversions that keep all they need to themselves.
+unsafe impl Send for Parts {}
+// SAFETY: as above.
+unsafe impl Sync for Parts {}
+
+impl Deref for Card {
+    type Target = Parts;
+
+    fn deref(&self) -> &Parts {
+        &self.0
+    }
+}
+
+/// The one that is in use, if one is.
+static IN_USE: Mutex<Weak<Parts>> = Mutex::new(Weak::new());
 
 impl Card {
+    /// The one that others use already. It is a new one when there is none, or when that
+    /// one no longer works.
+    pub fn get() -> Result<Self> {
+        let mut in_use = IN_USE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(card) = in_use.upgrade().map(Self).filter(Self::is_alive) {
+            return Ok(card);
+        }
+        let card = Self::make_one()?;
+        *in_use = Arc::downgrade(&card.0);
+        Ok(card)
+    }
+
     /// The one Windows prefers, or a slow one in software when there is none.
     /// While its driver begins anew there is an error: try again soon.
-    pub fn new() -> Result<Self> {
+    fn make_one() -> Result<Self> {
         let mut last = Error::empty();
         let films = D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
         for (kind, films) in [
@@ -50,11 +85,11 @@ impl Card {
             };
             match (made, device, context) {
                 (Ok(()), Some(device), Some(context)) => {
-                    // The encoder and the decoder use it on threads of their own.
+                    // All windows use it, each on threads of its own.
                     let both: ID3D11Multithread = device.cast()?;
                     // SAFETY: a live device.
                     let _ = unsafe { both.SetMultithreadProtected(true) };
-                    return Ok(Self { device, context });
+                    return Ok(Self(Arc::new(Parts { device, context })));
                 }
                 (Err(error), ..) if error.code() != DXGI_ERROR_UNSUPPORTED => return Err(error),
                 (Err(error), ..) => last = error,
@@ -109,5 +144,66 @@ impl Card {
                 .CreateTexture2D(&about, None, Some(&mut texture))
         }?;
         texture.ok_or_else(Error::empty)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    /// Whether both are the same one.
+    fn same(one: &Card, other: &Card) -> bool {
+        Arc::ptr_eq(&one.0, &other.0)
+    }
+
+    /// All share one, also on other threads. It takes one order after the other.
+    #[test]
+    fn all_windows_share_one_card() {
+        let one = Card::get().unwrap();
+        let other = std::thread::spawn(|| Card::get().unwrap()).join().unwrap();
+        assert!(same(&one, &other));
+        let locked: ID3D11Multithread = one.device.cast().unwrap();
+        // SAFETY: a plain query.
+        assert!(unsafe { locked.GetMultithreadProtected() }.as_bool());
+    }
+
+    /// Many threads that copy at the same time each get what is theirs.
+    #[test]
+    fn nobody_disturbs_the_copies_of_another() {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING,
+        };
+        let work = |colour: u8| {
+            let card = Card::get().unwrap();
+            let size = (64, 64);
+            let reader = D3D11_CPU_ACCESS_READ.0 as u32;
+            let staging = card.texture(size, D3D11_USAGE_STAGING, reader).unwrap();
+            let picture = card.texture(size, D3D11_USAGE_DEFAULT, 0).unwrap();
+            for round in 0..200u8 {
+                let bytes = vec![colour ^ round; 64 * 64 * 4];
+                let mut seen = D3D11_MAPPED_SUBRESOURCE::default();
+                // SAFETY: textures of one size and card, bytes for all of it, and what is
+                // mapped is read before that ends.
+                unsafe {
+                    let (context, from) = (&card.context, bytes.as_ptr().cast());
+                    context.UpdateSubresource(&picture, 0, None, from, 64 * 4, 0);
+                    context.CopyResource(&staging, &picture);
+                    let to = Some(&raw mut seen);
+                    context.Map(&staging, 0, D3D11_MAP_READ, 0, to).unwrap();
+                    let row = std::slice::from_raw_parts(seen.pData.cast::<u8>(), 64 * 4);
+                    let is_mine = row.iter().all(|byte| *byte == colour ^ round);
+                    context.Unmap(&staging, 0);
+                    assert!(is_mine);
+                }
+            }
+        };
+        std::thread::scope(|scope| {
+            for colour in [1, 2, 4, 8, 16, 32] {
+                scope.spawn(move || work(colour));
+            }
+        });
     }
 }

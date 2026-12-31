@@ -1322,7 +1322,7 @@ fn a_film_is_on_the_screen() {
     let seen = Seen::new("Film");
     assert!(seen.shown.shows_films());
     for (width, height) in [(640, 400), (641, 401), (1001, 600), (300, 503)] {
-        let mut maker = Maker::new(Card::new().unwrap(), (width, height)).unwrap();
+        let mut maker = Maker::new(Card::get().unwrap(), (width, height)).unwrap();
         let exact = fields(width, height, 0);
         seen.shown.paint(&exact, &all_of(&exact));
         let hwnd = seen.wait();
@@ -1348,7 +1348,7 @@ fn a_film_is_on_the_screen() {
 #[ignore = "opens windows"]
 fn a_film_can_begin_anew() {
     let seen = Seen::new("Anew");
-    let mut maker = Maker::new(Card::new().unwrap(), (500, 300)).unwrap();
+    let mut maker = Maker::new(Card::get().unwrap(), (500, 300)).unwrap();
     let mut film = |n: u8, anew: bool| {
         let next = fields(500, 300, n);
         maker.look_at(&next).unwrap();

@@ -545,7 +545,7 @@ impl Films {
             let (tell, coming) = mpsc::channel();
             let card = card.cloned();
             let make = move || {
-                let card = card.map_or_else(Card::new, Ok);
+                let card = card.map_or_else(Card::get, Ok);
                 let _ = tell.send(card.and_then(|card| Maker::new(card, size)));
             };
             let thread = std::thread::Builder::new().name("yoink-film".into());
