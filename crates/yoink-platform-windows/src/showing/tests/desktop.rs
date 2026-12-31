@@ -7,7 +7,7 @@ use windows::Win32::Foundation::POINT;
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowW, GA_ROOT, GetAncestor, HWND_NOTOPMOST, SWP_NOSIZE, WindowFromPoint,
 };
-use yoink_platform::AwayWindows as _;
+use yoink_platform::{AwayWindows as _, Return};
 
 use super::away::{area_of, id, new, wait_arrived, widgets, window};
 use super::*;
