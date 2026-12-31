@@ -248,9 +248,10 @@ impl Painted {
         self
     }
 
-    /// Those of programs have no such style, and only they count as covers.
+    /// Those of programs have no such styles. Only they count as covers, and some
+    /// versions of Windows capture no others.
     fn no_tool(self) -> Self {
-        let style = (WS_EX_TOPMOST | WS_EX_NOACTIVATE).0 as isize;
+        let style = WS_EX_TOPMOST.0 as isize;
         // SAFETY: our own window.
         unsafe { SetWindowLongPtrW(self.hwnd(), GWL_EXSTYLE, style) };
         self
@@ -294,16 +295,27 @@ fn wait_for(view: &mut dyn WindowView, picture: &mut Picture, wanted: u8) -> Dur
     panic!("{wanted} never came, the last was {}", shade(picture));
 }
 
+/// Whether this is a desktop on which Windows' own capture has to work.
+fn must_capture() -> bool {
+    std::env::var_os("YOINK_TEST_CAPTURE").is_some()
+}
+
 /// Runs `test` with every way to get pictures that works here.
 fn each(test: impl Fn(&Painted, &mut dyn WindowView)) {
     // As Yoink has it: every pixel counts, whatever the scaling.
     // SAFETY: a plain setting of this process; fails when it is made already.
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     for old in [false, true] {
-        let window = Painted::open((200, 150), (400, 300), old);
+        let window = Painted::open((200, 150), (400, 300), old).no_tool();
         match Captured::new(window.hwnd(), None) {
             Ok(mut view) => test(&window, &mut view),
-            Err(gone) => println!("not with Windows' own capture here: {gone}"),
+            Err(gone) => {
+                assert!(
+                    !must_capture(),
+                    "Windows' own capture does not work: {gone}"
+                );
+                println!("not with Windows' own capture here: {gone}");
+            }
         }
         println!("the other way, old: {old}");
         let window = Painted::open((200, 150), (400, 300), old);
@@ -374,40 +386,6 @@ fn the_last_change_is_never_lost() {
     });
 }
 
-#[test]
-#[ignore = "opens windows"]
-fn diag_capture() {
-    use windows::Win32::UI::WindowsAndMessaging::{WS_EX_APPWINDOW, WS_OVERLAPPEDWINDOW, WS_VISIBLE};
-    // SAFETY: a plain setting of this process; fails when it is made already.
-    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
-    let tool = Painted::new(200, 150, 400, 300);
-    let plain = Painted::new(300, 250, 400, 300).no_tool();
-    // SAFETY: a window of a class that Windows has.
-    let usual = unsafe {
-        CreateWindowExW(
-            WS_EX_APPWINDOW, w!("STATIC"), w!("Usual"), WS_OVERLAPPEDWINDOW | WS_VISIBLE, 100, 100, 500, 400, None, None, None, None,
-        )
-    }
-    .unwrap();
-    for round in 0..4 {
-        for (name, hwnd) in [("tool", tool.hwnd()), ("plain", plain.hwnd()), ("usual", usual)] {
-            println!("round {round}, {name}:");
-            println!("   works: {}", Captured::new(hwnd, None).is_ok());
-        }
-        let start = Instant::now();
-        while start.elapsed() < Duration::from_millis(700) {
-            let mut msg = MSG::default();
-            // SAFETY: a live variable; the messages of this thread.
-            unsafe {
-                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(&mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool() {
-                    DispatchMessageW(&msg);
-                }
-            }
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
 /// They share one graphics card, and nobody gets the picture of another.
 #[test]
 #[ignore = "opens windows"]
@@ -418,7 +396,7 @@ fn many_at_the_same_time_get_their_own_pictures() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     let work = |n: u8| {
         let (column, row) = (i32::from(n % 3), i32::from(n / 3));
-        let window = Painted::new(20 + column * 300, 20 + row * 250, 260, 200);
+        let window = Painted::new(20 + column * 300, 20 + row * 250, 260, 200).no_tool();
         let mut view = view(window.hwnd()).unwrap();
         let (mut picture, mut took) = (blank(), Vec::new());
         // Each has shades of its own.
