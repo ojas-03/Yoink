@@ -51,7 +51,11 @@ impl YoinkView {
         let mut near: Vec<_> = near.map(|(n, pc)| self.near_row(n, pc, busy, cx)).collect();
         if near.is_empty() {
             let none = "No other PC yet. One shows up here as soon as it was started there.";
-            near.push(row().child(quiet(none)).into_any_element());
+            near.push(
+                row()
+                    .child(quiet(none).flex_1().min_w_0())
+                    .into_any_element(),
+            );
         }
         let nobody = ways.near.is_empty();
         let start = Button::new("start-here", "Start here")

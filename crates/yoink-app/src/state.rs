@@ -11,9 +11,9 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use gpui::{Bounds, Pixels};
-use yoink_core::{Notice, RoomState, RoomTarget};
-use yoink_ui_model::{ActiveModal, HotkeyField, PeerId, prompts_for_pairing_code};
+use gpui::{Bounds, Keystroke, Pixels};
+use yoink_core::{Hotkey, Notice, RoomState, RoomTarget};
+use yoink_ui_model::{ActiveModal, HotkeyField, PeerId, hotkey_text, prompts_for_pairing_code};
 
 /// How long quitting waits for the engine to leave the room (members then
 /// see "room closed" at once) before quitting anyway.
@@ -325,6 +325,27 @@ pub fn lockout_text(remaining: u32) -> String {
     format!("Too many wrong codes. You can try again in {remaining} {unit}.")
 }
 
+/// The keys that somebody presses in a field for a shortcut, as they are written there.
+/// `None` for whatever only edits the field: one letter, also as a capital, or with Ctrl
+/// alone.
+pub fn pressed_keys(stroke: &Keystroke) -> Option<String> {
+    let held = &stroke.modifiers;
+    let edits = !(held.alt || held.platform || held.control && held.shift);
+    let names = [
+        (held.control, "ctrl"),
+        (held.alt, "alt"),
+        (held.shift, "shift"),
+        (held.platform, "win"),
+    ];
+    let names = names.into_iter().filter(|(held, _)| *held);
+    let keys = names.map(|(_, name)| name).chain([stroke.key.as_str()]);
+    let hotkey = Hotkey::parse(&keys.collect::<Vec<_>>().join("+"))?;
+    // A function key does not edit anything.
+    let is_function = (0x70..=0x87).contains(&hotkey.vk);
+    let is_meant = !edits || held.control && is_function;
+    (is_meant && hotkey.is_usable()).then(|| hotkey_text(hotkey))
+}
+
 /// The suggested name for a new room.
 pub fn default_room_name(device_name: &str) -> String {
     format!("{device_name}'s room")
@@ -539,6 +560,37 @@ mod tests {
             TrayMenu::new(RoomState::Joined, false, vec!["Laptop".to_owned()]),
             TrayMenu::new(RoomState::Joined, false, Vec::new())
         );
+    }
+
+    /// A shortcut is pressed rather than typed; what edits the field still does that.
+    #[test]
+    fn keys_that_are_pressed_are_written_down() {
+        let pressed = |keys: &'static str| pressed_keys(&Keystroke::parse(keys).unwrap());
+        for (keys, text) in [
+            ("ctrl-alt-l", "Ctrl+Alt+L"),
+            ("ctrl-alt-shift-h", "Ctrl+Alt+Shift+H"),
+            ("ctrl-f5", "Ctrl+F5"),
+            ("alt-space", "Alt+Space"),
+            ("ctrl-shift-pageup", "Ctrl+Shift+Pageup"),
+        ] {
+            assert_eq!(pressed(keys).as_deref(), Some(text));
+        }
+        for keys in [
+            "a",
+            "shift-a",
+            "ctrl-a",
+            "ctrl-v",
+            "left",
+            "backspace",
+            "f5",
+            "enter",
+        ] {
+            assert_eq!(pressed(keys), None, "{keys}");
+        }
+        // Until a key is there that is more than a modifier, nothing is written.
+        let mut only_held = Keystroke::parse("ctrl-alt-l").unwrap();
+        only_held.key = "alt".to_owned();
+        assert_eq!(pressed_keys(&only_held), None);
     }
 
     #[test]

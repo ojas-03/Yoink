@@ -153,7 +153,7 @@ pub struct PcViewModel {
     pub device: DeviceId,
     /// Its name.
     pub name: String,
-    /// `"#a86a8956"`, to tell two of the same name apart.
+    /// `"#a86a8956"`: whoever lets it in somewhere can compare that.
     pub id: String,
     /// It is this one.
     pub is_self: bool,
@@ -316,15 +316,17 @@ fn pc(s: &Snapshot, member: &MemberInfo) -> PcViewModel {
     let displays = displays_text(&displays.collect::<Vec<_>>());
     let round_trip = s.round_trips.get(&device).filter(|_| there);
     let round_trip = round_trip.map(|time| time_text(*time));
+    let id = format!("#{}", member.cert_fp.prefix_hex());
     let about = match &round_trip {
         Some(time) => format!("{state}, {time} · {displays}"),
-        None if member.online || is_self => format!("{state} · {displays}"),
+        None if is_self => format!("{state} · {displays} · {id}"),
+        None if member.online => format!("{state} · {displays}"),
         None => state.to_owned(),
     };
     PcViewModel {
         device,
         name: member_display_name(member),
-        id: format!("#{}", member.cert_fp.prefix_hex()),
+        id,
         is_self,
         state,
         tone,
@@ -413,7 +415,10 @@ fn connection(s: &Snapshot) -> Option<Connection> {
     let next = next.and_then(|next| s.roster.iter().find(|m| m.device_id == next));
     let about = match (s.room, next, host) {
         (RoomState::Joining, ..) => {
-            "Somebody may have to let this PC in on the other one.".to_owned()
+            format!(
+                "Connecting… Somebody may have to let this PC in on the other one. Its number is #{}.",
+                s.this_device.fp_prefix
+            )
         }
         (RoomState::Hosting, Some(next), _) => format!(
             "New PCs connect to this one. When it leaves, {} takes over.",

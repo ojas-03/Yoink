@@ -120,7 +120,7 @@ fn each_pc_says_what_it_is() {
         panic!("{pcs:?}");
     };
     assert_eq!((this.name.as_str(), this.state), ("Desk PC", "This PC"));
-    assert_eq!(this.about, "This PC · 2560 × 1440");
+    assert_eq!(this.about, format!("This PC · 2560 × 1440 · {}", this.id));
     assert_eq!(this.cursors, [CursorHere::Mine]);
     assert!(this.toggles.is_empty() && !this.takes_files && !this.can_remove);
     assert_eq!((other.name.as_str(), other.state), ("Laptop", "Connected"));
@@ -224,7 +224,8 @@ fn what_holds_them_together() {
     assert_eq!(all.about, "New PCs connect to Laptop.");
     assert_eq!((all.code, all.address, all.can_end), (None, None, false));
     s.room = RoomState::Joining;
-    assert!(view(&s).connection.unwrap().joining);
+    let joining = view(&s).connection.unwrap();
+    assert!(joining.joining && joining.about.contains(&s.this_device.fp_prefix));
 }
 
 /// Files dropped anywhere go to the only other PC. With several of them the user has to say

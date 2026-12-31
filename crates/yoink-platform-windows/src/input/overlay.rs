@@ -45,6 +45,7 @@ use windows::core::{PCWSTR, w};
 use yoink_platform::{GuestSprite, InputError, MapPlacement, RoomMap, TopologyOverlay};
 
 use super::canvas::{Area, Canvas, TextMask, circle, polygon, round_rect, text_mask};
+use crate::look::{self, mix};
 
 /// The window class of the map and the cursors.
 const CLASS: PCWSTR = w!("Yoink.Overlay");
@@ -74,8 +75,6 @@ const VISITOR_R: f32 = 5.0;
 const CURSOR_R: f32 = 3.2;
 
 /// The panel, and the tint of our own screen.
-const PANEL: u32 = 0x16181E;
-const OWN: u32 = 0x5B9BFF;
 const WHITE: u32 = 0xFFFFFF;
 
 /// The outline of Windows' own arrow, its tip at the origin.
@@ -704,7 +703,8 @@ fn draw_map(map: &RoomMap, dpi: u32) -> Canvas {
     let inner = (s, s, w - 2.0 * s, h - 2.0 * s);
     let edge = round_rect(inner, radius - s);
     // Opaque enough to read over anything, and no lighter rim inside.
-    canvas.fill(inner, PANEL, 0.92, 1.0, edge);
+    let look = look::Look::dark();
+    canvas.fill(inner, look.ground, 0.92, 1.0, edge);
 
     let mut x = (MAP_PAD + VISITOR_R) * s;
     for visitor in &map.visitors {
@@ -729,7 +729,7 @@ fn draw_map(map: &RoomMap, dpi: u32) -> Canvas {
                 (m.h * bh * s - 1.0).max(2.0),
             );
             let (rim, strength) = match (screen.own, busy) {
-                (true, _) => (OWN, 1.0),
+                (true, _) => (look.accent, 1.0),
                 (false, true) => (WHITE, 0.95),
                 (false, false) => (WHITE, 0.38),
             };
@@ -737,11 +737,11 @@ fn draw_map(map: &RoomMap, dpi: u32) -> Canvas {
             let t = 1.3 * s;
             let inner = (area.0 + t, area.1 + t, area.2 - 2.0 * t, area.3 - 2.0 * t);
             let fill = if screen.own {
-                0x24406F
+                mix(look.ground, look.accent, 0.3)
             } else if busy {
-                0x3A3E4A
+                look.held
             } else {
-                0x262932
+                look.raised
             };
             canvas.fill(inner, fill, 1.0, 1.0, round_rect(inner, 2.8 * s));
         }
@@ -749,7 +749,7 @@ fn draw_map(map: &RoomMap, dpi: u32) -> Canvas {
             let label = text_mask("You", (10.0 * s).round() as i32);
             let x = ((bx + bw / 2.0) * s) as i32 - label.w / 2;
             let y = ((by + bh / 2.0) * s) as i32 - label.h / 2;
-            canvas.text(&label, x, y, 0xD6E6FF);
+            canvas.text(&label, x, y, WHITE);
         }
     }
     canvas

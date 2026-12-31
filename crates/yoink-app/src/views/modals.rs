@@ -155,7 +155,7 @@ impl YoinkView {
                 let mut rows: Vec<AnyElement> = rows.collect();
                 if rows.is_empty() {
                     let none = "There is no window open on this PC.";
-                    rows.push(row().child(quiet(none)).into_any_element());
+                    rows.push(row().child(quiet(none).flex_1()).into_any_element());
                 }
                 let list = column(0.0)
                     .id("window-choices")

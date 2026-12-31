@@ -114,10 +114,10 @@ pub enum TrayEvent {
     /// "Pause sharing" or "Resume sharing" in the menu. The app decides
     /// the new state and reports it back with [`TrayIcon::set_paused`].
     TogglePauseSharing,
-    /// "Show a window on" one of the PCs that the app has named with
+    /// "Send a window to" one of the PCs that the app has named with
     /// [`TrayIcon::set_others`].
     ShowWindowOn(String),
-    /// "Leave room" in the menu. Offered (enabled) only while the app
+    /// "Disconnect" in the menu. Offered (enabled) only while the app
     /// reports being in a room with [`TrayIcon::set_in_room`].
     LeaveRoom,
     /// "Quit" in the menu.
@@ -158,7 +158,7 @@ enum Command {
     Balloon { title: String, body: String },
     /// Update the menu label and tooltip for the sharing state.
     SetPaused(bool),
-    /// Enable or grey out "Leave room".
+    /// Enable or grey out "Disconnect".
     SetInRoom(bool),
     /// The PCs a window can be shown on.
     SetOthers(Vec<String>),
@@ -265,7 +265,7 @@ impl TrayIcon {
         self.send(Command::SetPaused(paused));
     }
 
-    /// Tells the tray whether this PC is in a room: "Leave room" is
+    /// Tells the tray whether this PC is in a room: "Disconnect" is
     /// greyed out otherwise. Best effort, like [`TrayIcon::show_balloon`].
     pub fn set_in_room(&self, in_room: bool) {
         self.send(Command::SetInRoom(in_room));
@@ -790,7 +790,7 @@ impl PopupMenu {
             for (id, name) in (MENU_SHOW_ON..).zip(others) {
                 // A single `&` would underline what follows.
                 let name = name.replace('&', "&&");
-                let label = HSTRING::from(format!("Show a window on {name}…"));
+                let label = HSTRING::from(format!("Send a window to {name}…"));
                 AppendMenuW(menu.0, MF_STRING, id as usize, &label).ok()?;
             }
             AppendMenuW(menu.0, MF_STRING, MENU_TOGGLE_PAUSE as usize, pause_label).ok()?;
@@ -798,7 +798,7 @@ impl PopupMenu {
                 menu.0,
                 leave_flags(in_room),
                 MENU_LEAVE_ROOM as usize,
-                w!("&Leave room"),
+                w!("&Disconnect"),
             )
             .ok()?;
             AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()).ok()?;
@@ -887,7 +887,7 @@ fn classify(event: u32, version_4: bool) -> Option<Gesture> {
     }
 }
 
-/// "Leave room" is greyed out — shown but not choosable — outside a
+/// "Disconnect" is greyed out — shown but not choosable — outside a
 /// room.
 fn leave_flags(in_room: bool) -> MENU_ITEM_FLAGS {
     if in_room {

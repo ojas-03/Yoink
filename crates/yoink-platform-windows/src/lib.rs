@@ -12,6 +12,7 @@ mod drag;
 mod files;
 mod input;
 mod installed;
+mod look;
 mod releases;
 mod showing;
 mod single_instance;
@@ -29,6 +30,7 @@ pub use input::{
     WinSessionEvents, input_devices,
 };
 pub use installed::show_version;
+pub use look::accent_color;
 pub use releases::GitHubReleases;
 pub use showing::{WinAwayWindows, WinWindowCatalog, WinWindowStage, give_back_when_alone};
 pub use single_instance::{
@@ -37,8 +39,8 @@ pub use single_instance::{
 pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;
 pub use window::{
-    WindowError, WindowPlace, accent_color, dress_own_window, fit_own_window, hide_own_window,
-    show_own_window, take_no_drops, yield_foreground,
+    WindowError, WindowPlace, dress_own_window, fit_own_window, hide_own_window, show_own_window,
+    take_no_drops, yield_foreground,
 };
 
 /// The name of this crate, for smoke tests and diagnostics.

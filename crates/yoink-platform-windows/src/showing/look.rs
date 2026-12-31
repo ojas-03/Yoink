@@ -13,14 +13,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::core::w;
 
 use super::places::{Bar, height, scaled, width};
+use crate::look::Look;
 
-const BAR: u32 = 0x20232B;
-const BACK: u32 = 0x16181E;
-const HOT: u32 = 0x343946;
-const HELD: u32 = 0x454B5B;
-const TEXT: u32 = 0xFFFFFF;
-const QUIET: u32 = 0x9AA2B4;
-const ACCENT: u32 = 0x8AB4FF;
 /// At 96 dpi.
 const TEXT_PX: i32 = 13;
 const MESSAGE_PX: i32 = 16;
@@ -158,49 +152,39 @@ pub fn paint(hwnd: HWND, face: &Face<'_>) {
 }
 
 fn draw(dc: HDC, face: &Face<'_>) {
-    let (bar, dpi) = (&face.bar, face.dpi);
-    fill(dc, &face.inside, BACK);
-    fill(dc, &bar.all, BAR);
+    let (bar, dpi, look) = (&face.bar, face.dpi, Look::now());
+    let strong = if face.active { look.text } else { look.quiet };
+    fill(dc, &face.inside, look.ground);
+    fill(dc, &bar.all, look.raised);
     let line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     let (px, mut rest) = (scaled(TEXT_PX, dpi), bar.text);
     // Names of PCs are short, those of windows are not.
     with_font(dc, px, true, || {
-        write(
-            dc,
-            face.from,
-            rest,
-            if face.active { ACCENT } else { QUIET },
-            line,
-        );
+        let ink = if face.active { look.accent } else { look.quiet };
+        write(dc, face.from, rest, ink, line);
         rest.left += text_width(dc, face.from) + scaled(8, dpi);
     });
     with_font(dc, px, false, || {
         if let Some(note) = face.note {
             let wide = text_width(dc, note);
             let left = (rest.right - wide).max(rest.left);
-            write(dc, note, RECT { left, ..rest }, ACCENT, line);
+            write(dc, note, RECT { left, ..rest }, look.accent, line);
             rest.right = left - scaled(12, dpi);
         }
         if rest.left < rest.right {
-            write(
-                dc,
-                face.title,
-                rest,
-                if face.active { TEXT } else { QUIET },
-                line,
-            );
+            write(dc, face.title, rest, strong, line);
         }
         for (button, area) in [
             (Button::Minimize, bar.minimize),
             (Button::SendBack, bar.send_back),
         ] {
             if face.held == Some(button) && face.hot == Some(button) {
-                fill(dc, &area, HELD);
+                fill(dc, &area, look.held);
             } else if face.hot == Some(button) && face.held.is_none() {
-                fill(dc, &area, HOT);
+                fill(dc, &area, look.hot);
             }
         }
-        write(dc, LABEL, bar.send_back, TEXT, line | DT_CENTER);
+        write(dc, LABEL, bar.send_back, look.text, line | DT_CENTER);
     });
     let (half, thin) = (scaled(5, dpi), scaled(1, dpi).max(1));
     let (x, y) = (
@@ -213,7 +197,7 @@ fn draw(dc: HDC, face: &Face<'_>) {
         right: x + half,
         bottom: y + thin,
     };
-    fill(dc, &dash, TEXT);
+    fill(dc, &dash, look.text);
     let Some(message) = &face.message else {
         return;
     };
@@ -231,7 +215,7 @@ fn draw(dc: HDC, face: &Face<'_>) {
             dc,
             message,
             RECT { top, ..room },
-            QUIET,
+            look.quiet,
             DT_CENTER | DT_WORDBREAK,
         );
     });

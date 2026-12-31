@@ -13,12 +13,8 @@ use super::super::look::{fill, with_font, write};
 use super::super::places::{height, scaled, width};
 use super::window::Button;
 use crate::input::canvas::Canvas;
+use crate::look::{Look, mix};
 
-const BACK: u32 = 0x1B1E26;
-const WARM: u32 = 0x252935;
-const TEXT: u32 = 0xFFFFFF;
-const QUIET: u32 = 0x9AA2B4;
-const ACCENT: u32 = 0x8AB4FF;
 /// How much of the colour of its program a row has, and how much lighter it is with the
 /// mouse on it.
 const TINT: f32 = 0.45;
@@ -56,10 +52,10 @@ pub enum Tone {
 
 impl Tone {
     /// On this ground, which may have any colour.
-    fn color(self, ground: u32) -> u32 {
+    fn color(self, ground: u32, text: u32) -> u32 {
         match self {
-            Self::Plain | Self::Inviting => TEXT,
-            Self::Quiet => mix(ground, TEXT, 0.72),
+            Self::Plain | Self::Inviting => text,
+            Self::Quiet => mix(ground, text, 0.72),
         }
     }
 }
@@ -84,14 +80,6 @@ pub struct Row<'a> {
     pub icon_right: bool,
     /// What is left free on the left and on the right.
     pub margins: (i32, i32),
-}
-
-fn mix(a: u32, b: u32, way: f32) -> u32 {
-    let part = |shift: u32| {
-        let (a, b) = ((a >> shift & 0xFF) as f32, (b >> shift & 0xFF) as f32);
-        ((a + (b - a) * way.clamp(0.0, 1.0)).round() as u32) << shift
-    };
-    part(16) | part(8) | part(0)
 }
 
 /// The colour that stands out in an icon, as strong as in any other. `None` for one that
@@ -181,7 +169,8 @@ pub fn paint(
     row: &Row<'_>,
     dpi: u32,
 ) {
-    let back = mix(BACK, WARM, warm);
+    let look = Look::now();
+    let back = mix(look.ground, look.raised, warm);
     let below = RECT {
         top: inside.top + high,
         ..*inside
@@ -190,8 +179,8 @@ pub fn paint(
     let tint = TINT * (1.0 - row.folded);
     let label = row
         .tint
-        .map_or(mix(BACK, WARM, 1.0), |rgb| mix(BACK, rgb, tint));
-    let label = mix(mix(label, back, row.folded), TEXT, WARMER * warm);
+        .map_or(look.raised, |rgb| mix(look.ground, rgb, tint));
+    let label = mix(mix(label, back, row.folded), look.text, WARMER * warm);
     let mut about = PAINTSTRUCT::default();
     // SAFETY: a context and a bitmap of our own, which are freed at the end. The
     // row is painted there first so that nothing flickers.
@@ -221,6 +210,7 @@ pub fn paint(
 }
 
 fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u32) {
+    let look = Look::now();
     let s = |size| scaled(size, dpi);
     let room = RECT {
         left: room.left + row.margins.0,
@@ -259,12 +249,12 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
         let sides = (room.left + s(ICON_AWAY + ICON + ROOM), end - behind);
         let whole = |sides| line(sides, 0, height(&room));
         with_font(dc, s(TEXT_PX), true, || {
-            let color = mix(back, row.tone.color(back), strong);
+            let color = mix(back, row.tone.color(back, look.text), strong);
             write(dc, row.text, whole(sides), color, how);
         });
         if let Some(more) = more {
             with_font(dc, s(TEXT_PX), true, || {
-                let color = mix(back, TEXT, strong);
+                let color = mix(back, look.text, strong);
                 write(dc, &more, whole((end - behind, end)), color, how | DT_RIGHT);
             });
         }
@@ -276,7 +266,13 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
         let at = line((left, left + s(MORE)), middle + s(ROOM), s(MORE - ROOM));
         fill(dc, &at, back);
         with_font(dc, s(MORE_PX), true, || {
-            write(dc, &more, at, mix(back, ACCENT, strong), how | DT_CENTER);
+            write(
+                dc,
+                &more,
+                at,
+                mix(back, look.accent, strong),
+                how | DT_CENTER,
+            );
         });
     }
     let (icon, end) = (s(TAB_TEXT), s(ICON_AWAY * 2));
@@ -292,11 +288,11 @@ fn draw_row(dc: HDC, room: &RECT, back: u32, strong: f32, row: &Row<'_>, dpi: u3
     let strong = strong * ((sides.1 - sides.0) as f32 / s(120) as f32).min(1.0);
     let half = s(18);
     with_font(dc, s(TITLE_PX), true, || {
-        let color = mix(back, row.tone.color(back), strong);
+        let color = mix(back, row.tone.color(back, look.text), strong);
         write(dc, row.text, line(sides, middle - half, half), color, how);
     });
     with_font(dc, s(LINE_PX), false, || {
-        let color = mix(back, QUIET, strong);
+        let color = mix(back, look.quiet, strong);
         write(dc, row.line, line(sides, middle, half), color, how);
     });
 }
@@ -325,10 +321,12 @@ pub fn button(button: Button, dpi: u32, (hot, held): (bool, bool)) -> Canvas {
     let size = scaled(BUTTON, dpi);
     let (side, unit) = (size as f32, size as f32 / 34.0);
     let mut canvas = Canvas::new(size, size);
+    // They lie on the picture of a window, which may have any colour.
+    let look = Look::dark();
     let (ground, ink) = match (hot, held) {
-        (true, true) => (mix(ACCENT, BACK, 0.25), BACK),
-        (true, false) => (ACCENT, BACK),
-        _ => (BACK, TEXT),
+        (true, true) => (look.held, look.text),
+        (true, false) => (look.hot, look.text),
+        _ => (look.ground, look.text),
     };
     let all = (0.0, 0.0, side, side);
     let half = side / 2.0;

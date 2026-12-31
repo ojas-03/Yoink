@@ -18,10 +18,10 @@ use std::ops::Range;
 
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, Role, ShapedLine,
-    SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point,
-    prelude::*, px, relative, size,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, KeyDownEvent,
+    Keystroke, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad,
+    Pixels, Point, Role, ShapedLine, SharedString, Style, TextRun, UTF16Selection, UnderlineStyle,
+    Window, div, fill, point, prelude::*, px, relative, size,
 };
 
 use super::keys::{
@@ -368,6 +368,8 @@ pub struct TextInput {
     /// Horizontal scroll so the caret stays visible in long text.
     scroll_x: Pixels,
     is_selecting: bool,
+    /// What pressed keys are written as, if it is for those.
+    pressed: Option<fn(&Keystroke) -> Option<String>>,
     /// What it is for, for a screen reader.
     name: &'static str,
 }
@@ -393,8 +395,15 @@ impl TextInput {
             last_bounds: None,
             scroll_x: px(0.0),
             is_selecting: false,
+            pressed: None,
             name,
         }
+    }
+
+    /// Keys that `pressed` knows are not typed into it, but written down as a whole.
+    pub fn for_keys(mut self, pressed: fn(&Keystroke) -> Option<String>) -> Self {
+        self.pressed = Some(pressed);
+        self
     }
 
     /// The current text.
@@ -505,6 +514,15 @@ impl TextInput {
             let changed = self.buffer.insert("");
             self.after_edit(changed, window, cx);
         }
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(text) = self.pressed.and_then(|pressed| pressed(&event.keystroke)) else {
+            return;
+        };
+        self.buffer.set_text(&text);
+        self.after_edit(true, window, cx);
+        cx.stop_propagation();
     }
 
     fn confirm(&mut self, _: &Confirm, _: &mut Window, cx: &mut Context<Self>) {
@@ -731,6 +749,7 @@ impl Render for TextInput {
             .key_context(TEXT_INPUT_CONTEXT)
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
+            .on_key_down(cx.listener(Self::on_key))
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::delete))
             .on_action(cx.listener(Self::left))

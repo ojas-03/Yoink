@@ -58,6 +58,7 @@ use crate::profile::Launch;
 use crate::state::{
     CodePrompt, Dialog, Done, DropSpots, Ended, Held, ModalKey, Page, QUIT_LEAVE_TIMEOUT, QuitFlow,
     QuitStep, TrayMenu, default_room_name, lockout_remaining, pairing_notice_indices_desc,
+    pressed_keys,
 };
 use crate::ui::keys::Cancel;
 use crate::ui::theme::{self, Ink, Typeset, color, space};
@@ -455,6 +456,7 @@ impl YoinkView {
                     MAX_HOTKEY_CHARS,
                     CharFilter::Any,
                 )
+                .for_keys(pressed_keys)
             })
         };
         let panic_hotkey_input = hotkey_input(HotkeyField::Panic, Hotkey::DEFAULT_PANIC, cx);
@@ -462,7 +464,7 @@ impl YoinkView {
             hotkey_input(HotkeyField::LockCursor, Hotkey::DEFAULT_LOCK_CURSOR, cx);
         let window_hotkey_input =
             hotkey_input(HotkeyField::SendWindow, Hotkey::DEFAULT_SEND_WINDOW, cx);
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(
                 &address_input,
                 |this, _, event: &TextInputEvent, cx| match event {
@@ -485,11 +487,7 @@ impl YoinkView {
                     TextInputEvent::Submitted => this.submit_code(cx),
                 },
             ),
-            cx.subscribe(&device_name_input, |this, _, event: &TextInputEvent, cx| {
-                if *event == TextInputEvent::Submitted {
-                    this.save_device_name(cx);
-                }
-            }),
+            Self::on_enter(&device_name_input, window, cx),
             Self::on_left(&device_name_input, window, cx, Self::save_device_name),
             Self::on_left(&panic_hotkey_input, window, cx, |this, cx| {
                 this.save_hotkey(HotkeyField::Panic, cx);
@@ -507,10 +505,15 @@ impl YoinkView {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.follow_windows(window, cx);
             }),
-            Self::subscribe_hotkey(&panic_hotkey_input, HotkeyField::Panic, cx),
-            Self::subscribe_hotkey(&lock_hotkey_input, HotkeyField::LockCursor, cx),
-            Self::subscribe_hotkey(&window_hotkey_input, HotkeyField::SendWindow, cx),
         ];
+        let hotkeys = [
+            (&panic_hotkey_input, HotkeyField::Panic),
+            (&lock_hotkey_input, HotkeyField::LockCursor),
+            (&window_hotkey_input, HotkeyField::SendWindow),
+        ];
+        for (input, field) in hotkeys {
+            subscriptions.extend(Self::subscribe_hotkey(input, field, window, cx));
+        }
 
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
@@ -943,7 +946,7 @@ impl YoinkView {
         cx.on_blur(&field, window, move |this, _, cx| save(this, cx))
     }
 
-    /// Settings: Enter in the name of this PC, or it was left.
+    /// Settings: the name of this PC was left.
     pub(crate) fn save_device_name(&mut self, cx: &mut Context<Self>) {
         let name = self.device_name_input.read(cx).text().to_owned();
         if name != self.core.snapshot().settings.device_name {
@@ -966,27 +969,40 @@ impl YoinkView {
         &mut self.hotkey_errors[field as usize]
     }
 
-    /// Clears a hotkey field's error on edit and saves it on Enter.
+    /// Clears a hotkey field's error on edit. Enter leaves the field, which saves it.
     fn subscribe_hotkey(
         input: &Entity<TextInput>,
         field: HotkeyField,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> [Subscription; 2] {
+        let edited = cx.subscribe(input, move |this, _, event: &TextInputEvent, cx| {
+            if *event == TextInputEvent::Changed && this.hotkey_error(field).take().is_some() {
+                cx.notify();
+            }
+        });
+        [edited, Self::on_enter(input, window, cx)]
+    }
+
+    /// Enter in a field of the settings: the user is done with it.
+    fn on_enter(
+        input: &Entity<TextInput>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Subscription {
-        cx.subscribe(
+        cx.subscribe_in(
             input,
-            move |this, _, event: &TextInputEvent, cx| match event {
-                TextInputEvent::Changed => {
-                    if this.hotkey_error(field).take().is_some() {
-                        cx.notify();
-                    }
+            window,
+            |this, _, event: &TextInputEvent, window, cx| {
+                if *event == TextInputEvent::Submitted {
+                    window.focus(&this.focus_handle, cx);
                 }
-                TextInputEvent::Submitted => this.save_hotkey(field, cx),
             },
         )
     }
 
-    /// Settings: Enter in the keys for something, or they were left. Text that does not make
-    /// usable ones shows an error and is not sent.
+    /// Settings: the keys for something were left. Text that does not make usable ones shows
+    /// an error and is not sent.
     pub(crate) fn save_hotkey(&mut self, field: HotkeyField, cx: &mut Context<Self>) {
         let text = self.hotkey_input(field).read(cx).text().to_owned();
         let settings = self.core.snapshot().settings.clone();

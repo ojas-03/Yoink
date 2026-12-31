@@ -111,7 +111,7 @@ impl YoinkView {
             .flex_1()
             .min_w_0()
             .child(heading(pc.name.clone()))
-            .child(small(format!("{} · {}", pc.about, pc.id)).truncate());
+            .child(small(pc.about.clone()).truncate());
         let head = line(theme::SM)
             .min_h(space(36.0))
             .child(name)
@@ -261,7 +261,11 @@ impl YoinkView {
         let mut rows: Vec<AnyElement> = rows.map(|(n, it)| self.activity_row(n, it, cx)).collect();
         if rows.is_empty() {
             let none = "What you copy, drag or send to another PC shows up here.";
-            rows.push(row().child(quiet(none)).into_any_element());
+            rows.push(
+                row()
+                    .child(quiet(none).flex_1().min_w_0())
+                    .into_any_element(),
+            );
         }
         // As high as the name of the chosen PC beside it.
         section("Activity", card(rows)).pt(space(8.0))

@@ -13,7 +13,6 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use windows::UI::ViewManagement::{UIColorType, UISettings};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, POINT, RECT, TRUE};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
@@ -136,18 +135,6 @@ pub fn dress_own_window(title: &str, ground: u32, light: bool) -> Result<bool, W
         }
     }
     Ok(!windows.is_empty())
-}
-
-/// The accent colour that the user has chosen in Windows' settings, as `0xRRGGBB`, in the
-/// shade that programs use on a light or a dark ground. `None` if Windows does not say.
-pub fn accent_color(light: bool) -> Option<u32> {
-    let shade = if light {
-        UIColorType::AccentDark1
-    } else {
-        UIColorType::AccentLight2
-    };
-    let color = UISettings::new().ok()?.GetColorValue(shade).ok()?;
-    Some(u32::from_be_bytes([0, color.R, color.G, color.B]))
 }
 
 /// Where [`fit_own_window`] puts a window.
