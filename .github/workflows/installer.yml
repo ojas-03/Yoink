@@ -1,0 +1,55 @@
+name: Installer
+
+# Builds the installer as a release does, and then installs, updates and removes
+# Yoink for real on a PC that is thrown away afterwards (installer/test.ps1).
+# The pictures it takes can be looked at in the run's artifacts.
+
+on:
+  pull_request:
+    paths:
+      - "installer/**"
+      - "xtask/**"
+      - "crates/yoink-app/build.rs"
+      - "crates/yoink-app/src/main.rs"
+      - "crates/yoink-app/src/profile.rs"
+      - "crates/yoink-platform-windows/src/autostart.rs"
+      - "crates/yoink-platform-windows/src/single_instance.rs"
+      - ".github/workflows/installer.yml"
+      - ".github/workflows/release.yml"
+
+concurrency:
+  group: installer-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  installer:
+    name: Install, update, remove
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and package
+        shell: bash
+        run: |
+          version=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "yoink-app").version')
+          cargo xtask release --version "$version"
+      - name: Install, update, remove
+        shell: powershell
+        run: ./installer/test.ps1 -Setup (Resolve-Path dist/Yoink-Setup.exe) -Pictures pictures
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: installer
+          path: |
+            pictures/*.png
+            dist/Yoink-Setup.exe
+          retention-days: 7

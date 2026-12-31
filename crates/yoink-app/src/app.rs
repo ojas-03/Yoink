@@ -15,7 +15,8 @@
 //!   [`QUIT_LEAVE_TIMEOUT`]) for an idle snapshot, so members see "room
 //!   closed" at once instead of a dropped connection.
 //! - **Single instance.** A second launch signals the watcher thread,
-//!   which un-hides and focuses this window.
+//!   which un-hides and focuses this window. An installer asks it to quit
+//!   the same way.
 //!
 //! - **Files.** What the user drops on the window goes to another PC. It says
 //!   where that would be while something is dragged over it.
@@ -39,8 +40,8 @@ use yoink_core::{
     WindowCatalog as _, WindowId,
 };
 use yoink_platform_windows::{
-    FileDrop, SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace, dress_own_window,
-    fit_own_window, show_own_window, take_drops,
+    Asked, FileDrop, SingleInstance, TrayEvent, TrayIcon, WinWindowCatalog, WindowPlace,
+    dress_own_window, fit_own_window, show_own_window, take_drops,
 };
 use yoink_ui_model::{
     ActiveModal, EditorModel, HomeViewModel, HotkeyField, LinearEditor, PeerId, SLOT_COUNT,
@@ -136,12 +137,12 @@ pub fn run(
         // the process. It only sends on a channel: `App` and windows are
         // touched exclusively by the foreground tasks below. Requests made
         // before the window exists wait in the channel.
-        let (focus_tx, focus_rx) = async_channel::unbounded::<()>();
+        let (asked_tx, asked_rx) = async_channel::unbounded::<Asked>();
         let watcher = thread::Builder::new()
             .name("yoink-focus-watch".into())
             .spawn(move || {
-                while instance.wait_for_focus() {
-                    if focus_tx.send_blocking(()).is_err() {
+                while let Some(asked) = instance.wait() {
+                    if asked_tx.send_blocking(asked).is_err() {
                         break;
                     }
                 }
@@ -183,8 +184,12 @@ pub fn run(
                 }
             })
             .detach();
-            while focus_rx.recv().await.is_ok() {
-                if !reveal_window(window, &title, cx) {
+            while let Ok(asked) = asked_rx.recv().await {
+                let is_there = match asked {
+                    Asked::Focus => reveal_window(window, &title, cx),
+                    Asked::Quit => on_tray_event(TrayEvent::Quit, window, &title, cx),
+                };
+                if !is_there {
                     break;
                 }
             }

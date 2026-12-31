@@ -17,7 +17,7 @@ mod tray;
 mod user_rights;
 mod window;
 
-pub use autostart::WinAutostart;
+pub use autostart::{WinAutostart, start_nobody};
 pub use clipboard::WinClipboard;
 pub use displays::WinDisplays;
 pub use dpapi::DpapiSecretStore;
@@ -27,7 +27,9 @@ pub use input::{
     WinSessionEvents, input_devices,
 };
 pub use showing::{WinAwayWindows, WinWindowCatalog, WinWindowStage, give_back_when_alone};
-pub use single_instance::{SingleInstance, SingleInstanceError, acquire_single_instance};
+pub use single_instance::{
+    Asked, SingleInstance, SingleInstanceError, acquire_single_instance, ask_to_quit,
+};
 pub use tray::{TrayError, TrayEvent, TrayIcon};
 pub use user_rights::WinUserRights;
 pub use window::{

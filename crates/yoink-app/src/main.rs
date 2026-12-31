@@ -22,7 +22,9 @@ use std::time::Duration;
 
 use tracing_subscriber::EnvFilter;
 use yoink_core::AppPaths;
-use yoink_platform_windows::{DpapiSecretStore, acquire_single_instance};
+use yoink_platform_windows::{
+    DpapiSecretStore, acquire_single_instance, ask_to_quit, start_nobody,
+};
 
 /// How long the closed app waits for the engine to clean up. It takes
 /// well under a second unless another app blocks the clipboard.
@@ -33,6 +35,15 @@ const ENGINE_STOP_LIMIT: Duration = Duration::from_secs(4);
 /// none is lost when Yoink crashes or is killed (I10).
 const GIVE_BACK: &str = "--give-back";
 
+/// With this one it asks the Yoink that is running to quit, and ends when that is gone.
+const QUIT: &str = "--quit";
+/// How long that may take. It leaves its room first, and may have to ask its user.
+const QUIT_LIMIT: Duration = Duration::from_secs(30);
+
+/// With this one it takes away what Yoink has set up in Windows for each user, before it
+/// is removed from this PC.
+const REMOVE_ALL: &str = "--remove-all";
+
 fn main() -> anyhow::Result<()> {
     if std::env::args_os()
         .nth(1)
@@ -42,6 +53,9 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     let launch = profile::Launch::from_env()?;
+    if let Some(done) = for_the_installer(&launch) {
+        std::process::exit(i32::from(!done));
+    }
     let Some(instance) = acquire_single_instance(&launch.instance_name)? else {
         // A running instance owns the name and was signaled to focus.
         return Ok(());
@@ -58,6 +72,17 @@ fn main() -> anyhow::Result<()> {
         tracing::warn!("the engine did not stop in time");
     }
     result
+}
+
+/// What the installer needs from this program besides starting it. `None` when it is not
+/// asked for anything; otherwise whether that is done.
+fn for_the_installer(launch: &profile::Launch) -> Option<bool> {
+    let asked = |option: &str| std::env::args_os().any(|arg| arg == option);
+    if asked(QUIT) {
+        let (name, title) = (&launch.instance_name, &launch.window_title);
+        return Some(ask_to_quit(name, title, QUIT_LIMIT));
+    }
+    asked(REMOVE_ALL).then(|| start_nobody().is_ok())
 }
 
 /// Diagnostics (spec 4.4): events matching `YOINK_LOG` append to

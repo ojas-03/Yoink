@@ -1,5 +1,5 @@
 //! Developer and CI commands. `cargo xtask ci` runs every check CI runs;
-//! `cargo xtask release` builds the release zip.
+//! `cargo xtask release` builds the installer and the zip.
 #![forbid(unsafe_code)]
 
 mod ci;
@@ -18,8 +18,10 @@ COMMANDS:
           Set YOINK_XTASK_DRY_RUN=1 to print the steps without running them.
     release --version X.Y.Z
           Build yoink-app with a static C runtime and write
-          dist/yoink-X.Y.Z-windows-x64.zip and dist/SHA256SUMS.txt.
-          X.Y.Z must equal the workspace version. Honours YOINK_XTASK_DRY_RUN.
+          dist/Yoink-Setup.exe, dist/yoink-X.Y.Z-windows-x64.zip and
+          dist/SHA256SUMS.txt. X.Y.Z must equal the workspace version.
+          Needs Inno Setup 6.7; YOINK_ISCC says where its ISCC.exe is if it
+          is not in its usual folder. Honours YOINK_XTASK_DRY_RUN.
 ";
 
 fn main() -> ExitCode {

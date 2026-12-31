@@ -1,7 +1,7 @@
 name: Release
 
-# Builds the release zip from a `v*` tag with `cargo xtask release` and
-# attaches it, with SHA256SUMS.txt, to a draft GitHub release. The owner
+# Builds the installer and the zip from a `v*` tag with `cargo xtask release`
+# and attaches them, with SHA256SUMS.txt, to a draft GitHub release. The owner
 # reviews and publishes the draft. No rust-cache here: release binaries are
 # built from a clean target directory.
 # Keep `toolchain` equal to the channel in rust-toolchain.toml (see ci.yml).
@@ -37,5 +37,6 @@ jobs:
           draft: true
           fail_on_unmatched_files: true
           files: |
+            dist/Yoink-Setup.exe
             dist/yoink-*-windows-x64.zip
             dist/SHA256SUMS.txt
