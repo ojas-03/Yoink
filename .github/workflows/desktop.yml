@@ -29,15 +29,6 @@ jobs:
         with:
           toolchain: "1.100.1"
       - uses: Swatinem/rust-cache@v2
-      - name: About this PC
-        shell: powershell
-        run: |
-          whoami
-          [System.Security.Principal.WindowsIdentity]::GetCurrent().Groups | ForEach-Object { try { $_.Translate([System.Security.Principal.NTAccount]).Value } catch {} }
-          Get-Process -Id $PID | Select-Object SessionId
-          query session
-          Get-CimInstance Win32_VideoController | Select-Object Name, DriverVersion
-          Get-Process dwm, explorer -ErrorAction SilentlyContinue | Select-Object Name, SessionId
       - name: Pictures of windows
         shell: bash
         run: |
