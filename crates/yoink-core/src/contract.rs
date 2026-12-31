@@ -260,6 +260,8 @@ pub struct DeviceInfo {
     pub fp_prefix: String,
     /// Display name reported to other devices in a room.
     pub name: String,
+    /// Where others on the network reach it, for "join by address". Only while it hosts.
+    pub address: Option<IpAddr>,
 }
 
 /// Device settings as the UI shows them.
@@ -991,6 +993,9 @@ pub struct Snapshot {
     pub identity_corrupted: bool,
     /// Current room lifecycle state.
     pub room: RoomState,
+    /// The layout can be changed here: this device hosts the room, or its host lets
+    /// members do that.
+    pub can_arrange: bool,
     /// The name of the room this device hosts or is in.
     pub active_room_name: Option<String>,
     /// The name of the room it goes back into by itself, as soon as that is
@@ -1274,9 +1279,11 @@ impl Snapshot {
                 id: DeviceId([0; 32]),
                 fp_prefix: String::new(),
                 name: name.clone(),
+                address: None,
             },
             identity_corrupted: false,
             room: RoomState::Idle,
+            can_arrange: false,
             active_room_name: None,
             looking_for: None,
             host_pairing_code: None,

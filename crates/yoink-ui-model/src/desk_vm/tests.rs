@@ -402,6 +402,35 @@ fn others_follow_the_room() {
     assert_eq!(row(&desk), [2, 1]);
 }
 
+/// It can be changed on every PC, but only one looks after what comes and goes by itself.
+#[test]
+fn another_pc_only_sends_what_was_done_there() {
+    let mut desk = Desk::default();
+    let mut there = state(placing(&[1, 2, 3]), plain(&[1, 2, 3]));
+    there.host = device(2);
+    desk.sync(&there);
+    assert!(desk.view().editable && desk.view().host.is_none());
+    assert_eq!(desk.send(), None);
+    desk.move_to(2, 0);
+    let change = desk.send().unwrap();
+    assert_eq!(sides(&change.layout, 3, 1), USUAL);
+    // The one that keeps it goes before it has answered: then the next one is asked.
+    there.host = device(3);
+    desk.sync(&there);
+    assert_eq!(row(&desk), [3, 1, 2]);
+    let base = desk.send().unwrap().base_revision;
+    assert_eq!(base, there.layout.revision);
+    // Refused, it is sent once more.
+    desk.refused();
+    there.layout.revision += 1;
+    desk.sync(&there);
+    assert_eq!(desk.send().unwrap().base_revision, base + 1);
+    there.layout = change.layout;
+    there.layout.revision = base + 2;
+    desk.sync(&there);
+    assert_eq!((row(&desk), desk.send()), (vec![3, 1, 2], None));
+}
+
 /// From the old editor: ways between PCs that are no neighbours go, the others keep their
 /// number.
 #[test]

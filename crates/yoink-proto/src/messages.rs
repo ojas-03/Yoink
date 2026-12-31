@@ -411,6 +411,15 @@ pub enum ControlMessage {
         /// The id in `TakeFiles`.
         id: u64,
     },
+    /// The sender's user has moved a PC on the desk, so the room is to have this layout
+    /// (member to an `ARRANGE` host only). The host answers with `LayoutSync`: with a new
+    /// revision if it takes it, and with the one it has if not.
+    LayoutWish {
+        /// The revision that this changes.
+        base_revision: u64,
+        /// The whole new layout.
+        layout: WireLayout,
+    },
 }
 
 impl ControlMessage {
@@ -430,7 +439,9 @@ impl ControlMessage {
                 room_name, members, ..
             } => check_name(room_name).and_then(|()| check_members(members)),
             Self::DisplayReport { monitors, .. } => check_monitors(monitors),
-            Self::LayoutSync { layout, .. } => check_layout(layout),
+            Self::LayoutSync { layout, .. } | Self::LayoutWish { layout, .. } => {
+                check_layout(layout)
+            }
             Self::RoomSuccession(record) => check_succession(record),
             Self::ClipboardOffer { formats, text, .. } => {
                 check_clipboard_offer(formats, text.as_ref())

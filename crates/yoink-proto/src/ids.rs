@@ -40,11 +40,12 @@ impl ProtocolVersion {
     /// (phase 3), minor 4 floor control (phase 3b, ADR 0011), minor 5
     /// clipboard sharing (phase 4), minor 6 files (phase 5), minor 9 windows
     /// that a cursor pulls along (phase 7), minor 10 files that are sent (phase 8),
-    /// minor 11 windows that fit the screen they are shown on (ADR 0026);
-    /// minor differences stay compatible.
+    /// minor 11 windows that fit the screen they are shown on (ADR 0026), minor 12
+    /// a layout that members change too (ADR 0027); minor differences stay
+    /// compatible.
     pub const V1: Self = Self {
         major: 1,
-        minor: 11,
+        minor: 12,
     };
 }
 
@@ -102,6 +103,10 @@ impl Capabilities {
     /// `WindowMessage::Show` it says `About` and expects it, and `WindowInput::Size` may
     /// be sent to it. Only then.
     pub const SIZE: Capabilities = Capabilities(0b100_0000_0000);
+
+    /// The device lets members change the layout of a room it hosts (minor 12, ADR 0027): it
+    /// may be sent `LayoutWish`, and only then.
+    pub const ARRANGE: Capabilities = Capabilities(0b1000_0000_0000);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -488,7 +493,7 @@ mod tests {
         // Clipboard sharing (phase 4) made minor 5, files (phase 5) minor 6.
         let now = ProtocolVersion {
             major: 1,
-            minor: 11,
+            minor: 12,
         };
         assert_eq!(ProtocolVersion::V1, now);
         assert_eq!(Capabilities::CLIPBOARD, Capabilities(0b1_0000));
@@ -497,6 +502,7 @@ mod tests {
         assert_eq!(Capabilities::WINDOWS, Capabilities(0b1000_0000));
         assert_eq!(Capabilities::PULL, Capabilities(0b1_0000_0000));
         assert_eq!(Capabilities::SIZE, Capabilities(0b100_0000_0000));
+        assert_eq!(Capabilities::ARRANGE, Capabilities(0b1000_0000_0000));
         // The next free flags after LAYOUT, MIGRATION and INPUT.
         assert_eq!(Capabilities::INPUT, Capabilities(0b100));
         assert_eq!(Capabilities::FLOOR, Capabilities(0b1000));

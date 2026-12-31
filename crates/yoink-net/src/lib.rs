@@ -5,6 +5,8 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+use std::net::{IpAddr, Ipv4Addr, UdpSocket};
+
 mod congestion;
 pub mod connector;
 pub mod discovery;
@@ -22,6 +24,16 @@ pub use endpoint::{
     TransportError, WindowReceiver, WindowSender,
 };
 pub use liveness::{BackoffSchedule, dial_candidates_parallel, should_keep_outgoing_on_tie};
+
+/// Where other PCs on the network reach this one, as far as Windows knows a way out: the
+/// address that it would send from. Nothing is sent for that.
+pub fn own_address() -> Option<IpAddr> {
+    let socket = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
+    // An address from the ones for documentation (RFC 5737): nobody has it.
+    socket.connect((Ipv4Addr::new(192, 0, 2, 1), 9)).ok()?;
+    let own = socket.local_addr().ok()?.ip();
+    (!own.is_unspecified() && !own.is_loopback()).then_some(own)
+}
 
 /// The name of this crate, for smoke tests and diagnostics.
 pub const CRATE_NAME: &str = "yoink-net";

@@ -34,13 +34,7 @@ fn hosting() -> Snapshot {
         member(2, "Laptop", false, true),
         member(1, "Desk PC", true, true),
     ];
-    let addrs = [
-        "[fe80::1]:47800",
-        "127.0.0.1:47800",
-        "192.168.1.20:47800",
-        "10.0.0.4:47800",
-    ];
-    s.roster[1].addrs = addrs.map(|at| at.parse().unwrap()).to_vec();
+    s.this_device.address = "192.168.1.20".parse().ok();
     s.roster[1].monitors = vec![monitor("a", 2560, 1440)];
     s.roster[0].addrs = vec!["192.168.1.24:47800".parse().unwrap()];
     s.roster[0].monitors = vec![monitor("b", 1920, 1080), monitor("c", 1280, 720)];
@@ -221,7 +215,7 @@ fn what_holds_them_together() {
     let about = view(&s).connection.unwrap().about;
     let wanted = "New PCs connect to this one. When it leaves, Laptop takes over.";
     assert_eq!(about, wanted);
-    s.roster[1].addrs = vec!["192.168.1.20:5000".parse().unwrap()];
+    s.listen_port = Some(5_000);
     let address = view(&s).connection.unwrap().address;
     assert_eq!(address.as_deref(), Some("192.168.1.20:5000"));
     s.room = RoomState::Joined;

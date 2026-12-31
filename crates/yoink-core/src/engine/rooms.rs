@@ -637,19 +637,30 @@ impl Engine {
         }
     }
 
-    /// Replaces the room layout (spec 3.5). Only the host writes the
-    /// layout, so the command is dropped anywhere else. A stale
-    /// `base_revision` or a rule-breaking layout raises
-    /// [`Notice::LayoutUpdateRejected`].
+    /// Replaces the room layout (spec 3.5). Only the host writes it, so a
+    /// member asks the host (ADR 0027); where that does not know of this,
+    /// the command is dropped. A stale `base_revision` or a rule-breaking
+    /// layout raises [`Notice::LayoutUpdateRejected`].
     pub(super) fn replace_layout(&mut self, base_revision: u64, layout: yoink_layout::Layout) {
-        if self.room_state() != RoomState::Hosting {
+        let host = self.host_to_ask();
+        if self.room_state() != RoomState::Hosting && host.is_none() {
             return;
         }
         // The command's payload is UI input; bound it like a wire layout
         // before the machine sees it.
-        if check_layout(&layout_to_wire(&layout)).is_err() {
+        let wire = layout_to_wire(&layout);
+        if check_layout(&wire).is_err() {
             self.raise(Notice::LayoutUpdateRejected);
             return;
+        }
+        if let Some(host) = host {
+            self.layout_wish = Some(layout);
+            let layout = wire;
+            let wish = ControlMessage::LayoutWish {
+                base_revision,
+                layout,
+            };
+            return self.send_control(host, wish);
         }
         match self.layout.replace_layout(base_revision, layout) {
             Ok(actions) => {
@@ -657,6 +668,33 @@ impl Engine {
                 self.start_sync_watch();
             }
             Err(_) => self.raise(Notice::LayoutUpdateRejected),
+        }
+    }
+
+    /// The host of the room this device is in, if it lets members change the
+    /// layout.
+    pub(super) fn host_to_ask(&self) -> Option<DeviceId> {
+        let link = self.host_link.as_ref()?;
+        let session = self.sessions.get(&link.host)?;
+        let lets = session.capabilities.contains(Capabilities::ARRANGE);
+        (self.room_state() == RoomState::Joined && lets).then_some(link.host)
+    }
+
+    /// A member's user has moved a PC on the desk. It hears of the new
+    /// layout like everybody else, or of the old one if that stays.
+    fn on_layout_wish(&mut self, member: DeviceId, base: u64, wire: yoink_proto::WireLayout) {
+        if self.room_state() != RoomState::Hosting || !self.online_members().contains(&member) {
+            return;
+        }
+        let changed = layout_from_wire(&wire).ok();
+        let changed = changed.and_then(|layout| self.layout.replace_layout(base, layout).ok());
+        match changed {
+            Some(actions) => self.apply_layout(actions, 0),
+            None => {
+                let layout = self.layout.layout();
+                let (revision, layout) = (layout.revision, layout_to_wire(layout));
+                self.send_control(member, ControlMessage::LayoutSync { revision, layout });
+            }
         }
     }
 
@@ -958,6 +996,10 @@ impl Engine {
                     ControlMessage::LayoutAck { revision } => {
                         self.on_layout_ack(peer, revision);
                     }
+                    ControlMessage::LayoutWish {
+                        base_revision,
+                        layout,
+                    } => self.on_layout_wish(peer, base_revision, layout),
                     msg @ (ControlMessage::ClipboardOffer { .. }
                     | ControlMessage::ClipboardRevoke { .. }
                     | ControlMessage::ClipboardFetch { .. }
@@ -1584,6 +1626,12 @@ impl Engine {
         self.sent_files_tick();
         self.look_at_round_trips();
         self.go_back();
+        // It may have got another one, or none.
+        let hosts = self.room_state() == RoomState::Hosting;
+        let address = hosts.then(yoink_net::own_address).flatten();
+        if self.address != address {
+            (self.address, self.dirty) = (address, true);
+        }
     }
 
     /// How long it takes to each PC and back. It is never quite the same, and small
@@ -1804,6 +1852,7 @@ impl Engine {
                 self.recompute_pins();
             }
             self.layout.reset();
+            self.layout_wish = None;
             self.catchup_sent.clear();
             self.refresh_room_machine();
         }
@@ -2004,8 +2053,17 @@ impl Engine {
                 return;
             }
         };
+        // Everything comes in order. So if this is not what was asked for, the room had
+        // changed before, or it cannot be like that.
+        let wish = self.layout_wish.take();
+        let refused = wish.is_some_and(|wish| {
+            (wish.links, wish.positions) != (layout.links.clone(), layout.positions.clone())
+        });
         let actions = self.layout.on_layout_sync(layout);
         self.apply_layout(actions, 0);
+        if refused {
+            self.raise(Notice::LayoutUpdateRejected);
+        }
         // Only an adopted sync counts: a stale one left our revision
         // behind `revision`.
         if self.layout.layout().revision >= revision {

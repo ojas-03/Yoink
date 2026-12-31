@@ -68,10 +68,10 @@ const ENGINE_WORKER_THREADS: usize = 2;
 /// The device id shown while this device has no usable identity.
 const NO_DEVICE_ID: DeviceId = DeviceId([0; 32]);
 
-/// What this build advertises in its `Hello`: layout sync and host
-/// migration.
+/// What this build advertises in its `Hello`: layout sync, from members
+/// too, and host migration.
 const LOCAL_CAPABILITIES: Capabilities =
-    Capabilities(Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0);
+    Capabilities(Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0 | Capabilities::ARRANGE.0);
 
 /// How often the room timers, the host's code rotation and discovery
 /// expiry are checked. The timers read the injected clock, so this only
@@ -287,6 +287,10 @@ struct Engine {
     /// The room's shared layout: layout, per-device monitors and report
     /// generations. Reset whenever this device leaves a room.
     layout: LayoutMachine,
+    /// The host was asked for this layout and has not answered yet.
+    layout_wish: Option<yoink_layout::Layout>,
+    /// Where others reach this device while it hosts.
+    address: Option<std::net::IpAddr>,
     /// Members the layout catch-up was already sent to (host side).
     /// Cleared when a member disconnects or the room ends, so a rejoin
     /// re-sends everything.
@@ -596,6 +600,8 @@ impl Engine {
             computer_name: default_device_name(),
             room: None,
             layout: LayoutMachine::new(),
+            layout_wish: None,
+            address: None,
             catchup_sent: BTreeSet::new(),
             local_monitors: None,
             displays_task: None,
@@ -1113,11 +1119,13 @@ impl Engine {
                 id: identity.device_id(),
                 fp_prefix: identity.cert_fingerprint().prefix_hex(),
                 name: name.clone(),
+                address: self.address,
             },
             None => DeviceInfo {
                 id: NO_DEVICE_ID,
                 fp_prefix: String::new(),
                 name: name.clone(),
+                address: None,
             },
         };
         self.view.identity_corrupted = self.identity_corrupted;
@@ -1195,6 +1203,8 @@ impl Engine {
             }
         }
         self.view.layout = self.layout.layout().clone();
+        self.view.can_arrange =
+            self.room_state() == RoomState::Hosting || self.host_to_ask().is_some();
         self.view.broken_links = self.layout.broken_links().into_iter().collect();
         self.view.host_pairing_code = self.current_code();
         self.view.listen_port = self.listen_port;
@@ -3424,43 +3434,6 @@ mod tests {
         assert_eq!(seen.layout.links[0].id, yoink_layout::LinkId(1));
     }
 
-    /// A member's `ReplaceLayout` is dropped: only the host writes
-    /// (decision 1.4).
-    #[test]
-    fn member_replace_layout_is_dropped() {
-        let host = host_with(vec![monitor("h1", 0, 0, 1920, 1080)]);
-        let member = Device::spawn_with_displays("member", vec![monitor("m1", 0, 0, 1920, 1080)]);
-        join_and_approve(&host, &member, false);
-        let joined = member.wait(|s| s.layout.positions.len() == 2);
-        let revision = joined.layout.revision;
-
-        // A bogus write from the member.
-        let mut bogus = joined.layout.clone();
-        bogus.links.push(link(
-            77,
-            host.id(),
-            "h1",
-            yoink_layout::Side::Right,
-            member.id(),
-            "m1",
-            yoink_layout::Side::Left,
-        ));
-        member.send(Command::ReplaceLayout {
-            base_revision: 999,
-            layout: bogus,
-        });
-        // Command order on the member engine guarantees the write was
-        // processed once a later command takes effect.
-        member.send(Command::SetSharingPaused(true));
-        let after = member.wait(|s| s.settings.sharing_paused);
-        assert_eq!(after.layout.revision, revision);
-        assert!(after.layout.links.is_empty());
-        assert!(!after.notices.contains(&Notice::LayoutUpdateRejected));
-        // A snap() here could precede the host's own snapshot
-        // republish; wait so the assertion is not racing it.
-        host.wait(|s| s.layout.revision == revision);
-    }
-
     /// A link whose monitor disappears is flagged broken and kept; it
     /// heals when the monitor returns (spec edge case).
     #[test]
@@ -4849,6 +4822,7 @@ mod tests {
     mod autostart;
     mod away;
     mod back;
+    mod desk;
     mod drag;
     mod drag_windows;
     mod files;

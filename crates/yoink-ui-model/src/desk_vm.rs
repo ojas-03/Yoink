@@ -2,13 +2,14 @@
 //! crosses. Pure state, without GPUI.
 //!
 //! Whatever is changed here counts at once: [`Desk::send`] gives what the room does not
-//! have yet. That can also be something when nobody has touched the desk. A PC that has
-//! just come is joined to its neighbour, and when a screen is plugged in or pulled out, the
-//! cursor crosses at the outermost one there is now. So there is always a way (ADR 0027).
+//! have yet. On the PC that keeps the layout that can also be something when nobody has
+//! touched the desk. A PC that has just come is joined to its neighbour, and when a screen
+//! is plugged in or pulled out, the cursor crosses at the outermost one there is now. So
+//! there is always a way (ADR 0027).
 
 use std::collections::BTreeMap;
 
-use yoink_core::{RoomState, Snapshot};
+use yoink_core::Snapshot;
 use yoink_layout::crossing::outer_edges;
 use yoink_layout::{
     DeviceId, DiagramPoint, Direction, EdgeRef, Layout, Link, LinkId, Monitor, MonitorId, Side,
@@ -32,7 +33,7 @@ pub struct DeskState {
     pub this_device: DeviceId,
     /// The one that keeps the layout.
     pub host: DeviceId,
-    /// This PC may change it.
+    /// It can be changed here.
     pub editable: bool,
     /// The layout as the room has it.
     pub layout: Layout,
@@ -67,7 +68,7 @@ impl DeskState {
         Self {
             this_device,
             host: host.map_or(this_device, |m| DeviceId(m.device_id.0)),
-            editable: s.room == RoomState::Hosting,
+            editable: s.can_arrange,
             layout: s.layout.clone(),
             members: members.collect(),
         }
@@ -213,7 +214,10 @@ impl Desk {
             self.tries = 0;
         }
         self.this_device = Some(state.this_device);
-        self.host = Some(state.host);
+        // Another one counts on from what it has.
+        if self.host.replace(state.host) != Some(state.host) {
+            self.awaited = 0;
+        }
         self.editable = state.editable;
         self.members.clone_from(&state.members);
         if state.editable && state.layout.revision < self.awaited {
@@ -249,7 +253,9 @@ impl Desk {
 
     /// What the room does not have yet.
     pub fn send(&mut self) -> Option<LayoutChange> {
-        if !self.editable || self.is_done() {
+        // Only one looks after what comes and goes. The others send what was done here.
+        let keeps = self.host == self.this_device;
+        if !self.editable || !(keeps || self.edited) || self.is_done() {
             self.tries = 0;
             return None;
         }

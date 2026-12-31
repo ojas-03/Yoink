@@ -1,7 +1,7 @@
 //! What stands at the top of the window, and what the page of the PCs says: how they hold
 //! together, each of them, and what goes from one to another.
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use yoink_core::{
@@ -384,15 +384,6 @@ fn cursors_on(s: &Snapshot, device: DeviceId, is_self: bool) -> Vec<CursorHere> 
     there
 }
 
-/// The address that a person on the same network would type.
-fn address(all: &[SocketAddr]) -> Option<SocketAddr> {
-    let of_a_network = |at: &&SocketAddr| match at.ip() {
-        IpAddr::V4(ip) => !ip.is_loopback() && !ip.is_link_local(),
-        IpAddr::V6(_) => false,
-    };
-    all.iter().find(of_a_network).or(all.first()).copied()
-}
-
 /// "2560 × 1440" for one display, or how many there are.
 fn displays_text(all: &[(i32, i32)]) -> String {
     match all {
@@ -417,7 +408,6 @@ fn connection(s: &Snapshot) -> Option<Connection> {
         return None;
     }
     let hosts = s.room == RoomState::Hosting;
-    let own = s.roster.iter().find(|m| is_self(s, m));
     let host = s.roster.iter().find(|m| m.is_host);
     let next = s.next_host.filter(|_| hosts);
     let next = next.and_then(|next| s.roster.iter().find(|m| m.device_id == next));
@@ -434,12 +424,12 @@ fn connection(s: &Snapshot) -> Option<Connection> {
         _ => "It comes back by itself once the other PC is there again.".to_owned(),
     };
     let code = s.host_pairing_code.as_ref().filter(|_| hosts);
-    let address = own.filter(|_| hosts).and_then(|m| address(&m.addrs));
+    let address = s.this_device.address.filter(|_| hosts);
     Some(Connection {
         about,
         joining: s.room == RoomState::Joining,
-        address: address.map(|at| match at.port() {
-            DEFAULT_PORT => at.ip().to_string(),
+        address: address.map(|at| match s.listen_port {
+            Some(port) if port != DEFAULT_PORT => SocketAddr::new(at, port).to_string(),
             _ => at.to_string(),
         }),
         code: code.map(|code| format_pairing_code(code.expose_display())),
