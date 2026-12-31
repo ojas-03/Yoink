@@ -140,3 +140,39 @@ fn explorer_may_start_anew() {
     away.come_back(id(&window), Return::OnTop);
     soon("back", || widgets().is_empty() && !is_unseen(window.hwnd()));
 }
+
+/// Without Yoink: what comes back at the second time?
+#[test]
+#[ignore = "opens windows"]
+fn show_desktop_alone() {
+    if !is_for_tests() {
+        return;
+    }
+    let here = usual(Painted::new(40, 40, 200, 150));
+    here.show(200);
+    // SAFETY: a window of a class that Windows has.
+    let plain = unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), w!("Usual"), windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW | WS_VISIBLE, 300, 60, 300, 200, None, None, None, None)
+    }
+    .unwrap();
+    let pump = |ms: u64| {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(ms) {
+            let mut msg = MSG::default();
+            // SAFETY: a live variable; the messages of this thread.
+            unsafe { while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(&mut msg, None, 0, 0, windows::Win32::UI::WindowsAndMessaging::PM_REMOVE).as_bool() { DispatchMessageW(&msg); } }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    pump(1000);
+    // SAFETY: plain queries.
+    let top = |x, y| unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    let tell = |when: &str| println!("ALONE {when}: popup {} | usual one {}", top(140, 110) == here.hwnd(), top(450, 160) == plain);
+    tell("before");
+    for round in 0..4u8 {
+        let ask = "(New-Object -ComObject Shell.Application).ToggleDesktop()";
+        let _ = Command::new("powershell").args(["-NoProfile", "-Command", ask]).status();
+        pump(2000);
+        tell(&format!("toggled {round}"));
+    }
+}
