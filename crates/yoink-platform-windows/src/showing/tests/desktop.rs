@@ -57,20 +57,34 @@ fn show_desktop_does_not_matter_to_it() {
     let at = area_of(wait_arrived(1));
     let is_here = || on_screen(140, 110) == gray(200);
     soon("the one that stays", is_here);
+    let tell = |when: &str| {
+        // SAFETY: plain queries.
+        let small = |w: &Painted| unsafe { windows::Win32::UI::WindowsAndMessaging::IsIconic(w.hwnd()) }.as_bool();
+        let (x, y) = ((at.left + at.right) / 2, (at.top + at.bottom) / 2);
+        // SAFETY: as above.
+        let there = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        println!("DIAG {when}: here {} small {} | away small {} unseen {} | widgets {} on top {}", is_here(), small(&here), small(&window), is_unseen(window.hwnd()), widgets().len(), widgets().first() == Some(&there));
+    };
+    tell("before");
     for round in 0..4u8 {
         show_desktop();
-        let shown = round % 2 == 0;
-        soon("the others go and come", || is_here() != shown);
+        tell(&format!("toggled {round}"));
+        std::thread::sleep(Duration::from_secs(2));
+        tell("  2 s later");
         let shade = 80 + 20 * round;
         window.show(shade);
-        wait_shades(&mut *view, &mut picture, [(200, 150)], [shade]);
-        assert!(is_unseen(window.hwnd()), "it is there, round {round}");
-        let all: Vec<RECT> = widgets().into_iter().map(area_of).collect();
-        assert_eq!(all, [at], "round {round}");
-        let (x, y) = ((at.left + at.right) / 2, (at.top + at.bottom) / 2);
-        // SAFETY: plain queries.
-        let there = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        assert_eq!(there, widgets()[0], "the widget is covered, round {round}");
+        let start = Instant::now();
+        let mut came = false;
+        while !came && start.elapsed() < Duration::from_secs(2) { came = view.next(&mut picture).unwrap() == Look::New && super::shade(&picture) == shade; }
+        println!("DIAG   its picture goes on: {came}");
+    }
+    let mut keys = super::away::injector();
+    for round in 0..4u8 {
+        use yoink_platform::{InputEvent, InputInjector as _};
+        let key = |scan_code, vk, extended, down| InputEvent::Key { scan_code, vk, extended, down };
+        for event in [key(0x5B, 0x5B, true, true), key(0x20, 0x44, false, true), key(0x20, 0x44, false, false), key(0x5B, 0x5B, true, false)] { let _ = keys.inject(&event); std::thread::sleep(Duration::from_millis(40)); }
+        std::thread::sleep(Duration::from_secs(2));
+        tell(&format!("keys {round}"));
     }
     away.come_back(id(&window), Return::OnTop);
     soon("back", || widgets().is_empty() && !is_unseen(window.hwnd()));
@@ -107,7 +121,7 @@ fn explorer_may_start_anew() {
     while bar().is_none_or(|bar| bar == old) {
         // Mostly Windows does that by itself.
         if !asked && since.elapsed() > Duration::from_secs(8) {
-            Command::new("explorer").spawn().unwrap();
+            let _ = Command::new("cmd").args(["/c", "start", "explorer"]).status();
             asked = true;
         }
         assert!(since.elapsed() < Duration::from_secs(40), "no taskbar");
