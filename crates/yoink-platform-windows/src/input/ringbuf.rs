@@ -43,7 +43,8 @@ pub struct Ring<T: Copy> {
 // mid-read, the producer could lap the ring and rewrite the slot being
 // read — a torn read of a multi-word `T` would be UB. `CAP` is sized
 // so that requires seconds of preemption inside a ~10 ns window under
-// sustained 1 kHz input, and the drain thread polls every 1 ms; the
+// sustained 1 kHz input, and the drain thread sleeps at most 16 ms
+// between passes; the
 // assumption is therefore sound in practice, but it is a
 // bounded-liveness contract on the caller, not a proven property.
 unsafe impl<T: Copy> Sync for Ring<T> {}

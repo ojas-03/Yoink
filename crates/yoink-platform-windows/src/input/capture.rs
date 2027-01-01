@@ -167,6 +167,21 @@ impl InputHeartbeat for WinInputHeartbeat {
     }
 }
 
+/// How long the drain thread sleeps after the given number of passes
+/// that found nothing in a row. Input arrives in bursts: while anything
+/// moves the passes cost nothing because there is work, so the poll can
+/// afford backing off once quiet — an idle PC does not wake a thousand
+/// times a second for years. The slowest step stays within one display
+/// frame at 60 Hz, so even the first event after a long quiet spell is
+/// not late for anything a hand can feel.
+fn quiet_wait(quiet: u32) -> Duration {
+    match quiet {
+        0..=99 => Duration::from_millis(1),
+        100..=299 => Duration::from_millis(4),
+        _ => Duration::from_millis(16),
+    }
+}
+
 /// Drain-thread body: moves everything the producers queued into the
 /// sink (try-send only — the engine side can always keep up or drop on
 /// its own terms) and reports watchdog trips once each.
@@ -180,6 +195,7 @@ fn run_drain(sink: CaptureSink, stop: Arc<AtomicBool>) {
         events: &EVENT_RING,
     };
     let start = Instant::now();
+    let mut quiet = 0u32;
     let mut hand_on = |event| {
         let _ = sink.try_send(event);
     };
@@ -197,8 +213,9 @@ fn run_drain(sink: CaptureSink, stop: Arc<AtomicBool>) {
             // `stop` is set.
             return;
         }
+        quiet = if drained { 0 } else { quiet + 1 };
         if !drained {
-            thread::sleep(Duration::from_millis(1));
+            thread::sleep(quiet_wait(quiet));
         }
     }
 }
@@ -211,6 +228,23 @@ mod tests {
     use crate::input::state::WATCHDOG_MS;
     use crate::input::watchdog::{gate_swallow, swallow_permitted};
     use yoink_testkit::FakeInputCapture;
+
+    #[test]
+    fn quiet_polling_backs_off_but_stays_fast_for_bursts() {
+        // A burst of input drains at full speed: while anything was
+        // moved there is no sleep at all, and the first passes of a
+        // quiet spell still poll at the old millisecond rate.
+        assert_eq!(quiet_wait(0), Duration::from_millis(1));
+        assert_eq!(quiet_wait(99), Duration::from_millis(1));
+        // Then the poll steps down, so an idle PC does not wake a
+        // thousand times a second for years.
+        assert!(quiet_wait(100) > quiet_wait(99));
+        assert!(quiet_wait(300) > quiet_wait(299));
+        assert_eq!(quiet_wait(u32::MAX), quiet_wait(300));
+        // The slowest step stays below one display frame at 60 Hz, so
+        // even the first event after a long quiet spell is not late.
+        assert!(quiet_wait(u32::MAX) <= Duration::from_millis(16));
+    }
 
     #[test]
     fn engine_deadlock_simulated_by_stale_heartbeat() {
