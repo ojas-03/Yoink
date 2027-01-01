@@ -6465,7 +6465,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "flate2",
  "minisign",
@@ -6511,7 +6511,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-app"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -6526,7 +6526,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-core"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "async-channel",
  "minisign-verify",
@@ -6549,7 +6549,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-layout"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "postcard",
  "proptest",
@@ -6559,7 +6559,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-media"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "lz4_flex",
  "proptest",
@@ -6568,7 +6568,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-net"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "mdns-sd",
  "postcard",
@@ -6591,7 +6591,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-platform"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "async-channel",
  "dirs",
@@ -6603,7 +6603,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-platform-windows"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "async-channel",
  "find-msvc-tools",
@@ -6620,7 +6620,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-proto"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "postcard",
  "proptest",
@@ -6632,7 +6632,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-testkit"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "async-channel",
  "minisign",
@@ -6646,7 +6646,7 @@ dependencies = [
 
 [[package]]
 name = "yoink-ui-model"
-version = "0.4.0-alpha.3"
+version = "0.4.0-alpha.4"
 dependencies = [
  "yoink-core",
  "yoink-layout",
