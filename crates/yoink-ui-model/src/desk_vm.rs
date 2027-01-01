@@ -136,6 +136,8 @@ pub struct DeskPc {
     pub monitors: Vec<MonitorView>,
     /// How large all of them are together, in pixels at 100 %.
     pub size: (f32, f32),
+    /// The screens' resolutions, `"2560 × 1600"` or several with " + ". Empty until known.
+    pub resolutions: String,
 }
 
 /// One screen, in parts of the box around all of them.
@@ -468,6 +470,7 @@ impl Desk {
             is_self: Some(member.device) == self.this_device,
             monitors: monitor_views(member, &used),
             size: size_together(&member.monitors),
+            resolutions: resolutions(&member.monitors),
         });
         let ways = ways.iter().enumerate();
         let crossings = ways.filter_map(|(pair, way)| {
@@ -627,6 +630,17 @@ fn size_together(monitors: &[Monitor]) -> (f32, f32) {
     let (_, _, w, h) = frame(monitors).unwrap_or((0, 0, 1_920, 1_080));
     let side = |px: i32| px as f32 * 100.0 / f32::from(scale);
     (side(w), side(h))
+}
+
+/// The screens' resolutions for people: `"2560 × 1600"`, several joined with " + ".
+/// Empty until a PC has said what screens it has.
+fn resolutions(monitors: &[Monitor]) -> String {
+    let each = monitors.iter().map(|m| {
+        let (w, h) = (m.rect.right - m.rect.left, m.rect.bottom - m.rect.top);
+        format!("{w} × {h}")
+    });
+    let each: Vec<String> = each.collect();
+    each.join(" + ")
 }
 
 /// Whether `link` joins exactly these two edges, in either order.

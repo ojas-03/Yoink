@@ -39,6 +39,8 @@ impl Page {
 pub enum Done {
     /// The pairing code is on the clipboard.
     CodeCopied,
+    /// The address new PCs connect to is on the clipboard.
+    AddressCopied,
     /// The name of this PC is saved.
     NameSaved,
     /// A hotkey is saved.

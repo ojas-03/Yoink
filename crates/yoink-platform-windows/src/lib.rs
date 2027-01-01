@@ -10,6 +10,7 @@ mod displays;
 mod dpapi;
 mod drag;
 mod files;
+mod icon;
 mod input;
 mod installed;
 mod look;

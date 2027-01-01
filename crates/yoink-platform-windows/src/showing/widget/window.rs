@@ -23,13 +23,13 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GCLP_HICON, GetClassLongPtrW, HICON, HTCLIENT,
-    HWND_TOPMOST, ICON_BIG, ICON_SMALL2, IDC_ARROW, IDC_HAND, IDI_APPLICATION, LoadCursorW,
-    LoadIconW, MA_NOACTIVATE, RegisterClassW, SMTO_ABORTIFHUNG, SPI_GETCLIENTAREAANIMATION,
+    CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyWindow, HICON, HTCLIENT,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, LoadCursorW,
+    MA_NOACTIVATE, RegisterClassW, SPI_GETCLIENTAREAANIMATION,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
+    SWP_NOZORDER, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetCursor, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_CAPTURECHANGED, WM_CLOSE,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_GETICON, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE,
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCALCSIZE, WM_NCHITTEST, WM_PAINT, WM_SETCURSOR, WNDCLASSW,
     WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     WS_THICKFRAME,
@@ -79,8 +79,6 @@ const AROUND: i32 = 8;
 const DRAG: i32 = 4;
 /// One notch of the wheel.
 const NOTCH: i32 = 120;
-/// How long a program may take to say which icon it has.
-const ICON_MS: u32 = 100;
 /// How much the picture steps back behind the buttons, of 255.
 const DIMMED: f32 = 90.0;
 
@@ -227,6 +225,15 @@ struct Widget {
     events: async_channel::Sender<AwayEvent>,
 }
 
+impl Drop for Widget {
+    fn drop(&mut self) {
+        // SAFETY: it is ours since `icon::of_window` gave a copy for the caller.
+        unsafe {
+            let _ = DestroyIcon(self.icon);
+        }
+    }
+}
+
 /// What a widget has to know about the pile to go on.
 struct Around {
     tab: Option<Tab>,
@@ -329,30 +336,6 @@ fn moves_allowed() -> bool {
     // SAFETY: a live variable of the type that is asked for.
     let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, to, none) };
     on.as_bool()
-}
-
-/// The icon a program gives its window.
-fn icon_of(hwnd: HWND) -> HICON {
-    for kind in [ICON_BIG, ICON_SMALL2] {
-        let mut icon = 0usize;
-        let kind = WPARAM(kind as usize);
-        // SAFETY: a live variable. A program that hangs is not waited for.
-        unsafe {
-            let how = SMTO_ABORTIFHUNG;
-            let to = Some(&raw mut icon);
-            SendMessageTimeoutW(hwnd, WM_GETICON, kind, LPARAM(0), how, ICON_MS, to);
-        }
-        if icon != 0 {
-            return HICON(icon as _);
-        }
-    }
-    // SAFETY: plain queries.
-    unsafe {
-        match GetClassLongPtrW(hwnd, GCLP_HICON) {
-            0 => LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
-            icon => HICON(icon as _),
-        }
-    }
 }
 
 /// How large a widget is at this scaling for a window with this shape.
@@ -669,7 +652,7 @@ fn make(source: HWND, from: Option<&RECT>, to: String, tools: &Tools) -> Result<
         set(DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND.0);
         set(DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
         set(DWMWA_TRANSITIONS_FORCEDISABLED, 1);
-        let icon = icon_of(source);
+        let icon = crate::icon::of_window(source);
         Ok(Widget {
             hwnd,
             buttons,

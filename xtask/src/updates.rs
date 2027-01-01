@@ -152,13 +152,33 @@ pub fn run_sign(args: impl IntoIterator<Item = String>, root: &Path) -> Result<(
 }
 
 fn gh(args: &[&str]) -> Result<()> {
-    let status = Command::new("gh").args(args).status();
+    // With more than one remote `gh` cannot know which one is meant and asks for a
+    // default that a fresh clone does not have; the origin of this one is always it.
+    let mut all: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
+    if let Some(repo) = origin_repo() {
+        all.push("--repo".to_owned());
+        all.push(repo);
+    }
+    let status = Command::new("gh").args(&all).status();
     let status = status.map_err(|error| UpdatesError::GitHub(error.to_string()))?;
     if status.success() {
         Ok(())
     } else {
         Err(UpdatesError::GitHub(status.to_string()))
     }
+}
+
+/// The `owner/name` of the origin remote, for `gh --repo`. `None` when it is not a
+/// GitHub address that can be read, and then `gh` uses its own default.
+fn origin_repo() -> Option<String> {
+    let out = Command::new("git")
+        .args(["remote", "get-url", "origin"])
+        .output()
+        .ok()?;
+    let url = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let after = url.split("github.com").nth(1)?.trim_start_matches([':', '/']);
+    let repo = after.trim_end_matches(".git");
+    (!repo.is_empty()).then(|| repo.to_owned())
 }
 
 fn is_in_sums(program: &[u8], sums: &str) -> bool {

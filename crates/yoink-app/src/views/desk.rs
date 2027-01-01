@@ -182,13 +182,28 @@ impl YoinkView {
                 .max_w_full()
                 .truncate()
                 .child(pc.name.clone());
-            let below = div()
+            let mut lines = vec![div()
                 .small()
                 .max_w_full()
                 .truncate()
                 .text_color(color(Ink::Quiet))
-                .child(below.clone());
-            on.flex_col().px(space(theme::SM)).child(name).child(below)
+                .child(below.clone())
+                .into_any_element()];
+            if !pc.resolutions.is_empty() {
+                lines.push(
+                    div()
+                        .small()
+                        .max_w_full()
+                        .truncate()
+                        .text_color(color(Ink::Quiet))
+                        .child(pc.resolutions.clone())
+                        .into_any_element(),
+                );
+            }
+            on.flex_col()
+                .px(space(theme::SM))
+                .child(name)
+                .children(lines)
         };
         let edge = if chosen || gets_files {
             color(Ink::Accent)
@@ -427,6 +442,7 @@ mod tests {
             is_self: n == 1,
             monitors: Vec::new(),
             size,
+            resolutions: String::new(),
         }
     }
 

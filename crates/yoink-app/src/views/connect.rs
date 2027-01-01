@@ -232,8 +232,35 @@ impl YoinkView {
             .child(digits)
             .child(copy);
         let address = all.address.as_ref().map(|address| {
-            let text = format!("Not in its list? Choose “Connect by address” there: {address}");
-            small(text)
+            let text = "Not in its list? Choose “Connect by address” there:";
+            let (label, icon) = if self.is_done(Done::AddressCopied) {
+                ("Copied", Icon::Check)
+            } else {
+                ("Copy", Icon::Copy)
+            };
+            let for_clipboard = address.clone();
+            let copy = Button::new("copy-address", label)
+                .variant(ButtonVariant::Subtle)
+                .icon(icon)
+                .on_press(cx.listener(move |this, _: &(), _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(for_clipboard.clone()));
+                    this.mark_done(Done::AddressCopied, cx);
+                }));
+            column(theme::SM)
+                .child(small(text))
+                .child(
+                    line(theme::MD)
+                        .pl(space(20.0))
+                        .pr(space(12.0))
+                        .py(space(10.0))
+                        .rounded(space(theme::RADIUS_CARD))
+                        .border_1()
+                        .border_color(color(Ink::Line))
+                        .bg(color(Ink::Inset))
+                        .child(div().flex_1().digits().child(address.clone()))
+                        .child(copy),
+                )
+                .into_any_element()
         });
         column(theme::MD).child(steps).child(code).children(address)
     }
