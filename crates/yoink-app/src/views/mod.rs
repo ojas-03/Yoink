@@ -21,7 +21,7 @@ pub mod transfers;
 
 use std::rc::Rc;
 
-use gpui::{Context, Div, Role, div, prelude::*};
+use gpui::{Context, Div, Role, ScrollEvent, div, point, prelude::*};
 use yoink_core::{Command, Snapshot};
 use yoink_ui_model::{
     HeaderAction, HeaderViewModel, NoticeBanner, PcsViewModel, Severity, Tone, notice_banners,
@@ -110,6 +110,12 @@ impl YoinkView {
             .px(space(12.0))
             .border_b_1()
             .border_color(color(Ink::Line))
+            .on_scroll(cx.listener(|this, turned: &ScrollEvent, window, cx| {
+                let at = this.page_scroll.offset();
+                let by = turned.delta.pixel_delta(window.line_height()).y;
+                this.page_scroll.set_offset(point(at.x, at.y + by));
+                cx.notify();
+            }))
             .child(tabs)
             .child(
                 line(12.0)

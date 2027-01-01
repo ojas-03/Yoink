@@ -36,8 +36,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     App, AsyncApp, Bounds, Context, Entity, FocusHandle, IntoElement, PathPromptOptions, Pixels,
-    SharedString, Subscription, Task, TitlebarOptions, Window, WindowAppearance, WindowBounds,
-    WindowHandle, WindowOptions, div, point, prelude::*, px, size,
+    Point, ScrollHandle, SharedString, Subscription, Task, TitlebarOptions, Window,
+    WindowAppearance, WindowBounds, WindowHandle, WindowOptions, div, point, prelude::*, px, size,
 };
 use yoink_core::{
     Command, CoreHandle, Event, Hotkey, Notice, RoomState, RoomTarget, Snapshot, UpdateState,
@@ -365,6 +365,8 @@ pub(crate) struct YoinkView {
     /// Root focus: keeps the root on the key dispatch path before anything
     /// else has focus, so Tab reaches the traversal handlers.
     pub(crate) focus_handle: FocusHandle,
+    /// How far the page is scrolled. The wheel over the header moves it too.
+    pub(crate) page_scroll: ScrollHandle,
     /// The PCs in the order they stand in.
     pub(crate) desk: Desk,
     /// The one that the page says more about; the first other one if nothing was chosen.
@@ -582,6 +584,7 @@ impl YoinkView {
             never_shown: None,
             page: Page::default(),
             focus_handle,
+            page_scroll: ScrollHandle::new(),
             desk: Desk::default(),
             chosen: None,
             moving: None,
@@ -854,6 +857,7 @@ impl YoinkView {
             self.show_settings(cx);
         }
         self.page = page;
+        self.page_scroll.set_offset(Point::default());
         cx.notify();
     }
 
@@ -1260,6 +1264,7 @@ impl Render for YoinkView {
                 .flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
+                .track_scroll(&self.page_scroll)
                 .child(
                     div()
                         .px(space(theme::LG))
