@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::*;
@@ -11,6 +12,7 @@ use windows::Win32::{
     UI::{Input::Pointer::*, WindowsAndMessaging::*},
 };
 
+use crate::vsync::WindowFrameRequest;
 use crate::*;
 
 /// Default viewport size in pixels. The actual content size doesn't matter
@@ -26,10 +28,16 @@ pub(crate) struct DirectManipulationHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    /// YOINK PATCH: fingers are on the touchpad, moving or not.
+    touched: Rc<Cell<bool>>,
 }
 
 impl DirectManipulationHandler {
-    pub fn new(window: HWND, scale_factor: f32) -> Result<Self> {
+    pub fn new(
+        window: HWND,
+        scale_factor: f32,
+        frame_request: Arc<WindowFrameRequest>,
+    ) -> Result<Self> {
         unsafe {
             let manager: IDirectManipulationManager =
                 CoCreateInstance(&DirectManipulationManager, None, CLSCTX_INPROC_SERVER)?;
@@ -65,12 +73,15 @@ impl DirectManipulationHandler {
 
             let scale_factor = Rc::new(Cell::new(scale_factor));
             let pending_events = Rc::new(RefCell::new(Vec::new()));
+            let touched = Rc::new(Cell::new(false));
 
             let event_handler: IDirectManipulationViewportEventHandler =
                 DirectManipulationEventHandler::new(
                     window,
                     Rc::clone(&scale_factor),
                     Rc::clone(&pending_events),
+                    Rc::clone(&touched),
+                    frame_request,
                 )
                 .into();
 
@@ -86,6 +97,7 @@ impl DirectManipulationHandler {
                 window,
                 scale_factor,
                 pending_events,
+                touched,
             })
         }
     }
@@ -111,11 +123,14 @@ impl DirectManipulationHandler {
         }
     }
 
-    /// YOINK PATCH: true while a gesture (or its inertia) is in progress, so the
-    /// window keeps requesting frames to drive `update`.
+    /// YOINK PATCH: true from the touch to the end of the gesture and its inertia, so
+    /// the window keeps requesting frames to drive `update`. Fingers that rest before
+    /// they move are no running gesture yet, and it only becomes one in an `update`.
     pub fn needs_frames(&self) -> bool {
-        unsafe { self.viewport.GetStatus() }
-            .is_ok_and(|status| status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA)
+        self.touched.get()
+            || unsafe { self.viewport.GetStatus() }.is_ok_and(|status| {
+                status == DIRECTMANIPULATION_RUNNING || status == DIRECTMANIPULATION_INERTIA
+            })
     }
 
     pub fn drain_events(&self) -> Vec<PlatformInput> {
@@ -140,7 +155,10 @@ enum GestureKind {
     Pinch,
 }
 
-#[windows_core::implement(IDirectManipulationViewportEventHandler)]
+#[windows_core::implement(
+    IDirectManipulationViewportEventHandler,
+    IDirectManipulationInteractionEventHandler
+)]
 struct DirectManipulationEventHandler {
     window: HWND,
     scale_factor: Rc<Cell<f32>>,
@@ -150,6 +168,8 @@ struct DirectManipulationEventHandler {
     last_y_offset: Cell<f32>,
     scroll_phase: Cell<TouchPhase>,
     pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+    touched: Rc<Cell<bool>>,
+    frame_request: Arc<WindowFrameRequest>,
 }
 
 impl DirectManipulationEventHandler {
@@ -157,6 +177,8 @@ impl DirectManipulationEventHandler {
         window: HWND,
         scale_factor: Rc<Cell<f32>>,
         pending_events: Rc<RefCell<Vec<PlatformInput>>>,
+        touched: Rc<Cell<bool>>,
+        frame_request: Arc<WindowFrameRequest>,
     ) -> Self {
         Self {
             window,
@@ -167,6 +189,8 @@ impl DirectManipulationEventHandler {
             last_y_offset: Cell::new(0.0),
             scroll_phase: Cell::new(TouchPhase::Started),
             pending_events,
+            touched,
+            frame_request,
         }
     }
 
@@ -208,6 +232,23 @@ impl DirectManipulationEventHandler {
             let _ = ScreenToClient(self.window, &mut point);
             logical_point(point.x as f32, point.y as f32, scale_factor)
         }
+    }
+}
+
+/// YOINK PATCH: says when fingers come and go, whether they move or not.
+impl IDirectManipulationInteractionEventHandler_Impl for DirectManipulationEventHandler_Impl {
+    fn OnInteraction(
+        &self,
+        _viewport: windows_core::Ref<'_, IDirectManipulationViewport2>,
+        interaction: DIRECTMANIPULATION_INTERACTION_TYPE,
+    ) -> windows_core::Result<()> {
+        match interaction {
+            DIRECTMANIPULATION_INTERACTION_BEGIN => self.touched.set(true),
+            DIRECTMANIPULATION_INTERACTION_END => self.touched.set(false),
+            _ => return Ok(()),
+        }
+        self.frame_request.request();
+        Ok(())
     }
 }
 

@@ -580,7 +580,7 @@ impl WindowsWindowInner {
                 .get(),
         };
 
-        // YOINK PATCH: one notch moves two lines further than the system says, as it
+        // YOINK PATCH: one notch moves twice as far as the system says, as it
         // does in a browser; without it every list feels slow next to one.
         let wheel_distance =
             (wparam.signed_hiword() as f32 / WHEEL_DELTA as f32) * wheel_scroll_amount as f32 * 2.0;
