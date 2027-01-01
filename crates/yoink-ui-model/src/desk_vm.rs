@@ -558,7 +558,7 @@ impl Desk {
             None
         } else if self.editable {
             Some(format!(
-                "Only {} itself changes this edge — or the host",
+                "Only {} or the host can change this edge",
                 member.name
             ))
         } else {

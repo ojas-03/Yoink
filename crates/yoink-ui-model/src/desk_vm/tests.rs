@@ -660,7 +660,7 @@ fn only_ones_own_edges_can_be_changed() {
     let way = &guest.view().crossings[0];
     assert_eq!(
         way.left.why_not.as_deref(),
-        Some("Only PC 1 itself changes this edge — or the host")
+        Some("Only PC 1 or the host can change this edge")
     );
     assert_eq!(way.right.why_not, None);
 }
