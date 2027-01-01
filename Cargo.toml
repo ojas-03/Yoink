@@ -1,7 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*", "xtask"]
-exclude = ["spikes"]
+exclude = ["spikes", "third_party"]
 
 [workspace.package]
 version = "0.4.0-alpha.2"
@@ -104,3 +104,10 @@ expect_used = "deny"
 panic = "deny"
 todo = "deny"
 dbg_macro = "deny"
+
+# Demand-driven frames on Windows: upstream invalidates every window at every
+# vblank, so an idle Yoink runs its whole frame path at the display rate.
+# This copy implements `frame_waker` and invalidates only windows that asked.
+# Every change from the published crate is marked YOINK PATCH.
+[patch.crates-io]
+gpui_platform_windows = { path = "third_party/gpui-platform-windows" }
