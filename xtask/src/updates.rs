@@ -176,7 +176,10 @@ fn origin_repo() -> Option<String> {
         .output()
         .ok()?;
     let url = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    let after = url.split("github.com").nth(1)?.trim_start_matches([':', '/']);
+    let after = url
+        .split("github.com")
+        .nth(1)?
+        .trim_start_matches([':', '/']);
     let repo = after.trim_end_matches(".git");
     (!repo.is_empty()).then(|| repo.to_owned())
 }
