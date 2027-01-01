@@ -41,11 +41,11 @@ impl ProtocolVersion {
     /// clipboard sharing (phase 4), minor 6 files (phase 5), minor 9 windows
     /// that a cursor pulls along (phase 7), minor 10 files that are sent (phase 8),
     /// minor 11 windows that fit the screen they are shown on (ADR 0026), minor 12
-    /// a layout that members change too (ADR 0027); minor differences stay
-    /// compatible.
+    /// a layout that members change too (ADR 0027), minor 13 the pause state
+    /// in the roster; minor differences stay compatible.
     pub const V1: Self = Self {
         major: 1,
-        minor: 12,
+        minor: 13,
     };
 }
 
@@ -107,6 +107,11 @@ impl Capabilities {
     /// The device lets members change the layout of a room it hosts (minor 12, ADR 0027): it
     /// may be sent `LayoutWish`, and only then.
     pub const ARRANGE: Capabilities = Capabilities(0b1000_0000_0000);
+
+    /// The device tells the room whether its sharing is paused (minor 13): a
+    /// member may send `MemberStatus` to the host, and `WireMember` carries
+    /// the state. Only then.
+    pub const STATUS: Capabilities = Capabilities(0b1_0000_0000_0000);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {

@@ -69,9 +69,13 @@ const ENGINE_WORKER_THREADS: usize = 2;
 const NO_DEVICE_ID: DeviceId = DeviceId([0; 32]);
 
 /// What this build advertises in its `Hello`: layout sync, from members
-/// too, and host migration.
-const LOCAL_CAPABILITIES: Capabilities =
-    Capabilities(Capabilities::LAYOUT.0 | Capabilities::MIGRATION.0 | Capabilities::ARRANGE.0);
+/// too, host migration, and the pause state in the roster.
+const LOCAL_CAPABILITIES: Capabilities = Capabilities(
+    Capabilities::LAYOUT.0
+        | Capabilities::MIGRATION.0
+        | Capabilities::ARRANGE.0
+        | Capabilities::STATUS.0,
+);
 
 /// How often the room timers, the host's code rotation and discovery
 /// expiry are checked. The timers read the injected clock, so this only
@@ -812,6 +816,15 @@ impl Engine {
                 self.update_settings(|s| s.sharing_paused = paused);
                 // Pausing ends every live session leg (phase-3 §1.7).
                 self.drive_control(|machine| machine.on_sharing_paused(paused));
+                // The room is told: hosting writes it into the roster at
+                // once, joined reports it to the host.
+                let actions = self
+                    .room
+                    .as_mut()
+                    .map(|room| room.set_sharing_paused(paused))
+                    .unwrap_or_default();
+                self.apply(actions);
+                self.tell_host_status();
             }
             Command::SetStartWithWindows(on) => self.start_with_windows(on),
             Command::LookForUpdate => self.look_for_update(),

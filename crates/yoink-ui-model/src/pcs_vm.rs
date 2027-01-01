@@ -177,6 +177,9 @@ pub struct PcViewModel {
     pub can_show_window: bool,
     /// This PC can disconnect it from all of them.
     pub can_remove: bool,
+    /// Its sharing is paused: for this one right away, for the others as the
+    /// room says it. Nothing crosses their edges while it is.
+    pub paused: bool,
 }
 
 /// How this PC and the others hold together.
@@ -341,6 +344,11 @@ fn pc(s: &Snapshot, member: &MemberInfo) -> PcViewModel {
         permissions,
         can_show_window: there,
         can_remove: s.room == RoomState::Hosting && !is_self,
+        paused: if is_self {
+            s.settings.sharing_paused
+        } else {
+            member.sharing_paused
+        },
     }
 }
 
@@ -357,6 +365,7 @@ fn alone(s: &Snapshot) -> PcViewModel {
         round_trip: None,
         cursors: vec![CursorHere::Mine],
         takes_files: false,
+        paused: s.settings.sharing_paused,
         toggles: Vec::new(),
         permissions: DevicePermissions::default(),
         can_show_window: false,

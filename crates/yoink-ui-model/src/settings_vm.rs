@@ -302,6 +302,7 @@ mod tests {
                 online: true,
                 addrs: Vec::new(),
                 monitors: Vec::new(),
+                sharing_paused: false,
             })
             .to_vec();
         assert_eq!(note(&s), now);

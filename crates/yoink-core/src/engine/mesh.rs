@@ -279,6 +279,7 @@ mod tests {
             online,
             addrs: vec![SocketAddr::from(([127, 0, 0, 1], 4000 + u16::from(n)))],
             monitors: Vec::new(),
+            sharing_paused: false,
         }
     }
 

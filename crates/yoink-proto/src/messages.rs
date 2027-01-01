@@ -327,6 +327,19 @@ pub enum ControlMessage {
         /// At most [`MAX_MONITORS_PER_DEVICE`](crate::MAX_MONITORS_PER_DEVICE).
         monitors: Vec<WireMonitor>,
     },
+    /// Whether a member's sharing is paused (minor 13): a member tells the
+    /// host its own state once after joining and on every change; the host
+    /// relays it to the room and says the states a joiner has missed. Only
+    /// ever sent to peers advertising [`crate::Capabilities::STATUS`], and
+    /// nowhere else does the state ride: the wire shape of everything older
+    /// stays byte-identical.
+    MemberStatus {
+        /// Whose state this is. A member only ever names itself; the host
+        /// may name every member.
+        device: DeviceId,
+        /// Whether its sharing is paused.
+        sharing_paused: bool,
+    },
     /// The host's full layout, a complete replacement (host to members
     /// only).
     LayoutSync {
@@ -446,7 +459,8 @@ impl ControlMessage {
             Self::ClipboardOffer { formats, text, .. } => {
                 check_clipboard_offer(formats, text.as_ref())
             }
-            Self::HelloReject { .. }
+            Self::MemberStatus { .. }
+            | Self::HelloReject { .. }
             | Self::JoinDecision(JoinDecision::Denied { .. })
             | Self::LeaveRoom
             | Self::MemberRemoved { .. }

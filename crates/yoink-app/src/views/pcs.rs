@@ -107,6 +107,24 @@ impl YoinkView {
 
     /// The name of the chosen PC over its rows, and what can be done with it.
     fn chosen(&self, pc: &PcViewModel, actions: Vec<AnyElement>, rows: Vec<AnyElement>) -> Div {
+        let mut title = line(theme::SM);
+        if pc.paused {
+            let what = if pc.is_self {
+                "Sharing is paused — no mouse, clipboard, files or windows cross this PC's edges"
+            } else {
+                "Its sharing is paused — nothing crosses its edges until it resumes"
+            };
+            let badge = line(theme::XS)
+                .id("paused-badge")
+                .px(space(theme::SM))
+                .py(space(2.0))
+                .rounded(space(theme::RADIUS))
+                .bg(color(Ink::WarningGround))
+                .child(Icon::Pause.draw(11.0, Ink::Warning))
+                .child(small("Paused"))
+                .tooltip(move |_, cx| crate::ui::button::tip(what.into(), cx));
+            title = title.child(badge);
+        }
         let name = column(0.0)
             .flex_1()
             .min_w_0()
@@ -115,6 +133,7 @@ impl YoinkView {
         let head = line(theme::SM)
             .min_h(space(36.0))
             .child(name)
+            .child(title)
             .children(actions);
         column(theme::SM).child(head).child(card(rows))
     }

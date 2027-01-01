@@ -84,5 +84,6 @@ pub(crate) fn member(id: u8, name: &str, is_host: bool, online: bool) -> MemberI
         online,
         addrs: Vec::new(),
         monitors: Vec::new(),
+        sharing_paused: false,
     }
 }

@@ -103,6 +103,9 @@ pub struct MemberInfo {
     /// fills this in; the engine patches each roster entry from the
     /// layout machine's display map when publishing the snapshot.
     pub monitors: Vec<yoink_layout::Monitor>,
+    /// Whether the member has paused its sharing, as it last said itself.
+    /// Members of an older minor never say: for them this stays false.
+    pub sharing_paused: bool,
 }
 
 /// A join request waiting for the host's user to answer.
@@ -666,6 +669,7 @@ impl RoomMachine {
             online: true,
             addrs: Vec::new(),
             monitors: Vec::new(),
+            sharing_paused: false,
         }];
         vec![self.advert(), RoomAction::SaveRoom(self.self_marker())]
     }
@@ -1420,8 +1424,93 @@ impl RoomMachine {
                     Vec::new()
                 }
             }
+            ControlMessage::MemberStatus { device, sharing_paused } => {
+                // The state never rides the roster on the wire, so it goes
+                // round as relays of this same message. The host takes it
+                // only from the online member it names and answers with
+                // relays to the rest.
+                if device != from || device == self.me.id {
+                    return Vec::new();
+                }
+                let Some(index) = self
+                    .member_index(from)
+                    .filter(|&index| self.roster[index].online)
+                else {
+                    return Vec::new();
+                };
+                if self.roster[index].sharing_paused == sharing_paused {
+                    return Vec::new();
+                }
+                self.roster[index].sharing_paused = sharing_paused;
+                self.relay_status(device, sharing_paused)
+            }
             _ => Vec::new(),
         }
+    }
+
+    /// The host tells every member but `device` itself of its pause state.
+    /// Only peers that advertise the STATUS capability ever hear it — a
+    /// peer of an older minor could not even parse the message.
+    fn relay_status(&self, device: DeviceId, sharing_paused: bool) -> Vec<RoomAction> {
+        let hears = |m: &MemberInfo| {
+            m.device_id != device
+                && m.device_id != self.me.id
+                && m.online
+                && self
+                    .peer_caps
+                    .get(&m.device_id)
+                    .is_some_and(|caps| caps.contains(Capabilities::STATUS))
+        };
+        self.roster
+            .iter()
+            .filter(|m| hears(m))
+            .map(|m| RoomAction::SendControl {
+                to: m.device_id,
+                msg: ControlMessage::MemberStatus { device, sharing_paused },
+            })
+            .collect()
+    }
+
+    /// What a member that just came online has missed: the pause state of
+    /// everyone paused, said to it alone. States of members it has never
+    /// heard of start unpaused in its roster, so only the paused are said.
+    fn status_catchup(&self, member: DeviceId) -> Vec<RoomAction> {
+        let hears = self
+            .peer_caps
+            .get(&member)
+            .is_some_and(|caps| caps.contains(Capabilities::STATUS));
+        if !hears {
+            return Vec::new();
+        }
+        self.roster
+            .iter()
+            .filter(|m| m.sharing_paused && m.device_id != member)
+            .map(|m| RoomAction::SendControl {
+                to: member,
+                msg: ControlMessage::MemberStatus {
+                    device: m.device_id,
+                    sharing_paused: true,
+                },
+            })
+            .collect()
+    }
+
+    /// This device's own pause state, for the roster: the host writes it
+    /// into its own entry and tells the room; a member's entry belongs to
+    /// the host, so nothing is changed here — the member tells the host
+    /// with a `MemberStatus`, and the relay answers.
+    pub fn set_sharing_paused(&mut self, paused: bool) -> Vec<RoomAction> {
+        if self.state != RoomState::Hosting {
+            return Vec::new();
+        }
+        let Some(index) = self.member_index(self.me.id) else {
+            return Vec::new();
+        };
+        if self.roster[index].sharing_paused == paused {
+            return Vec::new();
+        };
+        self.roster[index].sharing_paused = paused;
+        self.relay_status(self.me.id, paused)
     }
 
     /// Host: whether `device` is remembered — the local trust store's
@@ -1535,6 +1624,7 @@ impl RoomMachine {
         if changed {
             actions.extend(self.roster_sync(Some(device)));
         }
+        actions.extend(self.status_catchup(device));
         actions.push(self.allow_fingerprints());
         actions
     }
@@ -1559,12 +1649,14 @@ impl RoomMachine {
             online: true,
             addrs: self.peer_addrs.get(&device).cloned().unwrap_or_default(),
             monitors: Vec::new(),
+            sharing_paused: false,
         });
         disambiguate(&mut self.roster);
         self.offline_since.remove(&device);
         self.revision += 1;
         let mut actions = self.approval(device);
         actions.extend(self.roster_sync(Some(device)));
+        actions.extend(self.status_catchup(device));
         actions.push(self.allow_fingerprints());
         actions.push(self.advert());
         actions
@@ -1681,6 +1773,17 @@ impl RoomMachine {
             // `revision` is carried for forward use; the checks below
             // bind the handover to the sender, the roster and the
             // current record, so a stale revision cannot misdirect.
+            ControlMessage::MemberStatus { device, sharing_paused }
+                if self.state == RoomState::Joined =>
+            {
+                let Some(index) = self.member_index(device) else {
+                    return Vec::new();
+                };
+                if self.roster[index].sharing_paused != sharing_paused {
+                    self.roster[index].sharing_paused = sharing_paused;
+                }
+                Vec::new()
+            }
             ControlMessage::HostHandover { successor, .. } if self.state == RoomState::Joined => {
                 self.host_handover(from, successor)
             }
@@ -2501,6 +2604,11 @@ impl RoomMachine {
                 online: wire.online,
                 addrs,
                 monitors: Vec::new(),
+                sharing_paused: self
+                    .roster
+                    .iter()
+                    .find(|m| m.device_id == id)
+                    .is_some_and(|m| m.sharing_paused),
             });
         }
         if !seen.contains(&host) || !seen.contains(&self.me.id) {
@@ -2924,6 +3032,7 @@ mod tests {
                 online: true,
                 addrs: vec![],
                 monitors: vec![],
+                sharing_paused: false,
             }]
         );
         assert!(h.m(host).pending_joins().is_empty());
@@ -5333,5 +5442,133 @@ mod tests {
         let saved = h.obs(old).saved.last().unwrap();
         assert_eq!(saved.host_device_id, host);
         assert!(saved.fallback_hosts.is_empty());
+    }
+
+    /// A room whose devices all advertise the STATUS capability, so the
+    /// host's relays reach them.
+    fn status_room(members: u8) -> (Harness, DeviceId, Vec<DeviceId>) {
+        let caps = Capabilities(Capabilities::LAYOUT.0 | Capabilities::STATUS.0);
+        let mut h = Harness::new();
+        let host = h.add_with_caps(1, "Host", caps);
+        h.try_call(host, |m| m.create_room("Room", PORT)).unwrap();
+        let ms = (2..2 + members)
+            .map(|n| {
+                let d = h.add_with_caps(n, &format!("PC-{n}"), caps);
+                h.join_approved(d, host);
+                d
+            })
+            .collect();
+        (h, host, ms)
+    }
+
+    /// A member says its sharing is paused: the host writes it into the
+    /// roster and relays it; the other members write it into theirs.
+    #[test]
+    fn a_members_pause_reaches_everyone() {
+        let (mut h, host, members) = status_room(2);
+        let (one, two) = (members[0], members[1]);
+        let say = |m: &mut RoomMachine, paused| {
+            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: paused })
+        };
+        h.call(host, |m| say(m, true));
+        assert!(h.member(host, one).sharing_paused);
+        assert!(h.member(two, one).sharing_paused);
+        assert!(!h.member(two, two).sharing_paused);
+        // And back again.
+        h.call(host, |m| say(m, false));
+        assert!(!h.member(two, one).sharing_paused);
+    }
+
+    /// Only the member itself may say its state, only while online, and
+    /// the same state is not sent round again; a member believes nobody
+    /// but the host.
+    #[test]
+    fn a_pause_is_checked_and_said_once() {
+        let (mut h, host, members) = status_room(2);
+        let (one, two) = (members[0], members[1]);
+        let relays = |h: &Harness| {
+            h.sent(host, two)
+                .iter()
+                .filter(|msg| matches!(msg, ControlMessage::MemberStatus { .. }))
+                .count()
+        };
+        // A forged one names another member: nothing happens.
+        h.call(host, |m| {
+            m.on_control_message(one, ControlMessage::MemberStatus { device: two, sharing_paused: true })
+        });
+        assert_eq!(relays(&h), 0, "a forged sender is refused");
+        assert!(!h.member(host, two).sharing_paused);
+        // The real one goes round exactly once.
+        let say = |m: &mut RoomMachine, paused| {
+            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: paused })
+        };
+        h.call(host, |m| say(m, true));
+        assert_eq!(relays(&h), 1);
+        h.call(host, |m| say(m, true));
+        assert_eq!(relays(&h), 1, "the same is not sent again");
+        // A member relays nothing, even as the host would.
+        h.call(two, |m| {
+            m.on_control_message(one, ControlMessage::MemberStatus { device: host, sharing_paused: true })
+        });
+        assert!(!h.member(two, host).sharing_paused, "not from the host");
+    }
+
+    /// The host's own pause is written into its own entry and relayed.
+    #[test]
+    fn the_hosts_own_pause_goes_round() {
+        let (mut h, host, members) = status_room(1);
+        let one = members[0];
+        h.call(host, |m| m.set_sharing_paused(true));
+        assert!(h.member(host, host).sharing_paused);
+        assert!(h.member(one, host).sharing_paused);
+    }
+
+    /// A member that joins while another is paused hears of it after the
+    /// roster, because the state never rides the wire roster.
+    #[test]
+    fn a_joiner_hears_of_pauses() {
+        let (mut h, host, members) = status_room(1);
+        let one = members[0];
+        h.call(host, |m| {
+            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: true })
+        });
+        let late = h.add_with_caps(9, "Late", Capabilities(Capabilities::LAYOUT.0 | Capabilities::STATUS.0));
+        h.join_approved(late, host);
+        assert!(h.member(late, one).sharing_paused, "the joiner catches up");
+    }
+
+    /// A member of an older minor could not even parse the message: it is
+    /// never sent one, and a joiner without the capability gets no catch-up.
+    #[test]
+    fn the_uncapable_hear_nothing() {
+        let (mut h, host, members) = room_with(2);
+        let (one, two) = (members[0], members[1]);
+        h.call(host, |m| {
+            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: true })
+        });
+        // The host still records it — the state is true whoever can show it.
+        assert!(h.member(host, one).sharing_paused);
+        let relays = h.sent(host, two);
+        assert!(
+            relays.iter().all(|msg| !matches!(msg, ControlMessage::MemberStatus { .. })),
+            "nothing is sent to a peer that cannot parse it"
+        );
+    }
+
+    /// A pause survives roster syncs: the wire roster never carries it,
+    /// so what is known of a device must be kept.
+    #[test]
+    fn a_pause_survives_roster_syncs() {
+        let (mut h, host, members) = status_room(2);
+        let (one, two) = (members[0], members[1]);
+        h.call(host, |m| {
+            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: true })
+        });
+        assert!(h.member(two, one).sharing_paused);
+        // Any later roster sync — here the one a join causes — must not
+        // wash the state away.
+        let late = h.add_with_caps(9, "Late", Capabilities(Capabilities::LAYOUT.0 | Capabilities::STATUS.0));
+        h.join_approved(late, host);
+        assert!(h.member(two, one).sharing_paused);
     }
 }

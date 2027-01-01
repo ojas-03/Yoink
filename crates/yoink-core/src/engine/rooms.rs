@@ -743,6 +743,35 @@ impl Engine {
         (self.room_state() == RoomState::Joined && lets).then_some(link.host)
     }
 
+    /// Whether this device's sharing is paused reaches the host, so the
+    /// whole room can show it. Said once when the link to the host stands
+    /// up and after every change; a host of an older minor never hears it,
+    /// and its roster simply never shows the state.
+    pub(super) fn tell_host_status(&mut self) {
+        if self.room_state() != RoomState::Joined {
+            return;
+        }
+        let Some(host) = self.host_link.as_ref().map(|link| link.host) else {
+            return;
+        };
+        let hears = self
+            .sessions
+            .get(&host)
+            .is_some_and(|s| s.capabilities.contains(Capabilities::STATUS));
+        if !hears {
+            return;
+        }
+        let sharing_paused = self.settings.sharing_paused;
+        let Some(me) = self
+            .identity
+            .as_ref()
+            .map(yoink_net::identity::DeviceIdentity::device_id)
+        else {
+            return;
+        };
+        self.send_control(host, ControlMessage::MemberStatus { device: me, sharing_paused });
+    }
+
     /// A member's user has moved a PC on the desk. It hears of the new
     /// layout like everybody else, or of the old one if that stays.
     fn on_layout_wish(&mut self, member: DeviceId, base: u64, wire: yoink_proto::WireLayout) {
@@ -1001,6 +1030,13 @@ impl Engine {
                     }
                     let actions = room.on_control_connected(peer, addrs, capabilities);
                     self.apply(actions);
+                    if self
+                        .host_link
+                        .as_ref()
+                        .is_some_and(|link| link.host == peer)
+                    {
+                        self.tell_host_status();
+                    }
                 }
             }
             NetEvent::Control {
@@ -1773,7 +1809,7 @@ impl Engine {
     // ----- room actions -----
 
     /// Carries out what the room machine asked for.
-    fn apply(&mut self, actions: Vec<RoomAction>) {
+    pub(super) fn apply(&mut self, actions: Vec<RoomAction>) {
         for action in actions {
             match action {
                 RoomAction::SendControl { to, msg } => self.send_control(to, msg),

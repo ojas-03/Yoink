@@ -226,6 +226,7 @@ mod tests {
             online,
             addrs: vec![addr(n)],
             monitors: vec![],
+            sharing_paused: false,
         }
     }
 
