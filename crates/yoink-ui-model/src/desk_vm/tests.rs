@@ -12,6 +12,16 @@ fn id(name: &str) -> MonitorId {
     MonitorId(name.to_owned())
 }
 
+/// An edge of PC `n`'s one screen, for links made by hand.
+fn edge(n_device: DeviceId, side: Side) -> EdgeRef {
+    EdgeRef {
+        device: n_device,
+        monitor: id("m"),
+        side,
+        span: Span::FULL,
+    }
+}
+
 fn monitor(name: &str, left: i32, top: i32, right: i32, bottom: i32) -> Monitor {
     Monitor {
         id: id(name),
@@ -254,20 +264,18 @@ fn a_pair_keeps_its_edges_wherever_it_goes() {
 fn an_edge_in_use_is_exchanged() {
     let mut desk = desk(plain(&[1, 2, 3]));
     sent(&mut desk);
-    desk.set_side(0, PairEnd::Right, Side::Right);
+    // PC 2's way to PC 3 is moved to the left side, where its way to PC 1
+    // already is. The way to PC 1 gives its side up and takes the one that
+    // has become free — and both ends of each way keep facing one another.
+    desk.set_side(1, PairEnd::Left, Side::Left);
     let layout = sent(&mut desk);
-    assert_eq!(sides(&layout, 1, 2), (Side::Right, Side::Right));
-    assert_eq!(sides(&layout, 2, 3), (Side::Left, Side::Left));
+    assert_eq!(sides(&layout, 1, 2), (Side::Left, Side::Right));
+    assert_eq!(sides(&layout, 2, 3), (Side::Left, Side::Right));
+    // Back again, and everything is as it was.
     desk.set_side(1, PairEnd::Left, Side::Right);
     let layout = sent(&mut desk);
     assert_eq!(sides(&layout, 1, 2), USUAL);
     assert_eq!(sides(&layout, 2, 3), USUAL);
-    // Also where a room says so of old.
-    let mut layout = layout;
-    layout.links[1].a.side = Side::Left;
-    layout.revision += 1;
-    desk.sync(&state(layout, plain(&[1, 2, 3])));
-    assert_eq!(sides(&sent(&mut desk), 2, 3), USUAL);
 }
 
 /// Only edges that work are offered, so there is nothing to choose wrongly.
@@ -534,16 +542,16 @@ fn answer(host: &mut Desk, guest: &mut Desk, change: LayoutChange) -> Layout {
 fn fast_ends_are_not_answered_with_themselves() {
     let (mut host, mut guest, start) = both();
     // First the way there is made at all, then ends as in the test that failed.
-    guest.set_side(0, PairEnd::Left, Side::Left);
+    guest.set_side(0, PairEnd::Right, Side::Right);
     let first = guest.send().expect("the first wish");
     answer(&mut host, &mut guest, first);
     for (end, side) in [
-        (PairEnd::Left, Side::Top),
-        (PairEnd::Right, Side::Bottom),
-        (PairEnd::Left, Side::Bottom),
         (PairEnd::Right, Side::Top),
+        (PairEnd::Right, Side::Bottom),
         (PairEnd::Right, Side::Left),
-        (PairEnd::Left, Side::Right),
+        (PairEnd::Right, Side::Top),
+        (PairEnd::Right, Side::Right),
+        (PairEnd::Right, Side::Left),
     ] {
         guest.set_side(0, end, side);
         let wish = guest.send().expect("a wish");
@@ -562,7 +570,7 @@ fn pressing_what_is_chosen_sends_nothing_ever() {
     guest.set_side(0, PairEnd::Right, Side::Top);
     let wish = guest.send().expect("the first wish");
     let layout = answer(&mut host, &mut guest, wish);
-    assert_eq!(sides(&layout, 1, 2), (Side::Right, Side::Top));
+    assert_eq!(sides(&layout, 1, 2), (Side::Bottom, Side::Top));
     // The same side is pressed once more: nothing changes, nothing goes.
     guest.set_side(0, PairEnd::Right, Side::Top);
     assert_eq!(guest.send(), None, "no change, nothing to send");
@@ -588,4 +596,79 @@ fn a_drop_where_it_stood_sends_nothing() {
     let _ = desk.send();
     desk.move_to(0, 0);
     assert_eq!(desk.send(), None);
+}
+
+/// Choosing a side turns the other end of the way around with it: the cursor
+/// leaves one PC and arrives on the other going on in the same direction. A way
+/// whose ends face the same way, or lie across one another, would lose it at
+/// the far edge or hand it back at once.
+#[test]
+fn the_other_end_faces_it() {
+    let mut desk = desk(plain(&[1, 2]));
+    desk.set_side(0, PairEnd::Left, Side::Top);
+    assert_eq!(sides(&sent(&mut desk), 1, 2), (Side::Top, Side::Bottom));
+    desk.set_side(0, PairEnd::Right, Side::Right);
+    assert_eq!(sides(&sent(&mut desk), 1, 2), (Side::Left, Side::Right));
+}
+
+/// What a room of an older version says is mended the same way on every PC as
+/// it is read, so that the cursor cannot be lost any more.
+#[test]
+fn a_way_that_cannot_work_is_mended_as_it_is_read() {
+    let mut layout = placing(&[1, 2]);
+    layout.links.push(Link {
+        id: LinkId(1),
+        a: edge(device(1), Side::Right),
+        b: edge(device(2), Side::Right),
+        direction: Direction::Both,
+    });
+    let mut desk = Desk::default();
+    desk.sync(&state(layout, plain(&[1, 2])));
+    assert_eq!(sides(&sent(&mut desk), 1, 2), USUAL);
+}
+
+/// A state as PC 2 sees it, in a room that PC 1 hosts.
+fn as_guest(layout: Layout, members: Vec<DeskMember>) -> DeskState {
+    let mut there = state(layout, members);
+    there.this_device = device(2);
+    there
+}
+
+/// A guest changes the edges of its own PC only; the others are the host's to
+/// change, or their owner's.
+#[test]
+fn only_ones_own_edges_can_be_changed() {
+    let members = plain(&[1, 2, 3]);
+    let mut guest = Desk::default();
+    guest.sync(&as_guest(placing(&[1, 2, 3]), members.clone()));
+    let sent = |guest: &mut Desk| {
+        let change = guest.send().expect("something to send");
+        guest.sync(&as_guest(change.layout.clone(), members.clone()));
+        change.layout
+    };
+    // PC 2's own end of the way to PC 3 turns, and PC 3's end follows.
+    guest.set_side(1, PairEnd::Left, Side::Top);
+    assert_eq!(sides(&sent(&mut guest), 2, 3), (Side::Top, Side::Bottom));
+    // PC 1's end of the way to PC 2 does not answer to PC 2: the choice is
+    // refused before anything is marked changed at all.
+    guest.set_side(0, PairEnd::Left, Side::Top);
+    assert!(!guest.edited, "not its own, nothing changes");
+    // And what is not its own is not its choice of screen either.
+    guest.set_monitor(0, PairEnd::Left, id("m"));
+    assert!(!guest.edited, "not its own, nothing changes");
+    // What it is shown says why: its own end answers, the other does not.
+    let way = &guest.view().crossings[0];
+    assert_eq!(
+        way.left.why_not.as_deref(),
+        Some("Only PC 1 itself changes this edge — or the host")
+    );
+    assert_eq!(way.right.why_not, None);
+}
+
+/// The host can change every edge.
+#[test]
+fn the_host_can_change_every_edge() {
+    let mut host = desk(plain(&[1, 2, 3]));
+    host.set_side(0, PairEnd::Left, Side::Bottom);
+    assert_eq!(sides(&sent(&mut host), 1, 2), (Side::Bottom, Side::Top));
 }

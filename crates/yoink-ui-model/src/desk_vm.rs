@@ -185,6 +185,9 @@ pub struct EndView {
     pub monitor: MonitorId,
     /// The screens that are free on this side, by name. Empty if there is only one.
     pub monitors: Vec<(MonitorId, String)>,
+    /// Why it cannot be changed here. `None` where it can: the PC's own edge
+    /// always answers to its owner, and every one of them to the host.
+    pub why_not: Option<String>,
 }
 
 /// The desk.
@@ -314,9 +317,27 @@ impl Desk {
         self.changed();
     }
 
-    /// The cursor is to cross on this side. If that one leads to the other neighbour, they
-    /// exchange their sides.
+    /// The cursor is to cross on this side. The other end of the way turns with
+    /// it, so that the cursor always goes on in the direction it has: it would
+    /// be lost at the far edge at once if both ends faced the same way. If the
+    /// side leads to the other neighbour, they exchange their sides. Only the
+    /// PC's owner changes its edges — or the host, who can change them all.
     pub fn set_side(&mut self, pair: usize, end: PairEnd, side: Side) {
+        if !self.may_change(pair, end) {
+            return;
+        }
+        self.turn(pair, end, side);
+        let other = if end == PairEnd::Left {
+            PairEnd::Right
+        } else {
+            PairEnd::Left
+        };
+        self.turn(pair, other, side.opposite());
+    }
+
+    /// One end, with the exchange of a side that is in use. The end that is
+    /// exchanged away turns its own neighbour with it as well.
+    fn turn(&mut self, pair: usize, end: PairEnd, side: Side) {
         let ways = self.ways();
         let edge = |pair: usize, end: PairEnd| {
             let [left, right] = ways.get(pair)?.as_ref()?;
@@ -330,12 +351,31 @@ impl Desk {
             && edge(beside, its).is_some_and(|edge| edge.side == side)
         {
             self.choose(beside, its, now.side, Some(now.monitor.clone()));
+            let faced = if its == PairEnd::Left {
+                PairEnd::Right
+            } else {
+                PairEnd::Left
+            };
+            self.choose(beside, faced, now.side.opposite(), None);
         }
         self.choose(pair, end, side, None);
     }
 
+    /// Whether this PC may decide that end: its own PC's always, and every one
+    /// of them for the host.
+    fn may_change(&self, pair: usize, end: PairEnd) -> bool {
+        let place = pair + usize::from(end == PairEnd::Right);
+        let Some(device) = self.order.get(place) else {
+            return false;
+        };
+        self.editable && (Some(*device) == self.this_device || self.this_device == self.host)
+    }
+
     /// The cursor is to cross at this screen, on the side it does now.
     pub fn set_monitor(&mut self, pair: usize, end: PairEnd, monitor: MonitorId) {
+        if !self.may_change(pair, end) {
+            return;
+        }
         let ways = self.ways();
         if let Some(Some([left, right])) = ways.get(pair) {
             let now = if end == PairEnd::Left { left } else { right };
@@ -512,6 +552,18 @@ impl Desk {
         let name =
             |(i, monitor): (usize, &Monitor)| (monitor.id.clone(), format!("Screen {}", i + 1));
         let monitors: Vec<_> = monitors.map(name).collect();
+        let own = Some(edge.device) == self.this_device;
+        let hosts = self.this_device == self.host;
+        let why_not = if self.editable && (own || hosts) {
+            None
+        } else if self.editable {
+            Some(format!(
+                "Only {} itself changes this edge — or the host",
+                member.name
+            ))
+        } else {
+            Some("The layout can be changed on the host".to_owned())
+        };
         Some(EndView {
             name: member.name.clone(),
             side: edge.side,
@@ -521,6 +573,7 @@ impl Desk {
             } else {
                 Vec::new()
             },
+            why_not,
         })
     }
 }
@@ -543,8 +596,14 @@ fn read(layout: &Layout) -> (Vec<DeviceId>, BTreeMap<(DeviceId, DeviceId), [Choi
         } else {
             (&link.b, &link.a)
         };
-        ends.entry((left.device, right.device))
-            .or_insert_with(|| [choice(left), choice(right)]);
+        // What an older room chose can face both ends the same way or across
+        // one another, where the cursor is lost at once. It is mended as it is
+        // read, the same everywhere, and is sent when next something changes.
+        let mut sides = [choice(left), choice(right)];
+        if sides[0].side.opposite() != sides[1].side {
+            sides[1].side = sides[0].side.opposite();
+        }
+        ends.entry((left.device, right.device)).or_insert(sides);
     }
     (order, ends)
 }

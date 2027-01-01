@@ -320,14 +320,22 @@ impl YoinkView {
             (Side::Top, "Top"),
             (Side::Bottom, "Bottom"),
         ];
+        let why_not = view.why_not.clone();
         let sides = sides.into_iter().enumerate().map(|(i, (side, name))| {
-            choice(("side", at * 4 + i), name, view.side == side).on_press(cx.listener(
-                move |this, _: &(), _, cx| {
-                    this.desk.set_side(pair, end, side);
-                    this.send_desk();
-                    cx.notify();
-                },
-            ))
+            let button = choice(("side", at * 4 + i), name, view.side == side);
+            let wrap = div().id(("side-wrap", at * 4 + i));
+            match why_not.clone() {
+                None => wrap.child(button.on_press(cx.listener(
+                    move |this, _: &(), _, cx| {
+                        this.desk.set_side(pair, end, side);
+                        this.send_desk();
+                        cx.notify();
+                    },
+                ))),
+                Some(why) => wrap
+                    .child(button.disabled(true))
+                    .tooltip(move |_, cx| tip(why.clone().into(), cx)),
+            }
         });
         let sides = line(theme::SM)
             .flex_wrap()
@@ -338,15 +346,22 @@ impl YoinkView {
             .enumerate()
             .map(|(i, (monitor, name))| {
                 let (monitor, is) = (monitor.clone(), view.monitor == *monitor);
-                choice(("screen", at * 16 + i), name.clone(), is).on_press(cx.listener(
-                    move |this, _: &(), _, cx| {
-                        this.desk.set_monitor(pair, end, monitor.clone());
-                        this.send_desk();
-                        cx.notify();
-                    },
-                ))
+                let button = choice(("screen", at * 16 + i), name.clone(), is);
+                let wrap = div().id(("screen-wrap", at * 16 + i));
+                match view.why_not.clone() {
+                    None => wrap.child(button.on_press(cx.listener(
+                        move |this, _: &(), _, cx| {
+                            this.desk.set_monitor(pair, end, monitor.clone());
+                            this.send_desk();
+                            cx.notify();
+                        },
+                    ))),
+                    Some(why) => wrap
+                        .child(button.disabled(true))
+                        .tooltip(move |_, cx| tip(why.clone().into(), cx)),
+                }
             });
-        let screens: Vec<Button> = screens.collect();
+        let screens: Vec<gpui::Stateful<Div>> = screens.collect();
         let title = div()
             .heading()
             .child(said(format!("Edge of {}", view.name)));
