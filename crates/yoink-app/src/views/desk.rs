@@ -453,13 +453,13 @@ mod tests {
     /// A PC goes to where the mouse is, and stays there while the others make room.
     #[test]
     fn a_pc_goes_to_where_the_mouse_is() {
-        // On a desk of 1000 they begin at 345, 449 and 553, and end at 655.
+        // On a desk of 1000 their middles are at 396, 500 and 604.
         let all = [(100.0, 80.0); 3];
         for (from, x, to) in [
             (0, 395.0, 0),
-            (0, 498.0, 0),
-            (0, 500.0, 1),
-            (0, 604.0, 2),
+            (0, 499.0, 0),
+            (0, 501.0, 1),
+            (0, 605.0, 2),
             (0, 5_000.0, 2),
             (2, 603.0, 2),
             (2, 498.0, 1),

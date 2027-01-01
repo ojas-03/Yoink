@@ -88,7 +88,7 @@ $code = Run $Setup ($quiet + "/LOG=$env:RUNNER_TEMP\install.log")
 Check "it ends well ($code)" { $code -eq 0 }
 if ($code -ne 0) { Get-Content "$env:RUNNER_TEMP\install.log" -Tail 40 }
 Check 'the program is in the folder for programs' { Test-Path $program }
-Check 'with six licences' { @(Get-ChildItem (Join-Path $folder 'licenses')).Count -eq 6 }
+Check 'with three licences' { @(Get-ChildItem (Join-Path $folder 'licenses')).Count -eq 3 }
 Check 'only administrators can change it' {
     $others = (Get-Acl $program).Access | Where-Object { $_.IdentityReference -match 'Users|Everyone|ALL APPLICATION PACKAGES' }
     -not ($others | Where-Object { $_.FileSystemRights -match 'Write|Modify|FullControl|Delete' })

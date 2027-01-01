@@ -943,7 +943,10 @@ impl YoinkView {
         save: fn(&mut Self, &mut Context<Self>),
     ) -> Subscription {
         let field = input.read(cx).focus_handle();
-        cx.on_blur(&field, window, move |this, _, cx| save(this, cx))
+        // GPUI says so while it draws, when it does not notice that something changes.
+        cx.on_blur(&field, window, move |_, window, cx| {
+            cx.defer_in(window, move |this, _, cx| save(this, cx));
+        })
     }
 
     /// Settings: the name of this PC was left.

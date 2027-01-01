@@ -51,9 +51,9 @@ Compression=lzma2/max
 SolidCompression=yes
 SetupIconFile=..\crates\yoink-app\assets\yoink.ico
 WizardStyle=modern dark polar hidebevels includetitlebar
-WizardBackColor=#090E1B
+WizardBackColor=#202020
 WizardImageFile=side-202.png,side-403.png
-WizardImageBackColor=#090E1B
+WizardImageBackColor=#202020
 WizardSmallImageFile=mark-58.png,mark-116.png
 WizardSmallImageBackColor=none
 
@@ -62,8 +62,8 @@ WizardSelectTasks=Install Yoink {#Version}
 SelectTasksDesc=One mouse and one keyboard for all your PCs.
 SelectTasksLabel2=Yoink goes into your folder for programs, and into the start menu. It needs administrator rights, so that your mouse and keyboard also work in the windows of administrators on the other PC.
 FinishedHeadingLabel=Yoink is installed
-FinishedLabel=Install it on your other PC as well. Then create a room on one of them, and join it from the other.
-FinishedLabelNoIcons=Install it on your other PC as well. Then create a room on one of them, and join it from the other.
+FinishedLabel=Install it on your other PC as well. Then start on one of them, and choose that one on the other.
+FinishedLabelNoIcons=Install it on your other PC as well. Then start on one of them, and choose that one on the other.
 ClickFinish=
 
 [Tasks]
@@ -75,8 +75,11 @@ Source: "{#Exe}"; DestDir: "{app}"; DestName: "yoink-app.exe"; Flags: ignorevers
 Source: "{#Exe}"; DestName: "yoink-app.exe"; Flags: dontcopy
 Source: "..\LICENSE-APACHE"; DestDir: "{app}\licenses"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}\licenses"; Flags: ignoreversion
-Source: "..\crates\yoink-app\assets\fonts\OFL-*.txt"; DestDir: "{app}\licenses"; Flags: ignoreversion
-Source: "..\crates\yoink-app\assets\icons\LICENSE"; DestDir: "{app}\licenses"; DestName: "Material-Symbols.txt"; Flags: ignoreversion
+Source: "..\crates\yoink-app\assets\LICENSE-mark.txt"; DestDir: "{app}\licenses"; DestName: "Material-Symbols.txt"; Flags: ignoreversion
+
+[InstallDelete]
+; Of fonts that older versions had.
+Type: files; Name: "{app}\licenses\OFL-*.txt"
 
 #ifndef Trial
 [Icons]
