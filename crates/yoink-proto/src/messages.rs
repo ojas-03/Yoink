@@ -327,19 +327,6 @@ pub enum ControlMessage {
         /// At most [`MAX_MONITORS_PER_DEVICE`](crate::MAX_MONITORS_PER_DEVICE).
         monitors: Vec<WireMonitor>,
     },
-    /// Whether a member's sharing is paused (minor 13): a member tells the
-    /// host its own state once after joining and on every change; the host
-    /// relays it to the room and says the states a joiner has missed. Only
-    /// ever sent to peers advertising [`crate::Capabilities::STATUS`], and
-    /// nowhere else does the state ride: the wire shape of everything older
-    /// stays byte-identical.
-    MemberStatus {
-        /// Whose state this is. A member only ever names itself; the host
-        /// may name every member.
-        device: DeviceId,
-        /// Whether its sharing is paused.
-        sharing_paused: bool,
-    },
     /// The host's full layout, a complete replacement (host to members
     /// only).
     LayoutSync {
@@ -432,6 +419,19 @@ pub enum ControlMessage {
         base_revision: u64,
         /// The whole new layout.
         layout: WireLayout,
+    },
+    /// Whether a member's sharing is paused (minor 13): a member tells the
+    /// host its own state once after joining and on every change; the host
+    /// relays it to the room and says the states a joiner has missed. Only
+    /// ever sent to peers advertising [`crate::Capabilities::STATUS`], and
+    /// nowhere else does the state ride. Like every newer message it stands at
+    /// the end: on the wire a message is its place in this list.
+    MemberStatus {
+        /// Whose state this is. A member only ever names itself; the host
+        /// may name every member.
+        device: DeviceId,
+        /// Whether its sharing is paused.
+        sharing_paused: bool,
     },
 }
 
@@ -725,7 +725,7 @@ mod tests {
         // Host migration made V1 minor 2; input sharing made it minor 3,
         // floor control minor 4, clipboard sharing minor 5, files minor 6
         // (see ids::tests).
-        assert_eq!(ProtocolVersion::V1.minor, 11);
+        assert_eq!(ProtocolVersion::V1.minor, 13);
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -936,6 +936,13 @@ mod tests {
             postcard::to_allocvec(&ControlMessage::RoomClosed).unwrap(),
             [7]
         );
+        // And so for the newest of all: alpha.4 ends with the message before it.
+        let status = ControlMessage::MemberStatus {
+            device: DeviceId([5; 32]),
+            sharing_paused: true,
+        };
+        assert_roundtrips(&status);
+        assert_eq!(postcard::to_allocvec(&status).unwrap()[0], 24);
         // Truncated bodies are decode errors, never panics.
         let raw = postcard::to_allocvec(&host_is).unwrap();
         assert_eq!(
@@ -975,7 +982,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 11 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 13 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");
