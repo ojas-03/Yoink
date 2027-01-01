@@ -255,7 +255,13 @@ impl Desk {
     pub fn send(&mut self) -> Option<LayoutChange> {
         // Only one looks after what comes and goes. The others send what was done here.
         let keeps = self.host == self.this_device;
-        if !self.editable || !(keeps || self.edited) || self.is_done() {
+        if !self.editable || !(keeps || self.edited) {
+            self.tries = 0;
+            return None;
+        }
+        if self.is_done() {
+            // The room has all of it: nothing is left to be edited.
+            self.edited = false;
             self.tries = 0;
             return None;
         }
@@ -295,6 +301,10 @@ impl Desk {
     /// Puts the PC at place `from` of the row to place `to`.
     pub fn move_to(&mut self, from: usize, to: usize) {
         if !self.editable || from >= self.order.len() {
+            return;
+        }
+        // Dropped where it stands, nothing has changed.
+        if from == to {
             return;
         }
         let device = self.order.remove(from);
@@ -337,7 +347,17 @@ impl Desk {
             return;
         };
         let ends = self.ends.entry((a, b)).or_insert_with(usual);
-        ends[end as usize] = Choice { side, monitor };
+        // The screen is kept for another side, so that choosing first the one and then
+        // the other does not lose it. What is already chosen is not a change: else the
+        // desk would look edited for ever, without anything ever sent or answered.
+        let chosen = Choice {
+            side,
+            monitor: monitor.or_else(|| ends[end as usize].monitor.clone()),
+        };
+        if ends[end as usize] == chosen {
+            return;
+        }
+        ends[end as usize] = chosen;
         self.changed();
     }
 

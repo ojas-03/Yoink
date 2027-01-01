@@ -235,6 +235,15 @@ pub(super) enum NetEvent {
         addr: SocketAddr,
     },
     /// Joiner: pairing with the host failed.
+    /// A probe read the certificate at an address somebody wants to connect to.
+    AddressProbed {
+        /// Which probe.
+        attempt: u64,
+        /// The address.
+        addr: SocketAddr,
+        /// Who is there, if anybody.
+        who: Option<(DeviceId, CertFingerprint)>,
+    },
     JoinerFailed {
         /// The join attempt this belongs to.
         attempt: u64,
@@ -475,6 +484,24 @@ pub(super) async fn host_pairing(
 
 /// Joiner side of pairing: dials the host's pairing ALPN, checks it is
 /// the expected device and runs the exchange.
+/// Dials the address once and reports whose certificate is there, so that a device
+/// this one already knows is never asked for a code. Nothing of a pairing is sent.
+pub(super) async fn probe_address(
+    attempt: u64,
+    endpoint: Arc<TransportEndpoint>,
+    addr: SocketAddr,
+    net: mpsc::Sender<NetEvent>,
+) {
+    let dialed =
+        dial_candidates_parallel(&endpoint, &[addr], Alpn::Pair, None, PAIR_DIAL_TIMEOUT).await;
+    let who = dialed.ok().map(|conn| {
+        let who = (conn.peer_device_id, conn.peer_fp);
+        conn.close(ERR_NORMAL, b"probe done");
+        who
+    });
+    report(&net, NetEvent::AddressProbed { attempt, addr, who }).await;
+}
+
 pub(super) async fn joiner_pairing(job: JoinerJob, net: mpsc::Sender<NetEvent>) {
     let attempt = job.attempt;
     let event = match pair_with_host(job).await {

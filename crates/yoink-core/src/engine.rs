@@ -376,6 +376,8 @@ struct Engine {
     pairings_in_flight: usize,
     /// Joiner: pairing with the host is under way.
     pending_pairing: Option<PendingPairing>,
+    /// Joiner: a probe is reading the certificate at an address.
+    pending_probe: Option<(u64, SocketAddr, tokio::task::JoinHandle<()>)>,
     /// The next join attempt id.
     next_attempt: u64,
     /// Member: the redialer to the host.
@@ -633,6 +635,7 @@ impl Engine {
             gate: None,
             pairings_in_flight: 0,
             pending_pairing: None,
+            pending_probe: None,
             next_attempt: 0,
             host_link: None,
             peer_links: HashMap::new(),

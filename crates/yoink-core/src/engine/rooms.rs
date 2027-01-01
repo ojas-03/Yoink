@@ -189,6 +189,9 @@ impl Engine {
         if let Some(pairing) = self.pending_pairing.take() {
             pairing.task.abort();
         }
+        if let Some((.., task)) = self.pending_probe.take() {
+            task.abort();
+        }
         if let Some(task) = self.accept_task.take() {
             task.abort();
         }
@@ -389,7 +392,16 @@ impl Engine {
             return;
         }
         let Some(code) = code else {
-            self.raise(Notice::AuthenticationRequired);
+            // At a plain address there is no certificate to look up before the first
+            // word, so it is read with one quick dial. Anything else needs a code.
+            if resolved.room_id.is_none()
+                && resolved.trusted_host.is_none()
+                && let [addr] = resolved.addrs.as_slice()
+            {
+                self.probe_address(*addr);
+            } else {
+                self.raise(Notice::AuthenticationRequired);
+            }
             return;
         };
         if resolved.addrs.is_empty() {
@@ -420,6 +432,54 @@ impl Engine {
             task,
         });
         self.dirty = true;
+    }
+
+    /// One quick dial to read the certificate at an address, before anybody is
+    /// asked for a code. A newer click replaces the probe that is still out.
+    fn probe_address(&mut self, addr: SocketAddr) {
+        let Some(endpoint) = self.endpoint.clone() else {
+            self.raise(Notice::AuthenticationRequired);
+            return;
+        };
+        if let Some((.., task)) = self.pending_probe.take() {
+            task.abort();
+        }
+        self.next_attempt += 1;
+        let attempt = self.next_attempt;
+        let task = tokio::spawn(net::probe_address(
+            attempt,
+            endpoint,
+            addr,
+            self.net_tx.clone(),
+        ));
+        self.pending_probe = Some((attempt, addr, task));
+    }
+
+    /// The certificate at the address is read: a device this one already knows is
+    /// connected to at once, every other one is asked for its code as ever.
+    fn on_address_probed(
+        &mut self,
+        attempt: u64,
+        addr: SocketAddr,
+        who: Option<(DeviceId, CertFingerprint)>,
+    ) {
+        if !matches!(&self.pending_probe, Some((pending, ..)) if *pending == attempt) {
+            return;
+        }
+        self.pending_probe = None;
+        let trusted = who.and_then(|(device, fp)| {
+            let known = self
+                .trust
+                .as_ref()?
+                .list()
+                .into_iter()
+                .any(|p| p.cert_fp == fp);
+            known.then_some((device, fp))
+        });
+        match trusted {
+            Some((device, fp)) => self.begin_join(None, device, fp, vec![addr]),
+            None => self.raise(Notice::AuthenticationRequired),
+        }
     }
 
     /// Works out where a join goes. A saved room resolves to its whole
@@ -588,6 +648,9 @@ impl Engine {
         if let Some(pairing) = self.pending_pairing.take() {
             pairing.task.abort();
             self.dirty = true;
+        }
+        if let Some((.., task)) = self.pending_probe.take() {
+            task.abort();
         }
         // The host keeps the final layout in `layouts.json` before the
         // machine forgets the room.
@@ -867,6 +930,9 @@ impl Engine {
                 self.pairings_in_flight = self.pairings_in_flight.saturating_sub(1);
                 // The attempt used up the code.
                 self.dirty = true;
+            }
+            NetEvent::AddressProbed { attempt, addr, who } => {
+                self.on_address_probed(attempt, addr, who);
             }
             NetEvent::JoinerPaired {
                 attempt,

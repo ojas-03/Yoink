@@ -493,3 +493,99 @@ fn screens_to_scale() {
     );
     assert_eq!(this.monitors[0].used, [Side::Right]);
 }
+
+/// Two desks as in the room: the member wishes, the host takes it into the room, and
+/// both hear of it. Neither may ever answer the other with what it just took over.
+fn both() -> (Desk, Desk, Layout) {
+    let start = placing(&[1, 2]);
+    let host = {
+        let mut desk = Desk::default();
+        desk.sync(&state(start.clone(), plain(&[1, 2])));
+        desk
+    };
+    let guest = {
+        let mut desk = Desk::default();
+        let mut there = state(start.clone(), plain(&[1, 2]));
+        there.this_device = device(2);
+        desk.sync(&there);
+        desk
+    };
+    (host, guest, start)
+}
+
+/// What the room does with a wish: it becomes the layout, a step newer.
+fn answer(host: &mut Desk, guest: &mut Desk, change: LayoutChange) -> Layout {
+    let mut layout = change.layout;
+    layout.revision = change.base_revision + 1;
+    let there = state(layout.clone(), plain(&[1, 2]));
+    host.sync(&there);
+    let mut for_guest = state(layout.clone(), plain(&[1, 2]));
+    for_guest.this_device = device(2);
+    guest.sync(&for_guest);
+    assert_eq!(host.send(), None, "the host answers with itself");
+    assert_eq!(guest.send(), None, "the guest answers with itself");
+    layout.revision = change.base_revision + 1;
+    layout
+}
+
+/// What happened on the PCs: ends are chosen on one of them, fast enough that the
+/// first answer is still under way when the second wish goes.
+#[test]
+fn fast_ends_are_not_answered_with_themselves() {
+    let (mut host, mut guest, start) = both();
+    // First the way there is made at all, then ends as in the test that failed.
+    guest.set_side(0, PairEnd::Left, Side::Left);
+    let first = guest.send().expect("the first wish");
+    answer(&mut host, &mut guest, first);
+    for (end, side) in [
+        (PairEnd::Left, Side::Top),
+        (PairEnd::Right, Side::Bottom),
+        (PairEnd::Left, Side::Bottom),
+        (PairEnd::Right, Side::Top),
+        (PairEnd::Right, Side::Left),
+        (PairEnd::Left, Side::Right),
+    ] {
+        guest.set_side(0, end, side);
+        let wish = guest.send().expect("a wish");
+        answer(&mut host, &mut guest, wish);
+    }
+    let _ = start;
+}
+
+/// What happened in the room test: the side that already is chosen is pressed once
+/// more, after the answer is there. Then a change made on another PC comes in — and
+/// nothing may be sent back for it.
+#[test]
+fn pressing_what_is_chosen_sends_nothing_ever() {
+    let (mut host, mut guest, _) = both();
+    // A real change on the guest is wished for and answered.
+    guest.set_side(0, PairEnd::Right, Side::Top);
+    let wish = guest.send().expect("the first wish");
+    let layout = answer(&mut host, &mut guest, wish);
+    assert_eq!(sides(&layout, 1, 2), (Side::Right, Side::Top));
+    // The same side is pressed once more: nothing changes, nothing goes.
+    guest.set_side(0, PairEnd::Right, Side::Top);
+    assert_eq!(guest.send(), None, "no change, nothing to send");
+    // Now the host's user chooses otherwise, and it comes in on the guest.
+    host.set_side(0, PairEnd::Right, Side::Left);
+    let wish = host.send().expect("the host's own");
+    let mut there = state(wish.layout.clone(), plain(&[1, 2]));
+    host.sync(&there);
+    there.this_device = device(2);
+    guest.sync(&there);
+    assert_eq!(guest.send(), None, "the guest keeps what the room has");
+    let crossing = guest.view().crossings.into_iter().next().expect("a way");
+    assert_eq!(
+        (crossing.left.side, crossing.right.side),
+        (Side::Right, Side::Left)
+    );
+}
+
+/// Dropping a PC where it already stands is not a change either.
+#[test]
+fn a_drop_where_it_stood_sends_nothing() {
+    let mut desk = desk(plain(&[1, 2]));
+    let _ = desk.send();
+    desk.move_to(0, 0);
+    assert_eq!(desk.send(), None);
+}

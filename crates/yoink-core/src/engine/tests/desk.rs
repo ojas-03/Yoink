@@ -123,3 +123,51 @@ fn it_knows_its_own_address() {
     host.send(Command::LeaveRoom);
     host.wait(|s| s.room == RoomState::Idle && s.this_device.address.is_none());
 }
+
+/// A PC that is known needs no code, also when it is chosen by its address.
+#[test]
+fn a_pc_that_is_known_needs_no_code_by_address() {
+    let host = host_with(vec![monitor("h", 0, 0, 1_920, 1_080)]);
+    let member = Device::spawn_with_displays("member", vec![monitor("m", 0, 0, 1_920, 1_080)]);
+    join_and_approve(&host, &member, true);
+    member.send(Command::LeaveRoom);
+    member.wait(|s| s.room == RoomState::Idle);
+    member.send(Command::JoinRoom {
+        target: host.address(),
+        code: None,
+    });
+    member.wait(|s| s.room == RoomState::Joined);
+    assert!(
+        !member
+            .snap()
+            .notices
+            .contains(&Notice::AuthenticationRequired)
+    );
+    host.wait(|s| s.roster.iter().filter(|m| m.online).count() == 2);
+}
+
+/// One that is not known is asked as ever, only a moment later.
+#[test]
+fn one_that_is_not_known_is_asked_as_ever() {
+    let host = host();
+    let joiner = Device::spawn("joiner");
+    joiner.send(Command::JoinRoom {
+        target: host.address(),
+        code: None,
+    });
+    joiner.wait(|s| s.notices.contains(&Notice::AuthenticationRequired));
+    // A wrong address says the same; typing the code then fails as unreachable as ever.
+    joiner.send(Command::LeaveRoom);
+    joiner.wait(|s| s.room == RoomState::Idle);
+    joiner.send(Command::JoinRoom {
+        target: RoomTarget::Address("127.0.0.1:9".parse().unwrap()),
+        code: None,
+    });
+    joiner.wait(|s| {
+        s.notices
+            .iter()
+            .filter(|n| **n == Notice::AuthenticationRequired)
+            .count()
+            == 2
+    });
+}
