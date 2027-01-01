@@ -79,6 +79,26 @@ fn the_header_says_how_it_stands() {
     says(&s, "Sharing is paused", Tone::Warning, resume);
 }
 
+/// A paused pc shows so: this one from its own settings right away,
+/// another as the room says it.
+#[test]
+fn a_paused_pc_shows_so() {
+    let mut s = hosting();
+    let paused = |s: &Snapshot, name: &str| {
+        PcsViewModel::from_snapshot(s, 0)
+            .pcs
+            .iter()
+            .find(|pc| pc.name == name)
+            .map(|pc| pc.paused)
+    };
+    assert_eq!(paused(&s, "Desk PC"), Some(false));
+    s.settings.sharing_paused = true;
+    assert_eq!(paused(&s, "Desk PC"), Some(true), "this one right away");
+    s.settings.sharing_paused = false;
+    s.roster[0].sharing_paused = true;
+    assert_eq!(paused(&s, "Laptop"), Some(true), "the other as the room says");
+}
+
 /// Who is where with the mouse comes before that, with the keys that end it, as they are
 /// set.
 #[test]
