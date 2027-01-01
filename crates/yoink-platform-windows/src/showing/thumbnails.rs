@@ -9,7 +9,7 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, HALFTONE, HBITMAP, SRCCOPY, SelectObject, SetStretchBltMode,
+    DeleteDC, DeleteObject, GdiFlush, HALFTONE, HBITMAP, SRCCOPY, SelectObject, SetStretchBltMode,
     StretchBlt,
 };
 use windows::Win32::Storage::Xps::PrintWindow;
@@ -53,6 +53,18 @@ pub fn thumbnail(id: WindowId, max: (u32, u32)) -> Option<Preview> {
         return None;
     }
     let painted = paint(hwnd, wide, high)?;
+    // Around the frame that one sees there is one to take hold of, which is
+    // painted black.
+    let seen = super::frame(hwnd).map(|seen| {
+        let across = |x: i32| (x - rect.left).clamp(0, wide as i32) as u32;
+        let down = |y: i32| (y - rect.top).clamp(0, high as i32) as u32;
+        let (left, top) = (across(seen.left), down(seen.top));
+        (left, top, across(seen.right), down(seen.bottom))
+    });
+    let seen = seen.filter(|(left, top, right, bottom)| left < right && top < bottom);
+    let (left, top, right, bottom) = seen.unwrap_or((0, 0, wide, high));
+    let painted = cut(&painted, wide, (left, top, right, bottom));
+    let (wide, high) = (right - left, bottom - top);
     let (small_w, small_h) = scaled_down((wide, high), max);
     let mut out = vec![0u8; (small_w * small_h * 4) as usize];
     shrink(&painted, wide, high, &mut out, small_w, small_h)?;
@@ -101,6 +113,15 @@ pub fn icon_preview(id: WindowId, side: u32) -> Option<Preview> {
             pixels,
         })
     }
+}
+
+/// The part of a picture from `left`, `top` up to `right`, `bottom`.
+fn cut(pixels: &[u8], wide: u32, (left, top, right, bottom): (u32, u32, u32, u32)) -> Vec<u8> {
+    let rows = pixels.chunks_exact(wide as usize * 4);
+    let rows = rows.take(bottom as usize).skip(top as usize);
+    rows.flat_map(|row| &row[left as usize * 4..right as usize * 4])
+        .copied()
+        .collect()
 }
 
 /// How large `size` is inside `max`, its shape kept.
@@ -190,6 +211,7 @@ fn shrink(
 ) -> Option<()> {
     if (wide, high) == (small_w, small_h) {
         out.copy_from_slice(pixels);
+        make_solid(out);
         return Some(());
     }
     // SAFETY: everything is ours and freed at the end.
@@ -216,7 +238,10 @@ fn shrink(
             SRCCOPY,
         );
         if done.as_bool() && !to_bits.is_null() {
+            // What the card has not drawn yet is not in the memory either.
+            let _ = GdiFlush();
             std::ptr::copy_nonoverlapping(to_bits as *const u8, out.as_mut_ptr(), out.len());
+            make_solid(out);
         }
         SelectObject(from_dc, old_from);
         SelectObject(to_dc, old_to);
@@ -225,6 +250,14 @@ fn shrink(
         let _ = DeleteDC(from_dc);
         let _ = DeleteDC(to_dc);
         done.as_bool().then_some(())
+    }
+}
+
+/// Nothing of it can be seen through. The smooth scaler leaves the alpha at
+/// nothing everywhere, and then there would be no picture to see at all.
+fn make_solid(pixels: &mut [u8]) {
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel[3] = u8::MAX;
     }
 }
 
@@ -257,6 +290,27 @@ mod tests {
         assert_eq!(scaled_down((1000, 500), (240, 240)), (240, 120));
         assert_eq!(scaled_down((500, 1000), (240, 240)), (120, 240));
         assert_eq!(scaled_down((100, 100), (240, 240)), (100, 100));
+    }
+
+    /// Only the part inside is left, row by row.
+    #[test]
+    fn the_border_is_cut_off() {
+        let picture: Vec<u8> = (0..12u8).flat_map(|n| [n; 4]).collect();
+        let inside = cut(&picture, 4, (1, 0, 3, 2));
+        let left: Vec<u8> = inside.chunks(4).map(|px| px[0]).collect();
+        assert_eq!(left, [1, 2, 5, 6]);
+        assert_eq!(cut(&picture, 4, (0, 0, 4, 3)), picture);
+    }
+
+    /// A window that fills the picture with colour still does when it is small,
+    /// and nothing of it can be seen through.
+    #[test]
+    fn a_small_picture_has_what_the_large_one_had() {
+        let large: Vec<u8> = [200u8, 120, 40, 0].repeat(560 * 380);
+        let mut small = vec![0u8; 442 * 300 * 4];
+        shrink(&large, 560, 380, &mut small, 442, 300).unwrap();
+        let wrong = small.chunks(4).filter(|px| **px != [200, 120, 40, 255]);
+        assert_eq!(wrong.count(), 0, "the first is {:?}", &small[..4]);
     }
 
     /// What is nearly all black counts as no picture.

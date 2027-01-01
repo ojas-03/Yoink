@@ -101,6 +101,7 @@ fn as_image(preview: yoink_platform_windows::Preview) -> Option<std::sync::Arc<g
 fn capture_preview(window: WindowId, previews: &std::sync::Mutex<Previews>) {
     let picture = yoink_platform_windows::thumbnail(window, (480, 300)).and_then(as_image);
     let icon = yoink_platform_windows::icon_preview(window, 48).and_then(as_image);
+    tracing::info!(picture = picture.is_some(), icon = icon.is_some(),);
     let preview = WindowPreview { picture, icon };
     let mut previews = previews.lock().unwrap_or_else(|dead| dead.into_inner());
     previews.windows.insert(window, preview);

@@ -197,8 +197,9 @@ impl YoinkView {
     }
 }
 
-/// How wide a window's card is, and how high its picture.
-const CARD_WIDE: f32 = 196.0;
+/// How wide a window's card is, so that three stand beside one another, and how high
+/// its picture.
+const CARD_WIDE: f32 = 188.0;
 const PICTURE_HIGH: f32 = 112.0;
 
 /// One window in the grid: its picture as large as fits, or else its program's
