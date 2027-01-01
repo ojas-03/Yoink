@@ -1851,7 +1851,7 @@ mod tests {
         );
         drain(&events);
 
-        // Dismissing removes exactly the given index. Joining by address
+        // Dismissing removes exactly the given index. Joining a new room
         // without a code raises a notice and changes nothing else.
         core.send(join_without_code());
         core.send(Command::DismissNotice { index: 1 });
@@ -2230,9 +2230,13 @@ mod tests {
     }
 
     /// A join that always needs a code: by address, without one.
+    /// Refused at once: at a plain address it would first be looked who is there.
     fn join_without_code() -> Command {
         Command::JoinRoom {
-            target: RoomTarget::Address("127.0.0.1:9".parse().unwrap()),
+            target: RoomTarget::Discovered {
+                room_id: RoomId([7; 16]),
+                host_fp_prefix: "0011223344556677".to_owned(),
+            },
             code: None,
         }
     }

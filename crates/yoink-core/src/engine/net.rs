@@ -234,7 +234,6 @@ pub(super) enum NetEvent {
         /// Where the host answered.
         addr: SocketAddr,
     },
-    /// Joiner: pairing with the host failed.
     /// A probe read the certificate at an address somebody wants to connect to.
     AddressProbed {
         /// Which probe.
@@ -244,6 +243,7 @@ pub(super) enum NetEvent {
         /// Who is there, if anybody.
         who: Option<(DeviceId, CertFingerprint)>,
     },
+    /// Joiner: pairing with the host failed.
     JoinerFailed {
         /// The join attempt this belongs to.
         attempt: u64,
@@ -482,8 +482,6 @@ pub(super) async fn host_pairing(
     conn.close(ERR_NORMAL, b"pairing done");
 }
 
-/// Joiner side of pairing: dials the host's pairing ALPN, checks it is
-/// the expected device and runs the exchange.
 /// Dials the address once and reports whose certificate is there, so that a device
 /// this one already knows is never asked for a code. Nothing of a pairing is sent.
 pub(super) async fn probe_address(
@@ -502,6 +500,8 @@ pub(super) async fn probe_address(
     report(&net, NetEvent::AddressProbed { attempt, addr, who }).await;
 }
 
+/// Joiner side of pairing: dials the host's pairing ALPN, checks it is
+/// the expected device and runs the exchange.
 pub(super) async fn joiner_pairing(job: JoinerJob, net: mpsc::Sender<NetEvent>) {
     let attempt = job.attempt;
     let event = match pair_with_host(job).await {
