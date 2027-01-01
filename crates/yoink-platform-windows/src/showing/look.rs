@@ -7,8 +7,9 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateFontW, CreateSolidBrush, DEFAULT_CHARSET, DRAW_TEXT_FORMAT,
     DT_CENTER, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
-    DeleteObject, DrawTextW, EndPaint, FillRect, GetTextExtentPoint32W, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, SelectObject, SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject, GetTextExtentPoint32W, HDC, HFONT,
+    NULL_PEN, OUT_DEFAULT_PRECIS, PAINTSTRUCT, RoundRect, SRCCOPY, SelectObject, SetBkMode,
+    SetTextColor, TRANSPARENT,
 };
 use windows::core::w;
 
@@ -115,6 +116,31 @@ pub fn fill(dc: HDC, area: &RECT, rgb: u32) {
     }
 }
 
+/// The same with round corners.
+fn fill_round(dc: HDC, area: &RECT, rgb: u32, radius: i32) {
+    // SAFETY: the brush is taken out of `dc` before it is deleted; the pen is one
+    // of Windows' own.
+    unsafe {
+        let brush = CreateSolidBrush(color(rgb));
+        let old = SelectObject(dc, brush.into());
+        let pen = SelectObject(dc, GetStockObject(NULL_PEN));
+        // Without a pen the last column and row stay empty.
+        let (right, bottom) = (area.right + 1, area.bottom + 1);
+        let _ = RoundRect(
+            dc,
+            area.left,
+            area.top,
+            right,
+            bottom,
+            2 * radius,
+            2 * radius,
+        );
+        SelectObject(dc, pen);
+        SelectObject(dc, old);
+        let _ = DeleteObject(brush.into());
+    }
+}
+
 /// Writes a text into an area.
 pub fn write(dc: HDC, text: &str, area: RECT, rgb: u32, how: DRAW_TEXT_FORMAT) {
     let (mut text, mut area): (Vec<u16>, _) = (text.encode_utf16().collect(), area);
@@ -176,49 +202,23 @@ fn draw(dc: HDC, face: &Face<'_>) {
             write(dc, note, RECT { left, ..rest }, look.accent, line);
             rest.right = left - scaled(12, dpi);
         }
-        for (button, area) in [
-            (Button::Minimize, bar.minimize),
-            (Button::SendBack, bar.send_back),
-        ] {
-            if face.held == Some(button) && face.hot == Some(button) {
-                fill(dc, &area, look.held);
-            } else if face.hot == Some(button) && face.held.is_none() {
-                fill(dc, &area, look.hot);
-            }
-        }
-        // Send back is a button, and looks like one: a quiet edge around its label.
+        // At rest, with the mouse over it, and pressed.
+        let under = |button, [calm, hot, held]: [u32; 3]| match (face.hot, face.held) {
+            (Some(over), Some(down)) if over == button && down == button => held,
+            (Some(over), None) if over == button => hot,
+            _ => calm,
+        };
+        let minimize = under(Button::Minimize, [look.raised, look.hot, look.held]);
+        fill(dc, &bar.minimize, minimize);
+        // Send back is a button, and looks like one: a soft ground under its label.
         let tight = RECT {
             left: bar.send_back.left + scaled(2, dpi),
             top: bar.send_back.top + scaled(4, dpi),
             right: bar.send_back.right - scaled(2, dpi),
             bottom: bar.send_back.bottom - scaled(4, dpi),
         };
-        let frame = [
-            RECT {
-                bottom: tight.top + thin,
-                ..tight
-            },
-            RECT {
-                top: tight.bottom - thin,
-                ..tight
-            },
-            RECT {
-                right: tight.left + thin,
-                ..tight
-            },
-            RECT {
-                left: tight.right - thin,
-                ..tight
-            },
-        ];
-        let ink = if face.hot == Some(Button::SendBack) {
-            look.text
-        } else {
-            look.quiet
-        };
-        for side in frame {
-            fill(dc, &side, ink);
-        }
+        let send_back = under(Button::SendBack, [look.hot, look.held, look.hot]);
+        fill_round(dc, &tight, send_back, scaled(4, dpi));
         write(dc, LABEL, bar.send_back, look.text, line | DT_CENTER);
     });
     let (half, thin) = (scaled(5, dpi), scaled(1, dpi).max(1));

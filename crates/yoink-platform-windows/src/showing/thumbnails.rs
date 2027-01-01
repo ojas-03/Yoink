@@ -256,7 +256,7 @@ fn shrink(
 /// Nothing of it can be seen through. The smooth scaler leaves the alpha at
 /// nothing everywhere, and then there would be no picture to see at all.
 fn make_solid(pixels: &mut [u8]) {
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel[3] = u8::MAX;
     }
 }
