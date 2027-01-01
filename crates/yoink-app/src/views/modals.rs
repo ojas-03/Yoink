@@ -9,14 +9,14 @@
 //! opens with "Don't allow" focused so a stray Enter never lets anyone in, and the quit
 //! dialog with "Don't quit".
 
-use gpui::{AnyElement, Context, IntoElement, div, prelude::*};
+use gpui::{AnyElement, Context, IntoElement, ObjectFit, div, img, prelude::*};
 use yoink_core::Command;
 use yoink_ui_model::{ActiveModal, JOIN_CONSENT_WARNING};
 
 use crate::app::YoinkView;
 use crate::state::lockout_text;
-use crate::ui::parts::{card, column, quiet, row, said, small, trouble};
-use crate::ui::theme::space;
+use crate::ui::parts::{column, line, quiet, row, said, small, trouble};
+use crate::ui::theme::{self, Ink, Typeset, color, space};
 use crate::ui::{Button, ButtonVariant, Modal};
 
 /// The list of windows is not higher than this. More of them scroll.
@@ -137,34 +137,34 @@ impl YoinkView {
                 note: about,
                 choices,
             } => {
-                let rows = choices.into_iter().enumerate().map(|(index, choice)| {
+                let previews = self.window_previews.clone();
+                let read = move |window| {
+                    previews.as_ref()?.lock().ok()?.windows.get(&window).cloned()
+                };
+                let cards = choices.into_iter().enumerate().map(|(index, choice)| {
                     let window = choice.window;
                     let send = cx.listener(move |this: &mut Self, _: &(), _, cx| {
                         this.picked_window(Some(window), cx);
                     });
-                    let title = div().flex_1().min_w_0().truncate();
-                    let row = row().child(title.child(said(choice.title)));
-                    let row = match choice.why_not {
-                        Some(why) => row.child(small(why).flex_none()),
-                        None => {
-                            row.child(Button::new(("choose-window", index), "Send").on_press(send))
-                        }
-                    };
-                    row.into_any_element()
+                    window_card(index, choice.title, choice.why_not, read(window), send)
                 });
-                let mut rows: Vec<AnyElement> = rows.collect();
-                if rows.is_empty() {
+                let mut cards: Vec<AnyElement> = cards.collect();
+                if cards.is_empty() {
                     let none = "There is no window open on this PC.";
-                    rows.push(row().child(quiet(none).flex_1()).into_any_element());
+                    cards.push(row().child(quiet(none).flex_1()).into_any_element());
                 }
-                let list = column(0.0)
+                let grid = line(theme::MD)
+                    .flex_wrap()
+                    .children(cards)
+                    .flex_none();
+                let list = div()
                     .id("window-choices")
                     .max_h(space(CHOICES_HIGH))
                     .overflow_y_scroll()
-                    .child(card(rows).flex_none());
+                    .child(grid);
                 let title = format!("Send a window to {name}");
                 Modal::new("pick-window", title, &self.modal_focus)
-                    .width(520.0)
+                    .width(660.0)
                     .child(quiet(about))
                     .child(list)
                     .button(
@@ -192,4 +192,80 @@ impl YoinkView {
             }
         }
     }
+}
+
+
+
+/// How wide a window's card is, and how high its picture.
+const CARD_WIDE: f32 = 196.0;
+const PICTURE_HIGH: f32 = 112.0;
+
+/// One window in the grid: its picture as large as fits, or else its program's
+/// picture in the middle, and its name below. Pressing it sends the window; one
+/// that cannot go says why and stays quiet.
+fn window_card(
+    index: usize,
+    title: String,
+    why_not: Option<&'static str>,
+    preview: Option<crate::app::WindowPreview>,
+    send: impl Fn(&(), &mut gpui::Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let frame = div()
+        .w_full()
+        .h(space(PICTURE_HIGH))
+        .flex()
+        .items_center()
+        .justify_center()
+        .overflow_hidden()
+        .bg(color(Ink::Inset));
+    use crate::app::WindowPreview;
+    let frame = match &preview {
+        Some(WindowPreview {
+            picture: Some(picture),
+            ..
+        }) => frame.child(
+            img(picture.clone())
+                .object_fit(ObjectFit::Contain)
+                .w_full()
+                .h_full(),
+        ),
+        Some(WindowPreview {
+            icon: Some(icon), ..
+        }) => frame.child(
+            img(icon.clone())
+                .object_fit(ObjectFit::Contain)
+                .w(space(48.0))
+                .h(space(48.0)),
+        ),
+        _ => frame,
+    };
+    let name = div()
+        .px(space(theme::SM))
+        .py(space(theme::XS))
+        .max_w_full()
+        .truncate()
+        .small()
+        .child(title.clone());
+    let mut body = column(0.0).w(space(CARD_WIDE)).child(frame).child(name);
+    if let Some(why) = why_not {
+        body = body.child(div().px(space(theme::SM)).pb(space(theme::XS)).child(small(why)));
+    }
+    let card = div()
+        .id(("window-card", index))
+        .role(gpui::Role::Button)
+        .aria_label(title)
+        .flex_none()
+        .overflow_hidden()
+        .rounded(space(theme::RADIUS_CARD))
+        .border_1()
+        .border_color(color(Ink::Line))
+        .bg(color(Ink::Card))
+        .child(body);
+    if why_not.is_some() {
+        return card.opacity(0.55).into_any_element();
+    }
+    let send = std::rc::Rc::new(send);
+    crate::ui::button::pressable(card, None, Some(send))
+        .hover(|style| style.bg(color(Ink::CardHover)))
+        .into_any_element()
 }

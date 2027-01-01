@@ -19,6 +19,7 @@ mod stage;
 mod surface;
 #[cfg(test)]
 mod tests;
+mod thumbnails;
 mod touch;
 mod unseen;
 mod veil;
@@ -35,6 +36,7 @@ use card::Card;
 use family::{Source, Whole};
 
 pub use catalog::WinWindowCatalog;
+pub use thumbnails::{Preview, icon_preview, thumbnail};
 pub use stage::WinWindowStage;
 pub use veil::give_back_when_alone;
 pub use widget::WinAwayWindows;

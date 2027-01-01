@@ -862,7 +862,6 @@ fn paint(hwnd: HWND) {
             inside,
             dpi,
             from,
-            title: &pane.said.title,
             note: match pane.said.access {
                 ShownAccess::Free => None,
                 ShownAccess::InUse => Some("in use there"),
@@ -872,7 +871,6 @@ fn paint(hwnd: HWND) {
                 ShownAccess::Dialog => Some("a dialog is open there"),
             },
             message,
-            active: pane.active,
             hot: pane.hot,
             held: pane.held,
         };

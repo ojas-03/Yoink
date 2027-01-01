@@ -33,7 +33,10 @@ pub use input::{
 pub use installed::show_version;
 pub use look::accent_color;
 pub use releases::GitHubReleases;
-pub use showing::{WinAwayWindows, WinWindowCatalog, WinWindowStage, give_back_when_alone};
+pub use showing::{
+    Preview, WinAwayWindows, WinWindowCatalog, WinWindowStage, give_back_when_alone,
+    icon_preview, thumbnail,
+};
 pub use single_instance::{
     Asked, SingleInstance, SingleInstanceError, acquire_single_instance, ask_to_quit,
 };

@@ -20,6 +20,8 @@ update-test = []
 anyhow.workspace = true
 async-channel.workspace = true
 gpui.workspace = true
+image = "0.25"
+smallvec = "1"
 gpui_platform.workspace = true
 tracing.workspace = true
 yoink-core = { path = "../yoink-core", version = "0.4.0-alpha.1" }

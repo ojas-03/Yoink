@@ -35,12 +35,10 @@ pub struct Face<'a> {
     pub dpi: u32,
     /// The PC the window is from.
     pub from: &'a str,
-    pub title: &'a str,
     /// Said at the end of the bar: why it cannot be used.
     pub note: Option<&'a str>,
     /// Instead of a picture.
     pub message: Option<String>,
-    pub active: bool,
     pub hot: Option<Button>,
     pub held: Option<Button>,
 }
@@ -153,26 +151,30 @@ pub fn paint(hwnd: HWND, face: &Face<'_>) {
 
 fn draw(dc: HDC, face: &Face<'_>) {
     let (bar, dpi, look) = (&face.bar, face.dpi, Look::now());
-    let strong = if face.active { look.text } else { look.quiet };
     fill(dc, &face.inside, look.ground);
     fill(dc, &bar.all, look.raised);
+    // A hairline parts the casing from the window inside it.
+    let thin = scaled(1, dpi).max(1);
+    let edge = RECT {
+        left: bar.all.left,
+        top: bar.all.bottom - thin,
+        right: bar.all.right,
+        bottom: bar.all.bottom,
+    };
+    fill(dc, &edge, look.ground);
     let line = DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS;
     let (px, mut rest) = (scaled(TEXT_PX, dpi), bar.text);
-    // Names of PCs are short, those of windows are not.
-    with_font(dc, px, true, || {
-        let ink = if face.active { look.accent } else { look.quiet };
-        write(dc, face.from, rest, ink, line);
-        rest.left += text_width(dc, face.from) + scaled(8, dpi);
-    });
+    // Where the window is from, in small quiet letters. Never bright or fat: it is
+    // a fact about the window, not a link and not its name — that one the window
+    // shows itself, right below.
     with_font(dc, px, false, || {
+        let from = format!("From {}", face.from);
+        write(dc, &from, rest, look.quiet, line);
         if let Some(note) = face.note {
             let wide = text_width(dc, note);
             let left = (rest.right - wide).max(rest.left);
             write(dc, note, RECT { left, ..rest }, look.accent, line);
             rest.right = left - scaled(12, dpi);
-        }
-        if rest.left < rest.right {
-            write(dc, face.title, rest, strong, line);
         }
         for (button, area) in [
             (Button::Minimize, bar.minimize),
@@ -183,6 +185,23 @@ fn draw(dc: HDC, face: &Face<'_>) {
             } else if face.hot == Some(button) && face.held.is_none() {
                 fill(dc, &area, look.hot);
             }
+        }
+        // Send back is a button, and looks like one: a quiet edge around its label.
+        let tight = RECT {
+            left: bar.send_back.left + scaled(2, dpi),
+            top: bar.send_back.top + scaled(4, dpi),
+            right: bar.send_back.right - scaled(2, dpi),
+            bottom: bar.send_back.bottom - scaled(4, dpi),
+        };
+        let frame = [
+            RECT { bottom: tight.top + thin, ..tight },
+            RECT { top: tight.bottom - thin, ..tight },
+            RECT { right: tight.left + thin, ..tight },
+            RECT { left: tight.right - thin, ..tight },
+        ];
+        let ink = if face.hot == Some(Button::SendBack) { look.text } else { look.quiet };
+        for side in frame {
+            fill(dc, &side, ink);
         }
         write(dc, LABEL, bar.send_back, look.text, line | DT_CENTER);
     });

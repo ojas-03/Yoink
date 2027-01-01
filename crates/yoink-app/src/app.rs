@@ -64,6 +64,47 @@ use crate::ui::keys::Cancel;
 use crate::ui::theme::{self, Ink, Typeset, color, space};
 use crate::ui::{self, CharFilter, TextInput, TextInputEvent};
 use crate::views::desk::Moving;
+
+/// Little pictures of one window: how it looks, and its program's own picture.
+/// Both as the graphics card wants them, made once on the thread that draws
+/// them and never copied again.
+#[derive(Default)]
+pub(crate) struct Previews {
+    /// By window: what there is of it so far.
+    pub windows: std::collections::HashMap<WindowId, WindowPreview>,
+}
+
+/// What there is of one of them.
+#[derive(Clone, Default)]
+pub(crate) struct WindowPreview {
+    /// The window itself.
+    pub picture: Option<std::sync::Arc<gpui::RenderImage>>,
+    /// Its program's picture.
+    pub icon: Option<std::sync::Arc<gpui::RenderImage>>,
+}
+
+/// As the graphics card wants it: the pixels are blue, green, red, alpha
+/// already, as Windows gives them.
+fn as_image(preview: yoink_platform_windows::Preview) -> Option<std::sync::Arc<gpui::RenderImage>> {
+    let buffer = image::ImageBuffer::<image::Rgba<u8>, Vec<u8>>::from_raw(
+        preview.wide,
+        preview.high,
+        preview.pixels,
+    )?;
+    Some(std::sync::Arc::new(gpui::RenderImage::new(
+        smallvec::smallvec![image::Frame::new(buffer)],
+    )))
+}
+
+/// Draws the little pictures of one window into `previews` — on a thread of
+/// their own, for a window that hangs answering must never hold back Yoink's.
+fn capture_preview(window: WindowId, previews: &std::sync::Mutex<Previews>) {
+    let picture = yoink_platform_windows::thumbnail(window, (480, 300)).and_then(as_image);
+    let icon = yoink_platform_windows::icon_preview(window, 48).and_then(as_image);
+    let preview = WindowPreview { picture, icon };
+    let mut previews = previews.lock().unwrap_or_else(|dead| dead.into_inner());
+    previews.windows.insert(window, preview);
+}
 use crate::views::transfers::Copies;
 use crate::views::undecided;
 
@@ -339,6 +380,9 @@ pub(crate) struct YoinkView {
     /// The PC a window is to be shown on, and the windows there were when the
     /// user asked for that.
     window_picker: Option<WindowPicker>,
+    /// Little pictures of those windows, as a thread that draws them hands
+    /// them over; emptied when the choosing ends.
+    pub(crate) window_previews: Option<std::sync::Arc<std::sync::Mutex<Previews>>>,
     /// The message at the bottom of the window, if any.
     pub(crate) snackbar: Option<Snackbar>,
     /// The button that has just done something, until it says so no more.
@@ -545,6 +589,7 @@ impl YoinkView {
             drop_spots: DropSpots::default(),
             held: None,
             window_picker: None,
+            window_previews: None,
             snackbar: None,
             done: None,
             modal_focus: cx.focus_handle(),
@@ -1089,7 +1134,37 @@ impl YoinkView {
 
     /// "Send a window" to another PC.
     pub(crate) fn pick_window(&mut self, on: PeerId, cx: &mut Context<Self>) {
-        self.window_picker = Some(WindowPicker::new(on, WinWindowCatalog.list()));
+        let open = WinWindowCatalog.list();
+        // The pictures are drawn on a thread of their own: a window that hangs
+        // answering must never hold back this one. Each that arrives wakes the
+        // list, which opens at once with what there is already.
+        let previews = std::sync::Arc::new(std::sync::Mutex::new(Previews::default()));
+        let shared = std::sync::Arc::clone(&previews);
+        let windows: Vec<WindowId> = open.iter().map(|window| window.id).collect();
+        let (ready_tx, ready_rx) = async_channel::unbounded();
+        let drawn = thread::Builder::new()
+            .name("yoink-previews".into())
+            .spawn(move || {
+                for window in windows {
+                    capture_preview(window, &shared);
+                    if ready_tx.send_blocking(()).is_err() {
+                        break;
+                    }
+                }
+            });
+        if let Err(error) = drawn {
+            tracing::warn!(%error, "cannot start the preview thread");
+        }
+        cx.spawn(async move |this, cx| {
+            while ready_rx.recv().await.is_ok() {
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        self.window_previews = Some(previews);
+        self.window_picker = Some(WindowPicker::new(on, open));
         cx.notify();
     }
 
@@ -1104,6 +1179,7 @@ impl YoinkView {
 
     /// The list of windows: one of them, or none with "Cancel" and Escape.
     pub(crate) fn picked_window(&mut self, window: Option<WindowId>, cx: &mut Context<Self>) {
+        self.window_previews = None;
         if let (Some(picker), Some(window)) = (self.window_picker.take(), window) {
             self.core.send(picker.command(window));
         }
