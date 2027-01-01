@@ -96,7 +96,11 @@ fn a_paused_pc_shows_so() {
     assert_eq!(paused(&s, "Desk PC"), Some(true), "this one right away");
     s.settings.sharing_paused = false;
     s.roster[0].sharing_paused = true;
-    assert_eq!(paused(&s, "Laptop"), Some(true), "the other as the room says");
+    assert_eq!(
+        paused(&s, "Laptop"),
+        Some(true),
+        "the other as the room says"
+    );
 }
 
 /// Who is where with the mouse comes before that, with the keys that end it, as they are

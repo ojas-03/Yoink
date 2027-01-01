@@ -139,7 +139,13 @@ impl YoinkView {
             } => {
                 let previews = self.window_previews.clone();
                 let read = move |window| {
-                    previews.as_ref()?.lock().ok()?.windows.get(&window).cloned()
+                    previews
+                        .as_ref()?
+                        .lock()
+                        .ok()?
+                        .windows
+                        .get(&window)
+                        .cloned()
                 };
                 let cards = choices.into_iter().enumerate().map(|(index, choice)| {
                     let window = choice.window;
@@ -153,10 +159,7 @@ impl YoinkView {
                     let none = "There is no window open on this PC.";
                     cards.push(row().child(quiet(none).flex_1()).into_any_element());
                 }
-                let grid = line(theme::MD)
-                    .flex_wrap()
-                    .children(cards)
-                    .flex_none();
+                let grid = line(theme::MD).flex_wrap().children(cards).flex_none();
                 let list = div()
                     .id("window-choices")
                     .max_h(space(CHOICES_HIGH))
@@ -193,8 +196,6 @@ impl YoinkView {
         }
     }
 }
-
-
 
 /// How wide a window's card is, and how high its picture.
 const CARD_WIDE: f32 = 196.0;
@@ -248,7 +249,12 @@ fn window_card(
         .child(title.clone());
     let mut body = column(0.0).w(space(CARD_WIDE)).child(frame).child(name);
     if let Some(why) = why_not {
-        body = body.child(div().px(space(theme::SM)).pb(space(theme::XS)).child(small(why)));
+        body = body.child(
+            div()
+                .px(space(theme::SM))
+                .pb(space(theme::XS))
+                .child(small(why)),
+        );
     }
     let card = div()
         .id(("window-card", index))

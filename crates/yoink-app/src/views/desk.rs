@@ -182,13 +182,15 @@ impl YoinkView {
                 .max_w_full()
                 .truncate()
                 .child(pc.name.clone());
-            let mut lines = vec![div()
-                .small()
-                .max_w_full()
-                .truncate()
-                .text_color(color(Ink::Quiet))
-                .child(below.clone())
-                .into_any_element()];
+            let mut lines = vec![
+                div()
+                    .small()
+                    .max_w_full()
+                    .truncate()
+                    .text_color(color(Ink::Quiet))
+                    .child(below.clone())
+                    .into_any_element(),
+            ];
             if !pc.resolutions.is_empty() {
                 lines.push(
                     div()
@@ -325,13 +327,11 @@ impl YoinkView {
             let button = choice(("side", at * 4 + i), name, view.side == side);
             let wrap = div().id(("side-wrap", at * 4 + i));
             match why_not.clone() {
-                None => wrap.child(button.on_press(cx.listener(
-                    move |this, _: &(), _, cx| {
-                        this.desk.set_side(pair, end, side);
-                        this.send_desk();
-                        cx.notify();
-                    },
-                ))),
+                None => wrap.child(button.on_press(cx.listener(move |this, _: &(), _, cx| {
+                    this.desk.set_side(pair, end, side);
+                    this.send_desk();
+                    cx.notify();
+                }))),
                 Some(why) => wrap
                     .child(button.disabled(true))
                     .tooltip(move |_, cx| tip(why.clone().into(), cx)),
@@ -349,13 +349,11 @@ impl YoinkView {
                 let button = choice(("screen", at * 16 + i), name.clone(), is);
                 let wrap = div().id(("screen-wrap", at * 16 + i));
                 match view.why_not.clone() {
-                    None => wrap.child(button.on_press(cx.listener(
-                        move |this, _: &(), _, cx| {
-                            this.desk.set_monitor(pair, end, monitor.clone());
-                            this.send_desk();
-                            cx.notify();
-                        },
-                    ))),
+                    None => wrap.child(button.on_press(cx.listener(move |this, _: &(), _, cx| {
+                        this.desk.set_monitor(pair, end, monitor.clone());
+                        this.send_desk();
+                        cx.notify();
+                    }))),
                     Some(why) => wrap
                         .child(button.disabled(true))
                         .tooltip(move |_, cx| tip(why.clone().into(), cx)),

@@ -9,7 +9,8 @@
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
-    DeleteDC, DeleteObject, HALFTONE, HBITMAP, SRCCOPY, SelectObject, SetStretchBltMode, StretchBlt,
+    DeleteDC, DeleteObject, HALFTONE, HBITMAP, SRCCOPY, SelectObject, SetStretchBltMode,
+    StretchBlt,
 };
 use windows::Win32::Storage::Xps::PrintWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -123,7 +124,11 @@ fn paint(hwnd: HWND, wide: u32, high: u32) -> Option<Vec<u8>> {
         }
         let (bitmap, bits) = dib(dc, wide, high)?;
         let old = SelectObject(dc, bitmap.into());
-        let ok = PrintWindow(hwnd, dc, windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT));
+        let ok = PrintWindow(
+            hwnd,
+            dc,
+            windows::Win32::Storage::Xps::PRINT_WINDOW_FLAGS(PW_RENDERFULLCONTENT),
+        );
         SelectObject(dc, old);
         let _ = DeleteDC(dc);
         let len = (wide * high * 4) as usize;
@@ -138,7 +143,11 @@ fn paint(hwnd: HWND, wide: u32, high: u32) -> Option<Vec<u8>> {
 }
 
 /// A bitmap in memory and where its pixels are, BGRA, from the top row down.
-fn dib(dc: windows::Win32::Graphics::Gdi::HDC, wide: u32, high: u32) -> Option<(HBITMAP, *mut core::ffi::c_void)> {
+fn dib(
+    dc: windows::Win32::Graphics::Gdi::HDC,
+    wide: u32,
+    high: u32,
+) -> Option<(HBITMAP, *mut core::ffi::c_void)> {
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: size_of::<BITMAPINFOHEADER>() as u32,
@@ -153,7 +162,17 @@ fn dib(dc: windows::Win32::Graphics::Gdi::HDC, wide: u32, high: u32) -> Option<(
     };
     let mut bits = std::ptr::null_mut();
     // SAFETY: a live description; the bitmap is the caller's to free.
-    let bitmap = unsafe { CreateDIBSection(Some(dc), &raw const info, DIB_RGB_COLORS, &raw mut bits, None, 0) }.ok()?;
+    let bitmap = unsafe {
+        CreateDIBSection(
+            Some(dc),
+            &raw const info,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        )
+    }
+    .ok()?;
     if bitmap.is_invalid() || bits.is_null() {
         return None;
     }

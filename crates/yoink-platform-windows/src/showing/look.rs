@@ -194,12 +194,28 @@ fn draw(dc: HDC, face: &Face<'_>) {
             bottom: bar.send_back.bottom - scaled(4, dpi),
         };
         let frame = [
-            RECT { bottom: tight.top + thin, ..tight },
-            RECT { top: tight.bottom - thin, ..tight },
-            RECT { right: tight.left + thin, ..tight },
-            RECT { left: tight.right - thin, ..tight },
+            RECT {
+                bottom: tight.top + thin,
+                ..tight
+            },
+            RECT {
+                top: tight.bottom - thin,
+                ..tight
+            },
+            RECT {
+                right: tight.left + thin,
+                ..tight
+            },
+            RECT {
+                left: tight.right - thin,
+                ..tight
+            },
         ];
-        let ink = if face.hot == Some(Button::SendBack) { look.text } else { look.quiet };
+        let ink = if face.hot == Some(Button::SendBack) {
+            look.text
+        } else {
+            look.quiet
+        };
         for side in frame {
             fill(dc, &side, ink);
         }

@@ -22,15 +22,17 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnLoad,
 };
 use windows::Win32::Storage::Packaging::Appx::GetApplicationUserModelId;
-use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::ExtractIconExW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyIcon, CreateIconIndirect, GCLP_HICON, GetClassLongPtrW, GetWindowThreadProcessId, HICON,
-    ICON_BIG, ICON_SMALL2, IDI_APPLICATION, ICONINFO, LoadIconW, SendMessageTimeoutW,
-    SMTO_ABORTIFHUNG, WM_GETICON,
+    ICON_BIG, ICON_SMALL2, ICONINFO, IDI_APPLICATION, LoadIconW, SMTO_ABORTIFHUNG,
+    SendMessageTimeoutW, WM_GETICON,
 };
 use windows::core::{HSTRING, PCWSTR};
 
@@ -64,7 +66,15 @@ fn asked(hwnd: HWND) -> Option<HICON> {
         // SAFETY: a live variable. A program that hangs is not waited for.
         unsafe {
             let how = SMTO_ABORTIFHUNG;
-            SendMessageTimeoutW(hwnd, WM_GETICON, kind, LPARAM(0), how, ASK_MS, Some(&raw mut icon));
+            SendMessageTimeoutW(
+                hwnd,
+                WM_GETICON,
+                kind,
+                LPARAM(0),
+                how,
+                ASK_MS,
+                Some(&raw mut icon),
+            );
         }
         if icon != 0 {
             return Some(HICON(icon as _));
@@ -143,7 +153,8 @@ fn of_exe(path: &Path) -> Option<HICON> {
     let wide = HSTRING::from(path.as_os_str());
     let mut big = [HICON::default()];
     // SAFETY: a live array of one.
-    let found = unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), 0, Some(big.as_mut_ptr()), None, 1) };
+    let found =
+        unsafe { ExtractIconExW(PCWSTR(wide.as_ptr()), 0, Some(big.as_mut_ptr()), None, 1) };
     if found == u32::MAX || found == 0 || big[0].is_invalid() {
         return None;
     }
@@ -171,7 +182,10 @@ fn named_in(text: &str, name: &str) -> Option<PathBuf> {
 /// The asset's own file, or its sharpest scale variant when there are several
 /// (`logo.scale-200.png` and its sisters).
 fn best_variant(path: &Path) -> Option<PathBuf> {
-    let (stem, ext) = (path.file_stem()?.to_str()?, path.extension()?.to_str()?.to_lowercase());
+    let (stem, ext) = (
+        path.file_stem()?.to_str()?,
+        path.extension()?.to_str()?.to_lowercase(),
+    );
     let folder = path.parent()?;
     let mut best: Option<(u32, PathBuf)> = None;
     for entry in std::fs::read_dir(folder).ok()?.flatten() {
@@ -199,7 +213,8 @@ fn best_variant(path: &Path) -> Option<PathBuf> {
             best = Some((score, entry.path()));
         }
     }
-    best.map(|(_, path)| path).or_else(|| path.exists().then(|| path.to_path_buf()))
+    best.map(|(_, path)| path)
+        .or_else(|| path.exists().then(|| path.to_path_buf()))
 }
 
 /// A PNG as an icon, through the imaging component of Windows. Owned by the caller.
@@ -251,7 +266,15 @@ fn png_to_hicon(path: &Path) -> Option<HICON> {
             ..Default::default()
         };
         let mut bits = std::ptr::null_mut();
-        let color = CreateDIBSection(Some(dc), &raw const info, DIB_RGB_COLORS, &raw mut bits, None, 0).ok()?;
+        let color = CreateDIBSection(
+            Some(dc),
+            &raw const info,
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            None,
+            0,
+        )
+        .ok()?;
         if color.is_invalid() || bits.is_null() {
             let _ = DeleteDC(dc);
             return None;
@@ -263,7 +286,13 @@ fn png_to_hicon(path: &Path) -> Option<HICON> {
         // says the rest.
         let mask_len = (wide_px as usize).div_ceil(8) * high as usize;
         let zeros = vec![0u8; mask_len];
-        let mask = CreateBitmap(wide_px as i32, high as i32, 1, 1, Some(zeros.as_ptr().cast()));
+        let mask = CreateBitmap(
+            wide_px as i32,
+            high as i32,
+            1,
+            1,
+            Some(zeros.as_ptr().cast()),
+        );
         let icon = if read.is_ok() && !mask.is_invalid() {
             let mut about = ICONINFO {
                 fIcon: true.into(),
@@ -308,9 +337,9 @@ mod tests {
         // A 4 × 4 red square, as small as a PNG can be said.
         const PNG: &[u8] = &[
             137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 4, 0, 0, 0, 4,
-            8, 6, 0, 0, 0, 169, 241, 158, 126, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248,
-            207, 192, 240, 31, 25, 51, 144, 46, 0, 0, 60, 64, 31, 225, 224, 129, 119, 180, 0, 0,
-            0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+            8, 6, 0, 0, 0, 169, 241, 158, 126, 0, 0, 0, 18, 73, 68, 65, 84, 120, 156, 99, 248, 207,
+            192, 240, 31, 25, 51, 144, 46, 0, 0, 60, 64, 31, 225, 224, 129, 119, 180, 0, 0, 0, 0,
+            73, 69, 78, 68, 174, 66, 96, 130,
         ];
         let path = std::env::temp_dir().join(format!("yoink-png-{}.png", std::process::id()));
         std::fs::write(&path, PNG).unwrap();

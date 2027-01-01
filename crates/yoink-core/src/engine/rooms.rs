@@ -769,7 +769,13 @@ impl Engine {
         else {
             return;
         };
-        self.send_control(host, ControlMessage::MemberStatus { device: me, sharing_paused });
+        self.send_control(
+            host,
+            ControlMessage::MemberStatus {
+                device: me,
+                sharing_paused,
+            },
+        );
     }
 
     /// A member's user has moved a PC on the desk. It hears of the new

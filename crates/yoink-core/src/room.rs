@@ -1424,7 +1424,10 @@ impl RoomMachine {
                     Vec::new()
                 }
             }
-            ControlMessage::MemberStatus { device, sharing_paused } => {
+            ControlMessage::MemberStatus {
+                device,
+                sharing_paused,
+            } => {
                 // The state never rides the roster on the wire, so it goes
                 // round as relays of this same message. The host takes it
                 // only from the online member it names and answers with
@@ -1466,7 +1469,10 @@ impl RoomMachine {
             .filter(|m| hears(m))
             .map(|m| RoomAction::SendControl {
                 to: m.device_id,
-                msg: ControlMessage::MemberStatus { device, sharing_paused },
+                msg: ControlMessage::MemberStatus {
+                    device,
+                    sharing_paused,
+                },
             })
             .collect()
     }
@@ -1773,9 +1779,10 @@ impl RoomMachine {
             // `revision` is carried for forward use; the checks below
             // bind the handover to the sender, the roster and the
             // current record, so a stale revision cannot misdirect.
-            ControlMessage::MemberStatus { device, sharing_paused }
-                if self.state == RoomState::Joined =>
-            {
+            ControlMessage::MemberStatus {
+                device,
+                sharing_paused,
+            } if self.state == RoomState::Joined => {
                 let Some(index) = self.member_index(device) else {
                     return Vec::new();
                 };
@@ -5468,7 +5475,13 @@ mod tests {
         let (mut h, host, members) = status_room(2);
         let (one, two) = (members[0], members[1]);
         let say = |m: &mut RoomMachine, paused| {
-            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: paused })
+            m.on_control_message(
+                one,
+                ControlMessage::MemberStatus {
+                    device: one,
+                    sharing_paused: paused,
+                },
+            )
         };
         h.call(host, |m| say(m, true));
         assert!(h.member(host, one).sharing_paused);
@@ -5494,13 +5507,25 @@ mod tests {
         };
         // A forged one names another member: nothing happens.
         h.call(host, |m| {
-            m.on_control_message(one, ControlMessage::MemberStatus { device: two, sharing_paused: true })
+            m.on_control_message(
+                one,
+                ControlMessage::MemberStatus {
+                    device: two,
+                    sharing_paused: true,
+                },
+            )
         });
         assert_eq!(relays(&h), 0, "a forged sender is refused");
         assert!(!h.member(host, two).sharing_paused);
         // The real one goes round exactly once.
         let say = |m: &mut RoomMachine, paused| {
-            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: paused })
+            m.on_control_message(
+                one,
+                ControlMessage::MemberStatus {
+                    device: one,
+                    sharing_paused: paused,
+                },
+            )
         };
         h.call(host, |m| say(m, true));
         assert_eq!(relays(&h), 1);
@@ -5508,7 +5533,13 @@ mod tests {
         assert_eq!(relays(&h), 1, "the same is not sent again");
         // A member relays nothing, even as the host would.
         h.call(two, |m| {
-            m.on_control_message(one, ControlMessage::MemberStatus { device: host, sharing_paused: true })
+            m.on_control_message(
+                one,
+                ControlMessage::MemberStatus {
+                    device: host,
+                    sharing_paused: true,
+                },
+            )
         });
         assert!(!h.member(two, host).sharing_paused, "not from the host");
     }
@@ -5530,9 +5561,19 @@ mod tests {
         let (mut h, host, members) = status_room(1);
         let one = members[0];
         h.call(host, |m| {
-            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: true })
+            m.on_control_message(
+                one,
+                ControlMessage::MemberStatus {
+                    device: one,
+                    sharing_paused: true,
+                },
+            )
         });
-        let late = h.add_with_caps(9, "Late", Capabilities(Capabilities::LAYOUT.0 | Capabilities::STATUS.0));
+        let late = h.add_with_caps(
+            9,
+            "Late",
+            Capabilities(Capabilities::LAYOUT.0 | Capabilities::STATUS.0),
+        );
         h.join_approved(late, host);
         assert!(h.member(late, one).sharing_paused, "the joiner catches up");
     }
@@ -5544,13 +5585,21 @@ mod tests {
         let (mut h, host, members) = room_with(2);
         let (one, two) = (members[0], members[1]);
         h.call(host, |m| {
-            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: true })
+            m.on_control_message(
+                one,
+                ControlMessage::MemberStatus {
+                    device: one,
+                    sharing_paused: true,
+                },
+            )
         });
         // The host still records it — the state is true whoever can show it.
         assert!(h.member(host, one).sharing_paused);
         let relays = h.sent(host, two);
         assert!(
-            relays.iter().all(|msg| !matches!(msg, ControlMessage::MemberStatus { .. })),
+            relays
+                .iter()
+                .all(|msg| !matches!(msg, ControlMessage::MemberStatus { .. })),
             "nothing is sent to a peer that cannot parse it"
         );
     }
@@ -5562,12 +5611,22 @@ mod tests {
         let (mut h, host, members) = status_room(2);
         let (one, two) = (members[0], members[1]);
         h.call(host, |m| {
-            m.on_control_message(one, ControlMessage::MemberStatus { device: one, sharing_paused: true })
+            m.on_control_message(
+                one,
+                ControlMessage::MemberStatus {
+                    device: one,
+                    sharing_paused: true,
+                },
+            )
         });
         assert!(h.member(two, one).sharing_paused);
         // Any later roster sync — here the one a join causes — must not
         // wash the state away.
-        let late = h.add_with_caps(9, "Late", Capabilities(Capabilities::LAYOUT.0 | Capabilities::STATUS.0));
+        let late = h.add_with_caps(
+            9,
+            "Late",
+            Capabilities(Capabilities::LAYOUT.0 | Capabilities::STATUS.0),
+        );
         h.join_approved(late, host);
         assert!(h.member(two, one).sharing_paused);
     }
