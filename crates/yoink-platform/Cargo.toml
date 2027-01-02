@@ -12,8 +12,8 @@ description = "Traits for OS-specific functionality plus shared input types."
 workspace = true
 
 [dependencies]
-yoink-layout = { path = "../yoink-layout", version = "0.4.0-alpha.1" }
-yoink-media = { path = "../yoink-media", version = "0.4.0-alpha.1" }
+yoink-layout = { path = "../yoink-layout", version = "1.0.0" }
+yoink-media = { path = "../yoink-media", version = "1.0.0" }
 async-channel.workspace = true
 thiserror.workspace = true
 dirs.workspace = true

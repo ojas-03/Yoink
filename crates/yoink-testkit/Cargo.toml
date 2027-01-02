@@ -12,11 +12,11 @@ description = "Fakes: in-memory transport, fake platform, scripted input."
 workspace = true
 
 [dependencies]
-yoink-proto = { path = "../yoink-proto", version = "0.4.0-alpha.1" }
-yoink-platform = { path = "../yoink-platform", version = "0.4.0-alpha.1" }
-yoink-layout = { path = "../yoink-layout", version = "0.4.0-alpha.1" }
-yoink-net = { path = "../yoink-net", version = "0.4.0-alpha.1" }
-yoink-media = { path = "../yoink-media", version = "0.4.0-alpha.1" }
+yoink-proto = { path = "../yoink-proto", version = "1.0.0" }
+yoink-platform = { path = "../yoink-platform", version = "1.0.0" }
+yoink-layout = { path = "../yoink-layout", version = "1.0.0" }
+yoink-net = { path = "../yoink-net", version = "1.0.0" }
+yoink-media = { path = "../yoink-media", version = "1.0.0" }
 async-channel.workspace = true
 minisign = "0.11.0"
 
@@ -24,4 +24,4 @@ minisign = "0.11.0"
 # Tests build a real `EngineConfig` with the fake bundle. This is a
 # dev-only edge, so it does not cycle: `yoink-core`'s own dev-dependency
 # on this crate is only used when *its* tests build.
-yoink-core = { path = "../yoink-core", version = "0.4.0-alpha.1" }
+yoink-core = { path = "../yoink-core", version = "1.0.0" }
