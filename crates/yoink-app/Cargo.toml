@@ -24,7 +24,7 @@ image.workspace = true
 smallvec = "1"
 gpui_platform.workspace = true
 tracing.workspace = true
-yoink-core = { path = "../yoink-core", version = "1.0.0" }
-yoink-ui-model = { path = "../yoink-ui-model", version = "1.0.0" }
-yoink-platform-windows = { path = "../yoink-platform-windows", version = "1.0.0" }
+yoink-core = { path = "../yoink-core", version = "1.0.1" }
+yoink-ui-model = { path = "../yoink-ui-model", version = "1.0.1" }
+yoink-platform-windows = { path = "../yoink-platform-windows", version = "1.0.1" }
 tracing-subscriber.workspace = true

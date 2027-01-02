@@ -20,5 +20,5 @@ zip.workspace = true
 
 [dev-dependencies]
 # What is signed here must be what the app takes.
-yoink-core = { path = "../crates/yoink-core", version = "1.0.0" }
-yoink-testkit = { path = "../crates/yoink-testkit", version = "1.0.0" }
+yoink-core = { path = "../crates/yoink-core", version = "1.0.1" }
+yoink-testkit = { path = "../crates/yoink-testkit", version = "1.0.1" }
