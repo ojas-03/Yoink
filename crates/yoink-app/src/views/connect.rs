@@ -258,7 +258,16 @@ impl YoinkView {
                         .border_1()
                         .border_color(color(Ink::Line))
                         .bg(color(Ink::Inset))
-                        .child(div().flex_1().digits().child(address.clone()))
+                        .child(
+                            div()
+                                .id("address")
+                                .role(Role::Label)
+                                .aria_label("Address")
+                                .aria_value(address.clone())
+                                .flex_1()
+                                .digits()
+                                .child(address.clone()),
+                        )
                         .child(copy),
                 )
                 .into_any_element()
