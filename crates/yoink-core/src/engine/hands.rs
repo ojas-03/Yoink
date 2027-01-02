@@ -49,6 +49,19 @@ pub(super) const CHANGERS: [u16; 11] = [
     0x10, 0x11, 0x12, 0x5B, 0x5C, 0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5,
 ];
 
+/// What a copy or a paste may begin with, beside a click: Ctrl, the Windows key, Print
+/// Screen and Insert. Somebody who only writes does not take the clipboard from others.
+const BEFORE_A_COPY: [u16; 7] = [0x11, 0xA2, 0xA3, 0x5B, 0x5C, 0x2C, 0x2D];
+
+/// Whether a copy or a paste may begin with this.
+pub(super) fn may_copy(event: &InputEvent) -> bool {
+    match event {
+        InputEvent::MouseButton { down, .. } => *down,
+        InputEvent::Key { vk, down, .. } => *down && BEFORE_A_COPY.contains(vk),
+        _ => false,
+    }
+}
+
 /// More than this does not wait until a window has come to the front.
 const MOST_WAITING: usize = 500;
 /// How long it is said that a window could not be reached.
@@ -95,6 +108,9 @@ struct Using {
     acted: bool,
     /// It has the keyboard, and for that this PC's own user is a guest.
     acting: bool,
+    /// This PC's own user has done something since that a copy or a paste may begin
+    /// with. The clipboard here is his until the window is used again.
+    own_clipboard: bool,
     /// The mouse has not been there since it was lent.
     fresh: bool,
     /// Since when something waits for this PC's own user.
@@ -138,6 +154,13 @@ impl Hands {
         using.is_some_and(|using| using.acting && using.window == window)
     }
 
+    /// This PC's own user has copied something: that stays on the clipboard here.
+    pub(super) fn own_copied(&mut self) {
+        if let Some(using) = &mut self.using {
+            using.own_clipboard = true;
+        }
+    }
+
     /// Whether whoever uses a window holds a button there.
     pub(super) fn holds_button(&self) -> bool {
         let using = self.using.as_ref();
@@ -157,6 +180,7 @@ impl Using {
             acted_ms: now,
             acted: false,
             acting: false,
+            own_clipboard: false,
             fresh: false,
             blocked_ms: None,
             waiting: VecDeque::new(),
@@ -392,7 +416,18 @@ impl Engine {
     /// visitor, or with `None` its own user's.
     pub(super) fn hands_here(&self) -> Option<Option<DeviceId>> {
         let using = self.hands.using.as_ref().filter(|using| using.acting)?;
-        Some(using.visit.map(|(peer, _)| peer))
+        let visit = using.visit.filter(|_| !using.own_clipboard);
+        Some(visit.map(|(peer, _)| peer))
+    }
+
+    /// This PC's own user may be about to copy or paste: then he finds his own clipboard here, whoever uses a window from afar.
+    pub(super) fn own_clipboard_here(&mut self) {
+        if let Some(using) = &mut self.hands.using
+            && using.acting
+            && !std::mem::replace(&mut using.own_clipboard, true)
+        {
+            self.clipboard_follow();
+        }
     }
 
     /// That visitor and the number of the visit.
@@ -668,6 +703,11 @@ impl Engine {
             )
         };
         if events.iter().any(presses) {
+            if let Some(using) = &mut self.hands.using
+                && std::mem::take(&mut using.own_clipboard)
+            {
+                self.clipboard_follow();
+            }
             self.clipboard_actor(true);
         }
         let (Some(using), Some(input)) = (&mut self.hands.using, &mut self.input) else {

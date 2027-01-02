@@ -786,6 +786,58 @@ fn each_user_keeps_his_own_clipboard() {
     assert_eq!(pasted(&a).as_deref(), Some(&b"mine"[..]));
 }
 
+/// He copies something for himself while the window still has the focus over there. That
+/// stays on his clipboard, and the other one finds his own again as soon as he goes on.
+#[test]
+fn an_own_copy_stays_while_the_window_is_used_from_afar() {
+    let (a, b, _, id) = in_use(false);
+    let text = ClipboardFormat::Text;
+    own_copy(&a, b"mine");
+    copies(&b, text, b"theirs");
+    focus(&b, id);
+    act(&b, id, click(10, 10));
+    wait_paste(&a, text, b"theirs");
+    // Another program is in front here.
+    let notes = open(&a, 2, "Notes");
+    a.input().capture.own(at(900, 500));
+    let_it_settle();
+    a.input().windows.bring_to_front(notes, None);
+    for device in [&a, &b] {
+        device.clock.advance(Duration::from_secs(20));
+    }
+    let_it_settle();
+    // With a key of a shortcut his own is there again.
+    a.input().capture.own(ctrl(true));
+    wait_paste(&a, text, b"mine");
+    a.input().capture.own(ctrl(false));
+    copies(&a, text, b"mine too");
+    let_it_settle();
+    a.clock.advance(Duration::from_secs(5));
+    let_it_settle();
+    assert_eq!(pasted(&a).as_deref(), Some(&b"mine too"[..]));
+    assert_eq!(pasted(&b).as_deref(), Some(&b"theirs"[..]));
+    act(&b, id, [key(true), key(false)]);
+    wait_paste(&a, text, b"theirs");
+    // Also if nothing was pressed for the copy that Yoink could see.
+    copies(&b, text, b"theirs too");
+    wait_paste(&a, text, b"theirs too");
+    a.input().capture.own(key(true));
+    a.input().capture.own(key(false));
+    let_it_settle();
+    copies(&a, text, b"mine again");
+    let_it_settle();
+    assert_eq!(pasted(&a).as_deref(), Some(&b"mine again"[..]));
+}
+
+fn ctrl(down: bool) -> InputEvent {
+    InputEvent::Key {
+        scan_code: 0x1D,
+        vk: 0xA2,
+        extended: false,
+        down,
+    }
+}
+
 /// Somebody reads for a while and then moves on to a link. As long as the window
 /// has the focus, that needs no new click.
 #[test]

@@ -792,6 +792,10 @@ impl Engine {
             let visit = sync.contacts.get(peer).and_then(|c| c.inside);
             within(visit, LATE_COPY_MS, now) && self.shares_clipboard_with(*peer)
         });
+        if person.is_none() {
+            // It stays his, also while somebody uses a window from afar.
+            self.hands.own_copied();
+        }
         let audience: BTreeSet<DeviceId> = match person {
             Some(peer) => BTreeSet::from([peer]),
             None => self

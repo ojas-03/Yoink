@@ -21,7 +21,7 @@ use yoink_platform::{
 use yoink_proto::{Capabilities, DeviceId, InputMessage, MotionDatagram};
 
 use super::Engine;
-use super::hands::{ALT, CHANGERS};
+use super::hands::{ALT, CHANGERS, may_copy};
 use super::net;
 use crate::contract::Notice;
 use crate::control::{ControlAction, ControlInputs, ControlMachine, ControlPhase, ProbeSummary};
@@ -350,6 +350,9 @@ impl Engine {
         }
         if presses(&input) && !matches!(self.control_phase(), ControlPhase::Remote { .. }) {
             self.clipboard_actor(false);
+            if may_copy(&input) {
+                self.own_clipboard_here();
+            }
         }
         let now = self.clock.now_ms();
         self.drive_control_ctx(|machine, ctx| machine.on_local_input(input, now, ctx));
