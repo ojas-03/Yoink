@@ -34,6 +34,7 @@ pub(crate) fn snapshot() -> Snapshot {
         active_room_name: None,
         looking_for: None,
         host_pairing_code: None,
+        host_address: None,
         listen_port: Some(yoink_core::DEFAULT_PORT),
         discovered: Vec::new(),
         saved_rooms: Vec::new(),

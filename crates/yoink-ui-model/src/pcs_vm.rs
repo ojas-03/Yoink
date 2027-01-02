@@ -189,9 +189,11 @@ pub struct Connection {
     pub about: String,
     /// It is only just being made: with which PC, if that is known.
     pub joining: bool,
-    /// Where new PCs reach this one: `"192.168.1.20"`. Only where they connect to it.
+    /// The PC that new ones connect to, if it is another one. Its user lets them in.
+    pub there: Option<String>,
+    /// Where new PCs reach that one, or this: `"192.168.1.20"`.
     pub address: Option<String>,
-    /// `"896 543"`, only on the PC that new ones connect to.
+    /// `"896 543"`. None if the PC that new ones connect to has told none.
     pub code: Option<String>,
     /// This PC may end it for everybody.
     pub can_end: bool,
@@ -437,13 +439,19 @@ fn connection(s: &Snapshot) -> Option<Connection> {
         (_, _, Some(host)) => format!("New PCs connect to {}.", member_display_name(host)),
         _ => "It comes back by itself once the other PC is there again.".to_owned(),
     };
-    let code = s.host_pairing_code.as_ref().filter(|_| hosts);
-    let address = s.this_device.address.filter(|_| hosts);
+    // In a room of another PC its host has told the code, and the new one connects there.
+    let joined = s.room == RoomState::Joined;
+    let code = s.host_pairing_code.as_ref().filter(|_| hosts || joined);
+    let port = s.listen_port.unwrap_or(DEFAULT_PORT);
+    let own = s.this_device.address.map(|at| SocketAddr::new(at, port));
+    let address = if hosts { own } else { s.host_address };
+    let address = address.filter(|_| code.is_some());
     Some(Connection {
         about,
         joining: s.room == RoomState::Joining,
-        address: address.map(|at| match s.listen_port {
-            Some(port) if port != DEFAULT_PORT => SocketAddr::new(at, port).to_string(),
+        there: host.filter(|_| joined).map(member_display_name),
+        address: address.map(|at| match at.port() {
+            DEFAULT_PORT => at.ip().to_string(),
             _ => at.to_string(),
         }),
         code: code.map(|code| format_pairing_code(code.expose_display())),

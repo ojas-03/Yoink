@@ -189,7 +189,8 @@ impl YoinkView {
         let Some(code) = all.code.clone() else {
             return quiet(format!("{} Choose “Add a PC” there.", all.about));
         };
-        let name = &self.core.snapshot().this_device.name;
+        let own = &self.core.snapshot().this_device.name;
+        let name = all.there.as_ref().unwrap_or(own);
         let steps = column(2.0)
             .child(quiet("1. Open Yoink on it."))
             .child(quiet(format!("2. Choose {name} in the list there.")))
@@ -262,6 +263,9 @@ impl YoinkView {
                 )
                 .into_any_element()
         });
-        column(theme::MD).child(steps).child(code).children(address)
+        let there = all.there.as_ref();
+        let let_in = there.map(|name| quiet(format!("4. Choose “Allow” on {name}.")));
+        let all = column(theme::MD).child(steps).child(code);
+        all.children(let_in).children(address)
     }
 }

@@ -30,7 +30,7 @@ use yoink_net::trust::TrustedPeer;
 use yoink_platform::DisplaysError;
 use yoink_proto::{
     Capabilities, CertFingerprint, ControlMessage, DeviceId, Hello, InputMessage, JoinDecision,
-    ProtocolVersion, RoomId, WireDeviceInfo, WireMember, check_layout,
+    ProtocolVersion, RoomId, WireCode, WireDeviceInfo, WireMember, check_layout,
 };
 
 use super::net::{self, HostCheck, JoinFailure, JoinerJob, NetEvent};
@@ -288,6 +288,57 @@ impl Engine {
         }
         let gate = self.gate.as_ref()?;
         lock(gate).active_code().ok().cloned()
+    }
+
+    /// The code to show on a member: what its host has told it last.
+    pub(super) fn hosts_code(&self) -> Option<PairingCode> {
+        let link = self.host_link.as_ref()?;
+        let (from, code) = self.hosts_code.as_ref()?;
+        (self.room_state() == RoomState::Joined && *from == link.host).then(|| code.clone())
+    }
+
+    /// Where a new PC finds the host, seen from this member.
+    pub(super) fn host_address(&self) -> Option<SocketAddr> {
+        let link = self.host_link.as_ref()?;
+        let conn = self.links.get(&link.host)?;
+        let at = conn.remote_addr;
+        let at = SocketAddr::new(at.ip().to_canonical(), at.port());
+        (self.room_state() == RoomState::Joined).then_some(at)
+    }
+
+    /// Tells every member that was let in the code of now, if it has not heard it yet.
+    /// Whoever still waits to be let in is no member and hears nothing.
+    pub(super) fn share_code(&mut self) {
+        if self.room_state() != RoomState::Hosting {
+            return;
+        }
+        let code = self.current_code();
+        for member in self.online_members() {
+            let Some(session) = self.sessions.get_mut(&member) else {
+                continue;
+            };
+            let hears = session.capabilities.contains(Capabilities::CODE);
+            if !hears || session.told_code.as_ref() == Some(&code) {
+                continue;
+            }
+            session.told_code = Some(code.clone());
+            let code = code.as_ref().and_then(|code| {
+                let digits = code.expose_display().as_bytes();
+                digits.try_into().ok().map(WireCode)
+            });
+            self.send_control(member, ControlMessage::RoomCode { code });
+        }
+    }
+
+    /// Only the host of this device's room has something to say here.
+    fn on_room_code(&mut self, peer: DeviceId, code: Option<&WireCode>) {
+        if self.host_link.as_ref().is_none_or(|link| link.host != peer) {
+            return;
+        }
+        let digits = code.and_then(|code| std::str::from_utf8(&code.0).ok());
+        let code = digits.and_then(|digits| PairingCode::parse(digits).ok());
+        self.hosts_code = code.map(|code| (peer, code));
+        self.dirty = true;
     }
 
     // ----- room commands -----
@@ -1114,6 +1165,7 @@ impl Engine {
                     | ControlMessage::ClipboardGone { .. }) => {
                         self.on_clipboard_wire(peer, msg);
                     }
+                    ControlMessage::RoomCode { code } => self.on_room_code(peer, code.as_ref()),
                     ControlMessage::TakeFiles { id } => self.on_take_files(peer, id),
                     ControlMessage::FilesRefused { id } => self.on_files_refused(peer, id),
                     msg => self.on_room_message(peer, msg),
@@ -1401,6 +1453,7 @@ impl Engine {
                         stable_id,
                         writer,
                         capabilities: Capabilities::default(),
+                        told_code: None,
                         input_in: None,
                         input_out: None,
                         input_pending: VecDeque::new(),
@@ -1723,9 +1776,12 @@ impl Engine {
             }
         }
         self.probe_higher_ranked();
-        if self.current_code() != self.view.host_pairing_code {
+        if self.room_state() == RoomState::Hosting
+            && self.current_code() != self.view.host_pairing_code
+        {
             self.dirty = true;
         }
+        self.share_code();
         if lock(&self.discovery).prune_expired() {
             self.refresh_discovered();
         }
@@ -1905,6 +1961,7 @@ impl Engine {
             RoomState::Joining | RoomState::Joined | RoomState::Reconnecting
         ) {
             self.host_link = None;
+            self.hosts_code = None;
         }
         // Member links live as long as the roster vouches for both ends
         // (§1.13).

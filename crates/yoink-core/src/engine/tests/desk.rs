@@ -171,3 +171,54 @@ fn one_that_is_not_known_is_asked_as_ever() {
             == 2
     });
 }
+
+/// The code for a new PC is read at every PC of the room, and is always the one of now.
+#[test]
+fn every_pc_shows_the_code() {
+    let [host, first, second] = three();
+    let same = |device: &Device| {
+        let now = host.code();
+        device.wait(|s| s.host_pairing_code.as_ref() == Some(&now));
+    };
+    same(&first);
+    same(&second);
+    let RoomTarget::Address(at) = host.address() else {
+        panic!("an address")
+    };
+    assert_eq!(first.snap().host_address, Some(at));
+    assert_eq!(host.snap().host_address, None);
+    // Used up, there is another one, and everybody hears of it.
+    let before = host.code();
+    let third = Device::spawn("third");
+    third.send(Command::JoinRoom {
+        target: host.address(),
+        code: first.snap().host_pairing_code.clone(),
+    });
+    host.wait(|s| !s.pending_joins.is_empty());
+    host.wait(|s| s.host_pairing_code.as_ref() != Some(&before));
+    same(&first);
+    same(&second);
+    // The code alone does not let it in: it waits for the host, and hears none itself.
+    assert_eq!(host.snap().roster.len(), 3);
+    assert_eq!(third.snap().room, RoomState::Joining);
+    assert_eq!(third.snap().host_pairing_code, None);
+    // Out of the room there is nothing left of it.
+    first.send(Command::LeaveRoom);
+    let out = first.wait(|s| s.room == RoomState::Idle);
+    assert!(out.host_pairing_code.is_none() && out.host_address.is_none());
+}
+
+/// A Yoink that does not know of this is told nothing, and everything else goes on.
+#[test]
+fn an_older_member_is_told_no_code() {
+    let host = host_with(vec![monitor("h", 0, 0, 1_920, 1_080)]);
+    let old = Device::spawn_with_displays("old", vec![monitor("o", 0, 0, 1_920, 1_080)]);
+    old.send(Command::SetCapabilities(Capabilities(
+        !Capabilities::CODE.0,
+    )));
+    join_and_approve(&host, &old, false);
+    old.wait(|s| s.layout.positions.len() == 2);
+    host.send(Command::SetSharingPaused(true));
+    old.wait(|s| s.roster.iter().any(|m| m.sharing_paused));
+    assert_eq!(old.snap().host_pairing_code, None);
+}

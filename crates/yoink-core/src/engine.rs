@@ -40,7 +40,7 @@ use yoink_net::connector::{LinkRegistry, RedialerHandle};
 use yoink_net::discovery::{DiscoveryTable, MdnsAdvertiser, MdnsBrowser};
 use yoink_net::endpoint::{PinSet, TransportEndpoint};
 use yoink_net::identity::{DeviceIdentity, IdentityError, IdentityStore, default_device_name};
-use yoink_net::pairing::HostPairingGate;
+use yoink_net::pairing::{HostPairingGate, PairingCode};
 use yoink_net::trust::TrustStore;
 use yoink_platform::{AppPaths, CaptureConfig, Clock, InputDevices};
 use yoink_proto::{
@@ -69,12 +69,13 @@ const ENGINE_WORKER_THREADS: usize = 2;
 const NO_DEVICE_ID: DeviceId = DeviceId([0; 32]);
 
 /// What this build advertises in its `Hello`: layout sync, from members
-/// too, host migration, and the pause state in the roster.
+/// too, host migration, whose sharing is paused, and the code at every PC.
 const LOCAL_CAPABILITIES: Capabilities = Capabilities(
     Capabilities::LAYOUT.0
         | Capabilities::MIGRATION.0
         | Capabilities::ARRANGE.0
-        | Capabilities::STATUS.0,
+        | Capabilities::STATUS.0
+        | Capabilities::CODE.0,
 );
 
 /// How often the room timers, the host's code rotation and discovery
@@ -152,6 +153,8 @@ struct Session {
     /// The capabilities both sides negotiated in their `Hello`s, once
     /// the session's `ControlUp` reported them.
     capabilities: Capabilities,
+    /// The room's code that this member was told last, or that there is none.
+    told_code: Option<Option<PairingCode>>,
     /// The input channel the peer opened on this conn (`input_acceptor`'s,
     /// `InputUp` with `opened: false`): it carries the peer's `Enter`,
     /// `Ping`s and forwarded input, and our answers ride it back. Both
@@ -386,6 +389,8 @@ struct Engine {
     next_attempt: u64,
     /// Member: the redialer to the host.
     host_link: Option<HostLink>,
+    /// Member: the code that new PCs type in, and the host that told it.
+    hosts_code: Option<(DeviceId, PairingCode)>,
     /// Member: links to other members, dialed or accepted for control
     /// sessions (phase-3 §1.13); roster-scoped.
     peer_links: HashMap<DeviceId, mesh::PeerLink>,
@@ -642,6 +647,7 @@ impl Engine {
             pending_probe: None,
             next_attempt: 0,
             host_link: None,
+            hosts_code: None,
             peer_links: HashMap::new(),
             probe_peers: BTreeSet::new(),
             next_probe_ms: 0,
@@ -1222,7 +1228,9 @@ impl Engine {
         self.view.can_arrange =
             self.room_state() == RoomState::Hosting || self.host_to_ask().is_some();
         self.view.broken_links = self.layout.broken_links().into_iter().collect();
-        self.view.host_pairing_code = self.current_code();
+        self.share_code();
+        self.view.host_pairing_code = self.current_code().or_else(|| self.hosts_code());
+        self.view.host_address = self.host_address();
         self.view.listen_port = self.listen_port;
     }
 
@@ -2290,7 +2298,6 @@ mod tests {
 
         let joined = joiner.snap();
         assert_eq!(joined.active_room_name.as_deref(), Some("Desk"));
-        assert_eq!(joined.host_pairing_code, None);
         let hosted = host.wait(|s| s.roster.iter().all(|m| m.online));
         let ids = |s: &Snapshot| s.roster.iter().map(|m| m.device_id).collect::<Vec<_>>();
         assert_eq!(ids(&hosted), [host.id(), joiner.id()]);
@@ -6504,6 +6511,7 @@ mod tests {
                 stable_id,
                 writer,
                 capabilities: Capabilities::default(),
+                told_code: None,
                 input_in: Some(channel(20, false)),
                 input_out: Some(channel(11, true)),
                 input_pending: std::collections::VecDeque::new(),
@@ -6572,6 +6580,7 @@ mod tests {
                 stable_id,
                 writer,
                 capabilities: Capabilities::default(),
+                told_code: None,
                 input_in: Some(test_input_session(20, false)),
                 input_out: Some(test_input_session(11, true)),
                 input_pending: std::collections::VecDeque::new(),

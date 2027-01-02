@@ -246,7 +246,17 @@ fn what_holds_them_together() {
     (s.roster[0].is_host, s.roster[1].is_host) = (true, false);
     let all = view(&s).connection.unwrap();
     assert_eq!(all.about, "New PCs connect to Laptop.");
-    assert_eq!((all.code, all.address, all.can_end), (None, None, false));
+    // The code is the host's, and so is the address.
+    assert_eq!(all.there.as_deref(), Some("Laptop"));
+    assert_eq!(all.code.as_deref(), Some("896 543"));
+    assert_eq!((all.address, all.can_end), (None, false));
+    s.host_address = Some("192.168.1.30:5000".parse().unwrap());
+    let address = view(&s).connection.unwrap().address;
+    assert_eq!(address.as_deref(), Some("192.168.1.30:5000"));
+    // An older one tells none: then it has to be looked up there.
+    s.host_pairing_code = None;
+    let all = view(&s).connection.unwrap();
+    assert_eq!((all.code, all.address), (None, None));
     s.room = RoomState::Joining;
     let joining = view(&s).connection.unwrap();
     assert!(joining.joining && joining.about.contains(&s.this_device.fp_prefix));

@@ -433,6 +433,24 @@ pub enum ControlMessage {
         /// Whether its sharing is paused.
         sharing_paused: bool,
     },
+    /// The code that a new PC types in now, so that it can be read at every PC of the
+    /// room (minor 14). The host tells it to approved members advertising
+    /// [`crate::Capabilities::CODE`] only, and again whenever there is another one.
+    /// Whoever types it in still has to be let in at the host.
+    RoomCode {
+        /// `None` while nobody can pair.
+        code: Option<WireCode>,
+    },
+}
+
+/// A pairing code on its way to a member. It is never to be seen in a log.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireCode(pub [u8; 6]);
+
+impl fmt::Debug for WireCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WireCode(<redacted>)")
+    }
 }
 
 impl ControlMessage {
@@ -459,7 +477,11 @@ impl ControlMessage {
             Self::ClipboardOffer { formats, text, .. } => {
                 check_clipboard_offer(formats, text.as_ref())
             }
-            Self::MemberStatus { .. }
+            Self::RoomCode { code: Some(code) } if !code.0.iter().all(u8::is_ascii_digit) => {
+                Err(CodecError::Invalid("no such code"))
+            }
+            Self::RoomCode { .. }
+            | Self::MemberStatus { .. }
             | Self::HelloReject { .. }
             | Self::JoinDecision(JoinDecision::Denied { .. })
             | Self::LeaveRoom
@@ -725,7 +747,7 @@ mod tests {
         // Host migration made V1 minor 2; input sharing made it minor 3,
         // floor control minor 4, clipboard sharing minor 5, files minor 6
         // (see ids::tests).
-        assert_eq!(ProtocolVersion::V1.minor, 13);
+        assert_eq!(ProtocolVersion::V1.minor, 14);
         // A distinct flag from layout sync.
         assert_eq!(Capabilities::MIGRATION, Capabilities(0b10));
         assert_eq!(
@@ -943,6 +965,14 @@ mod tests {
         };
         assert_roundtrips(&status);
         assert_eq!(postcard::to_allocvec(&status).unwrap()[0], 24);
+        let code = |digits| ControlMessage::RoomCode {
+            code: Some(WireCode(digits)),
+        };
+        assert_roundtrips(&code(*b"135791"));
+        assert_roundtrips(&ControlMessage::RoomCode { code: None });
+        assert_eq!(postcard::to_allocvec(&code(*b"135791")).unwrap()[0], 25);
+        assert!(!format!("{:?}", code(*b"135791")).contains("49"));
+        assert_rejected_everywhere(&code(*b"13579x"), CodecError::Invalid("no such code"));
         // Truncated bodies are decode errors, never panics.
         let raw = postcard::to_allocvec(&host_is).unwrap();
         assert_eq!(
@@ -982,7 +1012,7 @@ mod tests {
         };
         assert_eq!(
             format!("{reject:?}"),
-            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 13 } }"
+            "HelloReject { code: PairingExpired, local_version: ProtocolVersion { major: 1, minor: 14 } }"
         );
         let hello = format!("{:?}", PairMessage::Hello(hello(1, 0, 0)));
         assert!(hello.starts_with("Hello(Hello {"), "{hello}");

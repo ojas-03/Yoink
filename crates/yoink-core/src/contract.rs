@@ -1001,8 +1001,11 @@ pub struct Snapshot {
     /// The name of the room it goes back into by itself, as soon as that is
     /// there (ADR 0025). It is in none meanwhile.
     pub looking_for: Option<String>,
-    /// The code joiners type in. `Some` only while hosting.
+    /// The code that new PCs type in: the own one while hosting, and in a room what its
+    /// host has told. An older host tells none.
     pub host_pairing_code: Option<PairingCode>,
+    /// Where new PCs find the host. `Some` only in a room of another PC.
+    pub host_address: Option<SocketAddr>,
     /// The UDP port this device listens on, shown for "join by address".
     /// `None` while the network is unavailable.
     pub listen_port: Option<u16>,
@@ -1087,6 +1090,7 @@ impl fmt::Debug for Snapshot {
                 "host_pairing_code",
                 &self.host_pairing_code.as_ref().map(|_| Redacted),
             )
+            .field("host_address", &self.host_address)
             .field("listen_port", &self.listen_port)
             .field("discovered", &self.discovered)
             .field("saved_rooms", &self.saved_rooms)
@@ -1287,6 +1291,7 @@ impl Snapshot {
             active_room_name: None,
             looking_for: None,
             host_pairing_code: None,
+            host_address: None,
             listen_port: None,
             discovered: Vec::new(),
             saved_rooms: Vec::new(),

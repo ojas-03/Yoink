@@ -42,10 +42,10 @@ impl ProtocolVersion {
     /// that a cursor pulls along (phase 7), minor 10 files that are sent (phase 8),
     /// minor 11 windows that fit the screen they are shown on (ADR 0026), minor 12
     /// a layout that members change too (ADR 0027), minor 13 whose
-    /// sharing is paused; minor differences stay compatible.
+    /// sharing is paused, minor 14 the code at every PC; minor differences stay compatible.
     pub const V1: Self = Self {
         major: 1,
-        minor: 13,
+        minor: 14,
     };
 }
 
@@ -111,6 +111,10 @@ impl Capabilities {
     /// The device knows of paused sharing (minor 13): `MemberStatus` may be sent
     /// to it, and only then.
     pub const STATUS: Capabilities = Capabilities(0b1_0000_0000_0000);
+
+    /// The device shows the room's code to its user (minor 14): `RoomCode` may be
+    /// sent to it, and only then.
+    pub const CODE: Capabilities = Capabilities(0b10_0000_0000_0000);
 
     /// Whether every flag set in `other` is also set in `self`.
     pub const fn contains(self, other: Self) -> bool {
@@ -497,7 +501,7 @@ mod tests {
         // Clipboard sharing (phase 4) made minor 5, files (phase 5) minor 6.
         let now = ProtocolVersion {
             major: 1,
-            minor: 13,
+            minor: 14,
         };
         assert_eq!(ProtocolVersion::V1, now);
         assert_eq!(Capabilities::CLIPBOARD, Capabilities(0b1_0000));
@@ -508,6 +512,7 @@ mod tests {
         assert_eq!(Capabilities::SIZE, Capabilities(0b100_0000_0000));
         assert_eq!(Capabilities::ARRANGE, Capabilities(0b1000_0000_0000));
         assert_eq!(Capabilities::STATUS, Capabilities(0b1_0000_0000_0000));
+        assert_eq!(Capabilities::CODE, Capabilities(0b10_0000_0000_0000));
         // The next free flags after LAYOUT, MIGRATION and INPUT.
         assert_eq!(Capabilities::INPUT, Capabilities(0b100));
         assert_eq!(Capabilities::FLOOR, Capabilities(0b1000));
