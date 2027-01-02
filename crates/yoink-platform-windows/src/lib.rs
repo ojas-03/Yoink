@@ -30,7 +30,7 @@ pub use input::{
     WinCursorPresenter, WinForegroundState, WinInputCapture, WinInputHeartbeat, WinInputInjector,
     WinSessionEvents, input_devices,
 };
-pub use installed::show_version;
+pub use installed::{show_icon, show_version};
 pub use look::accent_color;
 pub use releases::GitHubReleases;
 pub use showing::{

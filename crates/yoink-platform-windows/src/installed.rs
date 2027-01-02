@@ -4,6 +4,7 @@ use windows::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_SZ, RegCloseKey, RegOpenKeyExW,
     RegSetValueExW,
 };
+use windows::Win32::UI::Shell::{SHCNE_ASSOCCHANGED, SHCNF_IDLIST, SHChangeNotify};
 use windows::core::{PCWSTR, Result, w};
 
 /// The entry that the installer makes (`installer/yoink.iss`).
@@ -15,6 +16,13 @@ const ENTRY: PCWSTR = w!(
 /// is no such entry, as for a copy that is not installed.
 pub fn show_version(version: &str) -> bool {
     write(HKEY_LOCAL_MACHINE, ENTRY, version).is_ok()
+}
+
+/// The program has another icon now. Windows keeps those it has seen, and looks again only
+/// when somebody says so: an installer does, and an update without one has to as well.
+pub fn show_icon() {
+    // SAFETY: nothing is handed over.
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
 }
 
 fn write(root: HKEY, entry: PCWSTR, version: &str) -> Result<()> {

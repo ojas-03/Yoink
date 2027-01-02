@@ -24,7 +24,7 @@ use std::time::Duration;
 use tracing_subscriber::EnvFilter;
 use yoink_core::{AppPaths, UpdateState};
 use yoink_platform_windows::{
-    DpapiSecretStore, acquire_single_instance, ask_to_quit, show_version, start_nobody,
+    DpapiSecretStore, acquire_single_instance, ask_to_quit, show_icon, show_version, start_nobody,
 };
 
 use crate::state::Ended;
@@ -75,6 +75,7 @@ fn main() -> anyhow::Result<()> {
     let engine = core.clone();
     if launch.updated {
         show_version(env!("CARGO_PKG_VERSION"));
+        show_icon();
     }
     change::forget_the_old();
     let ended = app::run(core, instance, &launch);
